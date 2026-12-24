@@ -88,11 +88,9 @@ impl Client {
         // The full metadata response/state is needed only when the routing
         // flag is absent. Keep that cold phase out of warm/DM reaction frames.
         Box::pin(async {
-            Ok(self
-                .groups()
-                .fetch_metadata(chat)
-                .await?
-                .is_default_sub_group)
+            self.groups()
+                .fetch_metadata_with(chat, |metadata| metadata.is_default_sub_group)
+                .await
         })
         .await
     }
@@ -106,10 +104,11 @@ impl Client {
         let (author, secret) = self
             .resolve_outgoing_addon_parent(chat, &target_key)
             .await?;
-        let target_id = target_key
-            .id
-            .clone()
-            .ok_or_else(|| SendError::InvalidRequest("target message key missing id".into()))?;
+        let target_id = target_key.id.clone().ok_or_else(|| {
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                crate::error::KeyField::MessageId,
+            ))
+        })?;
         // Receivers derive the addon key with the STANZA sender, which in a
         // CAG is our LID identity regardless of the parent author's namespace;
         // mirror the comment path (WA Web authors CAG addons under LID).

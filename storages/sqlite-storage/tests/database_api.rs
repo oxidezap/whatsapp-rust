@@ -393,3 +393,109 @@ async fn open_errors_preserve_source_chain() {
     );
     assert!(std::error::Error::source(source).is_some());
 }
+#[tokio::test]
+async fn retirement_intent_survives_reopen_and_purge_clears_it() {
+    let fixture = Fixture::new();
+    let jid = "120363000000000001@g.us";
+    let other = "120363000000000099@g.us";
+    let token_a = [0xABu8; 16];
+    let token_b = [0xCDu8; 16];
+    {
+        let store_a = SqliteStore::open(&fixture.url()).await.unwrap();
+        store_a.create().await.unwrap();
+        assert_eq!(store_a.group_retirement_intent(jid).await.unwrap(), None);
+        store_a
+            .put_group_retirement_intent(jid, &token_a)
+            .await
+            .unwrap();
+        assert_eq!(
+            store_a.group_retirement_intent(jid).await.unwrap(),
+            Some(token_a)
+        );
+        assert_eq!(store_a.group_retirement_intent(other).await.unwrap(), None);
+
+        // A second independent handle over the same file and device
+        // replaces the intent. The first handle observes the replacement,
+        // and its delayed clear with the old token must not delete it.
+        let store_b = SqliteStore::open(&fixture.url()).await.unwrap();
+        assert_eq!(
+            store_b.group_retirement_intent(jid).await.unwrap(),
+            Some(token_a)
+        );
+        store_b
+            .put_group_retirement_intent(jid, &token_b)
+            .await
+            .unwrap();
+        assert_eq!(
+            store_a.group_retirement_intent(jid).await.unwrap(),
+            Some(token_b),
+            "the first handle observes the replacement"
+        );
+        assert!(
+            !store_a
+                .clear_group_retirement_intent(jid, &token_a)
+                .await
+                .unwrap(),
+            "a delayed stale clear must not delete the newer intent"
+        );
+        assert_eq!(
+            store_b.group_retirement_intent(jid).await.unwrap(),
+            Some(token_b)
+        );
+
+        store_a.put_group_metadata(jid, b"blob").await.unwrap();
+        store_a.delete_group_metadata(jid).await.unwrap();
+        assert_eq!(
+            store_a.group_retirement_intent(jid).await.unwrap(),
+            Some(token_b),
+            "deleting the blob must not clear the intent"
+        );
+
+        let jid_owned = jid.to_string();
+        store_a
+            .database()
+            .shared()
+            .run(move |conn| {
+                diesel::sql_query(
+                    "UPDATE group_retirement_intents SET token = x'010203' WHERE device_id = 1 AND group_jid = ?1",
+                )
+                .bind::<diesel::sql_types::Text, _>(&jid_owned)
+                .execute(conn)
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store_a.group_retirement_intent(jid).await.is_err(),
+            "a malformed stored token must be rejected, not defaulted"
+        );
+        store_a
+            .put_group_retirement_intent(jid, &token_b)
+            .await
+            .unwrap();
+    }
+    let store = SqliteStore::open(&fixture.url()).await.unwrap();
+    assert_eq!(
+        store.group_retirement_intent(jid).await.unwrap(),
+        Some(token_b),
+        "intent survives reopen over the same file"
+    );
+    assert!(
+        store
+            .clear_group_retirement_intent(jid, &token_b)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.group_retirement_intent(jid).await.unwrap(), None);
+    store
+        .put_group_retirement_intent(jid, &token_a)
+        .await
+        .unwrap();
+    let reset = store.database().reset_device(1).await.unwrap();
+    assert_eq!(
+        reset.group_retirement_intent(jid).await.unwrap(),
+        None,
+        "account purge clears the intent"
+    );
+}

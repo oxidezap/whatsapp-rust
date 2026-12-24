@@ -39,6 +39,7 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
         if self.connection_generation.load(Ordering::Acquire) != generation
             || self.authenticated_generation.load(Ordering::SeqCst) != generation
@@ -47,7 +48,7 @@ impl Client {
             return Err(ClientError::StaleConnectionGeneration);
         }
         wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
-        self.send_plaintext_on_socket_accepted(plaintext.into(), None, socket, accepted)
+        self.send_plaintext_on_socket_accepted(plaintext.into(), None, socket, accepted, admission)
             .await
     }
 
@@ -61,8 +62,59 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
-        let receiver = socket.enqueue_send_observed(plaintext, observer).await?;
+        // Account-bound admission is decided at queue insertion,
+        // not in a separate poll: each poll rechecks the binding
+        // inside the published-snapshot read guard (which fences
+        // paired-identity publication) and the pending-sync queue
+        // lock (which fences epoch advances), then polls the
+        // enqueue future once. Capacity waits happen outside both
+        // fences; the retirement future only supplies the wakeup
+        // when the account changes while the queue is full. A grant
+        // that lands under the live binding is admitted, and a
+        // frame whose account changed while it waited never enters
+        // the queue.
+        let receiver = match admission {
+            Some(admission) if admission.account_binding.is_some() => {
+                use std::future::Future as _;
+                use std::task::Poll;
+                let epoch = admission
+                    .account_binding
+                    .as_ref()
+                    .expect("binding checked present")
+                    .epoch;
+                let enqueue = socket.enqueue_send_observed(plaintext, observer);
+                let retired = admission.wait_account_binding_retired();
+                futures::pin_mut!(enqueue, retired);
+                futures::future::poll_fn(|cx| {
+                    if retired.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                    }
+                    // The capacity wait can span a same-account
+                    // reconnect: binding retirement never fires, but
+                    // the captured socket/generation is dead. Recheck
+                    // liveness per poll so the frame is refused here
+                    // instead of enqueued to a retired socket.
+                    if admission.ensure_current().is_err() {
+                        return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                    }
+                    let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
+                        let snapshot = self.persistence_manager.lock_published_snapshot();
+                        if !admission.account_binding_matches(&snapshot) {
+                            return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                        }
+                        enqueue
+                            .as_mut()
+                            .poll(cx)
+                            .map(|result| result.map_err(ClientError::from))
+                    });
+                    admitted.unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration)))
+                })
+                .await?
+            }
+            _ => socket.enqueue_send_observed(plaintext, observer).await?,
+        };
         if let Some(accepted) = accepted {
             accepted.store(true, Ordering::Release);
         }
@@ -174,8 +226,7 @@ impl Client {
         node: Node,
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
     ) -> Result<(), ClientError> {
-        let plaintext = self.marshal_node_for_send(node)?;
-        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
         let receiver = socket
             .enqueue_send_observed(plaintext.into(), observer)
@@ -193,7 +244,7 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
-        self.send_node_observed_in_scope_accepted(node, observer, generation, socket, None)
+        self.send_node_observed_in_scope_accepted(node, observer, generation, socket, None, None)
             .await
     }
 
@@ -208,6 +259,7 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
         if self.connection_generation.load(Ordering::Acquire) != generation
             || self.authenticated_generation.load(Ordering::SeqCst) != generation
@@ -215,7 +267,7 @@ impl Client {
         {
             return Err(ClientError::StaleConnectionGeneration);
         }
-        self.send_node_on_socket_observed_accepted(node, observer, socket, accepted)
+        self.send_node_on_socket_observed_accepted(node, observer, socket, accepted, admission)
             .await
     }
 
@@ -225,7 +277,7 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
-        self.send_node_on_socket_observed_accepted(node, observer, socket, None)
+        self.send_node_on_socket_observed_accepted(node, observer, socket, None, None)
             .await
     }
 
@@ -235,11 +287,23 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
+        let plaintext = self.marshal_checked_node(node)?;
+        self.send_plaintext_on_socket_accepted(
+            plaintext.into(),
+            observer,
+            socket,
+            accepted,
+            admission,
+        )
+        .await
+    }
+
+    pub(crate) fn marshal_checked_node(&self, node: Node) -> Result<Vec<u8>, ClientError> {
         let plaintext = self.marshal_node_for_send(node)?;
         wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
-        self.send_plaintext_on_socket_accepted(plaintext.into(), observer, socket, accepted)
-            .await
+        Ok(plaintext)
     }
 
     pub(crate) fn sent_node_observed(&self) -> bool {
@@ -316,7 +380,10 @@ impl Client {
         if let Some((creator, secret)) = request.encryption {
             if creator.user.is_empty() || !(creator.is_pn() || creator.is_lid()) {
                 return Err(crate::SendError::InvalidRequest(
-                    "invalid original creator".into(),
+                    crate::error::InvalidSendRequest::InvalidRecipient {
+                        jid: Some(creator.clone()),
+                        requirement: crate::error::RecipientRequirement::UserJid,
+                    },
                 ));
             }
             // Secret-specific routing must not enlarge the ordinary edit frame.
@@ -332,7 +399,9 @@ impl Client {
         }
         if to.is_group() && self.is_community_announce_group(to).await? {
             return Err(crate::SendError::InvalidRequest(
-                "community announcement group edits require EditRequest::with_secret and the original message secret".into(),
+                crate::error::InvalidSendRequest::MissingMaterial(
+                    crate::error::MissingMaterial::OriginalMessageSecret,
+                ),
             ));
         }
         self.edit_message_inner(to.clone(), id, move || request.content, stanza_id)
@@ -466,15 +535,21 @@ impl Client {
         // a clear boundary error instead of the cryptic downstream rejection.
         if to.is_newsletter() {
             return Err(SendError::InvalidRequest(
-                "edit_message_encrypted is not valid for newsletters/channels; use newsletter().edit_message"
-                    .into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "edit_message_encrypted",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::NotNewsletter,
+                },
             ));
         }
         if message_secret.len() != 32 {
-            return Err(SendError::InvalidRequest(format!(
-                "message_secret must be exactly 32 bytes, got {}",
-                message_secret.len()
-            )));
+            return Err(SendError::InvalidRequest(
+                crate::error::InvalidSendRequest::InvalidArgument(
+                    crate::error::InvalidArgument::MessageSecretLength {
+                        got: message_secret.len(),
+                    },
+                ),
+            ));
         }
 
         let self_jid = if to.is_group() {
@@ -535,6 +610,32 @@ impl Client {
         Ok(request_id)
     }
 
+    /// Capture the current connection as one coherent send scope:
+    /// generation, socket and shutdown signal sampled together and
+    /// re-validated, so a reconnect mid-capture retries instead of
+    /// pairing a successor socket with a predecessor generation.
+    /// `None` when no authenticated connection is up.
+    pub(crate) fn capture_send_scope(&self) -> Option<crate::send::SendScope> {
+        for _ in 0..2 {
+            let generation = self.connection_generation.load(Ordering::Acquire);
+            if self.authenticated_generation.load(Ordering::SeqCst) != generation
+                || !self.can_reach_server()
+            {
+                return None;
+            }
+            let socket = self.get_noise_socket().ok()?;
+            let shutdown = self.connection_shutdown_signal();
+            if self.connection_generation.load(Ordering::Acquire) == generation {
+                return Some(crate::send::SendScope {
+                    generation,
+                    socket,
+                    shutdown: Some(shutdown),
+                });
+            }
+        }
+        None
+    }
+
     /// Register a oneshot waiter for a server ack by message ID.
     /// Register an ACK waiter only if this message ID is not already pending.
     /// Returns the entry generation so timeout cleanup cannot remove a newer
@@ -550,6 +651,19 @@ impl Client {
         let generation = self
             .response_waiters_guard()
             .try_insert_guarded(message_id.to_string(), ResponseWaiter::Iq(tx))?;
+        Some((rx, generation))
+    }
+
+    /// Register a scheduled ack waiter that records the ack's
+    /// arrival instant at delivery (see `ResponseWaiter::TimedAck`).
+    pub(crate) fn try_register_timed_ack_waiter(
+        &self,
+        message_id: &str,
+    ) -> Option<(TimedAckReceiver, NonZeroU64)> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let generation = self
+            .response_waiters_guard()
+            .try_insert_guarded(message_id.to_string(), ResponseWaiter::TimedAck(tx))?;
         Some((rx, generation))
     }
 

@@ -28,10 +28,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       # Build the driver once with the pinned stable toolchain, then it explicitly
       # selects the host toolchain so MSRV checks use the declared floor.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: 1.100.1
-      - uses: dtolnay/rust-toolchain@1.95.0
+          toolchain: 1.95.0
         if: matrix.lane == 'msrv'
       - name: Install protoc and cargo-nextest
         uses: taiki-e/install-action@v2

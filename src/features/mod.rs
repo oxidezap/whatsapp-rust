@@ -19,11 +19,13 @@ pub(crate) use groups::GroupHistorySendContext;
 #[cfg(test)]
 pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
-    GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
-    group_history_audience_is_current, notice_receivers_are_current, publish_failure_reason,
-    sender_key_failure_reason,
+    GroupMetadataGuard, GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
+    RetrySnapshot, group_history_audience_is_current, notice_receivers_are_current,
+    publish_failure_reason, sender_key_failure_reason,
 };
+pub(crate) mod assignments;
 pub(crate) mod labels;
+pub(crate) mod link_preview;
 mod media_reupload;
 pub mod message_edit;
 mod mex;
@@ -55,7 +57,9 @@ pub use blocking::{Blocking, BlockingError, BlocklistEntry};
 
 pub use bots::{
     BotDefault, BotList, BotListEntry, BotListSection, BotListVersion, BotSectionDisplayType,
-    BotSectionType, BotTheme, BotThemeMode, Bots,
+    BotSectionType, BotTheme, BotThemeMode, Bots, HatchBotProfile, HatchIdentityUpdate,
+    HatchMetadataError, HatchSecureMedia, HatchSecureMediaType, MUSE_BOT_USER, is_muse_bot_jid,
+    muse_bot_jid, parse_hatch_identity_update,
 };
 
 pub use business::{
@@ -104,7 +108,7 @@ pub use group_history::{GroupHistoryRetryToken, GroupHistoryShareOutcome, GroupH
 pub(crate) use group_history::{GroupHistoryShareKind, group_history_bundle_deadline};
 pub(crate) use groups::{
     account_matches_owner, group_history_post_join_deadline, group_participant_matches_jid,
-    post_join_history_join_deadline,
+    post_join_history_join_deadline, same_exact_jid, same_participant_jid,
 };
 
 pub use groups::{
@@ -119,7 +123,11 @@ pub use groups::{
     PreviousDescription, ReportedGroupMessage, ReportedGroupMessages, SubgroupKind,
 };
 
+pub use assignments::{
+    BusinessAgent, ChatAssignment, ChatAssignments, ChatAssignmentsReadiness, ChatAssignmentsView,
+};
 pub use labels::{ChatLabelChange, ChatLabelsRebuild, GuardedLabels, LabelWriteOutcome, Labels};
+pub use link_preview::LinkPreviewOptions;
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
 };

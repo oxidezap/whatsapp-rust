@@ -63,7 +63,7 @@ pub fn verify_warp_mi_tag(
 ) -> bool {
     // A length mismatch is a rejection, not a panic: `tag_len` comes off the negotiated
     // call config and `received_tag` off the wire.
-    if tag_len > WARP_MI_TAG_MAX_LEN || received_tag.len() != tag_len {
+    if !(1..=WARP_MI_TAG_MAX_LEN).contains(&tag_len) || received_tag.len() != tag_len {
         return false;
     }
     let expected = compute_warp_mi_tag(auth_key, packet_without_tag, roc);
@@ -160,6 +160,8 @@ mod tests {
             WARP_MI_TAG_MAX_LEN + 1,
             &tag
         ));
+        // A zero-length tag must never authenticate a packet.
+        assert!(!verify_warp_mi_tag(&auth_key, &packet, roc, 0, &[]));
     }
 
     #[test]

@@ -440,6 +440,29 @@ mod tests {
     }
 
     #[test]
+    fn link_preview_settings_ignore_older_writes() {
+        use crate::store::StoredLinkPreviewSettings;
+        let mut settings = StoredLinkPreviewSettings::default();
+        assert_eq!(settings.disabled, None);
+        assert_eq!(settings.primary_link_preview_support(), None);
+
+        assert!(settings.record_link_previews_disabled(true, 1_700_000_000_000));
+        assert_eq!(settings.disabled, Some(true));
+
+        // A replayed older write must not regress the newer choice.
+        assert!(!settings.record_link_previews_disabled(false, 1_699_827_200_000));
+        assert_eq!(settings.disabled, Some(true));
+
+        assert!(settings.record_link_previews_disabled(false, 1_700_172_800_000));
+        assert_eq!(settings.disabled, Some(false));
+
+        assert!(settings.record_primary_link_preview_flags(true, true, 1_700_864_000_000));
+        assert_eq!(settings.primary_link_preview_support(), Some((true, true)));
+        assert!(!settings.record_primary_link_preview_flags(true, false, 1_700_172_800_000));
+        assert_eq!(settings.primary_link_preview_support(), Some((true, true)));
+    }
+
+    #[test]
     fn status_privacy_survives_device_serde_and_legacy_records() {
         use wa::sync_action_value::status_privacy_action::{CustomList, StatusDistributionMode};
         use waproto::whatsapp as wa;

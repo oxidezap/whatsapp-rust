@@ -1,6 +1,7 @@
-use crate::client::Client;
+use crate::client::{Client, global_iq_outcome};
 use crate::features::{
-    GroupMetadataStoreError, PatchableSnapshot, publish_failure_reason, sender_key_failure_reason,
+    GroupMetadataGuard, GroupMetadataStoreError, PatchableSnapshot, publish_failure_reason,
+    sender_key_failure_reason,
 };
 use crate::types::events::{Event, EventKind};
 use log::{debug, warn};
@@ -304,6 +305,27 @@ enum RecheckDecision {
     Settled,
 }
 
+/// Buckets decide: skipped stays owed here, retryable transfers to the
+/// scheduler, anything else settles at its snapshot. At most five
+/// collections exist, so the linear membership scans stay trivial.
+fn recheck_decisions(
+    owed: &[WAPatchName],
+    outcome: &crate::client::BatchedSyncOutcome,
+) -> Vec<(WAPatchName, RecheckDecision)> {
+    owed.iter()
+        .map(|name| {
+            let decision = if outcome.skipped.contains(name) {
+                RecheckDecision::Skipped
+            } else if outcome.retryable.contains(name) {
+                RecheckDecision::Retryable
+            } else {
+                RecheckDecision::Settled
+            };
+            (*name, decision)
+        })
+        .collect()
+}
+
 /// Runner ownership for claimed recheck marks.
 ///
 /// Dropping the guard releases every mark still owned, which covers the
@@ -374,7 +396,7 @@ fn server_sync_report_route(
 }
 
 /// The heavy half of the `server_sync` task, kept out of the spawned future's
-/// layout on purpose. Awaiting `sync_collections_batched` inline unified its
+/// layout on purpose. Awaiting the batched sync inline unified its
 /// ~8 KiB state machine into the task every notification allocates, so the
 /// dispatch site awaits this through a boxed `dyn Future`: the no-op path
 /// that only checks versions pays nothing, and the box is allocated solely
@@ -400,13 +422,21 @@ async fn run_server_sync_collections(
         return;
     }
     let requested: Vec<WAPatchName> = announced.iter().map(|(name, _)| *name).collect();
-    let result = client.sync_collections_batched(requested, sync_scope).await;
+    let (outcome, error) = client
+        .sync_collections_batched_attempt(requested, sync_scope)
+        .await;
     // Borrow the outcome for the names only. The full outcome moves into the
     // report below, and cloning it on every notification would allocate its
-    // buckets even when nothing was skipped.
-    let skipped: Vec<WAPatchName> = match &result {
-        Ok(outcome) => outcome.skipped.clone(),
-        Err(_) => Vec::new(),
+    // buckets even when nothing was skipped. An unclassified failure hands
+    // every name to the scheduler, so claiming skipped names too would
+    // fetch them twice.
+    let unclassified = error
+        .as_ref()
+        .is_some_and(|error| global_iq_outcome(error).is_none());
+    let skipped: Vec<WAPatchName> = if unclassified {
+        Vec::new()
+    } else {
+        outcome.skipped.clone()
     };
 
     // Claim before reporting, because a handler the report wakes runs
@@ -437,19 +467,19 @@ async fn run_server_sync_collections(
     // The report reads the requested names only on the error arm, so the
     // common path rebuilds nothing for it. They are collected from the
     // announcements only when a failure actually needs them.
-    let report_requested: Vec<WAPatchName> = if result.is_err() {
+    let report_requested: Vec<WAPatchName> = if error.is_some() {
         announced.iter().map(|(name, _)| *name).collect()
     } else {
         Vec::new()
     };
     match server_sync_report_route(&client, scope, sync_scope) {
         Some(ReportRoute::Current(report_scope)) => {
-            client.report_background_sync(
+            client.report_background_attempt(
                 "app state sync from server_sync",
                 report_scope,
                 crate::client::SyncSettles::JustTheCollections,
                 &report_requested,
-                result,
+                (outcome, error),
             );
         }
         Some(ReportRoute::Quiet(report_scope)) => {
@@ -463,7 +493,8 @@ async fn run_server_sync_collections(
                 report_scope,
                 crate::client::SyncSettles::JustTheCollections,
                 &report_requested,
-                &result,
+                &outcome,
+                error.as_ref(),
             ) {
                 for (name, _) in std::mem::take(&mut guard.owned) {
                     client
@@ -588,37 +619,30 @@ async fn run_server_sync_collections(
             &owed_spill
         };
 
-        let result = client
-            .sync_collections_batched(owed_names, sync_scope)
+        let (outcome, error) = client
+            .sync_collections_batched_attempt(owed_names, sync_scope)
             .await;
         // Decide from the borrowed outcome before the report consumes it.
         // Only the disposition of the owed names is kept, one small entry
-        // per name, instead of cloning the whole outcome.
-        let failed = result.is_err();
-        let decisions: Vec<(WAPatchName, RecheckDecision)> = match &result {
-            Ok(outcome) => owed_saved
-                .iter()
-                .map(|name| {
-                    let decision = if outcome.skipped.contains(name) {
-                        RecheckDecision::Skipped
-                    } else if outcome.retryable.contains(name) {
-                        RecheckDecision::Retryable
-                    } else {
-                        RecheckDecision::Settled
-                    };
-                    (*name, decision)
-                })
-                .collect(),
-            Err(_) => Vec::new(),
+        // per name, instead of cloning the whole outcome. A classified
+        // global outcome decides by bucket like a clean one. Only an
+        // unclassified failure falls back to handing every name over.
+        let unclassified = error
+            .as_ref()
+            .is_some_and(|error| global_iq_outcome(error).is_none());
+        let decisions: Vec<(WAPatchName, RecheckDecision)> = if unclassified {
+            Vec::new()
+        } else {
+            recheck_decisions(owed_saved, &outcome)
         };
         let (registered, quiet) = match server_sync_report_route(&client, scope, sync_scope) {
             Some(ReportRoute::Current(report_scope)) => (
-                client.report_background_sync(
+                client.report_background_attempt(
                     "app state sync from server_sync",
                     report_scope,
                     crate::client::SyncSettles::JustTheCollections,
-                    if failed { owed_saved } else { &[] },
-                    result,
+                    if unclassified { owed_saved } else { &[] },
+                    (outcome, error),
                 ),
                 false,
             ),
@@ -627,20 +651,21 @@ async fn run_server_sync_collections(
                     report_scope,
                     crate::client::SyncSettles::JustTheCollections,
                     owed_saved,
-                    &result,
+                    &outcome,
+                    error.as_ref(),
                 ),
                 true,
             ),
             None => (false, false),
         };
 
-        if failed {
+        if unclassified {
             if !registered {
                 return;
             }
-            // The report handed these to the retry scheduler, which fetches
-            // to the server head when it runs. The mark goes with it so the
-            // runner cannot duplicate the scheduler's attempt.
+            // Unclassified only: the report handed every name to the retry
+            // scheduler. The mark goes with it so the runner cannot
+            // duplicate the scheduler's attempt.
             for name in owed_saved {
                 client
                     .app_state_syncing
@@ -745,6 +770,45 @@ async fn wait_for_any_sync_release(
     }
 }
 
+/// Take the group-metadata lane and load the patchable snapshot for a
+/// participant action. `None` means the scope retired or the load failed;
+/// the caller withholds the ACK either way. Add, Promote and Remove
+/// journal the mutation inside the lane acquisition, before the load, so
+/// a running bulk refresh cannot publish over it. Promote records because
+/// `add_participants` can rewrite routing aliases and a mode-conflicting
+/// snapshot can be dropped, even though membership itself is unchanged.
+async fn lock_and_load_patchable<'a>(
+    client: &'a Arc<Client>,
+    scope: crate::client::NotificationScope<'a>,
+    group_jid: &'a wacore_binary::Jid,
+    explicit_mode: Option<AddressingMode>,
+    participants: &[GroupParticipantInfo],
+    owe_rotation: bool,
+    record_membership: bool,
+) -> Option<(GroupMetadataGuard<'a>, PatchableSnapshot)> {
+    let metadata = scope
+        .run(
+            client,
+            client.lock_group_membership_change(group_jid, Some(scope), record_membership),
+        )
+        .await?;
+    let snapshot = match metadata
+        .patchable_snapshot_scoped(scope, explicit_mode, participants, owe_rotation)
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(GroupMetadataStoreError::StaleScope) => {
+            debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", group_jid.observe());
+            return None;
+        }
+        Err(err) => {
+            warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", group_jid.observe(), publish_failure_reason(&err));
+            return None;
+        }
+    };
+    Some((metadata, snapshot))
+}
+
 /// Handle w:gp2 group notifications.
 ///
 /// Parses all child actions (participant changes, setting changes, metadata updates)
@@ -802,16 +866,18 @@ pub(crate) async fn handle_group_notification(
     let actions = std::mem::take(&mut notification.actions);
     let action_count = actions.len();
 
-    // The parsed flag defaults an absent attribute to PN. Presence comes from
-    // the raw node, the value from the parsed flag. Participant evidence can
-    // still retire a snapshot when the attribute is omitted.
-    let explicit_addressing_mode = node.get().get_attr("addressing_mode").is_some().then_some(
-        if notification.is_lid_addressing_mode {
-            AddressingMode::Lid
+    // Only recognized wire values assert a mode. An unknown or omitted
+    // attribute asserts nothing, leaving participant evidence to decide.
+    let explicit_addressing_mode = node.get().get_attr("addressing_mode").and_then(|value| {
+        let raw = &*value.as_str();
+        if raw == AddressingMode::Lid.as_str() {
+            Some(AddressingMode::Lid)
+        } else if raw == AddressingMode::Pn.as_str() {
+            Some(AddressingMode::Pn)
         } else {
-            AddressingMode::Pn
-        },
-    );
+            None
+        }
+    });
 
     for (action_index, action) in actions.into_iter().enumerate() {
         if !scope.is_current(client) {
@@ -823,27 +889,21 @@ pub(crate) async fn handle_group_notification(
         match &action {
             GroupNotificationAction::Add { participants, .. }
             | GroupNotificationAction::Promote { participants, .. } => {
-                let Some(metadata) = scope
-                    .run(client, client.lock_group_metadata(&notification.group_jid))
-                    .await
+                let is_add = matches!(action, GroupNotificationAction::Add { .. });
+                let Some((metadata, snapshot)) = lock_and_load_patchable(
+                    client,
+                    scope,
+                    &notification.group_jid,
+                    explicit_addressing_mode,
+                    participants,
+                    false,
+                    true,
+                )
+                .await
                 else {
                     return false;
                 };
-                let snapshot = match metadata
-                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants)
-                    .await
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(GroupMetadataStoreError::StaleScope) => {
-                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
-                        return false;
-                    }
-                    Err(err) => {
-                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
-                        return false;
-                    }
-                };
-                let is_add = matches!(action, GroupNotificationAction::Add { .. });
+
                 match snapshot {
                     PatchableSnapshot::Patchable(mut loaded) => {
                         loaded.info_mut().add_participants(
@@ -873,7 +933,8 @@ pub(crate) async fn handle_group_notification(
                             );
                         }
                     }
-                    PatchableSnapshot::RecoveryFailed => {
+                    PatchableSnapshot::RecoveryFailed { .. }
+                    | PatchableSnapshot::RecoveryRequired { .. } => {
                         debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
@@ -881,38 +942,53 @@ pub(crate) async fn handle_group_notification(
             }
             GroupNotificationAction::Remove { participants, .. } => {
                 let users: Vec<&str> = participants.iter().map(|p| p.jid.user.as_str()).collect();
-                let Some(metadata) = scope
-                    .run(client, client.lock_group_metadata(&notification.group_jid))
-                    .await
+                let Some((metadata, snapshot)) = lock_and_load_patchable(
+                    client,
+                    scope,
+                    &notification.group_jid,
+                    explicit_addressing_mode,
+                    participants,
+                    true,
+                    true,
+                )
+                .await
                 else {
                     return false;
-                };
-                let snapshot = match metadata
-                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants)
-                    .await
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(GroupMetadataStoreError::StaleScope) => {
-                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
-                        return false;
-                    }
-                    Err(err) => {
-                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
-                        return false;
-                    }
                 };
                 // A recovery delete that started finishes under the lane. Retire
                 // the key before the scope recheck, because the redelivery will
                 // see only an absent snapshot and lose the recovery context.
                 // The departed row may live in the other namespace, where the
                 // conditional user-string match would miss it.
+                let recovery_token = match &snapshot {
+                    PatchableSnapshot::RecoveryRequired { token }
+                    | PatchableSnapshot::RecoveryFailed { token } => *token,
+                    _ => None,
+                };
                 if matches!(
                     snapshot,
-                    PatchableSnapshot::Invalidated | PatchableSnapshot::RecoveryFailed
-                ) && let Err(error) = metadata.force_rotate_own_sender_key().await
+                    PatchableSnapshot::Invalidated
+                        | PatchableSnapshot::RecoveryFailed { .. }
+                        | PatchableSnapshot::RecoveryRequired { .. }
+                ) && let Err(error) = metadata
+                    .force_retire_sender_key_on_remove_with_token(recovery_token)
+                    .await
                 {
                     warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
                     return false;
+                }
+                if matches!(snapshot, PatchableSnapshot::RecoveryRequired { .. }) {
+                    match metadata.confirm_recovery_delete(scope).await {
+                        Ok(()) => {}
+                        Err(GroupMetadataStoreError::StaleScope) => {
+                            debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
+                            return false;
+                        }
+                        Err(_) => {
+                            debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                            return false;
+                        }
+                    }
                 }
                 if !scope.is_current(client) {
                     return false;
@@ -953,15 +1029,15 @@ pub(crate) async fn handle_group_notification(
                             return false;
                         }
                     }
-                    PatchableSnapshot::Invalidated => {
+                    PatchableSnapshot::Invalidated | PatchableSnapshot::RecoveryRequired { .. } => {
                         debug!(
                             target: "Client/Group",
                             "No patchable group metadata for {}: skipping in-place patch (remove)",
                             notification.group_jid.observe()
                         );
                     }
-                    PatchableSnapshot::RecoveryFailed => {
-                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                    PatchableSnapshot::RecoveryFailed { .. } => {
+                        debug!(target: "Client/Group", "Group metadata recovery failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
                 }
@@ -1013,7 +1089,7 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                if !scope.is_current(client) {
+                if !metadata.note_membership_mutation(Some(scope)) {
                     return false;
                 }
                 let replacement = match (notification.participant.as_ref(), participants.as_slice())
@@ -1029,10 +1105,11 @@ pub(crate) async fn handle_group_notification(
                 let mut publish_err = None;
                 let mut patched = false;
                 if let Some((old, new_participant)) = replacement {
-                    match scope.run(client, metadata.current()).await {
+                    match scope.run(client, metadata.warm_for_patch()).await {
                         None => return false,
-                        Some(None) => {}
-                        Some(Some(info)) => {
+                        Some(Err(error)) => publish_err = Some(error),
+                        Some(Ok(None)) => {}
+                        Some(Ok(Some(info))) => {
                             if !scope.is_current(client) {
                                 return false;
                             }
@@ -1047,6 +1124,7 @@ pub(crate) async fn handle_group_notification(
                                     ModifyAction::Preserve => (info, false),
                                     ModifyAction::Replace { phone } => {
                                         let mut info = Arc::unwrap_or_clone(info);
+                                        info.refresh_publication_token();
                                         info.remove_participants(&[old.user.as_str()]);
                                         info.add_participants(std::iter::once((
                                             &new_participant.jid,
@@ -1056,6 +1134,7 @@ pub(crate) async fn handle_group_notification(
                                     }
                                     ModifyAction::Backfill { phone } => {
                                         let mut info = Arc::unwrap_or_clone(info);
+                                        info.refresh_publication_token();
                                         info.add_participants(std::iter::once((
                                             &new_participant.jid,
                                             Some(phone),
@@ -1083,7 +1162,7 @@ pub(crate) async fn handle_group_notification(
                         }
                     }
                 }
-                if !patched {
+                if !patched && publish_err.is_none() {
                     debug!(
                         target: "Client/Group",
                         "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",
@@ -1168,6 +1247,21 @@ pub(crate) async fn handle_group_notification(
     true
 }
 
+/// Finishes one notice's registration when the detached drain ends for any
+/// reason, completion or cancellation alike. Finishing is idempotent and
+/// removes only this notice's sequence, so a dropped later notice cannot
+/// erase an earlier notice's outstanding drain or its refresh proofs.
+struct GroupsDirtyDrainGuard {
+    registry: Arc<crate::features::GroupMetadataRegistry>,
+    seq: u64,
+}
+
+impl Drop for GroupsDirtyDrainGuard {
+    fn drop(&mut self) {
+        self.registry.finish_groups_dirty(self.seq);
+    }
+}
+
 /// The server named these groups' cached metadata stale.
 ///
 /// Dropping the group's snapshot is what every other staleness signal in this
@@ -1201,8 +1295,14 @@ pub(crate) async fn handle_group_notification(
 /// lane acquisition and the fan-out below, and it is strictly narrower than the official client's:
 /// `handleGroupsDirtyNotificationJob` queues a persisted job and does not run
 /// it until `waitForOfflineDeliveryEnd()` and `waitForConnection()` have both
-/// resolved. Closing it entirely needs an invalidation generation the cache
-/// does not have — see the PR discussion.
+/// resolved.
+///
+/// The notice sequence recorded in `handle_groups_dirty` closes the other
+/// half of the race: a routing query that began after the notice and
+/// published a full server answer before this group's drain turn keeps its
+/// snapshot, because the answer already accounts for the change the notice
+/// announced. Every other case still invalidates. The stale-read window
+/// above remains open by design: the ACK cannot wait for the drain.
 ///
 /// Deliberately unguarded, unlike the dirty-bit resync in `handlers/ib.rs`.
 /// That one sends an IQ whose result belongs to the connection that asked for
@@ -1223,21 +1323,34 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
     // whole round-trip multiples rather than one.
     const GROUPS_DIRTY_INVALIDATE_CONCURRENCY: usize = 16;
 
-    let client = Arc::clone(client);
+    // Recorded here, synchronously, before the drain is spawned. A routing
+    // query that begins after this point captures a sequence at or above
+    // `notice_seq` and its full answer proves the snapshot against the
+    // notice. The detached drain below only spares that one case.
+    let notice_seq = client.note_groups_dirty();
+    let drain_guard = GroupsDirtyDrainGuard {
+        registry: Arc::clone(&client.group_metadata_inflight),
+        seq: notice_seq,
+    };
+    let drain_client = Arc::clone(client);
     client
-        .clone()
         .runtime
         .spawn(Box::pin(async move {
+            let _drain_guard = drain_guard;
             futures::stream::iter(groups)
                 .map(|jid| {
-                    let client = Arc::clone(&client);
+                    let client = Arc::clone(&drain_client);
                     async move {
                         debug!(
                             target: "Client/Group",
                             "groups_dirty: invalidating cached metadata for {}",
                             jid.observe()
                         );
-                        client.lock_group_metadata(&jid).await.invalidate().await;
+                        client
+                            .lock_group_metadata(&jid)
+                            .await
+                            .invalidate_for_groups_dirty(notice_seq)
+                            .await;
                     }
                 })
                 .buffer_unordered(GROUPS_DIRTY_INVALIDATE_CONCURRENCY)
@@ -1414,6 +1527,16 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
             }
         }
     }
+    super::username::dispatch(
+        client,
+        &op_name,
+        &payload,
+        super::username::MexSource {
+            from: &from,
+            stanza_id: &stanza_id,
+            offline: &offline,
+        },
+    );
     client
         .core
         .event_bus
@@ -1520,6 +1643,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for SizingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.sizes
                 .lock()
@@ -1652,6 +1780,7 @@ mod tests {
         use crate::client::batch_result;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         assert!(
             client
                 .persistence_manager
@@ -2223,6 +2352,322 @@ mod tests {
         );
     }
 
+    fn global_error_response(id: &str, code: &str) -> Node {
+        NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", code)
+                .attr("text", "global")
+                .build()])
+            .build()
+    }
+
+    /// A global fatal on the v2 recheck settles only v2. A v3 announcement
+    /// raised behind it keeps its mark and gets a pass of its own.
+    #[tokio::test]
+    async fn a_higher_version_announced_during_a_fatal_recheck_gets_its_own_pass() {
+        use crate::client::batch_result;
+
+        let (client, transport, collector) = held_sync_then_server_syncs(1, 2, false).await;
+        crate::test_utils::poll_until("the recheck IQ to reach the wire", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let (_, recheck_id) = sent_iq_id(&transport, 1).await;
+
+        let node = server_sync_node(&[("regular", 3)]);
+        dispatch_server_sync(&client, &node);
+        crate::test_utils::poll_until("the newer announcement to register its mark", || {
+            skipped_event_count(&collector, &["regular"]) >= 2
+        })
+        .await;
+
+        crate::test_utils::answer_iq(
+            &client,
+            &recheck_id,
+            &global_error_response(&recheck_id, "400"),
+        )
+        .await;
+        crate::test_utils::poll_until("the v3 recheck IQ to reach the wire", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "the v3 announcement gets one pass of its own"
+        );
+
+        let (_, second_id) = sent_iq_id(&transport, 2).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &second_id,
+            &batch_result(&second_id, &[("regular", None)]),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert_eq!(transport.sent().len(), 3);
+    }
+
+    /// A global fatal on the recheck with nothing newer announced ends that
+    /// trigger. The mark clears and nothing is re-asked.
+    #[tokio::test]
+    async fn a_fatal_recheck_with_no_newer_announcement_ends_without_reask() {
+        let (client, transport, _collector) = held_sync_then_server_syncs(1, 2, false).await;
+        crate::test_utils::poll_until("the recheck IQ to reach the wire", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let (_, recheck_id) = sent_iq_id(&transport, 1).await;
+
+        crate::test_utils::answer_iq(
+            &client,
+            &recheck_id,
+            &global_error_response(&recheck_id, "400"),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the fatal recheck ends the trigger with no re-ask"
+        );
+    }
+
+    /// An unclassified failure on the initial attempt hands every name to
+    /// the retry scheduler. The runner must not also claim the skipped
+    /// names, or the holder release would fetch them twice.
+    #[tokio::test]
+    async fn an_unclassified_initial_failure_does_not_claim_skipped_names() {
+        use crate::client::{SyncHolder, batch_result};
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::Sync)
+            .expect("hold regular_low behind an equivalent sync");
+
+        let node = server_sync_node(&[("regular_low", 2), ("regular", 2)]);
+        dispatch_server_sync(&client, &node);
+        crate::test_utils::poll_until("the initial IQ to reach the wire", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        let (_, initial_id) = sent_iq_id(&transport, 0).await;
+
+        // A result IQ carrying no sync classifies as neither fatal nor
+        // retryable-global, so the initial failure stays unclassified.
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &initial_id)
+            .attr("from", "s.whatsapp.net")
+            .build();
+        crate::test_utils::answer_iq(&client, &initial_id, &response).await;
+
+        // The scheduler owns the retry after its budget sleep. Its frame
+        // proves the report ran, and no server-sync mark may exist beside it.
+        drop(held);
+        crate::test_utils::poll_until("the scheduler retry IQ", || transport.sent().len() >= 2)
+            .await;
+        assert!(
+            !client
+                .app_state_syncing
+                .has_server_sync_mark(WAPatchName::RegularLow),
+            "skipped names stay with the scheduler fallback, not the runner"
+        );
+
+        let (retry_frame, retry_id) = sent_iq_id(&transport, 1).await;
+        let mut asked = asked_collection_names(&retry_frame);
+        asked.sort_unstable();
+        assert_eq!(
+            asked,
+            vec!["regular".to_owned(), "regular_low".to_owned()],
+            "the fallback hands every requested name to the scheduler"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None), ("regular_low", None)]),
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 2, "only the scheduler fetched");
+    }
+
+    /// A recheck whose global fatal lands after the generation moved is a
+    /// retired refusal: it publishes nothing and floors nothing on the new
+    /// generation, and the owed name is carried there instead of being
+    /// discharged as settled.
+    #[tokio::test]
+    async fn a_recheck_retired_by_generation_change_carries_fatal_to_recovery() {
+        use crate::client::batch_result;
+
+        let (client, transport, collector) = held_sync_then_server_syncs(1, 2, false).await;
+        crate::test_utils::poll_until("the recheck IQ to reach the wire", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let (_, recheck_id) = sent_iq_id(&transport, 1).await;
+
+        rotate_generation(&client);
+        crate::test_utils::answer_iq(
+            &client,
+            &recheck_id,
+            &global_error_response(&recheck_id, "400"),
+        )
+        .await;
+
+        crate::test_utils::poll_until("the recovery IQ on the new generation", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        let (_, retry_id) = sent_iq_id(&transport, 2).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None)]),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert!(
+            collector.events().iter().all(|event| {
+                !matches!(event.as_ref(), Event::AppStateSyncFailed(failed) if !failed.fatal.is_empty())
+            }),
+            "no retired fatal publishes on the new generation"
+        );
+        assert_eq!(transport.sent().len(), 3);
+    }
+
+    /// The initial-sync twin for a direct fatal: the refused name is
+    /// carried to recovery with no event on the new generation.
+    #[tokio::test]
+    async fn an_initial_sync_retired_by_generation_change_carries_fatal() {
+        use crate::client::batch_result;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client
+            .persistence_manager
+            .backend()
+            .set_version(
+                WAPatchName::Regular.as_str(),
+                wacore::appstate::hash::HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the test backend should accept a version");
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+
+        let node = server_sync_node(&[("regular", 2)]);
+        dispatch_server_sync(&client, &node);
+        crate::test_utils::poll_until("the initial fetch to reach the wire", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        let (_, initial_id) = sent_iq_id(&transport, 0).await;
+
+        rotate_generation(&client);
+        crate::test_utils::answer_iq(
+            &client,
+            &initial_id,
+            &global_error_response(&initial_id, "400"),
+        )
+        .await;
+        crate::test_utils::poll_until("the recovery IQ on the new generation", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        assert!(
+            collector.events().iter().all(|event| {
+                !matches!(event.as_ref(), Event::AppStateSyncFailed(failed) if !failed.fatal.is_empty())
+            }),
+            "no retired refusal publishes on the new generation"
+        );
+
+        let (_, retry_id) = sent_iq_id(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None)]),
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 2);
+    }
+
+    /// The initial-sync twin: a directed global refusal arriving after
+    /// retirement registers quietly with no floor carried across.
+    #[tokio::test]
+    async fn an_initial_sync_retired_by_generation_change_carries_directed_retry() {
+        use crate::client::batch_result;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client
+            .persistence_manager
+            .backend()
+            .set_version(
+                WAPatchName::Regular.as_str(),
+                wacore::appstate::hash::HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the test backend should accept a version");
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+
+        let node = server_sync_node(&[("regular", 2)]);
+        dispatch_server_sync(&client, &node);
+        crate::test_utils::poll_until("the initial fetch to reach the wire", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        let (_, initial_id) = sent_iq_id(&transport, 0).await;
+
+        rotate_generation(&client);
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &initial_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "503")
+                .attr("backoff", "3600")
+                .attr("text", "global")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &initial_id, &response).await;
+
+        // Ordinary budget only: the recovery IQ lands within the poll
+        // window instead of behind the retired socket's hour-long hint.
+        crate::test_utils::poll_until("the recovery IQ on the new generation", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        assert!(
+            collector.events().iter().all(|event| {
+                !matches!(event.as_ref(), Event::AppStateSyncFailed(failed) if !failed.fatal.is_empty())
+            }),
+            "no retired refusal publishes on the new generation"
+        );
+
+        let (_, retry_id) = sent_iq_id(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None)]),
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 2);
+    }
+
     fn rotate_generation(client: &Arc<Client>) {
         let generation = client
             .connection_generation
@@ -2714,7 +3159,19 @@ mod tests {
     async fn a_retired_initial_sync_with_only_a_skipped_name_requeues_it_quietly() {
         use crate::client::batch_result;
 
-        let held = start_held_sync().await;
+        // Gated runtime so the retained scheduler's first budget sleep
+        // cannot elapse on wall time before authentication clears.
+        let runtime = crate::test_utils::GatedSleepRuntime::new();
+        let (gated_client, gated_transport) =
+            crate::test_utils::create_iq_test_client_with_runtime(
+                create_test_backend().await,
+                runtime.clone(),
+            )
+            .await;
+        crate::test_utils::wait_for_lid_pn_startup(&gated_client).await;
+        crate::test_utils::authenticate_iq_test_client(&gated_client);
+        let held =
+            start_held_sync_with(gated_client, gated_transport, &[WAPatchName::Regular]).await;
         let notifier = wacore::runtime::ShutdownNotifier::new();
         let runner = tokio::spawn(run_server_sync_collections(
             held.client.clone(),
@@ -2736,14 +3193,23 @@ mod tests {
         crate::test_utils::answer_iq(&held.client, &held.holder_id, &holder_response).await;
         let _ = held.holder.await;
         notifier.notify();
+        runtime.arm_next_sleep();
         crate::test_utils::answer_iq(
             &client,
             &initial_id,
             &batch_result(&initial_id, &[("regular_low", None)]),
         )
         .await;
-        client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
         let _ = runner.await;
+        // After the runner has processed the clean answer: the bound
+        // batch now (correctly) refuses a response whose connection
+        // stopped being reachable before it was polled, and this flip
+        // is only meant to park the retained scheduler below. Its
+        // budget sleep is gated, so releasing it only after the flip
+        // parks the scheduler on reachability deterministically. No
+        // wall-clock delay can let it send first.
+        client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
+        runtime.release(1);
         crate::test_utils::poll_until("the scheduler to park on reachability", || {
             client.session_state_notifier.total_listeners() >= 1
         })

@@ -6,10 +6,13 @@ use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
+#[cfg(test)]
+pub(crate) use wacore::iq::bot::MUSE_BOT_USER;
+use wacore::iq::bot::is_muse_bot_jid;
 use wacore::store::traits::{
     MessageSecret, WasaHydratedRoot, WasaRootState, WasaRootUpdate, WasaSelectedRoot,
 };
-use wacore_binary::{Jid, Server};
+use wacore_binary::Jid;
 
 enum CachedWasaRoot {
     Ready(WasaHydratedRoot),
@@ -21,10 +24,8 @@ struct PendingRootUpdate {
     received_at: i64,
 }
 
-pub(crate) const MUSE_BOT_USER: &str = "1807055946647697";
-
 pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
-    jid.server == Server::Bot && jid.user == MUSE_BOT_USER
+    is_muse_bot_jid(jid)
 }
 
 impl super::Client {
@@ -322,11 +323,8 @@ mod tests {
         let is_not_synced = |error: &SendError| {
             matches!(
                 error,
-                SendError::Internal(inner)
-                    if matches!(
-                        inner.downcast_ref::<SendInternalError>(),
-                        Some(SendInternalError::WasaRootNotSynced(_))
-                    )
+                SendError::Preparation(inner)
+                    if matches!(inner.as_ref(), SendInternalError::WasaRootNotSynced(_))
             )
         };
 

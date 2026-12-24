@@ -78,6 +78,11 @@ type HistoryBlockingJob = Box<dyn FnOnce() + Send + 'static>;
 type HistoryBlockingJob = Box<dyn FnOnce() + 'static>;
 
 impl wacore::runtime::Runtime for HistoryDownloadRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn crypto_provider(
         &self,
     ) -> Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>> {
@@ -1041,6 +1046,8 @@ impl Client {
             return HistoryTaskOutcome::Failed;
         }
 
+        let stopped =
+            || publication.stopped(|| self.is_shutting_down(), || self.is_permanently_stopped());
         let outcome;
         match parse_result {
             Some((Ok(sync_result), secret_entries)) => {
@@ -1055,6 +1062,19 @@ impl Client {
                     "Successfully processed HistorySync (message {message_id}); {} conversations",
                     sync_result.conversations_processed
                 );
+
+                // Exercise shutdown between parse and the ancillary writes
+                // without relying on scheduler timing in the regression test.
+                #[cfg(test)]
+                if tests::SHUTDOWN_AFTER_PARSE.with(|requested| requested.replace(false)) {
+                    self.signal_shutdown_sync();
+                }
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before ancillary writes during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
+                }
 
                 // Update own push name if found
                 if let Some(new_name) = sync_result.own_pushname {
@@ -1074,6 +1094,13 @@ impl Client {
                             wacore::store::commands::DeviceCommand::SetNctSaltFromHistorySync(salt),
                         )
                         .await;
+                }
+
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before identity seeding during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
                 }
 
                 // Learn the identity pairs BEFORE storing tc tokens. A token is
@@ -1115,16 +1142,35 @@ impl Client {
                 // batch below. It only keeps this copy eligible for redelivery.
                 let mut ancillary_ok = true;
                 for candidate in sync_result.tc_token_candidates {
+                    if stopped() {
+                        log::debug!(
+                            "Aborting history sync {message_id} during tc token storage during shutdown"
+                        );
+                        return HistoryTaskOutcome::Failed;
+                    }
                     if !self.store_tc_token_candidate(candidate).await {
                         ancillary_ok = false;
                     }
                 }
 
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before secret seeding during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
+                }
                 if !self
                     .store_history_sync_msg_secret_entries(secret_entries, secret_seed_config)
                     .await
                 {
                     ancillary_ok = false;
+                }
+
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before dispatch during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
                 }
                 outcome = if ancillary_ok {
                     HistoryTaskOutcome::Processed
@@ -1163,6 +1209,17 @@ impl Client {
                 // mailboxes before the new burst consumes their capacity. This
                 // adds no reliability guarantee for an already-full mailbox.
                 for record in sync_result.call_log_records {
+                    // A handler may request shutdown during inline dispatch;
+                    // stop the remaining callbacks and report the existing
+                    // Failed outcome.
+                    if publication
+                        .stopped(|| self.is_shutting_down(), || self.is_permanently_stopped())
+                    {
+                        log::debug!(
+                            "Aborting history sync {message_id} call-log dispatch during shutdown"
+                        );
+                        return HistoryTaskOutcome::Failed;
+                    }
                     let call_creator_jid = record
                         .call_creator_jid
                         .as_deref()
@@ -1399,6 +1456,8 @@ mod tests {
 
     std::thread_local! {
         pub(super) static SHUTDOWN_BEFORE_PAYLOAD: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        pub(super) static SHUTDOWN_AFTER_PARSE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
     }
 
@@ -1862,6 +1921,42 @@ mod tests {
         }
     }
 
+    struct PushNameCounter {
+        count: AtomicUsize,
+    }
+
+    impl wacore::types::events::EventHandler for PushNameCounter {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::SelfPushNameUpdated(_)) {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            use wacore::types::events::{EventInterest, EventKind};
+            EventInterest::of(&[EventKind::SelfPushNameUpdated])
+        }
+    }
+
+    fn push_name_chunk_notification() -> HistorySyncNotification {
+        let compressed = compress_history_sync(&{
+            let mut proto_value = wa::HistorySync::default();
+            proto_value.sync_type = wa::history_sync::HistorySyncType::RECENT;
+            proto_value.pushnames = vec![{
+                let mut entry = wa::Pushname::default();
+                entry.id = Some("5511000000001@s.whatsapp.net".into());
+                entry.pushname = Some("Synthetic Name".into());
+                entry
+            }];
+            proto_value
+        });
+        let mut notification = HistorySyncNotification::default();
+        notification.file_length = Some(compressed.len() as u64);
+        notification.sync_type = Some(wa::message::HistorySyncType::RECENT);
+        notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+        notification
+    }
+
     struct HarvestBeforeCallRecorder {
         client: std::sync::Weak<Client>,
         recorder: Arc<CallHistoryRecorder>,
@@ -1877,6 +1972,45 @@ mod tests {
                 assert_eq!(snapshot.nct_salt.as_deref(), Some(&[17; 32][..]));
             }
             wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            wacore::types::events::EventHandler::interest(self.recorder.as_ref())
+        }
+    }
+
+    struct ShutdownOnHistorySync {
+        client: std::sync::Weak<Client>,
+        recorder: Arc<CallHistoryRecorder>,
+    }
+
+    impl wacore::types::events::EventHandler for ShutdownOnHistorySync {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::HistorySync(_))
+                && let Some(client) = self.client.upgrade()
+            {
+                client.signal_shutdown_sync();
+            }
+            wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            wacore::types::events::EventHandler::interest(self.recorder.as_ref())
+        }
+    }
+
+    struct ShutdownAfterFirstCallLog {
+        client: std::sync::Weak<Client>,
+        recorder: Arc<CallHistoryRecorder>,
+    }
+
+    impl wacore::types::events::EventHandler for ShutdownAfterFirstCallLog {
+        fn handle_event(&self, event: Arc<Event>) {
+            let is_call_log = matches!(&*event, Event::CallLogHistory(_));
+            wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+            if is_call_log && let Some(client) = self.client.upgrade() {
+                client.signal_shutdown_sync();
+            }
         }
 
         fn interest(&self) -> wacore::types::events::EventInterest {
@@ -2030,6 +2164,95 @@ mod tests {
         assert_eq!(lazy.chunk_order(), Some(7));
         assert_eq!(lazy.get().unwrap().call_log_records.len(), 2);
         assert_eq!(lazy.get().unwrap().conversations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn handler_requested_shutdown_stops_remaining_call_log_dispatch() {
+        let client = crate::test_utils::create_test_client_with_name("call_history_shutdown").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(ShutdownOnHistorySync {
+                client: Arc::downgrade(&client),
+                recorder: recorder.clone(),
+            }))
+            .detach();
+
+        let records = vec![
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            },
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("received".into());
+                proto_value
+            },
+        ];
+        process_call_history_chunk(&client, records, 7).await;
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::HistorySync(_)))
+                .count(),
+            1,
+            "the HistorySync event reaches the handler that requests shutdown"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::CallLogHistory(_)))
+                .count(),
+            0,
+            "no further inline callbacks dispatch after handler-requested shutdown"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_first_call_log_stops_remaining_dispatch() {
+        let client =
+            crate::test_utils::create_test_client_with_name("call_history_shutdown_mid").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(ShutdownAfterFirstCallLog {
+                client: Arc::downgrade(&client),
+                recorder: recorder.clone(),
+            }))
+            .detach();
+
+        let records = vec![
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            },
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("received".into());
+                proto_value
+            },
+        ];
+        process_call_history_chunk(&client, records, 7).await;
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::CallLogHistory(_)))
+                .count(),
+            1,
+            "only the first call-log callback dispatches before shutdown stops the rest"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
     }
 
     #[tokio::test]
@@ -3119,6 +3342,97 @@ mod tests {
             assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
             assert_eq!(client.history_sync_activity.snapshot().payload_bytes, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn history_sync_shutdown_after_parse_withholds_dispatch_live_client_delivers_once() {
+        // Aborted run: shutdown lands after parse, before ancillary writes.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let (_, notification) = recent_history_chunk();
+        SHUTDOWN_AFTER_PARSE.with(|requested| requested.set(true));
+        client
+            .process_history_sync_task("HIST_SHUTDOWN_AFTER_PARSE".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            history_sync_event_count(&recorder),
+            0,
+            "shutdown after parse must withhold dispatch"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        assert_eq!(client.history_sync_activity.snapshot().payload_bytes, 0);
+
+        // The same shutdown session still withholds a redelivery: no event,
+        // no duplicate from the aborted run.
+        let (_, notification) = recent_history_chunk();
+        client
+            .process_history_sync_task("HIST_SHUTDOWN_AFTER_PARSE".to_owned(), notification.into())
+            .await;
+        assert_eq!(history_sync_event_count(&recorder), 0);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        drop(_subscription);
+
+        // A live client without shutdown delivers the inert fixture once.
+        // This is a separate delivery on a separate client, not a replay of
+        // the aborted delivery against retained state.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let (_, notification) = recent_history_chunk();
+        client
+            .process_history_sync_task("HIST_RESUMED".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            history_sync_event_count(&recorder),
+            1,
+            "a live run dispatches exactly one event"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        assert_eq!(client.history_sync_activity.snapshot().payload_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_parse_withholds_push_name_update_and_callback() {
+        // Positive control: a live run updates the push name and notifies once.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(PushNameCounter {
+            count: AtomicUsize::new(0),
+        });
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let notification = push_name_chunk_notification();
+        client
+            .process_history_sync_task("HIST_PUSHNAME_LIVE".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            recorder.count.load(Ordering::SeqCst),
+            1,
+            "a live run notifies the push-name update once"
+        );
+        assert_eq!(client.push_name(), "Synthetic Name");
+        drop(_subscription);
+
+        // Shutdown lands after parse, before ancillary writes: no update,
+        // no callback.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(PushNameCounter {
+            count: AtomicUsize::new(0),
+        });
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let notification = push_name_chunk_notification();
+        let initial_push_name = client.push_name();
+        assert_ne!(initial_push_name, "Synthetic Name");
+        SHUTDOWN_AFTER_PARSE.with(|requested| requested.set(true));
+        client
+            .process_history_sync_task("HIST_PUSHNAME_SHUTDOWN".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            recorder.count.load(Ordering::SeqCst),
+            0,
+            "shutdown after parse must withhold the push-name update and its callback"
+        );
+        assert_eq!(client.push_name(), initial_push_name);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
     }
 
     #[tokio::test]

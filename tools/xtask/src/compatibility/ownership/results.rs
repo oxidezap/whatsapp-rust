@@ -314,7 +314,6 @@ fn execution_sources(
     super::verify_wrapper(&read(".github/workflows/consumers.yml")?)?;
     super::verify_execution(
         &read(".github/workflows/consumer-hosts.yml")?,
-        &read("rust-toolchain.toml")?,
         lane,
         toolchain,
     )
@@ -425,23 +424,23 @@ mod tests {
     fn actual_execution_configuration_must_preserve_the_requested_compiler() {
         let host = include_str!("../../../../../.github/workflows/consumer-hosts.yml");
         let wrapper = include_str!("../../../../../.github/workflows/consumers.yml");
+        let pin = super::super::pinned_toolchain();
         let check = |host: &str| {
-            execution_sources("example/project", HEAD, Lane::Native, "1.100.1", |args| {
+            execution_sources("example/project", HEAD, Lane::Native, &pin, |args| {
                 let endpoint = args[3];
                 assert!(endpoint.ends_with(&format!("?ref={HEAD}")));
                 Ok(if endpoint.contains("consumer-hosts.yml") {
-                    host
+                    host.to_string()
                 } else if endpoint.contains("consumers.yml") {
-                    wrapper
+                    wrapper.to_string()
                 } else {
-                    "[toolchain]\nchannel = \"1.100.1\""
+                    format!("[toolchain]\nchannel = \"{pin}\"")
                 }
-                .as_bytes()
-                .to_vec())
+                .into_bytes())
             })
         };
         check(host).unwrap();
-        assert!(check(&host.replace("--toolchain 1.100.1", "--toolchain 1.95.0")).is_err());
+        assert!(check(&host.replace(&format!("--toolchain {pin}"), "--toolchain 1.95.0")).is_err());
     }
 
     #[test]

@@ -240,17 +240,22 @@ pub fn sort_dedup_by_user(jids: &mut Vec<Jid>) {
 /// collapse two genuinely different `@bot`/`@interop` devices, which do render
 /// it, and silently lose a destination.
 pub fn sort_dedup_by_device(jids: &mut Vec<Jid>) {
-    fn key(j: &Jid) -> (&str, Server, u16, u16, u8) {
-        (
-            &j.user,
-            j.server,
-            j.device,
-            j.integrator,
-            j.identity_agent(),
-        )
-    }
-    jids.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
-    jids.dedup_by(|a, b| key(a) == key(b));
+    jids.sort_unstable_by(|a, b| device_order_key(a).cmp(&device_order_key(b)));
+    jids.dedup_by(|a, b| device_order_key(a) == device_order_key(b));
+}
+
+/// The canonical device ordering key, and the single definition every
+/// device-sorted structure orders by. Keyed on exactly what `Jid` equality
+/// compares for device identity: user, server, device, integrator and
+/// `identity_agent`.
+pub(crate) fn device_order_key(jid: &Jid) -> (&str, Server, u16, u16, u8) {
+    (
+        &jid.user,
+        jid.server,
+        jid.device,
+        jid.integrator,
+        jid.identity_agent(),
+    )
 }
 
 /// Build a `SenderKeyName` from the group JID and the sender's JID in a single

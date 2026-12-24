@@ -4,7 +4,7 @@
 //! keygen-v2 epoch is then derived with the authenticated sender's device id;
 //! keys are never tried across participants.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use subtle::ConstantTimeEq;
 use wacore_binary::Jid;
@@ -18,7 +18,7 @@ use crate::voip::e2e_srtp::{derive_e2e_keys_from_raw, derive_srtcp_keys_from_raw
 use crate::voip::rtp::RTP_PAYLOAD_TYPE_APP_DATA;
 use crate::voip::rtp::{RtpHeader, parse_rtp_header};
 use crate::voip::session::{
-    MediaPipeline, MediaPipelineParams, VideoPipeline, VideoPipelineParams,
+    MediaPipeline, MediaPipelineParams, SrtpReceiveError, VideoPipeline, VideoPipelineParams,
 };
 use crate::voip::ssrc::{
     APP_DATA_SSRC_SLOT_WORD, derive_video_participant_ssrc, derive_wasm_participant_ssrc,
@@ -137,8 +137,42 @@ pub(crate) enum GroupMediaStream {
 pub enum GroupAudioReject {
     /// No route for this SSRC: not addressed to anyone this call still knows.
     Unroutable,
-    /// Routed, and the tag did not authenticate.
+    /// Routed, and the packet was rejected without producing media.
     Unprotect,
+}
+
+/// Crate-private counterpart of [`GroupAudioReject`]. The padding distinction is an
+/// internal diagnostic used for the engine's counters; keeping it crate-private
+/// leaves the public enum's shape unchanged, and the public projection below maps
+/// it onto `Unprotect` like every other routed rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupAudioRejectInternal {
+    Unroutable,
+    Unprotect,
+    /// Received, but the decrypted RTP padding is malformed (RFC 3550 §5.1).
+    InvalidPadding,
+}
+
+/// Internal group outcome for a failure reported by the shared receive step. Only
+/// the media layer's own padding refusal is distinct internally; every earlier
+/// stage failure keeps the internal `Unprotect` outcome, with no claim about
+/// which earlier stage failed.
+fn group_audio_reject_for(error: SrtpReceiveError) -> GroupAudioRejectInternal {
+    match error {
+        SrtpReceiveError::InvalidPadding => GroupAudioRejectInternal::InvalidPadding,
+        _ => GroupAudioRejectInternal::Unprotect,
+    }
+}
+
+/// Project an internal outcome onto the public one. Rejection is preserved for
+/// every outcome; only the padding distinction stays internal.
+fn public_group_audio_reject(rejection: GroupAudioRejectInternal) -> GroupAudioReject {
+    match rejection {
+        GroupAudioRejectInternal::Unroutable => GroupAudioReject::Unroutable,
+        GroupAudioRejectInternal::Unprotect | GroupAudioRejectInternal::InvalidPadding => {
+            GroupAudioReject::Unprotect
+        }
+    }
 }
 
 /// Per-call participant receiver registry with transaction-ordered shared epochs.
@@ -153,7 +187,11 @@ pub struct GroupMediaRegistry {
     roster_transaction: Option<u32>,
     /// Connected remote devices the current roster named without a PID. Only these may gain a
     /// receiver from a same-transaction update; see [`Self::completes_pids`].
-    pidless_devices: std::collections::HashSet<String>,
+    pidless_devices: HashSet<String>,
+    /// Whether the applied roster puts the audio sender in the multi-session report form.
+    audio_multi_forced: bool,
+    /// Whether the applied roster puts the video sender in the multi-session report form.
+    video_multi_forced: bool,
     receivers: HashMap<String, ParticipantReceiver>,
     audio_routes: HashMap<u32, String>,
     video_routes: HashMap<u32, String>,
@@ -184,7 +222,9 @@ impl GroupMediaRegistry {
             warp_mi_tag_len,
             video_ts_stride,
             roster_transaction: None,
-            pidless_devices: std::collections::HashSet::new(),
+            pidless_devices: HashSet::new(),
+            audio_multi_forced: false,
+            video_multi_forced: false,
             receivers: HashMap::new(),
             audio_routes: HashMap::new(),
             video_routes: HashMap::new(),
@@ -266,6 +306,18 @@ impl GroupMediaRegistry {
         ids
     }
 
+    /// Whether the last applied roster had more than two allocated participants, the state
+    /// the audio sender's group flag carries into its report-form choice.
+    pub(crate) fn audio_multi_forced(&self) -> bool {
+        self.audio_multi_forced
+    }
+
+    /// Whether the last applied roster had more than two connected participants, the count
+    /// the video sender's report-form choice follows.
+    pub(crate) fn video_multi_forced(&self) -> bool {
+        self.video_multi_forced
+    }
+
     pub(crate) fn active_pids(&self) -> Vec<u32> {
         let mut pids = self
             .receivers
@@ -327,6 +379,7 @@ impl GroupMediaRegistry {
         }) {
             return Ok(GroupRosterApply::Stale);
         }
+        let (audio_multi_forced, video_multi_forced) = roster_multi_forced(update);
 
         let active = active_devices(update, &self.self_device);
         if active.is_empty() {
@@ -336,6 +389,8 @@ impl GroupMediaRegistry {
             self.receivers.clear();
             self.rebuild_routes()?;
             self.roster_transaction = Some(update.transaction_id);
+            self.audio_multi_forced = audio_multi_forced;
+            self.video_multi_forced = video_multi_forced;
             self.pidless_devices = pidless_devices(update, &self.self_device);
             self.install_best_pending_epoch()?;
             return Ok(GroupRosterApply::Applied);
@@ -407,6 +462,8 @@ impl GroupMediaRegistry {
         }
         self.receivers = next;
         self.roster_transaction = Some(update.transaction_id);
+        self.audio_multi_forced = audio_multi_forced;
+        self.video_multi_forced = video_multi_forced;
         self.pidless_devices = pidless_devices(update, &self.self_device);
         self.install_best_pending_epoch()?;
         self.rebuild_routes()?;
@@ -494,24 +551,32 @@ impl GroupMediaRegistry {
     }
 
     pub fn unprotect_audio(&mut self, packet: &[u8]) -> Result<ParticipantMedia, GroupAudioReject> {
+        self.unprotect_audio_internal(packet)
+            .map_err(public_group_audio_reject)
+    }
+
+    pub(crate) fn unprotect_audio_internal(
+        &mut self,
+        packet: &[u8],
+    ) -> Result<ParticipantMedia, GroupAudioRejectInternal> {
         let ssrc = parse_rtp_header(packet)
-            .ok_or(GroupAudioReject::Unroutable)?
+            .ok_or(GroupAudioRejectInternal::Unroutable)?
             .ssrc;
         let participant_id = self
             .audio_routes
             .get(&ssrc)
-            .ok_or(GroupAudioReject::Unroutable)?
+            .ok_or(GroupAudioRejectInternal::Unroutable)?
             .clone();
         let receiver = self
             .receivers
             .get_mut(&participant_id)
-            .ok_or(GroupAudioReject::Unroutable)?;
+            .ok_or(GroupAudioRejectInternal::Unroutable)?;
         let (header, payload) = receiver
             .audio
             .as_mut()
-            .ok_or(GroupAudioReject::Unroutable)?
-            .unprotect_audio(packet)
-            .ok_or(GroupAudioReject::Unprotect)?;
+            .ok_or(GroupAudioRejectInternal::Unroutable)?
+            .unprotect_audio_checked(packet)
+            .map_err(group_audio_reject_for)?;
         Ok(ParticipantMedia {
             participant_id,
             user_jid: receiver.user_jid.clone(),
@@ -864,11 +929,28 @@ pub(crate) fn validate_group_media_snapshot(
 
 pub(crate) use crate::voip_control::group::group_device_is_local;
 
+/// Whether `update` puts each sender in its multi-session report form, counted per
+/// participant user rather than per device. The audio side counts allocated participants,
+/// so an invited user counts before connecting. The video side counts connected
+/// participants only. A disconnected entry counts for neither.
+fn roster_multi_forced(update: &GroupCallUpdate) -> (bool, bool) {
+    let mut allocated: HashSet<Jid> = HashSet::new();
+    let mut connected: HashSet<Jid> = HashSet::new();
+    for participant in &update.participants {
+        if participant.state.as_deref() == Some("disconnected") {
+            continue;
+        }
+        let user = participant.jid.to_non_ad();
+        allocated.insert(user.clone());
+        if participant.is_connected() {
+            connected.insert(user);
+        }
+    }
+    (allocated.len() > 2, connected.len() > 2)
+}
+
 /// Participant ids of the connected remote devices `update` names without a PID.
-fn pidless_devices(
-    update: &GroupCallUpdate,
-    local_device: &Jid,
-) -> std::collections::HashSet<String> {
+fn pidless_devices(update: &GroupCallUpdate, local_device: &Jid) -> HashSet<String> {
     update
         .participants
         .iter()
@@ -1087,6 +1169,43 @@ mod tests {
             registry
                 .unprotect_audio(&unknown.protect_audio(&payload))
                 .is_err()
+        );
+    }
+
+    // The group outcome mapping is a pure dispatch on the receive error value: only
+    // the media layer's padding refusal keeps its own internal outcome, every
+    // failure from the earlier shared step keeps the internal outcome it had
+    // before, and the public projection rejects all of them alike.
+    #[test]
+    fn group_audio_reject_dispatches_only_padding_internally() {
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::InvalidPadding),
+            GroupAudioRejectInternal::InvalidPadding
+        );
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::InvalidPacket),
+            GroupAudioRejectInternal::Unprotect
+        );
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::AuthenticationFailed),
+            GroupAudioRejectInternal::Unprotect
+        );
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::Rejected),
+            GroupAudioRejectInternal::Unprotect
+        );
+        assert_eq!(
+            public_group_audio_reject(GroupAudioRejectInternal::InvalidPadding),
+            GroupAudioReject::Unprotect,
+            "the public outcome rejects padding failures without a new variant"
+        );
+        assert_eq!(
+            public_group_audio_reject(GroupAudioRejectInternal::Unprotect),
+            GroupAudioReject::Unprotect
+        );
+        assert_eq!(
+            public_group_audio_reject(GroupAudioRejectInternal::Unroutable),
+            GroupAudioReject::Unroutable
         );
     }
 

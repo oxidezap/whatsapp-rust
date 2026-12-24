@@ -87,6 +87,13 @@ const EXEMPT: &[(&str, &str)] = &[
         "counter-only map bounded by the retry ceiling; entries are two integers",
     ),
     (
+        "diag_recovery",
+        "`metrics`-gated diagnostic tracker, built lazily on the first BadMac and \
+         hard-capped at 256 device and 1024 message fingerprints; its size is a \
+         compile-time bound of the `metrics` build, not a per-session workload \
+         question",
+    ),
+    (
         "self_weak",
         "a `Weak<Client>` back to this same client, so its collections are the \
          ones every other field already accounts for",
@@ -643,8 +650,38 @@ fn a_mention_is_a_whole_identifier() {
     assert!(!mentions("self.group_devices_memo", "devices_memo"));
 }
 
+/// The generic scanner resolves `PendingDeviceSync` through its lazy
+/// state struct and can land on a non-queue field first. Pin the one
+/// field the report count depends on directly.
+#[test]
+fn pending_queue_state_offline_field_is_a_hash_set() {
+    let text = read("src/pending_device_sync.rs");
+    let file = syn::parse_file(&text).expect("pending_device_sync.rs parses");
+    let mut found = false;
+    for item in &file.items {
+        if let syn::Item::Struct(item_struct) = item
+            && item_struct.ident == "PendingQueueState"
+            && let syn::Fields::Named(fields) = &item_struct.fields
+        {
+            for field in &fields.named {
+                if field.ident.as_ref().is_some_and(|ident| ident == "offline") {
+                    let mut idents = Vec::new();
+                    type_idents(&field.ty, &mut idents);
+                    assert!(
+                        idents.iter().any(|ident| ident == "HashSet"),
+                        "offline field keeps its HashSet type: {idents:?}"
+                    );
+                    found = true;
+                }
+            }
+        }
+    }
+    assert!(found, "PendingQueueState.offline field present");
+}
+
 /// The capability the scan gained: a collection wrapped in a crate-local type,
 /// or spelled through an alias, still puts its field on the candidate list.
+
 #[test]
 fn a_newtype_or_alias_does_not_hide_its_collection() {
     let (defs, aliases) = crate_type_fields();
@@ -660,8 +697,8 @@ fn a_newtype_or_alias_does_not_hide_its_collection() {
     );
     assert_eq!(
         path("PendingDeviceSync").as_deref(),
-        Some("PendingDeviceSync::HashSet"),
-        "the offline unknown-device queue is a HashSet behind a newtype"
+        Some("PendingDeviceSync::PendingQueueState::HashSet"),
+        "the offline unknown-device queue stays visible behind its lazy state"
     );
     assert_eq!(
         path("InboundCommitBatcher").as_deref(),

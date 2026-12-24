@@ -19,7 +19,7 @@
 //! `Instant`, and we mirror the split here.
 
 mod clock;
-pub use clock::{Clock, ClockError, ClockReading, GlobalClock, VirtualClock};
+pub use clock::{AnyClock, Clock, ClockError, ClockReading, GlobalClock, VirtualClock};
 mod timestamp;
 pub(crate) use timestamp::serialize_duration;
 pub use timestamp::{ClockDisplay, Timestamp, serde_seconds, serde_seconds_option};

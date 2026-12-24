@@ -50,7 +50,10 @@ pub fn decode_reactions(payload: &[u8]) -> Result<Vec<CallReaction>, AppDataErro
     }
     let mut reactions = Vec::new();
     visit_fields(payload, |field, wire, value| {
-        if field == 1 && wire == 2 {
+        if field == 1 {
+            if wire != 2 {
+                return Err(AppDataError::Malformed);
+            }
             let message = bytes_value(value)?;
             if let Some(reaction) = decode_message(message)? {
                 reactions.push(reaction);
@@ -64,8 +67,14 @@ pub fn decode_reactions(payload: &[u8]) -> Result<Vec<CallReaction>, AppDataErro
 fn decode_message(message: &[u8]) -> Result<Option<CallReaction>, AppDataError> {
     let mut result = None;
     visit_fields(message, |field, wire, value| {
-        if result.is_none() && field == 1 && wire == 2 {
-            result = Some(decode_reaction(bytes_value(value)?)?);
+        if field == 1 {
+            if wire != 2 {
+                return Err(AppDataError::Malformed);
+            }
+            let reaction = decode_reaction(bytes_value(value)?)?;
+            if result.is_none() {
+                result = Some(reaction);
+            }
         }
         Ok(())
     })?;
@@ -87,6 +96,7 @@ fn decode_reaction(message: &[u8]) -> Result<CallReaction, AppDataError> {
                     .map_err(|_| AppDataError::InvalidUtf8)?
                     .to_string();
             }
+            (1 | 2, _) => return Err(AppDataError::Malformed),
             _ => {}
         }
         Ok(())
@@ -104,10 +114,11 @@ fn decode_reaction(message: &[u8]) -> Result<CallReaction, AppDataError> {
 /// while still skipping unknown protobuf fields.
 fn visit_fields(
     mut data: &[u8],
-    mut visit: impl FnMut(u64, u8, &[u8]) -> Result<(), AppDataError>,
+    mut visit: impl FnMut(u32, u8, &[u8]) -> Result<(), AppDataError>,
 ) -> Result<(), AppDataError> {
     while !data.is_empty() {
         let (key, key_len) = consume_varint(data)?;
+        let key = u32::try_from(key).map_err(|_| AppDataError::Malformed)?;
         data = &data[key_len..];
         let field = key >> 3;
         let wire = (key & 7) as u8;
@@ -252,6 +263,87 @@ mod tests {
         );
         assert_eq!(
             decode_reactions(&[0x80; 10]).unwrap_err(),
+            AppDataError::Malformed
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_overflowing_tags_and_mismatched_known_wire_types() {
+        // Tag > u32::MAX (field number 2^29, one past protobuf's 2^29 - 1 max).
+        let mut overflowing_tag = Vec::new();
+        append_varint(&mut overflowing_tag, 1u64 << 32);
+        append_varint(&mut overflowing_tag, 1);
+        assert_eq!(
+            decode_reactions(&overflowing_tag).unwrap_err(),
+            AppDataError::Malformed
+        );
+
+        // Max legal protobuf field number (2^29 - 1 = 0x1fff_ffff) is still skipped as unknown.
+        let mut with_max_unknown = encode_reaction(3, "👍").unwrap();
+        append_varint_field(&mut with_max_unknown, 0x1fff_ffff, 1);
+        assert_eq!(
+            decode_reactions(&with_max_unknown).unwrap()[0].transaction_id,
+            3
+        );
+
+        // Outer field 1 (message) with varint wire type instead of length-delimited.
+        assert_eq!(
+            decode_reactions(&[0x08, 0x01]).unwrap_err(),
+            AppDataError::Malformed
+        );
+
+        // Inner message field 1 (reaction) with varint wire type instead of length-delimited.
+        assert_eq!(
+            decode_reactions(&[0x0a, 0x02, 0x08, 0x01]).unwrap_err(),
+            AppDataError::Malformed
+        );
+
+        // Reaction field 1 (transaction_id) with length-delimited wire type instead of varint.
+        let mut bad_tx_wire = Vec::new();
+        append_bytes_field(&mut bad_tx_wire, 1, b"x");
+        append_varint_field(&mut bad_tx_wire, 1, 5);
+        let mut msg = Vec::new();
+        append_bytes_field(&mut msg, 1, &bad_tx_wire);
+        let mut payload = Vec::new();
+        append_bytes_field(&mut payload, 1, &msg);
+        assert_eq!(
+            decode_reactions(&payload).unwrap_err(),
+            AppDataError::Malformed
+        );
+
+        // Reaction field 2 (emoji) with varint wire type instead of length-delimited.
+        let mut bad_emoji_wire = Vec::new();
+        append_varint_field(&mut bad_emoji_wire, 1, 5);
+        append_varint_field(&mut bad_emoji_wire, 2, 1);
+        let mut msg = Vec::new();
+        append_bytes_field(&mut msg, 1, &bad_emoji_wire);
+        let mut payload = Vec::new();
+        append_bytes_field(&mut payload, 1, &msg);
+        assert_eq!(
+            decode_reactions(&payload).unwrap_err(),
+            AppDataError::Malformed
+        );
+
+        // Second field 1 inside message with malformed inner reaction must not be skipped.
+        let mut valid_reaction = Vec::new();
+        append_varint_field(&mut valid_reaction, 1, 5);
+        let mut dup_msg = Vec::new();
+        append_bytes_field(&mut dup_msg, 1, &valid_reaction);
+        append_varint_field(&mut dup_msg, 1, 99);
+        let mut payload = Vec::new();
+        append_bytes_field(&mut payload, 1, &dup_msg);
+        assert_eq!(
+            decode_reactions(&payload).unwrap_err(),
+            AppDataError::Malformed
+        );
+
+        let mut dup_msg_bad_inner = Vec::new();
+        append_bytes_field(&mut dup_msg_bad_inner, 1, &valid_reaction);
+        append_bytes_field(&mut dup_msg_bad_inner, 1, &[0x08]);
+        let mut payload = Vec::new();
+        append_bytes_field(&mut payload, 1, &dup_msg_bad_inner);
+        assert_eq!(
+            decode_reactions(&payload).unwrap_err(),
             AppDataError::Malformed
         );
     }

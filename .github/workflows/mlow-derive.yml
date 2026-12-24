@@ -2,9 +2,9 @@ name: VoIP conformance
 
 on:
   push:
-    paths: ['wacore/src/voip/mlow/**', 'scripts/mlow-vectors/**', 'tools/oracle-*/**', 'tools/xtask*/**', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.config/nextest.toml', '.github/workflows/mlow-derive.yml']
+    paths: ['wacore/src/voip/mlow/**', 'scripts/mlow-vectors/**', 'tools/oracle-*/**', 'tools/xtask*/**', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.config/nextest.toml', '.github/workflows/mlow-derive.yml', '.github/actions/rust-toolchain/**', 'rust-toolchain.toml']
   pull_request:
-    paths: ['wacore/src/voip/mlow/**', 'scripts/mlow-vectors/**', 'tools/oracle-*/**', 'tools/xtask*/**', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.config/nextest.toml', '.github/workflows/mlow-derive.yml']
+    paths: ['wacore/src/voip/mlow/**', 'scripts/mlow-vectors/**', 'tools/oracle-*/**', 'tools/xtask*/**', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.config/nextest.toml', '.github/workflows/mlow-derive.yml', '.github/actions/rust-toolchain/**', 'rust-toolchain.toml']
   workflow_dispatch:
   schedule:
     - cron: '19 6 * * 1'
@@ -24,9 +24,7 @@ jobs:
           persist-credentials: false
       - name: Record tested revision
         run: git rev-parse HEAD
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
@@ -67,9 +65,7 @@ jobs:
           persist-credentials: false
       - name: Record tested revision
         run: git rev-parse HEAD
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest

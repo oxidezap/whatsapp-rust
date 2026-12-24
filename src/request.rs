@@ -302,6 +302,22 @@ impl std::fmt::Debug for IqError {
 }
 
 impl IqError {
+    /// The server refusal's code and backoff hint, when this error is one.
+    /// The facade variant and an unclassified core error carry the same
+    /// pair; callers classifying a refusal read it here instead of
+    /// restating both matches.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn server_code_backoff(&self) -> Option<(u16, Option<u32>)> {
+        match self {
+            IqError::ServerError { code, backoff, .. } => Some((*code, *backoff)),
+            IqError::Unclassified(wacore::request::IqError::ServerError {
+                code, backoff, ..
+            }) => Some((*code, *backoff)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_transport_unavailable(&self) -> bool {
         match self {
             IqError::NotConnected | IqError::Disconnected(_) | IqError::InternalChannelClosed => {
@@ -523,6 +539,7 @@ impl Client {
                         guard.generation,
                         socket,
                         accepted,
+                        Some(guard),
                     )
                     .await;
                 if matches!(result, Err(ClientError::StaleConnectionGeneration)) {
@@ -883,6 +900,30 @@ impl Client {
         S: IqStreamSpec + Send + 'static,
         S::Response: Send + 'static,
     {
+        self.execute_streaming_scoped(spec, None).await
+    }
+
+    /// [`Client::execute_streaming`] optionally bound to a captured
+    /// connection. With `Some`, the send rechecks the captured scope
+    /// on both prepared branches and sends on the captured socket, so
+    /// a caller that waited on other work cannot publish its query on
+    /// a replacement connection. The wait also ends when the captured
+    /// shutdown fires. Callers combine this with their own liveness
+    /// check before accepting a result. With `None` the query is
+    /// unscoped, as in [`Client::execute_streaming`].
+    #[inline(never)]
+    pub(crate) async fn execute_streaming_scoped<S>(
+        &self,
+        spec: S,
+        scope: Option<&crate::client::BoundConnection<'_>>,
+    ) -> Result<S::Response, IqError>
+    where
+        S: IqStreamSpec + Send + 'static,
+        S::Response: Send + 'static,
+    {
+        if scope.is_some_and(|scope| !std::ptr::eq(self, scope.client)) {
+            return Err(IqError::NotConnected);
+        }
         if spec.uses_contextual_response() || spec.handles_iq_errors() {
             return Err(IqError::EncodeError(
                 IqEncodeError::StreamingContextUnsupported,
@@ -929,7 +970,28 @@ impl Client {
         let (timeout, send_fn): (Duration, IqSendFuture<'_>) = match prepared {
             PreparedIq::Encoded(buf) => (
                 DEFAULT_IQ_TIMEOUT,
-                Box::pin(async move { self.send_raw_bytes(buf).await }),
+                Box::pin(async move {
+                    match scope {
+                        Some(scope) => {
+                            scope
+                                .ensure_current()
+                                .map_err(|_| ClientError::StaleConnectionGeneration)?;
+                            let socket = scope
+                                .socket
+                                .upgrade()
+                                .ok_or(ClientError::StaleConnectionGeneration)?;
+                            self.send_raw_bytes_in_scope(
+                                buf,
+                                scope.generation,
+                                socket,
+                                None,
+                                Some(scope),
+                            )
+                            .await
+                        }
+                        None => self.send_raw_bytes(buf).await,
+                    }
+                }),
             ),
             PreparedIq::Query(iq) => {
                 let iq = *iq;
@@ -938,21 +1000,55 @@ impl Client {
                     RequestUtils::build_iq_node_with_id(iq, req_id.as_str().into()),
                     attributes,
                 );
-                (timeout, Box::pin(async move { self.send_node(node).await }))
+                (
+                    timeout,
+                    Box::pin(async move {
+                        match scope {
+                            Some(scope) => {
+                                scope
+                                    .ensure_current()
+                                    .map_err(|_| ClientError::StaleConnectionGeneration)?;
+                                let socket = scope
+                                    .socket
+                                    .upgrade()
+                                    .ok_or(ClientError::StaleConnectionGeneration)?;
+                                self.send_node_observed_in_scope_accepted(
+                                    node,
+                                    None,
+                                    scope.generation,
+                                    socket,
+                                    None,
+                                    Some(scope),
+                                )
+                                .await
+                            }
+                            None => self.send_node(node).await,
+                        }
+                    }),
+                )
             }
         };
 
-        let result = self
-            .send_and_wait_for(
-                req_id,
-                timeout,
-                send_fn,
-                None,
-                ResponseWaiter::Stream(sink),
-                rx,
-            )
-            .await
-            .and_then(|outcome| outcome);
+        let send = self.send_and_wait_for(
+            req_id,
+            timeout,
+            send_fn,
+            None,
+            ResponseWaiter::Stream(sink),
+            rx,
+        );
+        let result = match scope {
+            Some(scope) => {
+                let shutdown = wacore::runtime::wait_for_shutdown(&scope.shutdown);
+                futures::pin_mut!(send, shutdown);
+                futures::select_biased! {
+                    result = send.fuse() => result,
+                    _ = shutdown.fuse() => Err(IqError::NotConnected),
+                }
+            }
+            None => send.await,
+        }
+        .and_then(|outcome| outcome);
         record_iq_outcome(&result);
         result
     }
@@ -1018,8 +1114,14 @@ impl Client {
                             .socket
                             .upgrade()
                             .ok_or(ClientError::StaleConnectionGeneration)?;
-                        self.send_raw_bytes_in_scope(buf, scope.generation, socket, accepted)
-                            .await
+                        self.send_raw_bytes_in_scope(
+                            buf,
+                            scope.generation,
+                            socket,
+                            accepted,
+                            Some(scope),
+                        )
+                        .await
                     }),
                     on_sent,
                     policy,

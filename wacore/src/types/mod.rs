@@ -5,6 +5,7 @@ pub mod group_call;
 pub mod jid;
 pub mod labels;
 pub mod lid_pn;
+pub mod link_preview;
 pub mod message;
 pub mod message_ref;
 pub mod message_secret;

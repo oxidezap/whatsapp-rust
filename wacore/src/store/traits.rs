@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::Jid;
+use waproto::whatsapp::ADVEncryptionType;
 
 /// Inline protocol-sized message secret. The array makes invalid lengths
 /// unrepresentable without a heap allocation or pointer indirection per row.
@@ -741,6 +742,20 @@ impl DeviceListRecord {
     }
 }
 
+/// How a typed device-list write treats the stored account type.
+///
+/// `Store` carries the effective type from a verified ADV update, with
+/// a wire-absent field already mapped to E2EE by the caller. `Clear`
+/// stores unknown, for a replacement row whose source epoch carried
+/// no verified type. `Preserve` leaves any stored type untouched and
+/// stores unknown for a new row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceAccountTypeUpdate {
+    Preserve,
+    Store(ADVEncryptionType),
+    Clear,
+}
+
 impl crate::stats::HeapSize for DeviceListRecord {
     /// The `user` string is shared with the registry cache's key, so the
     /// report must not also count it there.
@@ -1084,12 +1099,118 @@ pub trait SignalStore: Send + Sync {
     }
 }
 
+/// A prepared directory write: its bytes plus the completion
+/// lease the backend worker must hold until the write lands.
+pub struct DirectoryWrite {
+    pub bytes: Vec<u8>,
+    pub lease: Option<crate::appstate_sync::DirectoryCommitLease>,
+}
+
+/// One app-state cursor commit, carrying the inputs its existing
+/// `commit_*_with_labels` and `set_version_with_labels` methods take. The
+/// snapshot batch variant keeps the optimized MAC transfer: the caller must
+/// discard the vector even on error or cancellation.
+pub enum AppStateCommit<'a> {
+    Patch {
+        removed_index_macs: &'a [Vec<u8>],
+        added: &'a [AppStateMutationMAC],
+    },
+    Snapshot {
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+    },
+    Version,
+}
+
 /// WhatsApp app state synchronization storage.
 ///
 /// Handles sync keys, version tracking, and mutation MACs for the app state protocol.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait AppSyncStore: Send + Sync {
+    /// Optional per-device business directory. Older backends return `None`
+    /// and retain assignments only in memory. There is deliberately no
+    /// standalone setter: the directory is written by
+    /// [`Self::commit_app_state_with_directory`], atomically with the cursor
+    /// commit it belongs to, so it can never get ahead of that cursor.
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Replace the stored directory bytes only if they still equal
+    /// `expected`, atomically under the same lock or transaction that
+    /// guards directory writes. Used to discharge a snapshot comparison
+    /// after its removals were announced, without touching the cursor,
+    /// MACs, or a newer obligation that landed meanwhile. Returns
+    /// whether the replacement happened. Backends without directory
+    /// storage return `Ok(false)`.
+    async fn replace_business_directory_if_match(
+        &self,
+        _expected: &[u8],
+        _replacement: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Commit a collection state change, optionally writing the prepared
+    /// `regular` business directory in the same atomic unit. Backends that
+    /// persist a directory must override this so the directory and the
+    /// cursor become visible together; the default delegates to the
+    /// existing `commit_*_with_labels` methods and drops `directory`, which
+    /// keeps pre-directory backends working with in-memory assignments.
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        _directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                self.commit_patch_with_labels(name, state, removed_index_macs, added, label_commit)
+                    .await
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                self.commit_snapshot_batch(name, state, mutation_macs, label_commit)
+                    .await
+            }
+            AppStateCommit::Version => {
+                self.set_version_with_labels(name, state, label_commit)
+                    .await
+            }
+        }
+    }
+
+    /// Like [`Self::commit_app_state_with_directory`], additionally
+    /// holding the write's completion lease for the whole commit so
+    /// a backend worker that outlives a cancelled caller still owns
+    /// the completion signal assignments waiters need. Backends
+    /// that detach their writes must clone the lease into the
+    /// worker (the SQLite backend does so via its write record);
+    /// in-line backends get this default, which holds it in this
+    /// future until the commit returns.
+    async fn commit_app_state_with_directory_and_lease(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
+    ) -> Result<()> {
+        let _lease = directory.as_ref().and_then(|write| write.lease.clone());
+        self.commit_app_state_with_directory(
+            name,
+            state,
+            commit,
+            label_commit,
+            directory.map(|write| write.bytes),
+        )
+        .await
+    }
+
     /// Get an app state sync key by ID.
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
 
@@ -1382,7 +1503,111 @@ pub trait ProtocolStore: Send + Sync {
         Ok(records)
     }
 
+    /// Whether this backend persists verified account types beside
+    /// device registry rows. Callers must check this before trusting
+    /// an unknown read. Without the gate, a non-persisting backend
+    /// would report unknown forever and a missing-to-HOSTED check
+    /// could fire on every sync for the same user.
+    ///
+    /// Opting into typed storage also requires orphan enumeration:
+    /// type transitions recover companion state through
+    /// [`SignalStore::get_signal_addresses_for_user`], and an opted-in
+    /// backend that cannot enumerate fails those transitions closed
+    /// instead of publishing over unretired state. Override
+    /// [`Self::supports_signal_address_enumeration`] only when the
+    /// backend implements that method.
+    fn supports_device_account_types(&self) -> bool {
+        false
+    }
+
+    /// Whether [`SignalStore::get_signal_addresses_for_user`] is implemented
+    /// by this backend. Backends that opt into typed device storage
+    /// must return `true` here so type-transition cleanup can prove
+    /// it enumerated orphan companion state.
+    fn supports_signal_address_enumeration(&self) -> bool {
+        false
+    }
+
+    /// Account encryption type last observed from a verified ADV update
+    /// for `user`, stored beside the device registry row.
+    ///
+    /// This is account-level metadata. It is distinct from per-device
+    /// hosted flags on [`DeviceInfo`] and from the row's `raw_id`.
+    /// `None` means unknown. On a supporting backend that covers a
+    /// legacy row with no stored type and an absent row. Callers that
+    /// must tell those apart also check record presence. On a backend
+    /// without support, from [`Self::supports_device_account_types`],
+    /// every read is unknown. Unknown must never be read as observed
+    /// E2EE.
+    ///
+    /// Backends that override the typed updates below must preserve
+    /// the stored value when plain [`Self::update_device_list`]
+    /// rewrites the row, and must clear it in [`Self::delete_devices`].
+    async fn get_device_account_type(&self, _user: &str) -> Result<Option<ADVEncryptionType>> {
+        Ok(None)
+    }
+
+    /// Batched variant of [`Self::get_device_account_type`]. The result
+    /// is aligned with `users`, in the order asked, with `None`
+    /// wherever the type is unknown or the row is absent. The default
+    /// loops over the single read.
+    async fn get_device_account_types(
+        &self,
+        users: &[&str],
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        let mut types = Vec::with_capacity(users.len());
+        for user in users {
+            types.push(self.get_device_account_type(user).await?);
+        }
+        Ok(types)
+    }
+
+    /// Write a device record together with its verified account type
+    /// update. See [`DeviceAccountTypeUpdate`] for the three modes.
+    /// Callers pass `Preserve` for writes that observed no verified
+    /// type, such as remove and update notifications and own-account
+    /// sync. Backends that support the metadata must apply the record
+    /// and the type treatment in one operation, so a failure cannot
+    /// publish one without the other.
+    ///
+    /// The default forwards to [`Self::update_device_list`] and drops
+    /// the type treatment. Legacy backends then keep reporting
+    /// unknown forever, distinguishable through
+    /// [`Self::supports_device_account_types`].
+    async fn update_device_list_with_account_type(
+        &self,
+        record: DeviceListRecord,
+        _update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        self.update_device_list(record).await
+    }
+
+    /// Batched variant of [`Self::update_device_list_with_account_type`].
+    /// `updates` aligns with `records` by position. A length mismatch
+    /// is a validation error before any write. Backends that support
+    /// the metadata should override with a single transaction. The
+    /// default forwards the whole batch to
+    /// [`Self::update_device_lists`] in one call, so a legacy
+    /// optimized batch override keeps its single transaction instead
+    /// of degrading into per-record writes. Types are dropped on that
+    /// path, exactly as the single default drops them.
+    async fn update_device_lists_with_account_types(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: Vec<DeviceAccountTypeUpdate>,
+    ) -> Result<()> {
+        if records.len() != updates.len() {
+            return Err(crate::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
+        }
+        self.update_device_lists(records).await
+    }
+
     /// Delete a device list record, forcing a network re-fetch on next query.
+    /// Implementations that store account types clear the type with the row.
     async fn delete_devices(&self, user: &str) -> Result<()>;
 
     // --- Group Metadata Cache (WA Web participant-phash re-query skip) ---
@@ -1405,6 +1630,43 @@ pub trait ProtocolStore: Send + Sync {
     /// No-op by default.
     async fn delete_group_metadata(&self, _group_jid: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Record that a forced sender-key retirement is owed for `group_jid`
+    /// under the opaque `token` until both durable key deletion and
+    /// device tracking reset succeed. Recording replaces any prior token
+    /// for the group. The default reports unsupported so callers can
+    /// distinguish stores without durable confirmation from stores that
+    /// confirm no intent.
+    async fn put_group_retirement_intent(&self, _group_jid: &str, _token: &[u8; 16]) -> Result<()> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
+    /// The pending retirement intent token for `group_jid`, if any. The
+    /// default reports unsupported, never a durable confirmation.
+    async fn group_retirement_intent(&self, _group_jid: &str) -> Result<Option<[u8; 16]>> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
+    /// Clear the retirement intent for `group_jid` only when it still
+    /// carries `token`, returning whether a row was cleared. A newer
+    /// duty recorded under a different token is left untouched. The
+    /// default reports unsupported, never a success.
+    async fn clear_group_retirement_intent(
+        &self,
+        _group_jid: &str,
+        _token: &[u8; 16],
+    ) -> Result<bool> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
     }
 
     // --- TcToken Storage ---
@@ -1870,6 +2132,101 @@ pub enum PendingInboundMutation {
     Conflict,
 }
 
+/// Persisted link-preview settings for one account: the
+/// disable-link-previews preference, the primary's synced support bits,
+/// and their millisecond sync timestamps. Kept outside `Device` so the
+/// public device record shape does not grow for preview-only state.
+/// `disabled: None` means app-state sync has never established the
+/// preference, which is not the same as previews turned on. Timestamps
+/// are zero while the matching value is unset.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredLinkPreviewSettings {
+    pub disabled: Option<bool>,
+    pub disabled_at_ms: i64,
+    /// Bit 0 once any flag list has synced, bit 1 when `link_preview`
+    /// was present, bit 2 when `link_preview_hq_thumbnail` was present,
+    /// bit 3 once a whole `regular` replay has settled the settings,
+    /// bit 4 while such a replay has applied its snapshot but later
+    /// pages are still owed.
+    pub flags: u8,
+    pub flags_at_ms: i64,
+}
+
+impl StoredLinkPreviewSettings {
+    /// Record the preference at `at_ms`. Returns whether the write
+    /// applied: a write older than the stored timestamp is ignored, so
+    /// a re-sync replay or a setter racing a newer remote toggle cannot
+    /// regress it.
+    pub fn record_link_previews_disabled(&mut self, disabled: bool, at_ms: i64) -> bool {
+        if self.disabled.is_some() && at_ms < self.disabled_at_ms {
+            return false;
+        }
+        self.disabled = Some(disabled);
+        self.disabled_at_ms = at_ms;
+        true
+    }
+
+    /// The primary's link-preview support from its last synced flag
+    /// list: `(link_preview, link_preview_hq_thumbnail)` presence
+    /// bits, or `None` when no list has synced yet.
+    pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
+        if self.flags & 0b001 != 0 {
+            Some((self.flags & 0b010 != 0, self.flags & 0b100 != 0))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the one-time startup backfill for these settings has run.
+    pub fn link_preview_bootstrapped(&self) -> bool {
+        self.flags & 0b1000 != 0
+    }
+
+    pub fn mark_link_preview_bootstrapped(&mut self) -> bool {
+        if self.link_preview_bootstrapped() && !self.link_preview_snapshot_pending() {
+            return false;
+        }
+        self.flags = (self.flags & !0b10000) | 0b1000;
+        true
+    }
+
+    /// Whether a whole `regular` replay applied its snapshot but has
+    /// not reached the final page, so a later page can still carry a
+    /// newer setting. Settling then only needs an incremental sync to
+    /// the head, not another replay.
+    pub fn link_preview_snapshot_pending(&self) -> bool {
+        self.flags & 0b10000 != 0
+    }
+
+    pub fn mark_link_preview_snapshot_pending(&mut self) -> bool {
+        if self.link_preview_bootstrapped() || self.link_preview_snapshot_pending() {
+            return false;
+        }
+        self.flags |= 0b10000;
+        true
+    }
+
+    /// Record primary flag bits (`link_preview`, HQ) at `at_ms`, with
+    /// the same older-write guard as the preference. Returns whether
+    /// it applied.
+    pub fn record_primary_link_preview_flags(
+        &mut self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> bool {
+        if self.flags & 0b001 != 0 && at_ms < self.flags_at_ms {
+            return false;
+        }
+        self.flags = (self.flags & 0b11000)
+            | 0b001
+            | if link_preview { 0b010 } else { 0 }
+            | if hq_thumbnail { 0b100 } else { 0 };
+        self.flags_at_ms = at_ms;
+        true
+    }
+}
+
 /// Device data persistence operations.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -1887,6 +2244,31 @@ pub trait DeviceStore: Send + Sync {
 
     /// Load device data.
     async fn load(&self) -> Result<Option<crate::store::Device>>;
+
+    /// Load the persisted link-preview settings record, when one was
+    /// stored. The default reports none stored. That is truthful only
+    /// alongside the save default below, which refuses instead of
+    /// pretending to persist: a backend on the defaults has never
+    /// stored anything, so unknown is the correct state for it until
+    /// its first save fails loudly instead of losing the preference
+    /// silently.
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        Ok(None)
+    }
+
+    /// Persist the link-preview settings record durably enough to
+    /// survive a restart. The default refuses rather than reporting
+    /// success for storage that would be lost, so callers surface the
+    /// failure instead of advancing state on a preference that was
+    /// never actually stored.
+    async fn save_link_preview_settings(
+        &self,
+        _settings: &StoredLinkPreviewSettings,
+    ) -> Result<()> {
+        Err(crate::store::error::StoreError::InvalidConfig(
+            "link preview settings storage is unsupported by this backend".into(),
+        ))
+    }
 
     /// Check if a device exists.
     async fn exists(&self) -> Result<bool>;

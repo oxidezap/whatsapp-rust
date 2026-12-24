@@ -946,12 +946,11 @@ impl Client {
             .build();
 
         if receipt.r#type == ReceiptType::Retry {
-            let client_clone = Arc::clone(self);
-            let node_clone = Arc::clone(&node);
-            self.runtime
-                .spawn(Box::pin(async move {
+            self.spawn_admitted_retry_task(move |permit| {
+                let client_clone = Arc::clone(self);
+                async move {
                     if let Err(e) = client_clone
-                        .handle_retry_receipt(&receipt, &node_clone)
+                        .handle_admitted_retry_receipt(&receipt, &node, &permit)
                         .await
                     {
                         log::warn!(
@@ -960,8 +959,8 @@ impl Client {
                             e
                         );
                     }
-                }))
-                .detach();
+                }
+            });
         } else if receipt.r#type == ReceiptType::EncRekeyRetry {
             // WA Web: both "retry" and "enc_rekey_retry" route through
             // handleMessageRetryRequest, but enc_rekey_retry branches to the

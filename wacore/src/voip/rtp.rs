@@ -150,7 +150,16 @@ pub fn is_opus_dtx_payload(payload: &[u8]) -> bool {
 }
 
 fn is_mlow_dtx_payload(payload: &[u8]) -> bool {
-    payload.first().is_some_and(|byte| byte & 0xC0 == 0x80)
+    let Some(&byte) = payload.first() else {
+        return false;
+    };
+    // MLow multiframe envelopes deliberately reuse the unreachable SID+FEC TOC
+    // indicator `(b & 0xC0) != 0xC0 && (b & 0x82) == 0x82` with at least two bytes
+    // (indicator + count), so they must not be classified as DTX/SID frames.
+    if payload.len() >= 2 && (byte & 0xC0) != 0xC0 && (byte & 0x82) == 0x82 {
+        return false;
+    }
+    byte & 0xC0 == 0x80
 }
 
 /// mlow speech frame (20 ms `0x48..0x4f` or 60 ms `0x50..0x57`).
@@ -388,18 +397,32 @@ pub fn split_whatsapp_audio_piggyback(packet: &[u8], payload: &mut Vec<u8>) -> O
         return None;
     }
     let audio = payload.split_off(offset);
-    let padded = packet.first().is_some_and(|byte| byte & 0x20 != 0);
-    if padded && let Some(&padding) = payload.last() {
-        let padding = usize::from(padding);
-        if padding <= payload.len() {
-            payload.truncate(payload.len() - padding);
-        }
-    }
+    let _ = strip_rtp_padding(packet, payload);
     Some(audio)
 }
 
-/// Authenticated payload bytes, excluding RTP padding. In a WhatsApp carrier the padding
-/// terminates the media part, before the embedded audio RTP packet.
+/// Remove trailing RFC 3550 §5.1 RTP padding from `payload` when `packet` has
+/// the P bit (`0x20`) set.
+///
+/// Returns `false` if the P bit is set but the padding length byte is missing,
+/// zero, or exceeds `payload.len()`.
+pub(crate) fn strip_rtp_padding(packet: &[u8], payload: &mut Vec<u8>) -> bool {
+    if !packet.first().is_some_and(|byte| byte & 0x20 != 0) {
+        return true;
+    }
+    let Some(&padding) = payload.last() else {
+        return false;
+    };
+    let padding = usize::from(padding);
+    if padding == 0 || padding > payload.len() {
+        return false;
+    }
+    payload.truncate(payload.len() - padding);
+    true
+}
+
+/// Bytes attributed to this stream by RTCP. Embedded audio belongs to its own
+/// stream, and the carrier's padding ends just before the embedded RTP header.
 pub(crate) fn received_payload_len(packet: &[u8], payload: &[u8]) -> usize {
     let media_end = parse_whatsapp_audio_piggyback_offset(packet)
         .filter(|&offset| offset > 0 && offset < payload.len())
@@ -415,7 +438,7 @@ pub(crate) fn received_payload_len(packet: &[u8], payload: &[u8]) -> usize {
     } else {
         0
     };
-    payload.len() - padding
+    media_end - padding
 }
 
 /// The payload of a plain (unprotected) RTP packet: after the fixed header, CSRCs and extension
@@ -425,6 +448,9 @@ pub fn plain_rtp_payload(packet: &[u8]) -> Option<&[u8]> {
     let mut payload = packet.get(header_len..)?;
     if packet[0] & 0x20 != 0 {
         let padding = usize::from(*payload.last()?);
+        if padding == 0 {
+            return None;
+        }
         payload = payload.get(..payload.len().checked_sub(padding)?)?;
     }
     (!payload.is_empty()).then_some(payload)
@@ -1286,14 +1312,14 @@ mod tests {
     }
 
     #[test]
-    fn received_payload_count_excludes_padding_before_embedded_audio() {
+    fn received_payload_count_excludes_embedded_audio_and_carrier_padding() {
         let header = video_header_with_piggyback(7, true);
         let mut payload = vec![0x41, 1, 2, 3, 0, 0, 3];
         let audio = [
             0x80, 0xfa, 0, 9, 0, 0, 0x21, 0xc0, 0x12, 0x34, 0x56, 0x78, 0x50,
         ];
         payload.extend_from_slice(&audio);
-        assert_eq!(received_payload_len(&header, &payload), 4 + audio.len());
+        assert_eq!(received_payload_len(&header, &payload), 4);
         assert_eq!(received_payload_len(&[0xa0], &[1, 2, 0, 2]), 2);
         assert_eq!(received_payload_len(&[0x80], &[1, 2, 0, 2]), 4);
         assert_eq!(received_payload_len(&[0xa0], &[]), 0);
@@ -1315,6 +1341,47 @@ mod tests {
             Some(audio)
         );
         assert_eq!(payload, [0x41, 1, 2, 3]);
+    }
+
+    #[test]
+    fn strip_rtp_padding_removes_valid_padding_and_rejects_malformed_counts() {
+        let mut unpadded = vec![0x41, 1, 2, 3];
+        assert!(strip_rtp_padding(&[0x80], &mut unpadded));
+        assert_eq!(unpadded, [0x41, 1, 2, 3]);
+
+        let mut padded = vec![0x41, 1, 2, 0, 0, 3];
+        assert!(strip_rtp_padding(&[0xa0], &mut padded));
+        assert_eq!(padded, [0x41, 1, 2]);
+
+        let mut padding_only = vec![0, 0, 3];
+        assert!(strip_rtp_padding(&[0xa0], &mut padding_only));
+        assert!(padding_only.is_empty());
+
+        let mut zero_count = vec![0x41, 1, 0];
+        assert!(!strip_rtp_padding(&[0xa0], &mut zero_count));
+        assert_eq!(zero_count, [0x41, 1, 0]);
+
+        let mut oversized = vec![0x41, 5];
+        assert!(!strip_rtp_padding(&[0xa0], &mut oversized));
+        assert_eq!(oversized, [0x41, 5]);
+
+        let mut empty = Vec::new();
+        assert!(!strip_rtp_padding(&[0xa0], &mut empty));
+    }
+
+    // Dispatch is on the P bit alone: with it clear a trailing byte is media even
+    // when it looks like a count, and with it set other header bits do not matter.
+    // Pure parser test over synthetic header metadata and an already-decrypted
+    // payload; it builds no packet and touches no other layer.
+    #[test]
+    fn strip_rtp_padding_dispatches_on_the_p_bit_only() {
+        let mut unpadded = vec![0x41, 0x01, 0x03];
+        assert!(strip_rtp_padding(&[0x80], &mut unpadded));
+        assert_eq!(unpadded, [0x41, 0x01, 0x03]);
+
+        let mut padded = vec![0x41, 0x01, 0x00, 0x02];
+        assert!(strip_rtp_padding(&[0xb3], &mut padded));
+        assert_eq!(padded, [0x41, 0x01]);
     }
 
     #[test]
@@ -1347,6 +1414,20 @@ mod tests {
             video_extension: None,
         });
         assert_eq!(plain_rtp_payload(&header_only), None);
+
+        // RFC 3550 §5.1: padding count includes itself, so zero is invalid when P is set.
+        let mut zero_padding = encode_rtp_header(&RtpHeader {
+            marker: false,
+            payload_type: RTP_PAYLOAD_TYPE_MLOW_SEPARATE,
+            sequence_number: 10,
+            timestamp: 1920,
+            ssrc: 0x1234_5678,
+            extension_word: None,
+            video_extension: None,
+        });
+        zero_padding[0] |= 0x20;
+        zero_padding.extend([0x50, 1, 2, 0]);
+        assert_eq!(plain_rtp_payload(&zero_padding), None);
     }
 
     #[test]
@@ -1426,5 +1507,42 @@ mod tests {
 
         assert!(!next.marker);
         assert_eq!(next.extension_word, None);
+    }
+
+    #[test]
+    fn mlow_multiframe_envelope_is_not_classified_as_dtx() {
+        // Two 60 ms MLow speech sub-frames packed in a multiframe envelope
+        // (indicator 0x92 = 0x82 | (0x50 & 0x39), count 2, sub-frame len 3).
+        let multiframe = [0x92, 0x02, 0x03, 0x50, 0x11, 0x22, 0x50, 0x33, 0x44];
+        assert!(!is_mlow_dtx_payload(&multiframe));
+        assert!(!is_mlow_dtx_payload(&[0x82, 0x01, 0x48, 0x00]));
+        assert!(!is_mlow_dtx_payload(&[0xBB, 0x02, 0x01, 0x79, 0x79]));
+        // Real SID frames and 1-byte truncated indicators still classify as DTX.
+        assert!(is_mlow_dtx_payload(&[0x90]));
+        assert!(is_mlow_dtx_payload(&OPUS_PRIMING_FRAME_2));
+        assert!(is_mlow_dtx_payload(&[0x92]));
+
+        let mut stream = RtpStream::new(0xabcd, 5_760, false);
+        let first = stream.next_packet(&multiframe, false);
+        assert!(
+            first.marker,
+            "first multiframe speech packet must set marker"
+        );
+        assert_eq!(first.extension_word, None);
+
+        let second = stream.next_packet(&multiframe, false);
+        assert!(!second.marker);
+        assert_eq!(second.extension_word, None);
+
+        let dtx = stream.next_packet(&[0x90], false);
+        assert!(!dtx.marker);
+        assert_eq!(dtx.extension_word, Some(WHATSAPP_RTP_EXTENSION_DTX_WORD));
+
+        let resumed = stream.next_packet(&multiframe, false);
+        assert!(
+            resumed.marker,
+            "multiframe speech after DTX must re-arm marker"
+        );
+        assert_eq!(resumed.extension_word, None);
     }
 }

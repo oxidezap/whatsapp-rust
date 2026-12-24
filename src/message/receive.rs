@@ -243,7 +243,7 @@ struct GroupBatchOutcome {
     skdm_only: bool,
     unanswered_validation_failure: Option<NackReason>,
     retry_reason: Option<RetryReason>,
-    needs_device_sync: bool,
+    device_sync_binding: Option<(Option<Jid>, u64)>,
 }
 
 #[derive(thiserror::Error)]
@@ -1307,6 +1307,8 @@ impl Client {
                             &info,
                             RetryReason::UnknownError,
                             decrypt_fail_mode,
+                            #[cfg(feature = "metrics")]
+                            None,
                         )
                         .await;
                 });
@@ -1412,6 +1414,8 @@ impl Client {
                 RetryReason::AdvFailure,
                 decrypt_fail_mode,
                 ack_recipient.as_ref(),
+                #[cfg(feature = "metrics")]
+                None,
             )
             .await;
             return;
@@ -1794,8 +1798,9 @@ impl Client {
 
         // Discovery is an independent side effect: a later Signal failure can
         // select another retry reason without cancelling this refresh.
-        if group_outcome.needs_device_sync {
-            self.handle_unknown_device_sync(&info).await;
+        if let Some((account, account_revision)) = group_outcome.device_sync_binding {
+            self.handle_unknown_device_sync_bound(&info, (account, account_revision))
+                .await;
         }
 
         // Bot-secret (msmsg) payloads run inline here so they're serialised
@@ -1860,6 +1865,8 @@ impl Client {
                     reason,
                     decrypt_fail_mode,
                     ack_recipient.as_ref(),
+                    #[cfg(feature = "metrics")]
+                    None,
                 )
                 .await;
             } else if let Some(reason) = group_outcome.unanswered_validation_failure {
@@ -2224,6 +2231,8 @@ impl Client {
                 enc_index,
                 state,
                 session_type,
+                #[cfg(feature = "metrics")]
+                diag_enc_count,
             } = payload;
             let is_prekey = enc_type == EncType::PreKeyMessage;
             let enc_type = enc_type.as_wire_str();
@@ -2409,6 +2418,8 @@ impl Client {
                     // Decrypt succeeded (the ratchet advanced); defer the
                     // plaintext handling until the lock is dropped.
                     outcome.decrypted = true;
+                    #[cfg(feature = "metrics")]
+                    self.diag_pairwise_success(info);
                     if deferred.is_empty() && payloads_iter.as_slice().is_empty() {
                         deferred.reserve_exact(1);
                     }
@@ -2689,6 +2700,8 @@ impl Client {
                                 // Decrypt succeeded after the identity retry;
                                 // defer plaintext handling until the lock drops.
                                 outcome.decrypted = true;
+                                #[cfg(feature = "metrics")]
+                                self.diag_pairwise_success(info);
                                 defer_plaintext(
                                     &mut deferred,
                                     enc_type,
@@ -2761,6 +2774,8 @@ impl Client {
                                     match migration {
                                         MigrationDecryptResult::Decrypted => {
                                             outcome.decrypted = true;
+                                            #[cfg(feature = "metrics")]
+                                            self.diag_pairwise_success(info);
                                         }
                                         MigrationDecryptResult::Duplicate => {
                                             outcome.duplicate = true;
@@ -2799,6 +2814,8 @@ impl Client {
                                                         .unwrap_or(RetryReason::InvalidKeyId),
                                                     decrypt_fail_mode,
                                                     ack_recipient,
+                                                    #[cfg(feature = "metrics")]
+                                                    None,
                                                 )
                                                 .await;
                                         }
@@ -2824,16 +2841,32 @@ impl Client {
                                     // the more specific of the two: the retry
                                     // ran after the identity was cleared, and
                                     // nothing else explains it failing.
+                                    let reported_reason = match session_error_reason(&retry_err) {
+                                        EncDecryptFailureReason::SignalError => {
+                                            EncDecryptFailureReason::UntrustedIdentity
+                                        }
+                                        reason => reason,
+                                    };
+                                    #[cfg(feature = "metrics")]
+                                    let diag_badmac_ctx = (reported_reason
+                                        == EncDecryptFailureReason::BadMac)
+                                        .then_some(crate::diag::BadMacContext {
+                                            enc_kind: if is_prekey {
+                                                wacore::telemetry::DiagEncKind::Pkmsg
+                                            } else {
+                                                wacore::telemetry::DiagEncKind::Msg
+                                            },
+                                            enc_count: diag_enc_count,
+                                        });
+                                    #[cfg(feature = "metrics")]
+                                    if let Some(ctx) = diag_badmac_ctx {
+                                        self.diag_badmac_final(ctx, info);
+                                    }
                                     self.report_enc_decrypt_failure(
                                         info,
                                         enc_index,
                                         enc_type,
-                                        match session_error_reason(&retry_err) {
-                                            EncDecryptFailureReason::SignalError => {
-                                                EncDecryptFailureReason::UntrustedIdentity
-                                            }
-                                            reason => reason,
-                                        },
+                                        reported_reason,
                                     );
                                     outcome.undecryptable |= self
                                         .handle_decrypt_failure(
@@ -2842,6 +2875,8 @@ impl Client {
                                                 .unwrap_or(RetryReason::InvalidKey),
                                             decrypt_fail_mode,
                                             ack_recipient,
+                                            #[cfg(feature = "metrics")]
+                                            diag_badmac_ctx,
                                         )
                                         .await;
                                 }
@@ -2908,6 +2943,8 @@ impl Client {
                         let (terminal, retry_override) = match migration {
                             MigrationDecryptResult::Decrypted => {
                                 outcome.decrypted = true;
+                                #[cfg(feature = "metrics")]
+                                self.diag_pairwise_success(info);
                                 continue;
                             }
                             MigrationDecryptResult::Duplicate => {
@@ -2950,18 +2987,30 @@ impl Client {
                             ),
                         }
                         outcome.had_failure = true;
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            terminal.unwrap_or_else(|| session_error_reason(&e)),
-                        );
+                        let reported_reason = terminal.unwrap_or_else(|| session_error_reason(&e));
+                        #[cfg(feature = "metrics")]
+                        let diag_badmac_ctx = (reported_reason == EncDecryptFailureReason::BadMac)
+                            .then_some(crate::diag::BadMacContext {
+                                enc_kind: if is_prekey {
+                                    wacore::telemetry::DiagEncKind::Pkmsg
+                                } else {
+                                    wacore::telemetry::DiagEncKind::Msg
+                                },
+                                enc_count: diag_enc_count,
+                            });
+                        #[cfg(feature = "metrics")]
+                        if let Some(ctx) = diag_badmac_ctx {
+                            self.diag_badmac_final(ctx, info);
+                        }
+                        self.report_enc_decrypt_failure(info, enc_index, enc_type, reported_reason);
                         outcome.undecryptable |= self
                             .handle_decrypt_failure(
                                 info,
                                 retry_override.unwrap_or(opening_reason),
                                 decrypt_fail_mode,
                                 ack_recipient,
+                                #[cfg(feature = "metrics")]
+                                diag_badmac_ctx,
                             )
                             .await;
                         continue;
@@ -2999,6 +3048,8 @@ impl Client {
                                 RetryReason::InvalidKeyId,
                                 decrypt_fail_mode,
                                 ack_recipient,
+                                #[cfg(feature = "metrics")]
+                                None,
                             )
                             .await;
                         continue;
@@ -3013,7 +3064,14 @@ impl Client {
                             EncDecryptFailureReason::LocalCryptoFailure,
                         );
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(info, reason, decrypt_fail_mode, ack_recipient)
+                            .handle_decrypt_failure(
+                                info,
+                                reason,
+                                decrypt_fail_mode,
+                                ack_recipient,
+                                #[cfg(feature = "metrics")]
+                                None,
+                            )
                             .await;
                         continue;
                     } else {
@@ -3134,7 +3192,7 @@ impl Client {
         let mut skdm_only = true;
         let mut plaintext_failed = false;
         let mut pending_retry = None;
-        let mut needs_device_sync = false;
+        let mut device_sync_binding: Option<(Option<Jid>, u64)> = None;
         let mut response_claimed = false;
 
         for payload in payloads {
@@ -3190,13 +3248,15 @@ impl Client {
                     // the message. Signal decryption success already proves the
                     // sender holds the session key — discarding would only add
                     // latency via an unnecessary retry round-trip.
+                    let sync_binding = self.device_sync_account_and_revision();
                     if !self.is_from_known_device(&info.source.sender).await {
                         debug!(
                             "[msg:{}] Unknown device {}, triggering device sync",
                             ObservedId::new(info.id.as_str()),
                             info.source.sender.observe()
                         );
-                        self.handle_unknown_device_sync(info).await;
+                        self.handle_unknown_device_sync_bound(info, sync_binding)
+                            .await;
                     }
 
                     match self
@@ -3278,6 +3338,7 @@ impl Client {
                         EncDecryptFailureReason::NoSenderKey,
                     );
 
+                    let sync_binding = self.device_sync_account_and_revision();
                     let is_unknown_device = !self.is_from_known_device(&info.source.sender).await;
                     let retry_reason = if is_unknown_device {
                         RetryReason::UnknownCompanionNoPrekey
@@ -3293,13 +3354,16 @@ impl Client {
                     );
 
                     if status_context {
-                        needs_device_sync |= is_unknown_device;
+                        if is_unknown_device {
+                            device_sync_binding = Some(sync_binding);
+                        }
                         pending_retry = Some(retry_reason);
                         continue;
                     }
                     response_claimed = true;
                     if is_unknown_device {
-                        self.handle_unknown_device_sync(info).await;
+                        self.handle_unknown_device_sync_bound(info, sync_binding)
+                            .await;
                     }
 
                     self.handle_decrypt_failure(
@@ -3307,6 +3371,8 @@ impl Client {
                         retry_reason,
                         decrypt_fail_mode,
                         ack_recipient,
+                        #[cfg(feature = "metrics")]
+                        None,
                     )
                     .await;
                 }
@@ -3358,8 +3424,15 @@ impl Client {
                             sender_address.observe(),
                             e
                         );
-                        self.handle_decrypt_failure(info, reason, decrypt_fail_mode, ack_recipient)
-                            .await;
+                        self.handle_decrypt_failure(
+                            info,
+                            reason,
+                            decrypt_fail_mode,
+                            ack_recipient,
+                            #[cfg(feature = "metrics")]
+                            None,
+                        )
+                        .await;
                         continue;
                     }
 
@@ -3402,68 +3475,162 @@ impl Client {
             // Failed journal scopes suppress successful/duplicate receipts too.
             retry_reason: pending_retry
                 .filter(|_| !response_claimed || self.inbound_journal_enabled()),
-            needs_device_sync,
+            device_sync_binding,
         })
     }
 
     /// WA Web: online → `syncDeviceListJob`, offline → `OfflinePendingDeviceCache`.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.unknown_device_sync", level = "debug", skip_all, fields(sender = %info.source.sender.observe(), msg_id = %ObservedId::new(info.id.as_str()))))]
-    async fn handle_unknown_device_sync(self: &Arc<Self>, info: &MessageInfo) {
-        self.schedule_unknown_device_sync(info.source.sender.to_non_ad(), info.is_offline)
-            .await;
+    async fn handle_unknown_device_sync_bound(
+        self: &Arc<Self>,
+        info: &MessageInfo,
+        (account, account_revision): (Option<Jid>, u64),
+    ) {
+        self.schedule_unknown_device_sync_bound(
+            info.source.sender.to_non_ad(),
+            info.is_offline,
+            account,
+            account_revision,
+        )
+        .await;
     }
 
     /// Refresh a user's device list after encountering one of their devices that
-    /// is missing from our registry. Dedups per user (skips a sync already
-    /// pending/in-flight), then offline → batch for `doPendingDeviceSync`, online
-    /// → invalidate + usync immediately. WA Web: online `syncDeviceListJob`,
-    /// offline `OfflinePendingDeviceCache`.
+    /// is missing from our registry. Offline arrivals queue for the deferred
+    /// `doPendingDeviceSync` batch; online arrivals invalidate + usync
+    /// immediately. WA Web: online `syncDeviceListJob`, offline
+    /// `OfflinePendingDeviceCache`.
     ///
-    /// The online path releases its dedup entry when the refresh finishes.
-    /// Left in place, the entry outlived the refresh by the whole connection:
-    /// a user who added a second new device weeks later never got another
-    /// refresh, and every such user was retained until teardown. WA Web's
+    /// The paths dedup separately. Queued offline work stays queued until a
+    /// flush succeeds, so it must never block an online refresh for the same
+    /// user, and an online refresh in flight dedups only other online
+    /// arrivals for that user on the same connection. The online claim
+    /// leaves when the refresh finishes: left in place, it would outlive
+    /// the refresh by the whole connection, and a user who added a second
+    /// new device weeks later would never get another refresh. WA Web's
     /// `syncDeviceListJob` is likewise keyed only while the job runs.
     pub(crate) async fn schedule_unknown_device_sync(
         self: &Arc<Self>,
         user_jid: Jid,
         is_offline: bool,
     ) {
-        // Dedup: skip if we already have a sync pending/in-flight for this user
-        if !self.pending_device_sync.add(&user_jid) {
+        let (account, account_revision) = self.device_sync_account_and_revision();
+        self.schedule_unknown_device_sync_bound(user_jid, is_offline, account, account_revision)
+            .await;
+    }
+
+    /// Admission under the producer's account binding, captured when
+    /// the producer accepted the event. A producer that waits (a
+    /// detached retry handler behind a device lookup) must not
+    /// sample the account after the wait: its contact would be
+    /// queued or claimed under a replacement account that never
+    /// produced the event. Offline work stays eligible across a
+    /// connection change while the binding is unchanged.
+    #[inline(never)]
+    pub(crate) async fn schedule_unknown_device_sync_bound(
+        self: &Arc<Self>,
+        user_jid: Jid,
+        is_offline: bool,
+        account: Option<Jid>,
+        account_revision: u64,
+    ) {
+        if is_offline {
+            if self.pending_device_sync.add_offline(
+                &user_jid,
+                account.as_ref(),
+                account_revision,
+                || self.device_sync_account_and_revision(),
+            ) {
+                log::debug!(
+                    "Queueing {} for pending device sync (offline)",
+                    user_jid.observe()
+                );
+            }
             return;
         }
 
-        if is_offline {
-            log::debug!(
-                "Queueing {} for pending device sync (offline)",
-                user_jid.observe()
-            );
-        } else {
-            log::debug!(
-                "Triggering immediate device sync for {}",
-                user_jid.observe()
-            );
-            let client = Arc::clone(self);
-            // A guard, not a trailing call, and built before the spawn rather
-            // than inside the task: the refresh can fail, be cancelled with the
-            // runtime, or be dropped before its first poll, and in every case
-            // the dedup must not outlive the work it was deduplicating.
-            let released = Arc::clone(self);
-            let release_jid = user_jid.clone();
-            let release = scopeguard::guard((), move |()| {
-                released.pending_device_sync.remove(&release_jid);
-            });
-            self.runtime
-                .spawn(Box::pin(async move {
-                    let _release = release;
-                    client.invalidate_device_cache(&user_jid.user).await;
-                    if let Err(e) = client.get_user_devices(&[user_jid]).await {
-                        log::warn!("Immediate device sync failed: {e:?}");
+        let generation = self.connection_generation.load(Ordering::SeqCst);
+        let Some((epoch, bound_account, bound_revision)) = self.pending_device_sync.add_online(
+            &user_jid,
+            generation,
+            account.as_ref(),
+            account_revision,
+            || {
+                let (account, revision) = self.device_sync_account_and_revision();
+                (
+                    account,
+                    revision,
+                    self.connection_generation.load(Ordering::SeqCst),
+                )
+            },
+        ) else {
+            return;
+        };
+        // Bind the refresh scope here, at schedule time and in the same
+        // synchronous section as the claim. Capturing it on the task's
+        // first poll would bind a delayed task to whatever connection
+        // replaced this one meanwhile.
+        let scope =
+            self.capture_device_refresh_scope(&bound_account, epoch, bound_revision, generation);
+
+        log::debug!(
+            "Triggering immediate device sync for {}",
+            user_jid.observe()
+        );
+        // A guard, not a trailing call, and built before the spawn rather
+        // than inside the task: the refresh can fail, be cancelled with the
+        // runtime, or be dropped before its first poll, and in every case
+        // the claim must not outlive the work it was deduplicating. The
+        // guard carries the client, so the task needs no second clone.
+        // The task rechecks the schedule-time scope (originating
+        // generation, shutdown signal, socket, and binding) before
+        // querying and at send time inside the scoped fetch: the claim
+        // guard only protects the removal, and a delayed task must not act
+        // on a replacement connection or account. The fetch bypasses
+        // cache reads, so no pre-fetch deletion is needed and the
+        // previous record survives a failed reply.
+        let release_jid = user_jid.clone();
+        let release = scopeguard::guard(Arc::clone(self), move |client| {
+            client
+                .pending_device_sync
+                .remove_online(&release_jid, generation, epoch);
+        });
+        self.runtime
+            .spawn(Box::pin(async move {
+                let _release = release;
+                let Some(scope) = &scope else {
+                    return;
+                };
+                // A hash-only device update records a data touch for
+                // its contact while this refresh is in flight, so the
+                // reply loses the topology compare-and-publish and the
+                // scoped fetch fails stale. The offline flush retains
+                // that work in its queue, but this online claim has no
+                // queue behind it: retry boundedly while the scope is
+                // still live, or the update is dropped. A retired
+                // scope fails the liveness check and never retries on
+                // a replacement connection or account.
+                for attempt in 0..crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS {
+                    if !scope.is_live(&_release) {
+                        return;
                     }
-                }))
-                .detach();
-        }
+                    match Box::pin(
+                        _release.get_user_devices_scoped(std::slice::from_ref(&user_jid), scope),
+                    )
+                    .await
+                    {
+                        Ok(_) => return,
+                        Err(e)
+                            if e.is_stale_device_response()
+                                && attempt + 1 < crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS => {}
+                        Err(e) => {
+                            log::warn!("Immediate device sync failed: {e:?}");
+                            return;
+                        }
+                    }
+                }
+            }))
+            .detach();
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.handle_plaintext", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %ObservedId::new(info.id.as_str()), enc_type = %enc_type), err(Debug)))]
@@ -4140,6 +4307,8 @@ mod enc_bucket_tests {
             padding_version: 2,
             state: None,
             session_type: None,
+            #[cfg(feature = "metrics")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }
     }
 
@@ -4220,7 +4389,14 @@ mod tests {
             .schedule_unknown_device_sync(user.clone(), true)
             .await;
 
-        let pending = client.pending_device_sync.take_all();
+        let (queued, epoch, revision) = client
+            .pending_device_sync
+            .queued_binding()
+            .expect("user queued");
+        let pending = client
+            .pending_device_sync
+            .take_offline_scoped(queued.as_ref(), epoch, revision, || (None, revision))
+            .expect("current binding takes");
         assert_eq!(pending, vec![user]);
     }
 }
@@ -4248,6 +4424,8 @@ mod adv_tests {
             enc_index: usize::from(enc_type != EncType::PreKeyMessage),
             state: None,
             session_type: None,
+            #[cfg(feature = "metrics")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         });
         for (id, failure, lane_generation, rejected) in [
             (
@@ -4323,6 +4501,8 @@ mod adv_tests {
             enc_index: 0,
             state: None,
             session_type: None,
+            #[cfg(feature = "metrics")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }];
         let generation = client.connection_generation.load(Ordering::Acquire);
         let mut recheck = std::pin::pin!(client.recheck_incoming_companion_account(
@@ -4376,6 +4556,8 @@ mod adv_tests {
                 enc_index: 0,
                 state: None,
                 session_type: None,
+                #[cfg(feature = "metrics")]
+                diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             }],
             certificate,
             *device.public_key.public_key_bytes(),

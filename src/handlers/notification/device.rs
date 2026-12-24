@@ -650,6 +650,10 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
         .active
         .load(std::sync::atomic::Ordering::Acquire);
     let jid = Jid::new(lid.as_ref(), wacore_binary::Server::Lid);
+    // The resolved contact is the one whose verdicts this update
+    // invalidates. Stamp it before enqueueing the refresh so a late
+    // identity answer sampled before the update cannot record over it.
+    client.record_hashed_device_update(&jid).await;
     client.schedule_unknown_device_sync(jid, is_offline).await;
 }
 
@@ -689,12 +693,17 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
 
     // A patch can be a no-op for a contact with no record, so drop any
     // remembered verdict explicitly: the next resolve must see this
-    // notification instead of serving the short-lived miss.
-    client
-        .forget_group_identity_miss_for(&notification.from)
-        .await;
-    if let Some(lid) = &notification.lid_user {
-        client.forget_group_identity_miss_for(lid).await;
+    // notification instead of serving the short-lived miss. A hash-only
+    // update names its contact by hash instead, so it forgets only that
+    // resolved contact (inside `sync_hashed_contact`), never the sender.
+    let hash_only_update = matches!(
+        notification.operation.operation_type,
+        wacore::stanza::devices::DeviceNotificationType::Update
+    ) && notification.operation.devices.is_empty();
+    if !hash_only_update {
+        client
+            .forget_group_identity_misses_for(&notification.from, notification.lid_user.as_ref())
+            .await;
     }
 
     // Process the single operation (per WhatsApp Web: one operation per notification).
@@ -743,9 +752,12 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
                 sync_hashed_contact(client, op.contact_hash.as_deref()).await;
             } else {
                 for device in &op.devices {
-                    client
+                    if !client
                         .patch_device_update(notification.user(), device)
-                        .await;
+                        .await
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -876,11 +888,29 @@ pub(crate) async fn handle_account_sync_devices(
         .map(|v| v as i64)
         .unwrap_or_else(|| client.runtime.wall_time_secs());
 
-    // Preserve existing raw_id so account_sync doesn't erase it
-    let existing_raw_id = client
-        .load_device_record(&from_jid.user)
-        .await
-        .and_then(|r| r.raw_id);
+    // Preserve existing raw_id so account_sync doesn't erase it.
+    let existing = client.load_device_record(&from_jid.user).await;
+    let existing_raw_id = existing.as_ref().and_then(|r| r.raw_id);
+    // A verified signed bound on the stored row is monotonic
+    // evidence this unverified notification cannot erase: keep the
+    // bound timestamp and re-stamp the marker over the sanitized
+    // dhash, so a later stale signed refresh still fails its check.
+    // The notification timestamp itself is never marked signed.
+    let signed_bound = existing
+        .as_ref()
+        .and_then(crate::usync::signed_timestamp_bound);
+    let (timestamp, phash) = match signed_bound {
+        Some(bound) => (
+            bound,
+            Some(crate::usync::mark_signed_phash(
+                crate::usync::sanitize_wire_phash(dhash.as_deref()).as_deref(),
+            )),
+        ),
+        None => (
+            timestamp,
+            crate::usync::sanitize_wire_phash(dhash.as_deref()),
+        ),
+    };
 
     // Build DeviceListRecord for storage
     // Note: update_device_list() will automatically store under LID if mapping is known
@@ -893,7 +923,7 @@ pub(crate) async fn handle_account_sync_devices(
             })
             .collect(),
         timestamp,
-        phash: dhash.map(Box::<str>::from),
+        phash,
         raw_id: existing_raw_id,
     };
 

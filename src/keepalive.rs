@@ -1012,6 +1012,11 @@ mod identity_event_tests {
         struct QueuedRuntime(std::sync::Mutex<Vec<BoxFuture<'static, ()>>>);
         #[async_trait::async_trait]
         impl Runtime for QueuedRuntime {
+            #[cfg(not(target_arch = "wasm32"))]
+            fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+                self.spawn_detached(future);
+                true
+            }
             fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
                 self.0.lock().unwrap().push(future);
                 AbortHandle::new(|| {})

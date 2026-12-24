@@ -1,0 +1,57 @@
+name: Rust toolchain
+description: Install the toolchain pinned in rust-toolchain.toml, or an explicit override.
+
+inputs:
+  toolchain:
+    description: Explicit toolchain override (MSRV lanes, nightly). Defaults to the channel in rust-toolchain.toml.
+    required: false
+  components:
+    description: Comma-separated list of components to additionally install
+    required: false
+  targets:
+    description: Comma-separated list of target triples to install for this toolchain
+    required: false
+  target:
+    description: Alias for targets
+    required: false
+  export-toolchain:
+    description: Export the resolved toolchain as RUSTUP_TOOLCHAIN for later steps. For jobs that compile more than one checked-out revision with one compiler.
+    required: false
+    default: 'false'
+
+outputs:
+  cachekey:
+    description: A short hash of the rustc version, appropriate for use as a cache key.
+    value: ${{ steps.install.outputs.cachekey }}
+  name:
+    description: Rustup's name for the selected version of the toolchain.
+    value: ${{ steps.install.outputs.name }}
+
+runs:
+  using: composite
+  steps:
+    - id: pin
+      name: Resolve the pinned toolchain
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.toolchain }}" ]; then
+          channel='${{ inputs.toolchain }}'
+        else
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+        fi
+        if [ -z "$channel" ]; then
+          echo "no toolchain channel found" >&2
+          exit 1
+        fi
+        echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+        if [ '${{ inputs.export-toolchain }}' = 'true' ]; then
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+        fi
+
+    - uses: dtolnay/rust-toolchain@master
+      id: install
+      with:
+        toolchain: ${{ steps.pin.outputs.toolchain }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+        target: ${{ inputs.target }}

@@ -11,7 +11,7 @@ use crate::request::InfoQuery;
 use log::warn;
 use std::convert::Infallible;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Jid, Server};
+use wacore_binary::{CompactString, Jid, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 /// IQ namespace for blocklist operations.
 pub const BLOCKLIST_IQ_NAMESPACE: &str = "blocklist";
@@ -71,6 +71,11 @@ pub struct BlocklistEntry {
     pub jid: Jid,
     #[attr(name = "t", u64)]
     pub timestamp: Option<u64>,
+    /// The blocked account's username, when the server names the entry by
+    /// one (`WASmaxInBlocklistsUsernameMixin`). The bare handle, without the
+    /// display-only `@`.
+    #[attr(name = "username", optional)]
+    pub username: Option<CompactString>,
 }
 
 /// Response containing the blocklist entries.
@@ -127,21 +132,7 @@ impl IqSpec for GetBlocklistSpec {
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        // BlocklistResponse checks for a <list> child or direct <item> children
-        let entries = if let Some(list) = response.get_optional_child("list") {
-            list.get_children_by_tag("item")
-        } else {
-            response.get_children_by_tag("item")
-        }
-        .filter_map(|item| match BlocklistEntry::try_from_node_ref(item) {
-            Ok(entry) => Some(entry),
-            Err(e) => {
-                warn!(target: "blocklist", "Failed to parse blocklist entry: {e}");
-                None
-            }
-        })
-        .collect();
-        Ok(entries)
+        Ok(BlocklistResponse::try_from_node_ref(response)?.entries)
     }
 }
 
@@ -419,6 +410,7 @@ mod tests {
         let entry = BlocklistEntry {
             jid: jid.clone(),
             timestamp: Some(1234567890),
+            username: None,
         };
         let node = entry.into_node();
 
@@ -441,6 +433,31 @@ mod tests {
         let entry = BlocklistEntry::try_from_node(&node).unwrap();
         assert_eq!(entry.jid.user, "1234567890");
         assert_eq!(entry.timestamp, Some(1234567890));
+    }
+
+    #[test]
+    fn blocklist_entry_reads_the_username() {
+        let node = NodeBuilder::new("item")
+            .attr("jid", "100000000000002@lid")
+            .attr("username", "synthetic.user")
+            .attr("t", "1234567890")
+            .build();
+
+        let entry = BlocklistEntry::try_from_node(&node).unwrap();
+        assert_eq!(entry.username.as_deref(), Some("synthetic.user"));
+        assert_eq!(
+            BlocklistEntry::try_from_node(&entry.into_node())
+                .unwrap()
+                .username
+                .as_deref(),
+            Some("synthetic.user"),
+            "the username survives a round trip through the node"
+        );
+
+        let node = NodeBuilder::new("item")
+            .attr("jid", "100000000000002@lid")
+            .build();
+        assert_eq!(BlocklistEntry::try_from_node(&node).unwrap().username, None);
     }
 
     #[test]

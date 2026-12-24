@@ -415,6 +415,9 @@ pub(crate) mod test_alloc {
 }
 
 pub use features::ChatLabelsRebuild;
+pub use features::{
+    BusinessAgent, ChatAssignment, ChatAssignments, ChatAssignmentsReadiness, ChatAssignmentsView,
+};
 pub use features::{ChatLabelChange, GuardedLabels, LabelWriteOutcome};
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
@@ -464,6 +467,8 @@ pub use waproto::protobuf;
 
 pub mod cache;
 pub use cache::Freshness;
+#[cfg(feature = "metrics")]
+pub(crate) mod diag;
 pub mod portable_cache;
 pub(crate) mod resend_rate_limiter;
 
@@ -527,9 +532,15 @@ pub use types::history_sync_admission::{
 };
 pub use types::history_sync_durability::{HistorySyncDurabilityHook, HistorySyncKey};
 pub use types::retry_admission::{RetryAdmission, RetryContext, RetryDecision};
+pub use wacore::types::link_preview::{
+    HqThumbnail, LinkPreview, LinkPreviewError, LinkPreviewType,
+};
 pub mod download;
 pub mod error;
-pub use error::{ErrorChainExt, ServerRejection, Sources};
+pub use error::{
+    ChatRequirement, EmptyField, ErrorChainExt, GroupHistoryStale, InvalidArgument,
+    InvalidSendRequest, KeyField, MissingMaterial, RecipientRequirement, ServerRejection, Sources,
+};
 pub mod handlers;
 pub use handlers::chatstate::ChatStateEvent;
 pub mod handshake;
@@ -582,9 +593,10 @@ pub use wacore::{
     time::{Clock, ClockError, ClockReading, VirtualClock},
 };
 pub mod send;
+pub use retry::RetryPrepareError;
 pub use send::{
-    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendOptions, SendRequest,
-    SendResult,
+    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendInternalError, SendOptions,
+    SendRequest, SendResult,
 };
 pub use wacore::send::StanzaType;
 pub mod media;
@@ -641,12 +653,12 @@ pub use features::{
     GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
     GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
     ImporterAddress, InviteInfoError, IsOnWhatsAppResult, JoinGroupResult, Labels,
-    LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult, MediaReupload,
-    MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
-    MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, MessageEditError,
-    MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec, MexError,
-    MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse, NackReason,
-    NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
+    LinkPreviewOptions, LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult,
+    MediaReupload, MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode,
+    MemberLinkMode, MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest,
+    MessageEditError, MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec,
+    MexError, MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse,
+    NackReason, NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
     NewsletterError, NewsletterFollower, NewsletterMediaType, NewsletterMessage,
     NewsletterMessageAssociationType, NewsletterMessageType, NewsletterMetadata,
     NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction, NewsletterPollVote,
@@ -673,6 +685,11 @@ pub use features::{
     ScheduledSendResult, UnscheduledSendResult,
 };
 
+pub use features::{
+    HatchBotProfile, HatchIdentityUpdate, HatchMetadataError, HatchSecureMedia,
+    HatchSecureMediaType, MUSE_BOT_USER, is_muse_bot_jid, muse_bot_jid,
+    parse_hatch_identity_update,
+};
 pub use features::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 
 pub mod bot;

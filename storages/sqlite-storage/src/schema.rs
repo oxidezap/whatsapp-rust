@@ -42,11 +42,12 @@ diesel::table! {
     device_registry (user_id, device_id) {
         user_id -> Text,
         devices_json -> Text,
-        timestamp -> Integer,
+        timestamp -> BigInt,
         phash -> Nullable<Text>,
         device_id -> Integer,
         updated_at -> Integer,
         raw_id -> Nullable<Integer>,
+        adv_account_type -> Nullable<Integer>,
     }
 }
 
@@ -67,6 +68,16 @@ diesel::table! {
         push_name -> Text,
         status_privacy -> Nullable<Binary>,
         mobile_session_binding -> Nullable<Binary>,
+    }
+}
+
+diesel::table! {
+    link_preview_settings (device_id) {
+        device_id -> Integer,
+        disabled -> Nullable<Bool>,
+        disabled_at_ms -> BigInt,
+        flags -> Integer,
+        flags_at_ms -> BigInt,
     }
 }
 
@@ -222,6 +233,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     kyber_prekeys,
     kyber_state,
     lid_pn_mapping,
+    link_preview_settings,
     msg_secrets,
     pending_inbound_messages,
     prekeys,

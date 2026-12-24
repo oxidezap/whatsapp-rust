@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::traits::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
 use wacore::store::error::Result;
 
@@ -28,14 +28,58 @@ pub(crate) struct ProbeBackend {
     pub(crate) entered: Option<async_channel::Sender<()>>,
     pub(crate) gate_method: &'static str,
     pub(crate) gate_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) second_gate: Option<async_channel::Receiver<()>>,
+    pub(crate) second_entered: Option<async_channel::Sender<()>>,
+    pub(crate) second_gate_method: &'static str,
+    pub(crate) second_gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
+    pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
+    /// Report `get_sent_message` as unsupported, modelling a
+    /// take-only sent-message backend.
+    pub(crate) unsupported_get_sent_message: bool,
+    pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
+    /// When true, directory reads report no row and rewrites report
+    /// no match, modelling trait-default backends that drop the
+    /// directory bytes entirely.
+    pub(crate) drop_directory: Arc<AtomicBool>,
+    pub(crate) fail_sender_key_delete_for: Option<(String, Arc<AtomicBool>)>,
+    pub(crate) fail_delete_devices_for: Option<(String, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
+    pub(crate) fail_device_lists_after: Option<usize>,
+    /// Toggleable variant of `fail_device_lists_after`: tests that
+    /// retry after a partial commit raise the limit once the first
+    /// attempt has landed its prefix.
+    pub(crate) fail_device_lists_after_limit: Option<Arc<AtomicUsize>>,
+    pub(crate) fail_after_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) noop_group_delete: Arc<AtomicBool>,
+    pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
+    /// Matching calls to let through before the gate parks one, for a
+    /// method an earlier step of the same flow also calls.
+    pub(crate) gate_skip: usize,
+    pub(crate) noop_group_metadata_put: bool,
     gate_taken: AtomicBool,
+    gate_seen: AtomicUsize,
+    pub(crate) second_gate_once: bool,
+    second_gate_taken: AtomicBool,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
+    pub(crate) force_no_device_account_types: bool,
+    pub(crate) typed_account_type_calls: Arc<AtomicUsize>,
+    pub(crate) after_gate_exits: Arc<AtomicUsize>,
+}
+
+struct GateCall<'a> {
+    gate_method: &'static str,
+    gate_enabled: &'a Option<Arc<AtomicBool>>,
+    gate_once: bool,
+    gate_taken: &'a AtomicBool,
+    gate_seen: Option<&'a AtomicUsize>,
+    gate_skip: usize,
+    entered: &'a Option<async_channel::Sender<()>>,
+    gate: &'a Option<async_channel::Receiver<()>>,
 }
 
 impl ProbeBackend {
@@ -52,37 +96,120 @@ impl ProbeBackend {
                 entered: None,
                 gate_method: "save",
                 gate_enabled: None,
+                second_gate: None,
+                second_entered: None,
+                second_gate_method: "",
+                second_gate_enabled: None,
                 fail_before_method: None,
+                fail_before_method_2: None,
+                unsupported_get_sent_message: false,
+                fail_before_reads: None,
+                drop_directory: Arc::new(AtomicBool::new(false)),
+                fail_sender_key_delete_for: None,
+                fail_delete_devices_for: None,
                 fail_after_method: None,
+                fail_device_lists_after: None,
+                fail_device_lists_after_limit: None,
+                fail_after_enabled: None,
+                noop_group_delete: Arc::new(AtomicBool::new(false)),
+                force_no_signal_enumeration: false,
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
+                gate_skip: 0,
+                noop_group_metadata_put: false,
                 gate_taken: AtomicBool::new(false),
+                gate_seen: AtomicUsize::new(0),
+                second_gate_once: false,
+                second_gate_taken: AtomicBool::new(false),
                 fail_save: false,
                 fail_maintenance: false,
+                force_no_device_account_types: false,
+                typed_account_type_calls: Arc::new(AtomicUsize::new(0)),
+                after_gate_exits: Arc::new(AtomicUsize::new(0)),
             },
             dropped,
         )
     }
 
+    pub(crate) fn should_fail_before(&self, method: &str) -> bool {
+        [&self.fail_before_method, &self.fail_before_method_2]
+            .iter()
+            .any(|slot| {
+                slot.as_ref()
+                    .is_some_and(|(m, failing)| *m == method && failing.load(Ordering::Relaxed))
+            })
+    }
+
+    pub(crate) fn should_fail_after(&self, method: &str) -> bool {
+        self.fail_after_method == Some(method)
+            && self
+                .fail_after_enabled
+                .as_ref()
+                .is_none_or(|enabled| enabled.load(Ordering::Relaxed))
+    }
+
     pub(crate) async fn before_call(&self, method: &str) {
-        if method != self.gate_method {
+        assert!(
+            self.gate.is_none()
+                || self.second_gate.is_none()
+                || self.gate_method != self.second_gate_method,
+            "probe gates must park distinct methods, both are {}",
+            self.gate_method
+        );
+        self.gate_call(
+            method,
+            GateCall {
+                gate_method: self.gate_method,
+                gate_enabled: &self.gate_enabled,
+                gate_once: self.gate_once,
+                gate_taken: &self.gate_taken,
+                gate_seen: Some(&self.gate_seen),
+                gate_skip: self.gate_skip,
+                entered: &self.entered,
+                gate: &self.gate,
+            },
+        )
+        .await;
+        self.gate_call(
+            method,
+            GateCall {
+                gate_method: self.second_gate_method,
+                gate_enabled: &self.second_gate_enabled,
+                gate_once: self.second_gate_once,
+                gate_taken: &self.second_gate_taken,
+                gate_seen: None,
+                gate_skip: 0,
+                entered: &self.second_entered,
+                gate: &self.second_gate,
+            },
+        )
+        .await;
+    }
+
+    async fn gate_call(&self, method: &str, call: GateCall<'_>) {
+        if method != call.gate_method {
             return;
         }
-        if self
+        if call
             .gate_enabled
             .as_ref()
             .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
         {
             return;
         }
-        if self.gate_once && self.gate_taken.swap(true, Ordering::SeqCst) {
+        if let Some(seen) = call.gate_seen
+            && seen.fetch_add(1, Ordering::SeqCst) < call.gate_skip
+        {
             return;
         }
-        if let Some(entered) = &self.entered {
+        if call.gate_once && call.gate_taken.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(entered) = call.entered {
             entered.send(()).await.expect("announce I/O");
         }
-        if let Some(gate) = &self.gate {
+        if let Some(gate) = call.gate {
             gate.recv().await.expect("unpark I/O");
         }
     }
@@ -92,20 +219,13 @@ impl ProbeBackend {
 impl DeviceStore for ProbeBackend {
     async fn save(&self, device: &wacore::store::Device) -> Result<()> {
         self.before_call("save").await;
-        if self.fail_save
-            || self
-                .fail_before_method
-                .as_ref()
-                .is_some_and(|(method, failing)| {
-                    *method == "save" && failing.load(Ordering::Relaxed)
-                })
-        {
+        if self.fail_save || self.should_fail_before("save") {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure",
             )));
         }
         let result = self.backend.save(device).await;
-        if self.fail_after_method == Some("save") {
+        if self.should_fail_after("save") {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure after commit",
             )));
@@ -139,6 +259,12 @@ impl DeviceStore for ProbeBackend {
     async fn create(&self) -> Result<i32> {
         self.backend.create().await
     }
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        self.backend.load_link_preview_settings().await
+    }
+    async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
+        self.backend.save_link_preview_settings(settings).await
+    }
 }
 
 pub(crate) struct SaverRuntime {
@@ -155,6 +281,11 @@ impl SaverRuntime {
 }
 #[async_trait::async_trait]
 impl Runtime for SaverRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
         assert!(self.future.lock().unwrap().replace(future).is_none());
         let aborted = self.aborted.clone();
@@ -218,6 +349,39 @@ async fn shutdown_does_not_release_a_detached_client_owner() {
     assert!(dropped.load(Ordering::SeqCst));
     assert!(weak.upgrade().is_none());
     release.wait().await;
+}
+
+#[tokio::test]
+async fn probe_rejects_typed_calls_on_unsupported_backend() {
+    use wacore::store::traits::DeviceAccountTypeUpdate;
+
+    let (mut backend, _dropped) = ProbeBackend::new();
+    backend.force_no_device_account_types = true;
+    let record = DeviceListRecord {
+        user: "15551234567".into(),
+        devices: [DeviceInfo::new(0, None)].into(),
+        timestamp: 1,
+        phash: None,
+        raw_id: None,
+    };
+    assert!(
+        backend
+            .get_device_account_type("15551234567")
+            .await
+            .is_err()
+    );
+    assert!(
+        backend
+            .update_device_list_with_account_type(
+                record.clone(),
+                DeviceAccountTypeUpdate::Store(waproto::whatsapp::ADVEncryptionType::E2EE),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.typed_account_type_calls.load(Ordering::SeqCst), 2);
+    // Plain device writes stay available in the unsupported mode.
+    backend.update_device_list(record).await.unwrap();
 }
 
 #[tokio::test]

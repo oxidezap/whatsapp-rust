@@ -81,6 +81,11 @@ impl SpanWatchingRuntime {
 
 #[async_trait]
 impl Runtime for SpanWatchingRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
         self.spawn_parents
             .lock()

@@ -75,6 +75,9 @@ impl OpusPacketShape {
 const MAX_FRAMES: u8 = 48;
 /// RFC 6716 section 3.1: a packet may not exceed 120 ms of audio.
 const MAX_PACKET_DURATION_US: u32 = 120_000;
+/// RFC 6716 section 3.2.1: no Opus frame may exceed 1275 bytes (the maximum
+/// representable by the two-byte frame length coding, `255 + 255 * 4`).
+const MAX_FRAME_BYTES: usize = 1275;
 
 /// Read the header of a standard Opus packet.
 ///
@@ -89,31 +92,29 @@ pub fn opus_packet_shape(payload: &[u8]) -> Option<OpusPacketShape> {
     let stereo = toc & 0x04 != 0;
     let (mode, bandwidth, frame_duration_us) = decode_config(config);
 
-    let frames = match toc & 0x03 {
+    let (frames, last_frame_len) = match toc & 0x03 {
         // Code 0: one frame, the rest of the packet is its body.
-        0 => 1,
+        0 => (1, rest.len()),
         // Code 1: two equal frames, so the body has to split evenly.
         1 => {
-            if rest.len() % 2 != 0 {
+            if !rest.len().is_multiple_of(2) {
                 return None;
             }
-            2
+            (2, rest.len() / 2)
         }
         // Code 2: two frames with an explicit length for the first. The length is one byte below
         // 252 and two above, and it has to fit inside what is left.
         2 => {
             let (&first, after) = rest.split_first()?;
             let (length, header_len) = if first < 252 {
-                (u32::from(first), 1usize)
+                (usize::from(first), 1usize)
             } else {
                 let (&second, _) = after.split_first()?;
-                (u32::from(first) + u32::from(second) * 4, 2usize)
+                (usize::from(first) + usize::from(second) * 4, 2usize)
             };
             let available = rest.len().checked_sub(header_len)?;
-            if length as usize > available {
-                return None;
-            }
-            2
+            let last_frame_len = available.checked_sub(length)?;
+            (2, last_frame_len)
         }
         // Code 3: an explicit frame count, optionally VBR, optionally padded.
         _ => {
@@ -142,7 +143,7 @@ pub fn opus_packet_shape(payload: &[u8]) -> Option<OpusPacketShape> {
                 }
             }
             let bodies = remaining.len().checked_sub(padding)?;
-            if count_byte & 0x80 == 0 {
+            let last_frame_len = if count_byte & 0x80 == 0 {
                 // CBR (the VBR bit clear) means every frame is the same size, so RFC 6716
                 // section 3.2.5 requires the remaining bytes to divide evenly by the frame count.
                 // Without this the reader accepts packets libopus refuses, and each one it accepts
@@ -150,6 +151,7 @@ pub fn opus_packet_shape(payload: &[u8]) -> Option<OpusPacketShape> {
                 if !bodies.is_multiple_of(usize::from(frames)) {
                     return None;
                 }
+                bodies / usize::from(frames)
             } else {
                 // VBR carries `M-1` explicit lengths and leaves the last frame implicit. Skipping
                 // them entirely admits a two-byte packet as three 20 ms frames, and three of those
@@ -173,13 +175,19 @@ pub fn opus_packet_shape(payload: &[u8]) -> Option<OpusPacketShape> {
                 }
                 // The implicit last frame takes what is left, so the declared ones plus their own
                 // length fields must still leave a non-negative remainder.
-                header
-                    .checked_add(declared)
-                    .filter(|used| *used <= bodies)?;
-            }
-            frames
+                let used = header.checked_add(declared)?;
+                bodies.checked_sub(used)?
+            };
+            (frames, last_frame_len)
         }
     };
+
+    // RFC 6716 §3.2.1 / libopus `opus_packet_parse_impl`: explicit frame lengths top out at
+    // 1275 bytes, so any implicit frame (code 0, code 1/3 CBR, or the final frame of code 2/3 VBR)
+    // exceeding 1275 bytes is rejected as an invalid packet.
+    if last_frame_len > MAX_FRAME_BYTES {
+        return None;
+    }
 
     let shape = OpusPacketShape {
         mode,
@@ -423,5 +431,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn frames_exceeding_rfc_max_frame_size_are_rejected() {
+        // Code 0: 1275-byte frame is valid, 1276-byte frame is rejected.
+        let ok_c0 = [0x58u8]
+            .into_iter()
+            .chain(vec![0u8; MAX_FRAME_BYTES])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&ok_c0).map(|s| s.frames), Some(1));
+        let bad_c0 = [0x58u8]
+            .into_iter()
+            .chain(vec![0u8; MAX_FRAME_BYTES + 1])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&bad_c0), None);
+
+        // Code 1: two equal frames of 1275 bytes are valid, 1276 bytes each are rejected.
+        let ok_c1 = [0x59u8]
+            .into_iter()
+            .chain(vec![0u8; MAX_FRAME_BYTES * 2])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&ok_c1).map(|s| s.frames), Some(2));
+        let bad_c1 = [0x59u8]
+            .into_iter()
+            .chain(vec![0u8; (MAX_FRAME_BYTES + 1) * 2])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&bad_c1), None);
+
+        // Code 2: implicit second frame of 1275 bytes is valid, 1276 bytes is rejected.
+        let ok_c2 = [0x5au8, 10]
+            .into_iter()
+            .chain(vec![0u8; 10 + MAX_FRAME_BYTES])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&ok_c2).map(|s| s.frames), Some(2));
+        let bad_c2 = [0x5au8, 10]
+            .into_iter()
+            .chain(vec![0u8; 10 + MAX_FRAME_BYTES + 1])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&bad_c2), None);
+
+        // Code 3 CBR: three frames of 1275 bytes each are valid, 1276 bytes each are rejected.
+        let ok_c3_cbr = [0x0bu8, 0x03]
+            .into_iter()
+            .chain(vec![0u8; MAX_FRAME_BYTES * 3])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&ok_c3_cbr).map(|s| s.frames), Some(3));
+        let bad_c3_cbr = [0x0bu8, 0x03]
+            .into_iter()
+            .chain(vec![0u8; (MAX_FRAME_BYTES + 1) * 3])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&bad_c3_cbr), None);
+
+        // Code 3 VBR: implicit last frame of 1275 bytes is valid, 1276 bytes is rejected.
+        let ok_c3_vbr = [0x0bu8, 0x82, 10]
+            .into_iter()
+            .chain(vec![0u8; 10 + MAX_FRAME_BYTES])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&ok_c3_vbr).map(|s| s.frames), Some(2));
+        let bad_c3_vbr = [0x0bu8, 0x82, 10]
+            .into_iter()
+            .chain(vec![0u8; 10 + MAX_FRAME_BYTES + 1])
+            .collect::<Vec<_>>();
+        assert_eq!(opus_packet_shape(&bad_c3_vbr), None);
     }
 }

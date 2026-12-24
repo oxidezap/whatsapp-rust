@@ -140,8 +140,8 @@ fn bucket_index(timestamp: i64, bucket_duration: i64) -> i64 {
 /// Bucket-aligned expiration cutoff matching WA Web's `tokenExpirationCutoff`.
 fn expiration_cutoff_at(now: i64, bucket_duration: i64, num_buckets: i64) -> i64 {
     let current_bucket = bucket_index(now, bucket_duration);
-    let expired_bucket = current_bucket - (num_buckets - 1);
-    expired_bucket * bucket_duration
+    let expired_bucket = current_bucket.saturating_sub(num_buckets.saturating_sub(1));
+    expired_bucket.saturating_mul(bucket_duration)
 }
 
 /// Check if we should issue a new tcToken using configurable sender bucket duration.
@@ -587,6 +587,74 @@ mod tests {
         let cutoff = tc_token_expiration_cutoff();
         let expected = expiration_cutoff_at(now, DUR, BUCKETS);
         assert!((cutoff - expected).abs() <= 1);
+    }
+
+    #[test]
+    fn test_expiration_cutoff_saturates_on_large_num_buckets() {
+        let now = 1_707_000_000;
+        for num_buckets in [16_000_000_000_000, i64::MAX] {
+            let config = TcTokenConfig {
+                bucket_duration: DUR,
+                num_buckets,
+                sender_bucket_duration: DUR,
+                sender_num_buckets: num_buckets,
+            };
+            assert_eq!(tc_token_expiration_cutoff_with_at(&config, now), i64::MIN);
+            assert!(!is_tc_token_expired_with_at(now, &config, now));
+            assert!(!is_tc_token_expired_with_at(0, &config, now));
+            assert_eq!(
+                sender_tc_token_expiration_cutoff_with_at(&config, now),
+                i64::MIN
+            );
+            assert!(!is_sender_tc_token_expired_at(now, &config, now));
+        }
+    }
+
+    #[test]
+    fn test_expiration_cutoff_saturates_on_extreme_timestamps() {
+        let config = TcTokenConfig {
+            bucket_duration: 1,
+            num_buckets: 4,
+            sender_bucket_duration: 1,
+            sender_num_buckets: 4,
+        };
+        assert_eq!(
+            tc_token_expiration_cutoff_with_at(&config, i64::MIN),
+            i64::MIN
+        );
+        assert!(!is_tc_token_expired_with_at(i64::MIN, &config, i64::MIN));
+
+        let single_bucket = TcTokenConfig {
+            bucket_duration: DUR,
+            num_buckets: 1,
+            sender_bucket_duration: DUR,
+            sender_num_buckets: 1,
+        };
+        let max_cutoff = tc_token_expiration_cutoff_with_at(&single_bucket, i64::MAX);
+        assert_eq!(max_cutoff, (i64::MAX / DUR) * DUR);
+        assert!(!is_tc_token_expired_with_at(
+            max_cutoff,
+            &single_bucket,
+            i64::MAX
+        ));
+        assert!(is_tc_token_expired_with_at(
+            max_cutoff - 1,
+            &single_bucket,
+            i64::MAX
+        ));
+    }
+
+    #[test]
+    fn test_expiration_cutoff_clamps_non_positive_config() {
+        let config = TcTokenConfig {
+            bucket_duration: 0,
+            num_buckets: i64::MIN,
+            sender_bucket_duration: -10,
+            sender_num_buckets: 0,
+        };
+        let now = 1_707_000_000;
+        assert_eq!(tc_token_expiration_cutoff_with_at(&config, now), now);
+        assert_eq!(sender_tc_token_expiration_cutoff_with_at(&config, now), now);
     }
 
     #[test]

@@ -43,7 +43,8 @@ jobs:
     timeout-minutes: 45
     env:
       # Apply one stable compiler and flags to both checked-out revisions.
-      RUSTUP_TOOLCHAIN: 1.100.0
+      # The toolchain action exports RUSTUP_TOOLCHAIN from the pinned channel,
+      # which is what holds both revisions to the same compiler.
       RUSTFLAGS: "-Clink-arg=-Wl,--icf=all"
     steps:
       - uses: actions/checkout@v7
@@ -51,9 +52,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: 1.100.0
+          export-toolchain: 'true'
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
@@ -168,9 +169,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
@@ -268,7 +267,7 @@ jobs:
       # this action, and read the PR right after the bump against the new
       # baseline, not the old one. `cycle-estimation: false` reverts it.
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5.8.3
         env:
           MBX_DISABLE: "1"
           SHARD_PACKAGES: ${{ matrix.shard.packages }}
@@ -327,9 +326,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
@@ -405,7 +402,7 @@ jobs:
       # workspace default-member, so a bare `cargo codspeed run` discovers no
       # benchmarks for it ("No benchmarks found for the simulation mode").
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5.8.3
         env:
           MBX_DISABLE: "1"
           MOCK_SERVER_URL: "wss://127.0.0.1:8080/ws/chat"

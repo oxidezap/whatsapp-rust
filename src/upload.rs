@@ -12,7 +12,6 @@ use crate::mediaconn::{
 
 /// Failure to encrypt or upload media.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientUploadError {
     #[error("{0}")]
     Profile(#[from] MediaProfileError),
@@ -26,12 +25,8 @@ pub enum ClientUploadError {
     SourceIo(#[from] std::io::Error),
     #[error("{0}")]
     Response(#[from] serde_json::Error),
-    #[error("{context}")]
-    Status {
-        context: String,
-        #[source]
-        status: HttpStatusError,
-    },
+    #[error("upload failed with status {}", .0.status)]
+    Status(#[source] HttpStatusError),
     #[error("No media hosts")]
     NoHosts,
     #[error("Failed to upload to all available media hosts")]
@@ -131,19 +126,12 @@ fn build_resume_check_request(
 
 fn upload_error_from_response(response: HttpResponse) -> ClientUploadError {
     let status = response.status_code;
-    let context = match String::from_utf8(response.body) {
-        Ok(body) => format!("Upload failed {status} body={body}"),
-        Err(body_err) => {
-            format!("Upload failed {status} and failed to read response body: {body_err}")
-        }
-    };
-    // The status also goes in as a typed node, not only into the message: the
-    // host-rotation loop below reads it via `is_media_auth_error`, and the
-    // caller that ends up with `last_error` needs the same answer.
-    ClientUploadError::Status {
-        context,
-        status: HttpStatusError { status },
-    }
+    // The status goes in as a typed node: the host-rotation loop below reads
+    // it via `is_media_auth_error`, and the caller that ends up with
+    // `last_error` needs the same answer by type, not by parsing text. The
+    // response body is not retained: it is CDN-controlled text, and the
+    // status is the fact a caller acts on.
+    ClientUploadError::Status(HttpStatusError { status })
 }
 
 /// A typed throttle failure anywhere in the chain: the `Status` node from a
@@ -630,7 +618,7 @@ impl Client {
                 },
                 |request, offset, remaining| {
                     let weak_source = std::sync::Arc::downgrade(&source);
-                    let http = std::sync::Arc::clone(&self.http_client);
+                    let http = self.http_client.clone();
                     async move {
                         // reader_from may open/seek a file, so run it in the blocking
                         // task with execute_upload, not on the async worker.
@@ -922,11 +910,7 @@ mod tests {
         let error = upload_error_from_response(HttpResponse::new(507, vec![0xff]));
         let cause: &(dyn std::error::Error + 'static) = &error;
         assert_eq!(cause.http_status(), Some(507));
-        assert!(
-            error
-                .to_string()
-                .starts_with("Upload failed 507 and failed to read response body: invalid utf-8")
-        );
+        assert_eq!(error.to_string(), "upload failed with status 507");
     }
 
     /// An adapter that surfaces a received status as a typed error instead
@@ -1453,6 +1437,11 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     impl Runtime for QueuedRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: wacore::runtime::BoxFuture<'static, ()>,
@@ -1544,79 +1533,6 @@ mod tests {
     }
 }
 
-/// Media-only decorator: URL trust, redirects, streaming admission, byte budgets,
-/// exact upload length and resource reporting retain the underlying contracts.
-struct MobileMediaHttpClient {
-    inner: std::sync::Arc<dyn wacore::net::HttpClient>,
-    profile: wacore::download::MobileMediaHttpProfile,
-}
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-impl wacore::net::HttpClient for MobileMediaHttpClient {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, wacore::net::HttpError> {
-        self.inner.execute(self.profile.apply(request)).await
-    }
-    fn supports_streaming(&self) -> bool {
-        self.inner.supports_streaming()
-    }
-    fn streaming_admission(
-        &self,
-    ) -> Option<
-        wacore::runtime::BoxFuture<
-            '_,
-            Result<wacore::net::StreamingRequestPermit, wacore::net::HttpError>,
-        >,
-    > {
-        self.inner.streaming_admission()
-    }
-    fn execute_streaming(
-        &self,
-        request: HttpRequest,
-    ) -> Result<wacore::net::StreamingHttpResponse, wacore::net::HttpError> {
-        self.inner.execute_streaming(self.profile.apply(request))
-    }
-    fn supports_async_streaming(&self) -> bool {
-        self.inner.supports_async_streaming()
-    }
-
-    fn execute_async_streaming(
-        &self,
-        request: HttpRequest,
-    ) -> Option<
-        wacore::runtime::BoxFuture<
-            '_,
-            Result<wacore::net::AsyncStreamingHttpResponse, wacore::net::HttpError>,
-        >,
-    > {
-        self.inner
-            .execute_async_streaming(self.profile.apply(request))
-    }
-
-    fn supports_upload_streaming(&self) -> bool {
-        self.inner.supports_upload_streaming()
-    }
-    fn execute_upload(
-        &self,
-        request: HttpRequest,
-        body: wacore::net::UploadBody,
-        content_length: u64,
-    ) -> Result<HttpResponse, wacore::net::HttpError> {
-        self.inner
-            .execute_upload(self.profile.apply(request), body, content_length)
-    }
-    fn resource_report(&self) -> Option<wacore::stats::HttpResourceReport> {
-        self.inner.resource_report()
-    }
-}
-pub(crate) fn profile_media_http_client(
-    inner: std::sync::Arc<dyn wacore::net::HttpClient>,
-    profile: Option<wacore::download::MobileMediaHttpProfile>,
-) -> std::sync::Arc<dyn wacore::net::HttpClient> {
-    match profile {
-        Some(profile) => std::sync::Arc::new(MobileMediaHttpClient { inner, profile }),
-        None => inner,
-    }
-}
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum MediaProfileError {
@@ -1661,11 +1577,11 @@ impl Client {
     }
     pub(crate) fn media_http_client(
         &self,
-    ) -> Result<std::sync::Arc<dyn wacore::net::HttpClient>, MediaProfileError> {
-        Ok(profile_media_http_client(
-            self.http_client.clone(),
-            self.mobile_media_http_profile()?,
-        ))
+    ) -> Result<crate::http::AnyHttpClient, MediaProfileError> {
+        Ok(match self.mobile_media_http_profile()? {
+            Some(profile) => self.http_client.clone().profiled(profile),
+            None => self.http_client.clone(),
+        })
     }
 }
 
@@ -1835,7 +1751,7 @@ mod mobile_media_http_tests {
             download: b"synthetic".to_vec(),
             streaming: true,
         });
-        let http = profile_media_http_client(raw.clone(), Some(profile));
+        let http = crate::http::AnyHttpClient::erased(raw.clone()).profiled(profile);
         let url = "https://cdn.invalid/mms/sticker/exact?sig=synthetic";
         let response = http.execute(HttpRequest::get(url)).await.unwrap();
         assert_eq!(response.body, b"synthetic");
@@ -1857,8 +1773,11 @@ mod mobile_media_http_tests {
             download: Vec::new(),
             streaming: true,
         });
-        let http = profile_media_http_client(raw.clone(), None);
-        assert!(Arc::ptr_eq(&raw, &http));
+        let http = crate::http::AnyHttpClient::erased(raw.clone());
+        assert!(
+            matches!(&http, crate::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(&raw, inner)),
+            "no profile must keep the original adapter allocation"
+        );
         let upload = build_upload_request("cdn.invalid", "/mms/image", "auth", "token", None);
         assert_eq!(
             upload.headers.get("Origin").map(String::as_str),

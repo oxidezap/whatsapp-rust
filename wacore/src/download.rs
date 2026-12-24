@@ -23,6 +23,111 @@ const STREAM_CHUNK_SIZE: usize = 8 * 1024;
 /// ciphertext block plus the trailing MAC rather than more ciphertext.
 const WITHHELD: usize = MEDIA_MAC_SIZE + AES_BLOCK_SIZE;
 
+/// IV derived from a media key by HKDF expansion. The three derived keys
+/// stay in separate types because the cipher key and the MAC key have the
+/// same width, so a tuple swap between them compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MediaIv([u8; 16]);
+
+impl MediaIv {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl From<[u8; 16]> for MediaIv {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// AES-256 cipher key derived from a media key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MediaCipherKey([u8; 32]);
+
+impl MediaCipherKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Explicit access to key material. Never log the returned bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl From<[u8; 32]> for MediaCipherKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for MediaCipherKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MediaCipherKey([redacted])")
+    }
+}
+
+/// HMAC-SHA256 key derived from a media key, used for the trailing MAC and
+/// the streaming sidecar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MediaMacKey([u8; 32]);
+
+impl MediaMacKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Explicit access to key material. Never log the returned bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl From<[u8; 32]> for MediaMacKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for MediaMacKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MediaMacKey([redacted])")
+    }
+}
+
+/// The three keys HKDF expands from one media key, in wire order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedMediaKeys {
+    pub iv: MediaIv,
+    pub cipher_key: MediaCipherKey,
+    pub mac_key: MediaMacKey,
+}
+
+const _: () = assert!(size_of::<MediaIv>() == 16);
+const _: () = assert!(size_of::<MediaCipherKey>() == 32);
+const _: () = assert!(size_of::<MediaMacKey>() == 32);
+const _: () = assert!(size_of::<DerivedMediaKeys>() == 80);
+
 /// A local reason a media reference could not become a download request.
 /// Contains no URL, token or caller-provided text, so diagnostics can retain it.
 #[derive(Clone, Copy, PartialEq, Eq, Error)]
@@ -909,15 +1014,18 @@ impl MediaDecryptStream {
         use aes::cipher::{KeyInit, KeyIvInit};
         use sha2::Digest;
 
-        let (iv, cipher_key, mac_key) = DownloadUtils::get_media_keys(media_key, app_info)?;
-        let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key)
+        let keys = DownloadUtils::get_media_keys(media_key, app_info)?;
+        let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(keys.mac_key.as_bytes())
             .map_err(|_| MediaDecryptionError::HmacInit)?;
-        hmac.update(&iv);
+        hmac.update(keys.iv.as_bytes());
         Ok(Self {
             encrypted_hasher: check_encrypted.then(Sha256::new),
             plaintext_hasher: check_plaintext.then(Sha256::new),
             hmac,
-            cbc: cbc::Decryptor::new(&cipher_key.into(), &iv.into()),
+            cbc: cbc::Decryptor::new(
+                &keys.cipher_key.into_bytes().into(),
+                &keys.iv.into_bytes().into(),
+            ),
             bytes_written: 0,
             buf: [0; STREAM_CHUNK_SIZE],
             filled: 0,
@@ -1374,11 +1482,10 @@ impl DownloadUtils {
         Ok(buf)
     }
 
-    #[allow(clippy::type_complexity)]
     pub fn get_media_keys(
         media_key: &[u8],
         app_info: MediaType,
-    ) -> Result<([u8; 16], [u8; 32], [u8; 32]), MediaDecryptionError> {
+    ) -> Result<DerivedMediaKeys, MediaDecryptionError> {
         let mut expanded = [0u8; 112];
         crate::crypto::hkdf_sha256_into(
             media_key,
@@ -1396,7 +1503,11 @@ impl DownloadUtils {
         let mac_key: [u8; 32] = expanded[48..80]
             .try_into()
             .map_err(|_| MediaDecryptionError::HkdfLength("MAC key"))?;
-        Ok((iv, cipher_key, mac_key))
+        Ok(DerivedMediaKeys {
+            iv: MediaIv::from_bytes(iv),
+            cipher_key: MediaCipherKey::from_bytes(cipher_key),
+            mac_key: MediaMacKey::from_bytes(mac_key),
+        })
     }
 
     pub fn verify_and_decrypt(
@@ -1483,10 +1594,14 @@ impl DownloadUtils {
         let received_mac: [u8; MEDIA_MAC_SIZE] = encrypted_payload[ciphertext_len..]
             .try_into()
             .map_err(|_| MediaDecryptionError::PayloadTooShort)?;
-        let (iv, cipher_key, mac_key) = Self::get_media_keys(media_key, media_type)?;
+        let keys = Self::get_media_keys(media_key, media_type)?;
 
-        let computed_mac_full = mac(&mac_key, &iv, &encrypted_payload[..ciphertext_len])
-            .map_err(MediaDecryptionError::MacProvider)?;
+        let computed_mac_full = mac(
+            keys.mac_key.as_bytes(),
+            keys.iv.as_bytes(),
+            &encrypted_payload[..ciphertext_len],
+        )
+        .map_err(MediaDecryptionError::MacProvider)?;
         if subtle::ConstantTimeEq::ct_eq(&computed_mac_full[..MEDIA_MAC_SIZE], &received_mac)
             .unwrap_u8()
             == 0
@@ -1500,7 +1615,12 @@ impl DownloadUtils {
         }
 
         encrypted_payload.truncate(ciphertext_len);
-        decrypt(encrypted_payload, &cipher_key, &iv).map_err(MediaDecryptionError::Decryption)
+        decrypt(
+            encrypted_payload,
+            keys.cipher_key.as_bytes(),
+            keys.iv.as_bytes(),
+        )
+        .map_err(MediaDecryptionError::Decryption)
     }
 
     /// Authenticate and decrypt in the same allocation, then verify the declared
@@ -1601,11 +1721,10 @@ mod tests {
         .unwrap();
         let expected = hex::decode("7e8118adc593efbab3564bd1c11c16bf215fa9ee4b83c91b9878fbe04895379cbb30e875056436bf91a36f80c22be3ef8c3dd4822ed2140b4ded31e13bfded333e0ca74c166f6b46dd82cd39656a09c463d427103e1d14ef0f4ee035fcefa74d7d85b465c4d878f70a8cd03bbfdecb80").unwrap();
         assert_eq!(expanded.as_slice(), expected);
-        let (iv, cipher, mac) =
-            DownloadUtils::get_media_keys(&key, MediaType::MusicArtwork).unwrap();
-        assert_eq!(iv.as_slice(), &expected[..16]);
-        assert_eq!(cipher.as_slice(), &expected[16..48]);
-        assert_eq!(mac.as_slice(), &expected[48..80]);
+        let keys = DownloadUtils::get_media_keys(&key, MediaType::MusicArtwork).unwrap();
+        assert_eq!(&keys.iv.as_bytes()[..], &expected[..16]);
+        assert_eq!(&keys.cipher_key.as_bytes()[..], &expected[16..48]);
+        assert_eq!(&keys.mac_key.as_bytes()[..], &expected[48..80]);
         assert_eq!(MediaType::MusicArtwork.mms_type(), "music-artwork");
         assert_eq!(MediaType::MusicArtwork.upload_path(), "/mms/music-artwork");
     }
@@ -1816,7 +1935,7 @@ mod tests {
         // Independent Node.js hkdfSync('sha256', [0x5a; 32], empty salt,
         // 'Group History', 112) fixture from the pinned WA Web media info.
         assert_eq!(
-            group_history_keys.0,
+            *group_history_keys.iv.as_bytes(),
             [
                 0x71, 0xba, 0xe6, 0x97, 0x44, 0x61, 0xbf, 0x53, 0xab, 0xc8, 0x9a, 0xcd, 0xf9, 0xca,
                 0xbe, 0x19
@@ -1833,7 +1952,7 @@ mod tests {
         // that implement shared themes derive from. Only the IV is pinned:
         // the cipher and MAC keys follow from the same expansion.
         assert_eq!(
-            keys.0,
+            *keys.iv.as_bytes(),
             [
                 0xF3, 0x66, 0x11, 0x59, 0xEB, 0x9D, 0x7F, 0x60, 0x37, 0x56, 0x78, 0x4D, 0x6E, 0x0D,
                 0x29, 0xDC
@@ -1944,9 +2063,9 @@ mod tests {
         // Alter the previous CBC block so the final PKCS#7 byte becomes 17,
         // then authenticate the malformed ciphertext with the synthetic key.
         bad_padding[ciphertext_len - AES_BLOCK_SIZE - 1] ^= 1;
-        let (iv, _, mac_key) = DownloadUtils::get_media_keys(&media_key, MediaType::Image).unwrap();
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key).unwrap();
-        mac.update(&iv);
+        let keys = DownloadUtils::get_media_keys(&media_key, MediaType::Image).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(keys.mac_key.as_bytes()).unwrap();
+        mac.update(keys.iv.as_bytes());
         mac.update(&bad_padding[..ciphertext_len]);
         let tag = mac.finalize().into_bytes();
         bad_padding[ciphertext_len..].copy_from_slice(&tag[..MEDIA_MAC_SIZE]);
@@ -2198,12 +2317,17 @@ mod tests {
     ) -> Vec<u8> {
         use crate::libsignal::crypto::{CryptographicMac, aes_256_cbc_encrypt_into};
 
-        let (iv, cipher_key, mac_key) =
-            DownloadUtils::get_media_keys(media_key, media_type).unwrap();
+        let keys = DownloadUtils::get_media_keys(media_key, media_type).unwrap();
         let mut payload = Vec::new();
-        aes_256_cbc_encrypt_into(plaintext, &cipher_key, &iv, &mut payload).unwrap();
-        let mut mac = CryptographicMac::new("HmacSha256", &mac_key).unwrap();
-        mac.update(&iv);
+        aes_256_cbc_encrypt_into(
+            plaintext,
+            keys.cipher_key.as_bytes(),
+            keys.iv.as_bytes(),
+            &mut payload,
+        )
+        .unwrap();
+        let mut mac = CryptographicMac::new("HmacSha256", keys.mac_key.as_bytes()).unwrap();
+        mac.update(keys.iv.as_bytes());
         mac.update(&payload);
         payload.extend_from_slice(&mac.finalize()[..MEDIA_MAC_SIZE]);
         payload

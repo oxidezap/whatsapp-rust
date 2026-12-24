@@ -76,6 +76,24 @@ impl Client {
     }
 }
 
+/// Poll one future under the same hook marker the commit path installs.
+#[cfg(test)]
+pub(crate) async fn poll_as_inbound_durability_hook_for_tests<F>(
+    client: &Client,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let previous = INBOUND_HOOK_CLIENT.replace(Some(std::ptr::from_ref(client) as usize));
+        let _restore = scopeguard::guard(previous, |previous| INBOUND_HOOK_CLIENT.set(previous));
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+
 #[derive(Default)]
 struct BatchState {
     entries: Vec<PendingDelivery>,

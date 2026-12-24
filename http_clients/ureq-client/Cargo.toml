@@ -1,6 +1,6 @@
 [package]
 name = "whatsapp-rust-ureq-http-client"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -20,9 +20,10 @@ danger-skip-tls-verify = []
 
 [dependencies]
 async-trait = { workspace = true }
+flate2 = { workspace = true }
 rustls = { version = "0.23", default-features = false }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 ureq = { version = "3.3.0", default-features = false, features = [
     "rustls-no-provider",
     "rustls-webpki-roots",

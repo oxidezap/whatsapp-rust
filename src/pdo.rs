@@ -416,6 +416,7 @@ impl wacore::socket::noise_socket::SendObserver for OnDemandHistoryGuard {
             generation: self.entry.scope.connection_generation,
             socket: self.socket.clone(),
             shutdown: self.shutdown.clone(),
+            account_binding: None,
         };
         bound.ensure_current().is_err()
     }
@@ -789,7 +790,9 @@ pub(crate) fn test_pending(
 /// store actually uses — LID after migration, PN before. Mirrors
 /// whatsmeow's `SendPeerMessage` → `cli.getOwnID().ToNonAD()`. WA Web's
 /// PN-only target leaves the LID slot stranded post-migration.
-fn self_peer_target(device: &wacore::store::Device) -> Result<Jid, crate::client::ClientError> {
+pub(crate) fn self_peer_target(
+    device: &wacore::store::Device,
+) -> Result<Jid, crate::client::ClientError> {
     if let Some(lid) = device.lid.as_ref() {
         return Ok(Jid::lid(lid.user.clone()));
     }
@@ -855,7 +858,9 @@ fn full_history_sync_request_message(
     pdo_request_message(pdo_request)
 }
 
-fn pdo_request_message(pdo_request: wa::message::PeerDataOperationRequestMessage) -> wa::Message {
+pub(crate) fn pdo_request_message(
+    pdo_request: wa::message::PeerDataOperationRequestMessage,
+) -> wa::Message {
     let mut protocol_message = wa::message::ProtocolMessage::default();
     protocol_message.r#type =
         Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE);
@@ -1507,7 +1512,11 @@ impl Client {
                                 crate::send::SendPipelineOptions {
                                     request_id: Some(request_id),
                                     peer: true,
-                                    send_scope: Some((scope.0, socket)),
+                                    send_scope: Some(crate::send::SendScope {
+                                        generation: scope.0,
+                                        socket,
+                                        shutdown: None,
+                                    }),
                                     send_observer: Some(Box::new(observer)),
                                     ..Default::default()
                                 },
@@ -1754,7 +1763,11 @@ impl Client {
                     crate::send::SendPipelineOptions {
                         request_id: Some(&request_id),
                         peer: true,
-                        send_scope: Some((generation, socket)),
+                        send_scope: Some(crate::send::SendScope {
+                            generation,
+                            socket,
+                            shutdown: None,
+                        }),
                         ..Default::default()
                     },
                 )
@@ -1781,7 +1794,7 @@ impl Client {
     }
 
     /// Sends a peer message using an ID recorded before the send starts.
-    async fn send_peer_message_with_id(
+    pub(crate) async fn send_peer_message_with_id(
         self: &Arc<Self>,
         to: Jid,
         msg: &wa::Message,
@@ -1832,11 +1845,14 @@ impl Client {
             response.peer_data_operation_result.len()
         );
 
-        let (resend, full_history, snapshot) = match response.peer_data_operation_request_type {
-            Some(PdoType::PLACEHOLDER_MESSAGE_RESEND) => (true, false, false),
-            Some(PdoType::FULL_HISTORY_SYNC_ON_DEMAND) => (false, true, false),
-            Some(PdoType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY) => (false, false, true),
-            None => (true, true, true),
+        let (resend, full_history, snapshot, link_preview) = match response
+            .peer_data_operation_request_type
+        {
+            Some(PdoType::PLACEHOLDER_MESSAGE_RESEND) => (true, false, false, false),
+            Some(PdoType::FULL_HISTORY_SYNC_ON_DEMAND) => (false, true, false, false),
+            Some(PdoType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY) => (false, false, true, false),
+            Some(PdoType::GENERATE_LINK_PREVIEW) => (false, false, false, true),
+            None => (true, true, true, true),
             Some(_) => return,
         };
         let mut consumes_empty_snapshot = snapshot;
@@ -1873,6 +1889,11 @@ impl Client {
                         )
                     },
                 );
+            }
+            if link_preview && let Some(link_response) = result.link_preview_response.as_option() {
+                // Conversion stays in the waiting ask's future. Dispatch
+                // only forwards the raw response to whoever claimed it.
+                self.complete_link_preview_request(request_id, link_response);
             }
             if snapshot
                 && !has_snapshot_payload
@@ -2669,6 +2690,7 @@ impl Client {
             verified_name_serial: None,
             peer_recipient_pn: None,
             bcl_participants: Vec::new(),
+            usernames: None,
         })
     }
 
@@ -4106,7 +4128,7 @@ mod tests {
             Arc<MessageInfo>,
         ) {
             let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
-            let runtime = Arc::new(crate::ClockedRuntime::new(
+            let runtime = Arc::new(crate::ClockedRuntime::new_erased(
                 Arc::new(crate::runtime_impl::TokioRuntime),
                 clock,
             ));

@@ -231,6 +231,7 @@ impl Client {
     /// batches. Returns without a request when nothing is due.
     ///
     /// The caller must not hold `prekey_upload_lock`.
+    #[inline(never)]
     pub(crate) async fn upload_pq_pre_keys(&self) -> Result<(), PqPreKeyError> {
         let gates = self.pq_gates().await;
         if !gates.keys_upload {
@@ -316,6 +317,7 @@ impl Client {
     /// Answer a `<pq_count>` low-key notification with one more batch, as
     /// `WAWebHandlePreKeyLow` does once the device is PQ-migrated. The caller
     /// must not hold `prekey_upload_lock`.
+    #[inline(never)]
     pub(crate) async fn replenish_pq_pre_keys(&self) -> Result<(), PqPreKeyError> {
         let gates = self.pq_gates().await;
         if !gates.keys_upload {
@@ -442,6 +444,7 @@ impl Client {
         })
     }
 
+    #[inline(never)]
     async fn add_pq_pre_keys(
         &self,
         start: u32,
@@ -470,6 +473,7 @@ impl Client {
     /// Generate `(id, last_resort)` keys with one timestamp. ML-KEM key
     /// generation and the XEdDSA signatures are CPU work, so the batch runs
     /// on the blocking pool like the classic prekey batch.
+    #[inline(never)]
     async fn generate_and_store_kyber_pre_keys(
         &self,
         ids: Vec<(u32, bool)>,
@@ -557,6 +561,7 @@ impl Client {
     /// The PQ half of `WAWebProcessRetryKeyBundle` for a 1:1 retry: drop
     /// the PQ session, then build a new one when the receipt carries a
     /// Kyber key. Reports whether a PQ session is available to the resend.
+    #[inline(never)]
     pub(crate) async fn refresh_pq_session_from_retry(
         &self,
         requester: &wacore_binary::Jid,
@@ -635,6 +640,7 @@ impl Client {
             })
     }
 
+    #[inline(never)]
     pub(crate) async fn retire_pq_session_after_classic_retry(
         &self,
         address: &ProtocolAddress,
@@ -705,6 +711,7 @@ impl Client {
     /// replaced the ordinary identity. The PQ session is deleted unless it
     /// already belongs to `current`. The caller holds the ordinary session
     /// lock; the PQ lock is taken second, the ordinary-before-PQ order.
+    #[inline(never)]
     pub(crate) async fn retire_stale_pq_primary_session(
         &self,
         ordinary: &ProtocolAddress,
@@ -748,6 +755,7 @@ impl Client {
     /// session, one without it a classic session. Returns the devices left
     /// for the classic ensure, which also covers any device this pass could
     /// not settle, so a PQ failure falls back to a classic session.
+    #[inline(never)]
     pub(crate) async fn ensure_pq_sessions(
         &self,
         devices: &[wacore_binary::Jid],
@@ -1449,12 +1457,13 @@ mod tests {
             chat,
             wire_requester: peer.clone(),
             encryption_jid: peer,
-            message,
+            message: Arc::new(message),
             message_id: "RETRY001".into(),
             retry_count: 1,
             recipient: None,
             group_info: None,
             pre_encoded: None,
+            audience_envelope: None,
         }
     }
 

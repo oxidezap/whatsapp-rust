@@ -3410,8 +3410,8 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
          that may keep answering pings on the logged-out session"
     );
     assert_eq!(
-        client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        client.stream_error_code(),
+        Some(Some(429)),
         "429 must report as an unexpected disconnect so the reconnect owes its backoff"
     );
     let after = client.reconnect_errors(Ordering::Relaxed);
@@ -3513,8 +3513,15 @@ async fn test_stream_error_neighbours_keep_their_events() {
 
 #[tokio::test]
 async fn test_stream_error_503_keeps_reconnect() {
+    use wacore::types::events::{Event, EventHandler};
+
     let client = create_offline_sync_test_client().await;
     client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client
+        .subscribe_handler(collector.clone() as Arc<dyn EventHandler>)
+        .detach();
+
     let node = NodeBuilder::new("stream:error").attr("code", "503").build();
     client.handle_stream_error(&node.as_node_ref()).await;
     assert!(
@@ -3535,10 +3542,29 @@ async fn test_stream_error_503_keeps_reconnect() {
          not wait for a teardown that may never come"
     );
     assert_eq!(
-        client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        client.stream_error_code(),
+        Some(Some(503)),
         "503 must report as an unexpected disconnect, not swallow the event"
     );
+    let events = collector.events();
+    let stream_errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &**event {
+            Event::StreamError(stream_error) => Some(stream_error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stream_errors.len(),
+        1,
+        "503 must dispatch exactly one StreamError, got {events:?}"
+    );
+    assert_eq!(stream_errors[0].code, "503");
+    let raw = stream_errors[0]
+        .raw
+        .as_ref()
+        .expect("503 StreamError must include the raw stanza");
+    assert_eq!(raw.tag, "stream:error");
 }
 
 /// Every 5xx outside 515/516 closes the socket; the penalty for a repeated
@@ -3884,10 +3910,18 @@ fn client_size_pins_runtime_cache_config_saving() {
     // connection_shutdown, message_processing_semaphore, offline_receipt_buffer,
     // inbound_commit_batch, dispatched_messages, pending_device_sync,
     // pending_group_device_resync and saver_handle. The two 4-byte-aligned
-    // payloads below cost less to wrap on Windows.
+    // payloads below cost less to wrap on Windows. The pending_device_sync
+    // slot stays at its old Mutex<HashSet<Jid>> size in the base and is
+    // converted to the current representation by the derived term below.
     expected += 8 * mutex_overhead::<usize>()
         + mutex_overhead::<Option<ProtocolTerminalReason>>()
         + mutex_overhead::<Option<wacore::types::events::AppVersionFallback>>();
+    expected = expected
+        .checked_add_signed(
+            size_of::<crate::pending_device_sync::PendingDeviceSync>() as isize
+                - size_of::<std::sync::Mutex<HashSet<Jid>>>() as isize,
+        )
+        .unwrap();
     assert_eq!(
         size_of::<Option<Arc<dyn crate::ConnectAdmission>>>(),
         2 * size_of::<usize>(),
@@ -3985,6 +4019,10 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         expected += size_of::<Option<Arc<dyn wacore::time::Clock>>>();
     }
+    #[cfg(feature = "metrics")]
+    {
+        expected += size_of::<std::sync::OnceLock<crate::diag::RecoveryTracker>>();
+    }
 
     // The static-media allowlist is an empty boxed slice by default. Its two
     // inline words are independent of feature-sensitive cache attachments.
@@ -4005,6 +4043,19 @@ fn client_size_pins_runtime_cache_config_saving() {
     expected += size_of::<std::sync::OnceLock<Box<wasa::WasaRootManager>>>();
     // This checkpoint exists only in test builds and must not raise the production base.
     expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
+    // The fatal-sync outcome gate is test-only too; charge its cell by
+    // representation rather than raising the fixed base.
+    expected += size_of::<std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>>();
+    // Retry admission carries its semaphore and saturation counter inline;
+    // derive their cost from the representations rather than raising the base.
+    expected += size_of::<Arc<async_lock::Semaphore>>() + size_of::<AtomicUsize>();
+    // With ureq-client the typed slot keeps the old 16 B size and the erased
+    // accessor handle adds another 16 B; charge that handle rather than
+    // raising the base. Without the feature there is no direct arm and no
+    // erased handle field, and the enum occupies the old slot exactly.
+    if cfg!(feature = "ureq-client") {
+        expected += size_of::<crate::http::AnyHttpClient>();
+    }
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
@@ -4675,6 +4726,11 @@ struct DropSpawnRuntime;
 
 #[async_trait::async_trait]
 impl Runtime for DropSpawnRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -5725,14 +5781,26 @@ async fn memory_report_counts_the_offline_device_sync_queue() {
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 
     let jid: Jid = "559980000002@s.whatsapp.net".parse().expect("a test jid");
-    assert!(client.pending_device_sync.add(&jid));
     assert!(
-        !client.pending_device_sync.add(&jid),
+        client
+            .pending_device_sync
+            .add_offline(&jid, None, 0, || (None, 0))
+    );
+    assert!(
+        !client
+            .pending_device_sync
+            .add_offline(&jid, None, 0, || (None, 0)),
         "the queue dedups per user, so a retry storm from one sender adds one entry"
     );
     assert_eq!(client.memory_report().await.pending_device_sync, 1);
 
-    client.pending_device_sync.take_all();
+    let (queued, epoch, revision) = client
+        .pending_device_sync
+        .queued_binding()
+        .expect("one queued");
+    client
+        .pending_device_sync
+        .take_offline_scoped(queued.as_ref(), epoch, revision, || (None, revision));
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 }
 
@@ -5836,8 +5904,16 @@ async fn online_device_sync_releases_its_dedup_entry() {
         0,
         "the dedup entry must leave with the refresh that took it"
     );
+    let live_generation = client.connection_generation.load(Ordering::SeqCst);
     assert!(
-        client.pending_device_sync.add(&jid),
+        client
+            .pending_device_sync
+            .add_online(&jid, live_generation, None, 0, || (
+                None,
+                0,
+                live_generation
+            ),)
+            .is_some(),
         "a later unknown device from the same user triggers a refresh again"
     );
 }
@@ -5872,7 +5948,17 @@ async fn online_device_sync_releases_its_dedup_entry_when_never_polled() {
         0,
         "a task dropped before its first poll must still release its entry"
     );
-    assert!(client.pending_device_sync.add(&jid));
+    let live_generation = client.connection_generation.load(Ordering::SeqCst);
+    assert!(
+        client
+            .pending_device_sync
+            .add_online(&jid, live_generation, None, 0, || (
+                None,
+                0,
+                live_generation
+            ),)
+            .is_some()
+    );
 }
 
 /// Expired entries leave a quiet cache only when something sweeps: nothing

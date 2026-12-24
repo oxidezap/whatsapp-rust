@@ -37,9 +37,22 @@ impl Client {
     }
 
     /// Reuse the injected HTTP service, for example with an independent
-    /// [`crate::download::MediaDownloader`]. Cloning this Arc retains the original
-    /// host allocation, not the Client; it cannot replace the client's service.
+    /// [`crate::download::MediaDownloader`]. Cloning this Arc retains the
+    /// original host allocation, not the Client; it cannot replace the
+    /// client's service. This handle is erased;
+    /// [`Self::typed_http_client`] returns the closed-dispatch arm.
     pub fn http_client(&self) -> &Arc<dyn crate::http::HttpClient> {
+        #[cfg(feature = "ureq-client")]
+        return &self.http_client_erased;
+        #[cfg(not(feature = "ureq-client"))]
+        return self.http_client.erased_arc();
+    }
+
+    /// The injected HTTP service on its closed-dispatch arm, for example for
+    /// [`crate::download::MediaDownloader::with_default_hosts_typed`].
+    /// Cloning this handle retains the original host allocation, not the
+    /// Client; it cannot replace the client's service.
+    pub fn typed_http_client(&self) -> &crate::http::AnyHttpClient {
         &self.http_client
     }
 
@@ -58,17 +71,22 @@ impl Client {
             .and_then(|caches| caches.group_cache.get())
     }
 
+    #[inline(never)]
     pub(crate) fn get_group_cache(&self) -> &Arc<GroupCache> {
         self.lazy_caches
             .get_or_init(|| Box::new(LazyClientCaches::default()))
             .group_cache
             .get_or_init(|| {
                 debug!("Initializing Group Cache for the first time.");
-                Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
+                let cache = Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
                     self.cache_config.group_cache_store.clone(),
                     "group",
                     &self.runtime,
-                ))
+                ));
+                if !cache.is_custom() {
+                    self.register_local_group_cache(&cache);
+                }
+                cache
             })
     }
 
@@ -491,6 +509,18 @@ impl Client {
                 state.on_demand_history.pending_count(),
             )
         });
+        // `get()` again: reporting must not build the link preview state.
+        let (link_preview_pending, link_preview_cache) = self
+            .lazy_caches
+            .get()
+            .and_then(|caches| caches.link_preview.get())
+            .map_or((0, CollectionStats::default()), |state| {
+                let (entries, bytes) = state.cache_stats();
+                (
+                    state.pending_count(),
+                    CollectionStats::new(entries as u64, bytes as u64),
+                )
+            });
         let offline_receipt_buffer = {
             let buffer = self
                 .offline_receipt_buffer
@@ -629,7 +659,11 @@ impl Client {
             lid_pn_persisted_entries: lid_pn.persisted,
             recent_messages,
             blocklist_cache,
-            sender_key_device_cache: self.sender_key_device_cache.memory_stats().await,
+            sender_key_device_cache: {
+                let mut stats = self.sender_key_device_cache.memory_stats().await;
+                stats.bytes += self.device_topology.sender_key_pending_bytes();
+                stats
+            },
             group_devices_memo,
             dm_devices_memo,
             message_retry_counts: self.message_retry_counts.entry_count_async().await,
@@ -690,6 +724,8 @@ impl Client {
             app_state_unrequested_recoveries_queued,
             app_state_unrequested_recoveries_queued_bytes,
             pdo_on_demand_history_pending,
+            link_preview_pending,
+            link_preview_cache,
             app_state_syncing,
             status_privacy,
             signal_sessions,

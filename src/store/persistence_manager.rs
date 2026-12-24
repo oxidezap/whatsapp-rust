@@ -8,7 +8,7 @@ use futures::FutureExt;
 use log::{debug, error};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 use wacore::appstate_sync::AppStateMutationPersistence;
 use wacore::runtime::{AbortHandle, Runtime, ShutdownSignal, wait_for_shutdown};
@@ -18,6 +18,25 @@ type PendingDeviceSave = wacore::runtime::BoxFuture<'static, Result<(), StoreErr
 #[cfg(target_arch = "wasm32")]
 type PendingDeviceSave =
     send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, Result<(), StoreError>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+type PendingSettingsSave = wacore::runtime::BoxFuture<'static, Result<(), StoreError>>;
+#[cfg(target_arch = "wasm32")]
+type PendingSettingsSave =
+    send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, Result<(), StoreError>>>;
+
+fn pending_settings_save(
+    future: wacore::runtime::BoxFuture<'static, Result<(), StoreError>>,
+) -> PendingSettingsSave {
+    #[cfg(target_arch = "wasm32")]
+    {
+        send_wrapper::SendWrapper::new(future)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        future
+    }
+}
 
 fn pending_device_save(
     future: wacore::runtime::BoxFuture<'static, Result<(), StoreError>>,
@@ -54,6 +73,33 @@ fn pref_socket_weak(handle: &PrefSocketHandle) -> &std::sync::Weak<crate::socket
     handle
 }
 
+/// Lazy per-client slots grouped behind one allocation header: idle
+/// clients pay a single empty `OnceLock` inline instead of one per
+/// subsystem. Each inner slot initializes independently, so using or
+/// clearing one subsystem never allocates or disturbs another.
+#[derive(Default)]
+struct LazySlots {
+    business_directory: std::sync::OnceLock<Box<Mutex<crate::features::assignments::LiveSlot>>>,
+    /// Accepted unschedule results, lazily allocated on the first one.
+    /// Uninitialized on an idle client. See `Scheduled::unschedule`.
+    scheduled_cancels: std::sync::OnceLock<
+        Box<std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>>,
+    >,
+}
+
+/// Writer-side state for link-preview settings: a retained save that a
+/// cancelled caller left unfinished, plus whether the snapshot may lag
+/// storage and must reload before the next merge. Grouped behind the
+/// one async mutex that serializes writers, so idle managers carry a
+/// single inline lock instead of a lock per concern.
+struct LinkPreviewSettingsWriteState {
+    pending: Option<(
+        PendingSettingsSave,
+        Arc<wacore::store::StoredLinkPreviewSettings>,
+    )>,
+    uncertain: bool,
+}
+
 /// Managed device mutations publish a cached snapshot and schedule persistence.
 /// Reading a snapshot does not give access to the manager's writable lock:
 ///
@@ -63,6 +109,7 @@ fn pref_socket_weak(handle: &PrefSocketHandle) -> &std::sync::Weak<crate::socket
 /// }
 /// ```
 pub struct PersistenceManager {
+    lazy_slots: std::sync::OnceLock<Box<LazySlots>>,
     #[cfg(feature = "mobile-core")]
     mobile_primary_operation: Mutex<()>,
     device: Arc<RwLock<Device>>,
@@ -71,7 +118,27 @@ pub struct PersistenceManager {
     /// `get_device_snapshot` into an Arc refcount bump instead of a full
     /// Device clone (the snapshot is read on every inbound message).
     device_snapshot: std::sync::RwLock<Arc<Device>>,
-    dirty: AtomicBool,
+    /// Link-preview settings snapshot, loaded from the backend at
+    /// startup and replaced only after a durable save succeeds. `None`
+    /// is the never-stored state: no preference and no synced flag list
+    /// yet, kept allocation-free until either is first written.
+    link_preview_settings: std::sync::Mutex<Option<Arc<wacore::store::StoredLinkPreviewSettings>>>,
+    /// Serializes settings writers across the whole
+    /// read-guard-save-publish sequence and owns the retained save
+    /// between them, like `pending_save` for device saves. Without it,
+    /// two concurrent writers merge into the same stale snapshot and
+    /// the later whole record save silently drops the earlier field.
+    link_preview_settings_write: Mutex<LinkPreviewSettingsWriteState>,
+    /// Paired-account revision: advances only when a publication changes
+    /// the paired PN/LID or replaces the signed account material, so a
+    /// scope captured before a round trip away and back stays retired
+    /// even though the identity fields match again. Bumped only while
+    /// the snapshot write lock is held and read only under its read
+    /// lock, which keeps (snapshot, revision) pairs coherent without
+    /// widening the snapshot allocation. Wraps after 2^32 paired
+    /// changes; a scope lives for one lookup, never that long.
+    account_revision: AtomicU32,
+    save_state: AtomicU8,
     /// Readreceipts publication scopes, boxed only while tickets are
     /// alive. One lock serializes admission, settlement, release, and
     /// publication checks. The token counter lives in the slot struct
@@ -86,17 +153,14 @@ pub struct PersistenceManager {
     /// releases the driver lock but retains the future, including a backend's
     /// spawned I/O, so the next caller resumes it before writing a newer snapshot.
     pending_save: Mutex<Option<PendingDeviceSave>>,
-    save_notify: Arc<Event>,
+    // Inline: listeners own the shared inner state through their own
+    // Arc, so no outer allocation is retained for the manager alone.
+    save_notify: Event,
     /// Set to true when the background saver halts due to repeated flush failures.
     /// Inline: every access goes through the manager, and the saver task
     /// reaches it through its own weak upgrade, so no shared allocation
     /// is retained for this flag alone.
     saver_halted: AtomicBool,
-    /// Accepted unschedule results, lazily allocated on the first one.
-    /// Uninitialized on an idle client. See `Scheduled::unschedule`.
-    pub(crate) scheduled_cancels: std::sync::OnceLock<
-        Box<std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>>,
-    >,
     #[cfg(test)]
     fail_sender_key_device_clears: AtomicBool,
     #[cfg(test)]
@@ -423,6 +487,104 @@ pub(crate) struct DeviceOwnershipGuard<'a> {
     _save: MutexGuard<'a, Option<PendingDeviceSave>>,
 }
 
+/// Device save lifecycle. `SaveInFlight` distinguishes an initiated
+/// backend save (a flush must wait for it) from device ownership held
+/// by unrelated admitted work such as a mapping repair (a flush with
+/// nothing to save must not wait for that work's storage I/O).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum DeviceSaveState {
+    Clean = 0,
+    Dirty = 1,
+    SaveInFlight = 2,
+}
+
+impl DeviceSaveState {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Clean,
+            2 => Self::SaveInFlight,
+            // Unknown bytes fail closed: treat as Dirty so a stray
+            // write can never silently skip a needed save.
+            _ => Self::Dirty,
+        }
+    }
+}
+
+/// Read guard over the published snapshot. Holding it blocks the next
+/// publication, so a scope check made against it and a synchronous
+/// mutation made under it cannot straddle a paired-identity change.
+pub(crate) struct PublishedSnapshot<'a> {
+    device: std::sync::RwLockReadGuard<'a, Arc<Device>>,
+    account_revision: u64,
+}
+
+impl PublishedSnapshot<'_> {
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn account_revision(&self) -> u64 {
+        self.account_revision
+    }
+}
+
+/// Effective paired identity: PN when known, else LID. Learning the
+/// non-effective pairing (the LID under a known PN, or a PN-side
+/// detail change under a known PN) names the same bound account, so
+/// it must not advance the revision and retire queued or claimed
+/// work. Borrowed, so callers compare without cloning.
+pub(crate) fn effective_paired_identity<'a>(
+    pn: Option<&'a wacore_binary::Jid>,
+    lid: Option<&'a wacore_binary::Jid>,
+) -> Option<&'a wacore_binary::Jid> {
+    pn.or(lid)
+}
+
+/// Effective-identity equality for the account-revision bump. Unlike
+/// [`paired_identity_matches`], which also requires the non-effective
+/// pairing to stay put, this ignores learning the non-effective
+/// PN/LID pairing, so work bound to the effective account keeps its
+/// revision across that learning.
+fn effective_identity_matches(
+    a_pn: Option<&wacore_binary::Jid>,
+    a_lid: Option<&wacore_binary::Jid>,
+    b_pn: Option<&wacore_binary::Jid>,
+    b_lid: Option<&wacore_binary::Jid>,
+) -> bool {
+    match (
+        effective_paired_identity(a_pn, a_lid),
+        effective_paired_identity(b_pn, b_lid),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.user == b.user && a.server == b.server && a.integrator == b.integrator
+        }
+        _ => false,
+    }
+}
+
+/// Paired identity equality on non-addressing fields only (user, server,
+/// integrator, Some or None), matching `to_non_ad` semantics with no
+/// clones. Shared by publication and scope validation.
+pub(crate) fn paired_identity_matches(
+    a_pn: Option<&wacore_binary::Jid>,
+    a_lid: Option<&wacore_binary::Jid>,
+    b_pn: Option<&wacore_binary::Jid>,
+    b_lid: Option<&wacore_binary::Jid>,
+) -> bool {
+    fn same(a: Option<&wacore_binary::Jid>, b: Option<&wacore_binary::Jid>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.user == b.user && a.server == b.server && a.integrator == b.integrator
+            }
+            _ => false,
+        }
+    }
+    same(a_pn, b_pn) && same(a_lid, b_lid)
+}
+
 /// Publish even when an advanced modifier unwinds or its future is cancelled.
 /// The guard never escapes the manager, so no live mutation can bypass this path.
 struct DeviceMutation<'a> {
@@ -434,7 +596,8 @@ impl Drop for DeviceMutation<'_> {
     fn drop(&mut self) {
         // Dirty before rebuilding, under the device write guard: a racing flush
         // waits for publication before consuming the dirty flag.
-        self.manager.dirty.store(true, Ordering::Relaxed);
+        self.manager
+            .store_save_state(DeviceSaveState::Dirty, Ordering::Relaxed);
         let snapshot = Arc::new(self.device.clone());
         // Allocation and destruction stay outside this lock. Its only mutation
         // swaps prepared Arcs, so a modifier panic cannot poison publication.
@@ -444,6 +607,28 @@ impl Drop for DeviceMutation<'_> {
                 .device_snapshot
                 .write()
                 .expect("snapshot publication only swaps prepared Arcs");
+            // Replacing the signed account material retires scopes even
+            // when PN and LID stay put: fanout reads `account` from the
+            // captured snapshot, so equal JIDs do not prove the same
+            // account. The snapshot clone shares the Arc, so a new
+            // allocation is exactly a replacement event.
+            let account_changed = match (&published.account, &snapshot.account) {
+                (None, None) => false,
+                (Some(previous), Some(next)) => !Arc::ptr_eq(previous, next),
+                _ => true,
+            };
+            if account_changed
+                || !effective_identity_matches(
+                    published.pn.as_ref(),
+                    published.lid.as_ref(),
+                    snapshot.pn.as_ref(),
+                    snapshot.lid.as_ref(),
+                )
+            {
+                self.manager
+                    .account_revision
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             std::mem::replace(&mut *published, snapshot)
         };
         drop(previous);
@@ -484,7 +669,11 @@ impl PersistenceManager {
 
         match Self::restore(backend.clone()).await? {
             Some(manager) => Ok(manager),
-            None => Ok(Self::with_device(backend.clone(), Device::new(backend))),
+            None => {
+                let mut manager = Self::with_device(backend.clone(), Device::new(backend));
+                manager.load_link_preview_settings().await?;
+                Ok(manager)
+            }
         }
     }
 
@@ -496,7 +685,9 @@ impl PersistenceManager {
             core,
             backend: backend.clone(),
         };
-        Ok(Some(Self::with_device(backend, device)))
+        let mut manager = Self::with_device(backend, device);
+        manager.load_link_preview_settings().await?;
+        Ok(Some(manager))
     }
 
     fn with_device(backend: Arc<dyn Backend>, device: Device) -> Self {
@@ -505,15 +696,21 @@ impl PersistenceManager {
             #[cfg(feature = "mobile-core")]
             mobile_primary_operation: Mutex::new(()),
             device: Arc::new(RwLock::new(device)),
+            lazy_slots: std::sync::OnceLock::new(),
             device_snapshot: std::sync::RwLock::new(snapshot),
+            link_preview_settings: std::sync::Mutex::new(None),
+            link_preview_settings_write: Mutex::new(LinkPreviewSettingsWriteState {
+                pending: None,
+                uncertain: false,
+            }),
+            account_revision: AtomicU32::new(0),
             backend: BackendLease::new(backend),
-            dirty: AtomicBool::new(false),
+            save_state: AtomicU8::new(DeviceSaveState::Clean as u8),
             read_receipts_pref: std::sync::Mutex::new(None),
             read_receipts_save_drive: std::sync::Mutex::new(SaveDriveState::Idle),
             pending_save: Mutex::new(None),
-            save_notify: Arc::new(Event::new()),
+            save_notify: Event::new(),
             saver_halted: AtomicBool::new(false),
-            scheduled_cancels: std::sync::OnceLock::new(),
             #[cfg(test)]
             fail_sender_key_device_clears: AtomicBool::new(false),
             #[cfg(test)]
@@ -521,6 +718,49 @@ impl PersistenceManager {
             #[cfg(test)]
             read_receipts_publish_waiters: AtomicU64::new(0),
         }
+    }
+
+    fn lazy_slots(&self) -> &LazySlots {
+        self.lazy_slots
+            .get_or_init(|| Box::new(LazySlots::default()))
+    }
+
+    fn lazy_slots_existing(&self) -> Option<&LazySlots> {
+        self.lazy_slots.get().map(|slots| &**slots)
+    }
+
+    pub(crate) fn business_directory_slot(&self) -> &Mutex<crate::features::assignments::LiveSlot> {
+        self.lazy_slots()
+            .business_directory
+            .get_or_init(|| Box::new(Mutex::new(crate::features::assignments::LiveSlot::default())))
+    }
+
+    pub(crate) fn business_directory_existing(
+        &self,
+    ) -> Option<&Mutex<crate::features::assignments::LiveSlot>> {
+        self.lazy_slots_existing()?
+            .business_directory
+            .get()
+            .map(|slot| &**slot)
+    }
+
+    pub(crate) fn scheduled_cancels_slot(
+        &self,
+    ) -> &std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords> {
+        self.lazy_slots().scheduled_cancels.get_or_init(|| {
+            Box::new(std::sync::Mutex::new(
+                crate::features::scheduled::ScheduledCancelRecords::default(),
+            ))
+        })
+    }
+
+    pub(crate) fn scheduled_cancels_existing(
+        &self,
+    ) -> Option<&std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>> {
+        self.lazy_slots_existing()?
+            .scheduled_cancels
+            .get()
+            .map(|records| &**records)
     }
 
     /// Durably initialize a dedicated mobile namespace without generating replacement keys.
@@ -536,7 +776,9 @@ impl PersistenceManager {
             core: device,
             backend: backend.clone(),
         };
-        Ok(Self::with_device(backend, device))
+        let mut manager = Self::with_device(backend, device);
+        manager.load_link_preview_settings().await?;
+        Ok(manager)
     }
 
     /// Atomically import already registered primary credentials into a fresh namespace.
@@ -784,10 +1026,42 @@ impl PersistenceManager {
             .clone()
     }
 
+    /// Snapshot device and account revision read coherently under one lock.
+    pub(crate) fn get_device_snapshot_and_account_revision(&self) -> (Arc<Device>, u64) {
+        let snapshot = self.lock_published_snapshot();
+        (Arc::clone(&snapshot.device), snapshot.account_revision)
+    }
+
+    /// Hold the published snapshot against the next publication. The
+    /// revision is read under the same lock the publisher bumps it
+    /// under, so the pair is coherent for as long as the guard lives.
+    pub(crate) fn lock_published_snapshot(&self) -> PublishedSnapshot<'_> {
+        let device = self
+            .device_snapshot
+            .read()
+            .expect("snapshot publication only swaps prepared Arcs");
+        PublishedSnapshot {
+            account_revision: u64::from(self.account_revision.load(Ordering::Relaxed)),
+            device,
+        }
+    }
+
+    fn device_save_state(&self) -> DeviceSaveState {
+        DeviceSaveState::from_u8(self.save_state.load(Ordering::Acquire))
+    }
+
+    fn store_save_state(&self, state: DeviceSaveState, ordering: Ordering) {
+        self.save_state.store(state as u8, ordering);
+    }
+
+    /// Unsaved device work exists: dirty, or a save still in flight.
+    fn is_dirty(&self) -> bool {
+        self.device_save_state() != DeviceSaveState::Clean
+    }
     /// Fires on every device snapshot publication beside the saver's own
     /// wakeup. Register a listener before reading the snapshot so a
     /// publication between the read and the park cannot be missed.
-    pub(crate) fn save_notification(&self) -> &Arc<Event> {
+    pub(crate) fn save_notification(&self) -> &Event {
         &self.save_notify
     }
 
@@ -889,21 +1163,42 @@ impl PersistenceManager {
     }
 
     async fn save_to_disk(&self) -> Result<(), StoreError> {
-        let mut pending = self.pending_save.lock().await;
+        // Device ownership also serializes admitted mapping repairs,
+        // whose storage I/O can stall independently of the device. A
+        // flush with nothing to save must not wait behind that work:
+        // only dirty state or an initiated save earns the wait. An
+        // async modifier may still hold the device write guard with a
+        // clean state, so decide only after its publication lands;
+        // the host must finish/cancel the modifier, as device
+        // persistence, unlike the client's task drains, is not timed
+        // out.
+        let mut pending = match self.pending_save.try_lock() {
+            Some(pending) => pending,
+            None => {
+                // Decide under the device read guard, then release it
+                // before waiting for ownership: a modifier holding
+                // ownership waits for the device write guard, so
+                // holding the read guard across this wait deadlocks.
+                // A publication landing after the decision only moves
+                // the state toward dirty, which the locked path below
+                // re-reads before saving.
+                let device_guard = self.device.read().await;
+                if self.device_save_state() == DeviceSaveState::Clean {
+                    return Ok(());
+                }
+                drop(device_guard);
+                self.pending_save.lock().await
+            }
+        };
         self.finish_device_save(&mut pending).await?;
-        // An async modifier may still hold the write guard with dirty=false.
-        // Even a clean/final flush must wait for its publication before deciding
-        // there is nothing to save. The host must finish/cancel the modifier:
-        // device persistence, unlike the client's task drains, is not timed out.
         let device_guard = self.device.read().await;
-        if !self.dirty.load(Ordering::Acquire) {
+        if self.device_save_state() == DeviceSaveState::Clean {
             return Ok(());
         }
-
-        // Consume dirty only after publication under the device write guard.
-        if !self.dirty.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
+        // Mark in flight only after publication, under the device
+        // read guard: a racing flush then waits for this save instead
+        // of deciding there is nothing to persist.
+        self.store_save_state(DeviceSaveState::SaveInFlight, Ordering::Release);
         let snapshot = self.get_device_snapshot();
         drop(device_guard);
         let save = DeviceSave {
@@ -925,8 +1220,18 @@ impl PersistenceManager {
         };
         let result = save.await;
         *pending = None;
-        if result.is_err() {
-            self.dirty.store(true, Ordering::Release);
+        match result {
+            Ok(()) => {
+                // A mutation during the save re-marked dirty; only a
+                // still-in-flight state settles back to clean.
+                let _ = self.save_state.compare_exchange(
+                    DeviceSaveState::SaveInFlight as u8,
+                    DeviceSaveState::Clean as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            Err(_) => self.store_save_state(DeviceSaveState::Dirty, Ordering::Release),
         }
         result
     }
@@ -1072,6 +1377,40 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
         | DeviceCommand::SetSignedPreKey { .. }
         | DeviceCommand::SetSignedPreKeyRotationBaseline(_)
         | DeviceCommand::SetReadReceiptsDisabled(_) => false,
+    }
+}
+
+/// One guarded link-preview settings write. A concrete enum instead of
+/// a closure per call site keeps the async persist state machine to a
+/// single instantiation in the always-linked manager code.
+enum LinkPreviewSettingsWrite {
+    Disabled {
+        disabled: bool,
+        at_ms: i64,
+    },
+    Flags {
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    },
+    MarkBootstrapped,
+    MarkSnapshotPending,
+}
+
+impl LinkPreviewSettingsWrite {
+    fn apply(self, settings: &mut wacore::store::StoredLinkPreviewSettings) -> bool {
+        match self {
+            Self::Disabled { disabled, at_ms } => {
+                settings.record_link_previews_disabled(disabled, at_ms)
+            }
+            Self::Flags {
+                link_preview,
+                hq_thumbnail,
+                at_ms,
+            } => settings.record_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms),
+            Self::MarkBootstrapped => settings.mark_link_preview_bootstrapped(),
+            Self::MarkSnapshotPending => settings.mark_link_preview_snapshot_pending(),
+        }
     }
 }
 
@@ -1531,7 +1870,7 @@ impl PersistenceManager {
     /// waits: a held lock counts as in-flight work, a free lock answers
     /// from the retained slot.
     pub(crate) fn read_receipts_save_work_pending(&self) -> bool {
-        if self.dirty.load(Ordering::Acquire) {
+        if self.is_dirty() {
             return true;
         }
         let drive_idle = *self
@@ -1553,7 +1892,7 @@ impl PersistenceManager {
     /// answering from the slot alone.
     fn read_receipts_pending_save_work(&self) -> bool {
         match self.pending_save.try_lock() {
-            Some(pending) => pending.is_some() || self.dirty.load(Ordering::Acquire),
+            Some(pending) => pending.is_some() || self.is_dirty(),
             None => true,
         }
     }
@@ -1571,7 +1910,7 @@ impl PersistenceManager {
                 *state = SaveDriveState::Running;
                 true
             }
-            SaveDriveState::Running if !failed && self.dirty.load(Ordering::Acquire) => true,
+            SaveDriveState::Running if !failed && self.is_dirty() => true,
             _ => {
                 *state = SaveDriveState::Idle;
                 false
@@ -1842,6 +2181,136 @@ impl PersistenceManager {
         self.flush().await
     }
 
+    async fn load_link_preview_settings(&mut self) -> Result<(), StoreError> {
+        let loaded = self.backend.load_link_preview_settings().await?;
+        *self
+            .link_preview_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded.map(Arc::new);
+        Ok(())
+    }
+
+    pub(crate) fn link_preview_settings_snapshot(
+        &self,
+    ) -> Option<Arc<wacore::store::StoredLinkPreviewSettings>> {
+        self.link_preview_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Apply one guarded settings write durably, then publish it. A
+    /// stale write the guard rejects saves nothing. A backend save
+    /// failure propagates and publishes nothing, so readers never see
+    /// state that a restart would lose.
+    #[inline(never)]
+    async fn persist_link_preview_settings(
+        &self,
+        write: LinkPreviewSettingsWrite,
+    ) -> Result<(), StoreError> {
+        let mut state = self.link_preview_settings_write.lock().await;
+        // A previous caller cancelled mid-save may have left its save
+        // retained in the write state. Finish it first so this write
+        // merges onto published state, never onto its starting snapshot.
+        self.finish_link_preview_settings_save_locked(&mut state)
+            .await?;
+        let mut next = if state.uncertain {
+            // That save failed or its outcome is otherwise ambiguous.
+            // Reload storage truth before merging, and publish it even
+            // if this write then turns out stale, so getters heal
+            // without a restart instead of the next whole-record save
+            // overwriting a committed value it never saw. The mark
+            // stays set until that publication lands, so cancelling
+            // this reload leaves the next writer to retry it instead
+            // of merging onto the stale snapshot.
+            let loaded = self.backend.load_link_preview_settings().await?;
+            let published = loaded.clone().map(Arc::new);
+            *self
+                .link_preview_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = published;
+            state.uncertain = false;
+            loaded.unwrap_or_default()
+        } else {
+            self.link_preview_settings_snapshot()
+                .map(|snapshot| (*snapshot).clone())
+                .unwrap_or_default()
+        };
+        if !write.apply(&mut next) {
+            return Ok(());
+        }
+        let backend = self.backend_lease();
+        let record = Arc::new(next);
+        state.uncertain = true;
+        let future_record = Arc::clone(&record);
+        state.pending = Some((
+            pending_settings_save(Box::pin(async move {
+                backend.save_link_preview_settings(&future_record).await
+            })),
+            record,
+        ));
+        self.finish_link_preview_settings_save_locked(&mut state)
+            .await
+    }
+
+    /// Drive a retained settings save to completion, mirroring
+    /// `finish_device_save`: the future stays in its slot until it
+    /// settles, so cancelling this caller cannot split the save from
+    /// its publication. Only a successful finish clears the uncertain
+    /// flag the save was started under.
+    async fn finish_link_preview_settings_save_locked(
+        &self,
+        state: &mut LinkPreviewSettingsWriteState,
+    ) -> Result<(), StoreError> {
+        let Some((save, record)) = state.pending.as_mut() else {
+            return Ok(());
+        };
+        let record = Arc::clone(record);
+        let result = save.await;
+        state.pending = None;
+        if result.is_ok() {
+            state.uncertain = false;
+            *self
+                .link_preview_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(record);
+        }
+        result
+    }
+
+    pub(crate) async fn persist_link_previews_disabled(
+        &self,
+        disabled: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.persist_link_preview_settings(LinkPreviewSettingsWrite::Disabled { disabled, at_ms })
+            .await
+    }
+
+    pub(crate) async fn persist_primary_link_preview_flags(
+        &self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.persist_link_preview_settings(LinkPreviewSettingsWrite::Flags {
+            link_preview,
+            hq_thumbnail,
+            at_ms,
+        })
+        .await
+    }
+
+    pub(crate) async fn mark_link_preview_settings_bootstrapped(&self) -> Result<(), StoreError> {
+        self.persist_link_preview_settings(LinkPreviewSettingsWrite::MarkBootstrapped)
+            .await
+    }
+
+    pub(crate) async fn mark_link_preview_snapshot_pending(&self) -> Result<(), StoreError> {
+        self.persist_link_preview_settings(LinkPreviewSettingsWrite::MarkSnapshotPending)
+            .await
+    }
+
     pub async fn read_chat_labels(
         &self,
     ) -> Result<wacore::types::labels::ChatLabelsView, StoreError> {
@@ -1863,6 +2332,24 @@ impl AppStateMutationPersistence for PersistenceManager {
         action: &waproto::whatsapp::sync_action_value::StatusPrivacyAction,
     ) -> Result<(), StoreError> {
         self.persist_status_privacy(action).await
+    }
+
+    async fn persist_link_previews_disabled(
+        &self,
+        disabled: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.persist_link_previews_disabled(disabled, at_ms).await
+    }
+
+    async fn persist_primary_link_preview_flags(
+        &self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
+            .await
     }
 }
 
@@ -1929,6 +2416,17 @@ mod tests {
     use crate::runtime_impl::TokioRuntime;
     use wacore::store::traits::DeviceStore;
     use wacore::time::Instant;
+
+    #[test]
+    fn only_the_clean_state_can_skip_a_device_save() {
+        use DeviceSaveState::{Clean, Dirty, SaveInFlight};
+        for state in [Clean, Dirty, SaveInFlight] {
+            assert!(DeviceSaveState::from_u8(state as u8) == state);
+        }
+        for byte in 3..=u8::MAX {
+            assert!(DeviceSaveState::from_u8(byte) == Dirty);
+        }
+    }
 
     #[cfg(feature = "mobile-core")]
     #[tokio::test]
@@ -2068,6 +2566,182 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_settings_writes_keep_both_fields_and_newer_preference() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let manager = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+
+        // The preference writer parks inside its backend save while the
+        // flags writer attempts its own write. Serialization must make
+        // the flags writer merge into the published preference record
+        // instead of overwriting it with a stale whole record.
+        let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
+            entered: Event::new(),
+            release: Event::new(),
+        });
+        backend.park_link_preview_settings_save(Arc::clone(&gate));
+        let entered = gate.entered.listen();
+        let preference_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(true, 200).await })
+        };
+        let flags_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move {
+                manager
+                    .persist_primary_link_preview_flags(true, false, 100)
+                    .await
+            })
+        };
+        entered.await;
+        gate.release.notify(1);
+        preference_writer.await.unwrap().unwrap();
+        flags_writer.await.unwrap().unwrap();
+        let snapshot = manager
+            .link_preview_settings_snapshot()
+            .expect("settings stored");
+        assert_eq!(snapshot.disabled, Some(true));
+        assert_eq!(snapshot.disabled_at_ms, 200);
+        assert_eq!(snapshot.primary_link_preview_support(), Some((true, false)));
+        let reloaded = backend
+            .load_link_preview_settings()
+            .await
+            .unwrap()
+            .expect("settings stored");
+        assert_eq!(reloaded, *snapshot);
+
+        // Two preference writes racing at different timestamps: the
+        // newer one wins after reload, whichever acquires the writer
+        // lock first, and the flags from the first round survive.
+        let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
+            entered: Event::new(),
+            release: Event::new(),
+        });
+        backend.park_link_preview_settings_save(Arc::clone(&gate));
+        let entered = gate.entered.listen();
+        let older_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(false, 100).await })
+        };
+        let newer_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(true, 300).await })
+        };
+        entered.await;
+        gate.release.notify(1);
+        older_writer.await.unwrap().unwrap();
+        newer_writer.await.unwrap().unwrap();
+        let reloaded = backend
+            .load_link_preview_settings()
+            .await
+            .unwrap()
+            .expect("settings stored");
+        assert_eq!(reloaded.disabled, Some(true));
+        assert_eq!(reloaded.disabled_at_ms, 300);
+        assert_eq!(reloaded.primary_link_preview_support(), Some((true, false)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_settings_save_keeps_stored_preference_for_the_next_writer() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let manager = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+        let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
+            entered: Event::new(),
+            release: Event::new(),
+        });
+        backend.park_link_preview_settings_save(Arc::clone(&gate));
+        let entered = gate.entered.listen();
+        let preference_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(true, 200).await })
+        };
+        entered.await;
+        preference_writer.abort();
+        assert!(
+            preference_writer.await.unwrap_err().is_cancelled(),
+            "the preference writer was cancelled inside its save, after the storage write"
+        );
+        assert_eq!(
+            manager
+                .link_preview_settings_snapshot()
+                .and_then(|settings| settings.disabled),
+            None,
+            "publication never ran, so the getter still reports the old state"
+        );
+        gate.release.notify(1);
+        manager
+            .persist_primary_link_preview_flags(true, false, 100)
+            .await
+            .unwrap();
+        let snapshot = manager
+            .link_preview_settings_snapshot()
+            .expect("settings stored");
+        assert_eq!(snapshot.disabled, Some(true));
+        assert_eq!(snapshot.disabled_at_ms, 200);
+        assert_eq!(snapshot.primary_link_preview_support(), Some((true, false)));
+        let reloaded = backend
+            .load_link_preview_settings()
+            .await
+            .unwrap()
+            .expect("settings stored");
+        assert_eq!(reloaded, *snapshot);
+    }
+
+    #[tokio::test]
+    async fn cancelled_reload_keeps_the_uncertain_mark_for_the_next_writer() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let manager = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+        manager
+            .persist_link_previews_disabled(true, 200)
+            .await
+            .unwrap();
+
+        // Simulate the state a cancelled save leaves behind: storage
+        // holds the preference, the snapshot does not, and the mark is
+        // set. The next writer must reload before merging, and
+        // cancelling that reload must not clear the mark.
+        *manager
+            .link_preview_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        manager.link_preview_settings_write.lock().await.uncertain = true;
+        let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
+            entered: Event::new(),
+            release: Event::new(),
+        });
+        backend.park_link_preview_settings_load(Arc::clone(&gate));
+        let entered = gate.entered.listen();
+        let reload_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move {
+                manager
+                    .persist_primary_link_preview_flags(true, false, 100)
+                    .await
+            })
+        };
+        entered.await;
+        reload_writer.abort();
+        assert!(
+            reload_writer.await.unwrap_err().is_cancelled(),
+            "the reload was cancelled while parked in storage"
+        );
+        assert!(
+            manager.link_preview_settings_write.lock().await.uncertain,
+            "a cancelled reload keeps the mark set for the next writer"
+        );
+        gate.release.notify(1);
+        manager
+            .persist_primary_link_preview_flags(true, false, 100)
+            .await
+            .unwrap();
+        let snapshot = manager
+            .link_preview_settings_snapshot()
+            .expect("settings stored");
+        assert_eq!(snapshot.disabled, Some(true));
+        assert_eq!(snapshot.disabled_at_ms, 200);
+        assert_eq!(snapshot.primary_link_preview_support(), Some((true, false)));
+    }
+
     /// Publication parks on the device lock. Retiring the generation
     /// during that wait must stop the publish when the lock frees,
     /// because the predicate runs on the locked device, not before it.
@@ -2123,6 +2797,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_revision_advances_only_on_identity_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+        assert_eq!(revision(&pm), 0);
+
+        let account_a = wacore_binary::Jid::pn("12025550121");
+        let account_b = wacore_binary::Jid::pn("12025550122");
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "first identity binds");
+
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert_eq!(revision(&pm), 1, "ordinary state change keeps revision");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "same-account rewrite keeps revision");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_b.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "account change advances");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "returning to A advances again instead of reusing the first A revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_revision_ignores_device_only_identity_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+
+        let pn = wacore_binary::Jid::pn("12025550131");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1);
+
+        // Same bare account, different device id. The bound account
+        // identity is the non-AD form, so this is not an account change
+        // and must not retire work claimed under it.
+        pm.process_command(DeviceCommand::SetId(Some(pn.with_device(5))))
+            .await;
+        assert_eq!(revision(&pm), 1, "device-only PN change keeps the revision");
+
+        let lid = wacore_binary::Jid::lid("100000000000131");
+        pm.process_command(DeviceCommand::SetLid(Some(lid.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "learning the LID under a known PN keeps the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid.with_device(3))))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "device-only LID change keeps the revision"
+        );
+
+        let other_pn = wacore_binary::Jid::pn("12025550132");
+        pm.process_command(DeviceCommand::SetId(Some(other_pn)))
+            .await;
+        assert_eq!(revision(&pm), 2, "a different bare PN advances");
+    }
+
+    #[tokio::test]
+    async fn account_revision_tracks_effective_identity_switches() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+
+        let lid_a = wacore_binary::Jid::lid("100000000000141");
+        let lid_b = wacore_binary::Jid::lid("100000000000142");
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "first LID-only identity binds");
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.with_device(4))))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "device-only LID change under a LID-only account keeps the revision"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_b.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "LID-only switch advances");
+
+        let pn = wacore_binary::Jid::pn("12025550141");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "PN arrival switches the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "learning a different LID under a known PN keeps the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetId(None)).await;
+        assert_eq!(
+            revision(&pm),
+            4,
+            "clearing the PN falls back to the LID as the effective identity"
+        );
+    }
+
+    #[tokio::test]
     async fn adv_review_round4_ownership_fence_keeps_pending_save_and_allows_unrelated_commands() {
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let device = Device::new(backend.clone());
@@ -2174,6 +2975,158 @@ mod tests {
         pm.flush().await.unwrap();
         assert!(resumed.load(Ordering::Acquire));
         assert!(pm.pending_save.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_revision_advances_on_account_replacement_not_unrelated_updates() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let pm = PersistenceManager::with_device(backend.clone(), Device::new(backend));
+        pm.process_command(DeviceCommand::SetId(Some(wacore_binary::Jid::pn(
+            "12025550107",
+        ))))
+        .await;
+        pm.process_command(DeviceCommand::SetLid(Some(wacore_binary::Jid::lid(
+            "100000000000107",
+        ))))
+        .await;
+        let certificate = |key: u8| {
+            let mut certificate = waproto::whatsapp::ADVSignedDeviceIdentity::default();
+            certificate.account_signature_key = Some(vec![key; 32]);
+            certificate
+        };
+        pm.process_command(DeviceCommand::SetAccount(Some(certificate(7))))
+            .await;
+        let revision = pm.get_device_snapshot_and_account_revision().1;
+
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert_eq!(
+            pm.get_device_snapshot_and_account_revision().1,
+            revision,
+            "unrelated snapshot updates stay outside the revision boundary"
+        );
+
+        // Same PN/LID, replaced signed account material: scopes captured
+        // against the old account must retire.
+        pm.process_command(DeviceCommand::SetAccount(Some(certificate(9))))
+            .await;
+        assert_eq!(
+            pm.get_device_snapshot_and_account_revision().1,
+            revision + 1
+        );
+
+        // A re-set is a replacement event even with identical bytes:
+        // scopes captured against the previous allocation retire.
+        pm.process_command(DeviceCommand::SetAccount(Some(certificate(9))))
+            .await;
+        assert_eq!(
+            pm.get_device_snapshot_and_account_revision().1,
+            revision + 2
+        );
+
+        pm.process_command(DeviceCommand::SetAccount(None)).await;
+        assert_eq!(
+            pm.get_device_snapshot_and_account_revision().1,
+            revision + 3
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_flush_does_not_wait_for_device_ownership_but_dirty_flush_does() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::with_device(
+            backend.clone(),
+            Device::new(backend),
+        ));
+        pm.process_command(DeviceCommand::SetId(Some(wacore_binary::Jid::pn(
+            "12025550107",
+        ))))
+        .await;
+        pm.flush().await.unwrap();
+        assert!(!pm.is_dirty());
+
+        // Admitted repair work holds ownership across its storage I/O.
+        // A clean terminal flush must not wait behind it.
+        let owner = pm.lock_device_ownership().await;
+        tokio::time::timeout(Duration::from_secs(5), pm.flush())
+            .await
+            .expect("clean flush must not wait for device ownership")
+            .unwrap();
+
+        // Dirty state still earns the wait, and the flush saves once
+        // ownership is released.
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert!(pm.is_dirty());
+        let flushing = {
+            let pm = Arc::clone(&pm);
+            tokio::spawn(async move { pm.flush().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            !flushing.is_finished(),
+            "dirty flush must wait for device ownership"
+        );
+        drop(owner);
+        flushing.await.unwrap().unwrap();
+        assert!(!pm.is_dirty());
+
+        // Second cycle: clean again under a fresh ownership hold.
+        let owner = pm.lock_device_ownership().await;
+        tokio::time::timeout(Duration::from_secs(5), pm.flush())
+            .await
+            .expect("clean flush must not wait for device ownership")
+            .unwrap();
+        drop(owner);
+    }
+
+    // Multi-thread: the publisher blocks an OS thread on the std
+    // snapshot write lock while the test holds the read guard, so a
+    // current-thread runtime would deadlock the test itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn published_snapshot_guard_blocks_paired_publication_until_dropped() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::with_device(
+            backend.clone(),
+            Device::new(backend),
+        ));
+        let guard = pm.lock_published_snapshot();
+        assert!(guard.device().pn.is_none());
+        let revision = guard.account_revision();
+        // The guard retains the snapshot read lock: a writer cannot
+        // acquire it until the guard drops. This is the boundary the
+        // publisher below must cross.
+        assert!(
+            pm.device_snapshot.try_write().is_err(),
+            "snapshot guard must retain the read lock"
+        );
+        let publishing = {
+            let pm = Arc::clone(&pm);
+            tokio::spawn(async move {
+                pm.process_command(DeviceCommand::SetId(Some(wacore_binary::Jid::pn(
+                    "12025550107",
+                ))))
+                .await
+            })
+        };
+        // Give the publisher every chance to reach the write lock;
+        // it cannot finish while the guard holds the read lock.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !publishing.is_finished(),
+            "paired publication must wait for the snapshot guard"
+        );
+        assert!(
+            pm.device_snapshot.try_write().is_err(),
+            "snapshot guard must still retain the read lock"
+        );
+        drop(guard);
+        publishing.await.unwrap();
+        let (snapshot, next_revision) = pm.get_device_snapshot_and_account_revision();
+        assert_eq!(snapshot.pn, Some(wacore_binary::Jid::pn("12025550107")));
+        assert_eq!(next_revision, revision + 1);
     }
 
     #[tokio::test]
@@ -2236,7 +3189,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetMobileSessionBinding(mismatch))
             .await;
         assert!(Arc::ptr_eq(&before, &pm.get_device_snapshot()));
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
         pm.flush().await.unwrap();
         assert_eq!(
             backend.load().await.unwrap().unwrap().mobile_session,
@@ -2482,7 +3435,7 @@ mod tests {
             assert!(!pm.device_snapshot.is_poisoned());
             assert_eq!(before.push_name, "");
             assert_eq!(pm.get_device_snapshot().push_name, "partial");
-            assert!(pm.dirty.load(Ordering::Acquire));
+            assert!(pm.is_dirty());
             pm.flush().await.unwrap();
             assert_eq!(backend.load().await.unwrap().unwrap().push_name, "partial");
             pm.process_command(DeviceCommand::SetPushName("recovered".into()))
@@ -2587,7 +3540,7 @@ mod tests {
             backend.load().await.unwrap().unwrap().push_name,
             "cancelled"
         );
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
     }
 
     #[tokio::test]
@@ -2599,7 +3552,7 @@ mod tests {
         pm.modify_device(|device| device.push_name = "sync".into())
             .await;
         assert!(futures::poll!(notified.as_mut()).is_ready());
-        assert!(pm.dirty.load(Ordering::Acquire));
+        assert!(pm.is_dirty());
         pm.flush().await.unwrap();
 
         let mut notified = Box::pin(pm.save_notify.listen());
@@ -2613,7 +3566,7 @@ mod tests {
         assert!(futures::poll!(notified.as_mut()).is_pending());
         drop(mutation);
         assert!(futures::poll!(notified.as_mut()).is_ready());
-        assert!(pm.dirty.load(Ordering::Acquire));
+        assert!(pm.is_dirty());
         pm.flush().await.unwrap();
         assert_eq!(
             backend.load().await.unwrap().unwrap().push_name,
@@ -2702,7 +3655,7 @@ mod tests {
         next.await.unwrap();
         assert_eq!(backend.load().await.unwrap().unwrap().push_name, "after");
         assert!(pm.pending_save.lock().await.is_none());
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
     }
 
     #[tokio::test]
@@ -2717,7 +3670,7 @@ mod tests {
             )))
         })));
         assert!(pm.flush().await.is_err());
-        assert!(pm.dirty.load(Ordering::Acquire));
+        assert!(pm.is_dirty());
         assert!(pm.pending_save.lock().await.is_none());
         pm.flush().await.unwrap();
         assert_eq!(backend.load().await.unwrap().unwrap().push_name, "after");
@@ -2940,6 +3893,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         for cycle in 0..2 {
@@ -3013,12 +3967,12 @@ mod tests {
                 .read_receipts_disabled,
             "publication itself does not save"
         );
-        assert!(pm.dirty.load(Ordering::Acquire));
+        assert!(pm.is_dirty());
         assert!(pm.pending_save.lock().await.is_none());
 
         failing.store(true, Ordering::SeqCst);
         assert!(pm.flush().await.is_err(), "the driven save really fails");
-        assert!(pm.dirty.load(Ordering::Acquire));
+        assert!(pm.is_dirty());
         assert!(
             !backend
                 .load()
@@ -3039,7 +3993,7 @@ mod tests {
         assert!(drive, "the same-value retry asks for another drive");
         assert!(Arc::ptr_eq(&before_retry, &pm.get_device_snapshot()));
         pm.flush().await.unwrap();
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
         assert!(
             backend
                 .load()
@@ -3077,6 +4031,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         let (fetch_ticket, token) = pm
@@ -3145,6 +4100,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         let (fetch_ticket, token) = pm
@@ -3199,6 +4155,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown,
+            account_binding: None,
         };
         let (ticket, token) = pm
             .claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)
@@ -3221,7 +4178,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetReadReceiptsDisabled(true))
             .await;
         pm.flush().await.unwrap();
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
 
         assert!(pm.claim_or_request_read_receipts_save_drive());
         let mut ticket = pm.begin_read_receipts_set(0, &generation).0;
@@ -3260,7 +4217,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetReadReceiptsDisabled(true))
             .await;
         pm.flush().await.unwrap();
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
 
         let (entered_tx, entered_rx) = async_channel::bounded(1);
         let (release_tx, release_rx) = async_channel::bounded(1);
@@ -3300,10 +4257,10 @@ mod tests {
 
         release_tx.try_send(()).unwrap();
         assert!(flush.await.is_err(), "the pending save really fails");
-        assert!(pm.dirty.load(Ordering::Acquire));
+        assert!(pm.is_dirty());
 
         pm.flush().await.unwrap();
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
         assert!(
             backend
                 .load()
@@ -3331,7 +4288,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetReadReceiptsDisabled(true))
             .await;
         pm.flush().await.unwrap();
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
         assert!(
             !pm.read_receipts_pending_save_work(),
             "a clean empty pending slot is no work"
@@ -3353,7 +4310,7 @@ mod tests {
         release_tx.try_send(()).unwrap();
         assert!(flush.await.is_err(), "the pending save really fails");
         assert!(
-            pm.dirty.load(Ordering::Acquire),
+            pm.is_dirty(),
             "the failed save restored dirty under the pending lock"
         );
         assert!(pm.pending_save.lock().await.is_none());
@@ -3368,7 +4325,7 @@ mod tests {
         );
 
         pm.flush().await.unwrap();
-        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(!pm.is_dirty());
         assert!(
             !pm.read_receipts_pending_save_work(),
             "after the retry persists, the slow path is clean again"

@@ -482,6 +482,28 @@ impl MessageUtils {
         }
     }
 
+    fn split_mci_and_encode(
+        message: &wa::Message,
+        extra_context: Option<&wa::MessageContextInfo>,
+    ) -> (Vec<u8>, Option<wa::MessageContextInfo>) {
+        let mut owned = message.clone();
+        let mut mci = owned.message_context_info.take();
+        if let Some(extra) = extra_context {
+            match &mut mci {
+                Some(ctx) => {
+                    waproto::codec::message_context_info_merge(
+                        ctx,
+                        &waproto::codec::message_context_info_to_vec(extra),
+                    )
+                    .expect("merge MessageContextInfo");
+                }
+                None => mci = Some(extra.clone()),
+            }
+        }
+        let content = waproto::codec::message_to_vec(&owned);
+        (content, mci)
+    }
+
     /// Encode + pad ONLY the own-device `DeviceSentMessage` plaintext, without
     /// allocating or encoding a separate recipient plaintext.
     pub fn encode_own_device_plaintext(
@@ -490,20 +512,7 @@ impl MessageUtils {
         destination_jid: impl DsmDestination,
     ) -> Vec<u8> {
         if message.message_context_info.is_set() {
-            let mut owned = message.clone();
-            if let Some(extra) = extra_context {
-                let ctx = owned
-                    .message_context_info
-                    .as_option_mut()
-                    .expect("mci is set");
-                waproto::codec::message_context_info_merge(
-                    ctx,
-                    &waproto::codec::message_context_info_to_vec(extra),
-                )
-                .expect("merge MessageContextInfo");
-            }
-            let mci = owned.message_context_info.take();
-            let content = waproto::codec::message_to_vec(&owned);
+            let (content, mci) = Self::split_mci_and_encode(message, extra_context);
             return Self::own_device_plaintext_from_encoded(
                 &content,
                 mci.as_ref(),
@@ -530,6 +539,43 @@ impl MessageUtils {
         )
     }
 
+    /// Encode unpadded `DeviceSentMessage` wire bytes for an own-device DM
+    /// delivery, hoisting any top-level `message_context_info` onto the outer
+    /// message (matching [`wrap_device_sent`] and WA Web).
+    ///
+    /// Expects an unwrapped inner `message` (not already wrapped in
+    /// `device_sent_message`; callers must check
+    /// `message.device_sent_message.is_unset()` first). Reuses `pre_encoded`
+    /// inner bytes only when `message_context_info` is unset; when
+    /// `message_context_info` is set, `pre_encoded` is ignored so `message` can
+    /// be re-encoded without `message_context_info`.
+    pub fn encode_own_device_wire_bytes(
+        message: &wa::Message,
+        pre_encoded: Option<&[u8]>,
+        destination_jid: impl DsmDestination,
+    ) -> Vec<u8> {
+        if message.message_context_info.is_set() {
+            let (content, mci) = Self::split_mci_and_encode(message, None);
+            let mci_field_len = Self::compute_mci_field_len(mci.as_ref());
+            return Self::encode_own_device_unpadded_with_mci_len(
+                &content,
+                mci.as_ref(),
+                mci_field_len,
+                destination_jid,
+                0,
+            );
+        }
+        match pre_encoded {
+            Some(content) => {
+                Self::encode_own_device_unpadded_with_mci_len(content, None, 0, destination_jid, 0)
+            }
+            None => {
+                let content = waproto::codec::message_to_vec(message);
+                Self::encode_own_device_unpadded_with_mci_len(&content, None, 0, destination_jid, 0)
+            }
+        }
+    }
+
     /// Shared DSM sizing + encoder reused by every DM plaintext path so
     /// `extra_context` size is computed at most once per send.
     fn encode_own_device_plaintext_with_mci_len(
@@ -540,11 +586,29 @@ impl MessageUtils {
     ) -> Vec<u8> {
         const MAX_PAD: usize = 16;
 
+        let own_devices = Self::encode_own_device_unpadded_with_mci_len(
+            content,
+            extra_context,
+            mci_field_len,
+            destination_jid,
+            MAX_PAD,
+        );
+        Self::pad_message_v2(own_devices)
+    }
+
+    fn encode_own_device_unpadded_with_mci_len(
+        content: &[u8],
+        extra_context: Option<&wa::MessageContextInfo>,
+        mci_field_len: usize,
+        destination_jid: impl DsmDestination,
+        pad_headroom: usize,
+    ) -> Vec<u8> {
         let content_len = content.len();
         let dest_len = destination_jid.encoded_len();
         let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)
             + len_delimited_len(TAG_DSM_MESSAGE, content_len);
-        let own_cap = len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + MAX_PAD;
+        let own_cap =
+            len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + pad_headroom;
         let mut own_devices = Vec::with_capacity(own_cap);
         push_wire_tag(
             TAG_DEVICE_SENT_MESSAGE,
@@ -563,7 +627,7 @@ impl MessageUtils {
         if let Some(extra) = extra_context {
             push_message_field(TAG_MESSAGE_CONTEXT_INFO, extra, &mut own_devices);
         }
-        Self::pad_message_v2(own_devices)
+        own_devices
     }
 
     /// The participant hash: `2:` plus the eight base64 characters of six hash
@@ -1408,6 +1472,9 @@ message_attrs! {
     VerifiedLevel => "verified_level",
     VerifiedName => "verified_name",
     PeerRecipientPn => "peer_recipient_pn",
+    Username => "username",
+    ParticipantUsername => "participant_username",
+    PeerRecipientUsername => "peer_recipient_username",
     Notify => "notify",
     Timestamp => "t",
     Edit => "edit",
@@ -1460,6 +1527,13 @@ impl<'a> MessageAttrs<'a> {
 
     fn optional_string(&self, attr: MessageAttr) -> Option<std::borrow::Cow<'a, str>> {
         self.get(attr).map(|value| value.as_str())
+    }
+
+    /// An empty value names nothing, so it reads as absent.
+    fn optional_compact(&self, attr: MessageAttr) -> Option<CompactString> {
+        self.optional_string(attr)
+            .filter(|value| !value.is_empty())
+            .map(|value| CompactString::from(value.as_ref()))
     }
 
     fn required_string(
@@ -1558,8 +1632,8 @@ pub fn parse_message_info(
     own_lid: Option<&wacore_binary::Jid>,
 ) -> Result<crate::types::message::MessageInfo, MessageInfoError> {
     use crate::types::message::{
-        AddressingMode, EditAttribute, MessageCategory, MessageInfo, MessageSource, PollType,
-        ReportingBytes, StanzaMessageType,
+        AddressingMode, EditAttribute, MessageCategory, MessageInfo, MessageSource,
+        MessageUsernames, PollType, ReportingBytes, StanzaMessageType,
     };
     use wacore_binary::{JidExt as _, STATUS_BROADCAST_USER, Server};
 
@@ -1653,7 +1727,9 @@ pub fn parse_message_info(
             ..Default::default()
         }
     } else {
-        let sender_alt = if from.server == Server::Lid {
+        // By family, not `Server::Lid`: a hosted (Cloud API) device sends from
+        // `@hosted.lid` and names its phone number in `sender_pn`.
+        let sender_alt = if from.server.is_lid_family() {
             attrs.optional_jid(MessageAttr::SenderPn)
         } else {
             attrs.optional_jid(MessageAttr::SenderLid)
@@ -1668,7 +1744,42 @@ pub fn parse_message_info(
         }
     };
 
+    // `sender_alt` claims the sender's identity in the other namespace.
+    // Drop the claim when the alt attr is spelled in the sender's own
+    // namespace, in a non-user namespace, or with an empty user. The
+    // primary sender stays: it is the identity decryption opened for.
+    let sender_alt_is_opposite = source.sender_alt.as_ref().is_some_and(|alt| {
+        !source.sender.user.is_empty()
+            && !alt.user.is_empty()
+            && ((source.sender.server.is_pn_family() && alt.server.is_lid_family())
+                || (source.sender.server.is_lid_family() && alt.server.is_pn_family()))
+    });
+    if source.sender_alt.is_some() && !sender_alt_is_opposite {
+        source.sender_alt = None;
+    }
+
     source.addressing_mode = addressing_mode;
+
+    // The attribute naming the sender's username depends on the message type,
+    // as in WAWebLearnUsernamesFromIncomingMsg: `participant_username` for a
+    // group or a broadcast list, `username` for a DM or Status. WA Web also
+    // parses `recipient_username`, but only `peer_recipient_username` names
+    // the peer of our own synced DM in its username store.
+    let sender_username_attr = if from.is_group()
+        || (from.server == Server::Broadcast && from.user != STATUS_BROADCAST_USER)
+    {
+        MessageAttr::ParticipantUsername
+    } else {
+        MessageAttr::Username
+    };
+    let usernames = MessageUsernames::boxed(
+        attrs.optional_compact(sender_username_attr),
+        source
+            .recipient
+            .is_some()
+            .then(|| attrs.optional_compact(MessageAttr::PeerRecipientUsername))
+            .flatten(),
+    );
 
     // Broadcast/status only: collect <participants><to jid> so the receive path
     // can validate a deviceSentMessage.phash (WA Web validateBclHash). Group
@@ -1860,6 +1971,7 @@ pub fn parse_message_info(
         meta_info,
         bot_info,
         bcl_participants,
+        usernames,
         ..Default::default()
     })
 }
@@ -2273,6 +2385,301 @@ mod parse_message_info_tests {
                 assert_eq!(info.source.recipient_alt, info.peer_recipient_pn);
             }
         }
+    }
+
+    #[test]
+    fn peer_dm_sender_alias_follows_the_sender_addressing_family() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let pn = "15550000002@s.whatsapp.net";
+        let lid = "100000000000002@lid";
+        for (from, sender_pn, sender_lid, expected) in [
+            ("100000000000002:3@lid", Some(pn), None, Some(pn)),
+            ("15550000002:3@s.whatsapp.net", None, Some(lid), Some(lid)),
+            // A hosted (Cloud API) device addresses its account in the same
+            // family as `lid`/`s.whatsapp.net`, so its alias comes from the
+            // other family's attribute.
+            ("100000000000002:99@hosted.lid", Some(pn), None, Some(pn)),
+            (
+                "100000000000002:99@hosted.lid",
+                Some(pn),
+                Some(lid),
+                Some(pn),
+            ),
+            ("100000000000002:99@hosted.lid", None, Some(lid), None),
+            ("15550000002:99@hosted", None, Some(lid), Some(lid)),
+            ("15550000002:99@hosted", Some(pn), Some(lid), Some(lid)),
+            ("15550000002:99@hosted", Some(pn), None, None),
+        ] {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "PEER-SENDER-ALIAS")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000");
+            if let Some(sender_pn) = sender_pn {
+                node = node.attr("sender_pn", sender_pn);
+            }
+            if let Some(sender_lid) = sender_lid {
+                node = node.attr("sender_lid", sender_lid);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            let from: Jid = from.parse().unwrap();
+            assert_eq!(
+                info.source.sender_alt,
+                expected.map(|alt| alt.parse().unwrap()),
+                "{from} {sender_pn:?} {sender_lid:?}"
+            );
+            assert!(!info.source.is_from_me);
+            assert_eq!(info.source.chat, from.to_non_ad());
+            assert_eq!(info.source.sender, from);
+        }
+    }
+
+    /// A `sender_alt` spelled in the sender's own namespace, in a non-user
+    /// namespace, or with an empty user names no alternate identity. The
+    /// claim is dropped while the proven primary sender stays untouched.
+    #[test]
+    fn sender_alt_outside_the_sender_namespace_is_dropped() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let pn = "15550000002@s.whatsapp.net";
+        let other_pn = "15550000003@s.whatsapp.net";
+        let lid = "100000000000002@lid";
+        let other_lid = "100000000000003@lid";
+        let group = "120363000000000001@g.us";
+        // (from, participant, addressing_mode, alt attr, alt value, expected)
+        let cases = [
+            // DM: the alt attr spelled in the sender's own namespace.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                other_pn,
+                None,
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                other_lid,
+                None,
+            ),
+            // DM: the alt attr with an empty user.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                "@lid",
+                None,
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                "@s.whatsapp.net",
+                None,
+            ),
+            // DM: a non-user sender has no PN/LID alternate identity.
+            (
+                "100000000000003@newsletter",
+                None,
+                None,
+                "sender_lid",
+                lid,
+                None,
+            ),
+            // Group: the alt attr spelled in the participant's own namespace.
+            (
+                group,
+                Some("15550000002:3@s.whatsapp.net"),
+                Some("lid"),
+                "participant_pn",
+                other_pn,
+                None,
+            ),
+            (
+                group,
+                Some("100000000000002:3@lid"),
+                Some("pn"),
+                "participant_lid",
+                other_lid,
+                None,
+            ),
+            // Broadcast: the alt attr spelled in the participant's own namespace.
+            (
+                "status@broadcast",
+                Some(pn),
+                None,
+                "participant_lid",
+                other_pn,
+                None,
+            ),
+            (
+                "status@broadcast",
+                Some(lid),
+                None,
+                "participant_pn",
+                other_lid,
+                None,
+            ),
+            // Controls: a valid opposite-namespace alt survives on each shape.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                lid,
+                Some(lid),
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                pn,
+                Some(pn),
+            ),
+            (
+                group,
+                Some("15550000002:3@s.whatsapp.net"),
+                Some("pn"),
+                "participant_lid",
+                lid,
+                Some(lid),
+            ),
+            (
+                group,
+                Some("100000000000002:3@lid"),
+                Some("lid"),
+                "participant_pn",
+                pn,
+                Some(pn),
+            ),
+            (
+                "status@broadcast",
+                Some(lid),
+                None,
+                "participant_pn",
+                pn,
+                Some(pn),
+            ),
+        ];
+        for (from, participant, addressing_mode, alt_attr, alt_value, expected) in cases {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "SENDER-ALT-NAMESPACE")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000")
+                .attr(alt_attr, alt_value);
+            if let Some(participant) = participant {
+                node = node.attr("participant", participant);
+            }
+            if let Some(addressing_mode) = addressing_mode {
+                node = node.attr("addressing_mode", addressing_mode);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            let expected_sender: Jid = participant.unwrap_or(from).parse().unwrap();
+            assert_eq!(
+                info.source.sender_alt,
+                expected.map(|alt| alt.parse().unwrap()),
+                "{from} {participant:?} {alt_attr}={alt_value}"
+            );
+            assert_eq!(
+                info.source.sender, expected_sender,
+                "{from} {participant:?}"
+            );
+        }
+    }
+
+    /// Each envelope names the sender's username in the attribute
+    /// `WAWebLearnUsernamesFromIncomingMsg` reads for its message type; the
+    /// other attribute on the same stanza is not the sender's.
+    #[test]
+    fn usernames_come_from_the_attribute_of_each_message_type() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let both = [
+            ("username", "synthetic.user"),
+            ("participant_username", "synthetic.participant"),
+            ("peer_recipient_username", "synthetic.peer"),
+            ("recipient_username", "synthetic.recipient"),
+        ];
+        for (from, participant, recipient, sender_username, recipient_username) in [
+            // Incoming DM.
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                Some("synthetic.user"),
+                None,
+            ),
+            // Group.
+            (
+                "120363000000000001@g.us",
+                Some("100000000000002:3@lid"),
+                None,
+                Some("synthetic.participant"),
+                None,
+            ),
+            // Status is read like a DM.
+            (
+                "status@broadcast",
+                Some("100000000000002:3@lid"),
+                None,
+                Some("synthetic.user"),
+                None,
+            ),
+            // Someone else's broadcast list.
+            (
+                "1700000000@broadcast",
+                Some("100000000000002:3@lid"),
+                None,
+                Some("synthetic.participant"),
+                None,
+            ),
+            // Our own DM synced from another device names the peer.
+            (
+                "100000000000001:2@lid",
+                None,
+                Some("100000000000002@lid"),
+                Some("synthetic.user"),
+                Some("synthetic.peer"),
+            ),
+        ] {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "USERNAMES")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000");
+            if let Some(participant) = participant {
+                node = node.attr("participant", participant);
+            }
+            if let Some(recipient) = recipient {
+                node = node.attr("recipient", recipient);
+            }
+            for (key, value) in both {
+                node = node.attr(key, value);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            assert_eq!(info.sender_username(), sender_username, "{from}");
+            assert_eq!(info.recipient_username(), recipient_username, "{from}");
+        }
+
+        let node = NodeBuilder::new("message")
+            .attr("id", "EMPTY-USERNAME")
+            .attr("from", "100000000000002:3@lid")
+            .attr("username", "")
+            .attr("t", "1700000000")
+            .build();
+        let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+        assert_eq!(info.usernames, None);
     }
 
     #[test]
@@ -3697,6 +4104,72 @@ mod device_sent_tests {
             decode_padded(&MessageUtils::encode_and_pad(&plain)),
             "encode_and_pad_with_context(None) must equal encode_and_pad"
         );
+    }
+
+    #[test]
+    fn encode_own_device_wire_bytes_matches_wrap_device_sent_and_reuses_pre_encoded() {
+        let dest_jid: wacore_binary::jid::Jid = "15550000020@s.whatsapp.net".parse().unwrap();
+
+        let plain = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("retry wire bytes".into());
+            proto
+        };
+        let encoded_plain = waproto::codec::message_to_vec(&plain);
+        let wire_fresh = MessageUtils::encode_own_device_wire_bytes(&plain, None, &dest_jid);
+        let wire_reused =
+            MessageUtils::encode_own_device_wire_bytes(&plain, Some(&encoded_plain), &dest_jid);
+        assert_eq!(wire_fresh, wire_reused);
+
+        let decoded_plain = waproto::codec::message_decode(&wire_fresh).unwrap();
+        let dsm = decoded_plain
+            .device_sent_message
+            .as_option()
+            .expect("plain retry wire bytes must wrap in DeviceSentMessage");
+        assert_eq!(
+            dsm.destination_jid.as_deref(),
+            Some("15550000020@s.whatsapp.net")
+        );
+        assert_eq!(
+            dsm.message
+                .as_option()
+                .and_then(|m| m.conversation.as_deref()),
+            Some("retry wire bytes")
+        );
+
+        let mut with_mci = plain.clone();
+        with_mci.message_context_info = {
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_secret = Some(vec![0x11; 32]);
+            waproto::protobuf::MessageField::some(ctx)
+        };
+        let stale_pre_encoded = waproto::codec::message_to_vec(&with_mci);
+        let wire_mci = MessageUtils::encode_own_device_wire_bytes(
+            &with_mci,
+            Some(&stale_pre_encoded),
+            &dest_jid,
+        );
+        let decoded_mci = waproto::codec::message_decode(&wire_mci).unwrap();
+        assert_eq!(
+            decoded_mci
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.as_deref()),
+            Some([0x11u8; 32].as_slice()),
+            "message_context_info must be hoisted onto the outer message"
+        );
+        let inner_mci = decoded_mci
+            .device_sent_message
+            .as_option()
+            .expect("wrapped message")
+            .message
+            .as_option()
+            .expect("inner message");
+        assert!(
+            inner_mci.message_context_info.is_unset(),
+            "message_context_info must be stripped from the inner DSM message"
+        );
+        assert_eq!(inner_mci.conversation.as_deref(), Some("retry wire bytes"));
     }
 }
 

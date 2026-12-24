@@ -9,19 +9,23 @@ pub mod bench_retry;
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
-    fingerprint_id, redact_jid,
+    BatchedSyncPlan, BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight,
+    SyncScope, SyncSettles, fingerprint_id, global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
-pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
+pub(crate) use app_state::{
+    FatalSyncOutcomeGate, SyncHolder, batched_sync_outcome_tests::batch_result,
+};
 #[cfg(any(feature = "bench-harness", test))]
 mod bench_startup;
 mod builder;
 mod connection_scope;
 mod context_impl;
-pub(crate) use connection_scope::{BoundConnection, OwnedBoundConnection};
+pub(crate) use connection_scope::{AccountBinding, BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
+pub(crate) use device_registry::DeviceRegistryProbe;
+pub(crate) use device_registry::{merge_cleanup_devices, same_device_record, union_cleanup_record};
 pub(crate) mod device_topology;
 mod durability_probe_id;
 #[cfg(feature = "client-lifecycle")]
@@ -31,6 +35,7 @@ mod group_notifications;
 pub mod interceptor;
 mod iq_ops;
 mod lid_pn;
+pub(crate) use lid_pn::ScopedLearnError;
 pub use lid_pn::{MappingLearningError, MappingStoreError};
 mod lifecycle;
 pub(crate) mod member_index;
@@ -41,11 +46,14 @@ mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 pub(crate) mod offline_resume;
 mod sender_keys;
-pub(crate) use sender_keys::SenderKeyResetError;
+#[cfg(test)]
+pub(crate) use sender_keys::RetryRecord;
+pub use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;
+pub use sessions::SessionEnsureError;
+pub(crate) use sessions::SessionInstallMode;
 pub use sessions::StartupSyncError;
-pub(crate) use sessions::{SessionEnsureError, SessionInstallMode};
 pub(crate) mod subsystem;
 pub(crate) mod voip;
 pub(crate) mod wasa;
@@ -481,6 +489,10 @@ type GroupCache = TypedCache<Jid, Arc<GroupRoutingInfo>>;
 #[derive(Default)]
 pub(crate) struct LazyClientCaches {
     pub(crate) group_cache: std::sync::OnceLock<Arc<GroupCache>>,
+    /// Pending link preview asks and their cache, built on the first ask.
+    /// Shares this lazy slot so `Client` itself gains no field for it.
+    pub(crate) link_preview:
+        std::sync::OnceLock<Box<crate::features::link_preview::LinkPreviewState>>,
     // Boxed, not inlined and not `Arc`. Nothing ever clones the cell out,
     // and a group-only client must not pay for the cell’s 112 bytes inside
     // this wrapper. `Box` carries no refcount header on top of the cell.
@@ -828,12 +840,16 @@ pub struct MemoryReport {
     /// during teardown.
     pub msg_secret_buffer: usize,
     /// Users awaiting a device-list refresh, and the dedup that suppresses a
-    /// second refresh for the same user while one is outstanding.
+    /// second refresh for the same user while one is outstanding. Retained
+    /// post-commit cleanup records count too (one per user whose removal or
+    /// reset is still owed), so a user can appear in both the queue and the
+    /// cleanup count.
     ///
     /// Offline entries are drained by `doPendingDeviceSync` at the end of the
-    /// backlog; an entry the *online* path adds leaves when its refresh
-    /// finishes. A value that stays high outside a drain means refreshes are
-    /// not completing, not that many users were seen.
+    /// backlog and survive an ordinary disconnect until that flush succeeds
+    /// or the account changes; an entry the *online* path adds leaves when
+    /// its refresh finishes. A value that stays high outside a drain means
+    /// refreshes are not completing, not that many users were seen.
     pub pending_device_sync: usize,
     /// Group refreshes in flight or within their connection-scoped cooldown.
     pub pending_group_device_resync: usize,
@@ -929,6 +945,12 @@ pub struct MemoryReport {
     /// Bounded at 64 entries. Reads 0 until the first on-demand fetch
     /// builds the state that holds them.
     pub pdo_on_demand_history_pending: usize,
+    /// Link preview asks sent to the primary and still awaiting its answer.
+    /// Bounded at 32 entries. Reads 0 until the first ask builds the state.
+    pub link_preview_pending: usize,
+    /// Cached link previews by URL. TTL- and byte-capped (4 MiB), so the
+    /// entry count reads at most its cap. Reads empty until the first ask.
+    pub link_preview_cache: CollectionStats,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -1021,7 +1043,7 @@ pub struct SubsystemMemory {
 impl MemoryReport {
     /// Common byte-carrying collections used by both totals and `Display`.
     /// Feature-specific collections stay beside their gated report section.
-    fn collections(&self) -> [(&'static str, &CollectionStats); 23] {
+    fn collections(&self) -> [(&'static str, &CollectionStats); 24] {
         [
             ("group_cache:", &self.group_cache),
             ("device_registry_cache:", &self.device_registry_cache),
@@ -1050,6 +1072,7 @@ impl MemoryReport {
             // belongs at the end, printed by its own line under the
             // capacity-only heading below.
             ("blocklist_cache:", &self.blocklist_cache),
+            ("link_preview_cache:", &self.link_preview_cache),
         ]
     }
 
@@ -1193,6 +1216,7 @@ impl std::fmt::Display for MemoryReport {
             "  pdo_on_demand_history:  {}",
             self.pdo_on_demand_history_pending
         )?;
+        writeln!(f, "  link_preview_pending:   {}", self.link_preview_pending)?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;
@@ -1229,6 +1253,7 @@ impl std::fmt::Display for MemoryReport {
         // unbounded_counts. Its bytes ride collections() for the total,
         // and the line prints here beside the other capped caches.
         line(f, "blocklist_cache:", &self.blocklist_cache)?;
+        line(f, "link_preview_cache:", &self.link_preview_cache)?;
         writeln!(
             f,
             "  scheduled_cancels:      {}",
@@ -1476,7 +1501,6 @@ impl std::fmt::Display for ResourceReport {
 /// is NOT an umbrella over the whole API; the per-domain typed errors remain
 /// the public return types.
 #[derive(Error)]
-#[non_exhaustive]
 pub enum ClientError {
     #[error("client is not connected")]
     NotConnected,
@@ -1490,11 +1514,6 @@ pub enum ClientError {
     Iq(#[from] crate::request::IqError),
     #[error("the connection bound to this operation has retired")]
     StaleConnectionGeneration,
-    /// Last-resort catch-all for internal failures threaded through `?` that do
-    /// not (yet) have a dedicated variant. Formatting retains known typed
-    /// diagnostics; `source()` preserves the complete error for downcast.
-    #[error("internal client error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Debug for ClientError {
@@ -1506,10 +1525,6 @@ impl std::fmt::Debug for ClientError {
             Self::EncryptSend(e) => f.debug_tuple("EncryptSend").field(e).finish(),
             Self::Iq(e) => f.debug_tuple("Iq").field(e).finish(),
             Self::StaleConnectionGeneration => f.write_str("StaleConnectionGeneration"),
-            Self::Internal(e) => f
-                .debug_tuple("Internal")
-                .field(&wacore::diagnostics::ErrorSummary(e.as_ref()))
-                .finish(),
         }
     }
 }
@@ -1549,7 +1564,6 @@ impl std::fmt::Display for ConnectStage {
 /// Failure modes of [`Client::connect`] and of the readiness waiters
 /// ([`Client::wait_for_socket_ready`], [`Client::wait_for_session_ready`]).
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum ConnectError {
     #[cfg(feature = "mobile-core")]
     #[error("failed to persist mobile credentials before connecting")]
@@ -1693,6 +1707,10 @@ pub(crate) struct OfflineSyncMetrics {
 
 type ResponseWaiterSender = futures::channel::oneshot::Sender<Arc<wacore_binary::OwnedNodeRef>>;
 
+type TimedAckPayload = (Arc<wacore_binary::OwnedNodeRef>, wacore::time::Instant);
+type TimedAckSender = futures::channel::oneshot::Sender<TimedAckPayload>;
+type TimedAckReceiver = futures::channel::oneshot::Receiver<TimedAckPayload>;
+
 /// What a streaming waiter is handed when its response arrives.
 pub(crate) enum StreamedResponse<'s, 'a> {
     /// An `<iq type="result">` decoded on demand: the stream stands inside the
@@ -1719,9 +1737,21 @@ pub(crate) type StreamSink = Box<dyn FnOnce(StreamedResponse<'_, '_>)>;
 pub(crate) enum ResponseWaiter {
     /// Classic request/response: hand the node to whoever is awaiting it.
     Iq(ResponseWaiterSender),
+    /// A scheduled publish/cancel ack, stamped with its arrival
+    /// instant at delivery: the settler's deadline decision must
+    /// use when the ack arrived, not when the settler next polls,
+    /// or a timely rejection buffered across the deadline is lost.
+    TimedAck(TimedAckSender),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
-    GroupPhash(PhashWaiter, crate::send::group_repair::GroupSendSnapshot),
+    /// Boxed: the snapshot sits in every bucket of the retained
+    /// waiter map, so its inline size is paid per bucket even when
+    /// no group send is in flight; one allocation per group send
+    /// keeps idle retention flat as the snapshot grows.
+    GroupPhash(
+        PhashWaiter,
+        Box<crate::send::group_repair::GroupSendSnapshot>,
+    ),
     /// A status stanza carrying an SKDM: the recipients are marked warm only
     /// once the server acks, never on the write. See [`StatusSkdmWaiter`].
     StatusSkdm(StatusSkdmWaiter),
@@ -1904,7 +1934,7 @@ impl ResponseWaiterMap {
                 waiter.registered_epoch >= epoch
             }
             ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
-            ResponseWaiter::Iq(_) | ResponseWaiter::Stream(_) => true,
+            ResponseWaiter::Iq(_) | ResponseWaiter::TimedAck(_) | ResponseWaiter::Stream(_) => true,
         });
         self.sweep_epoch = self.sweep_epoch.wrapping_add(1);
     }
@@ -2028,7 +2058,7 @@ impl SessionState {
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
         }
-        if snapshot.close_cause() == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+        if snapshot.close_cause() != wacore::session_engine::lifecycle::CloseCause::Unmarked {
             bits |= Self::UNEXPECTED_CLOSE;
         }
         bits
@@ -2237,6 +2267,10 @@ pub struct Client {
     /// Counts entries into the parked publication above.
     #[cfg(test)]
     pub(crate) media_conn_test_in_store: AtomicU32,
+    /// Test gate parked after a fatal sync outcome is classified and
+    /// before its caller decides what to do with it.
+    #[cfg(test)]
+    pub(crate) fatal_sync_outcome_gate: std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>,
 
     #[cfg(feature = "client-lifecycle")]
     pub(crate) login_transition: std::sync::Mutex<()>,
@@ -2425,6 +2459,16 @@ pub struct Client {
 
     pub(crate) pending_retries: Arc<std::sync::Mutex<crate::retry::PendingRetries>>,
 
+    /// Admission ceiling for detached retry-receipt tasks. Independent of
+    /// the message-processing permit pool: owners are detached continuations
+    /// and never participate in drain/live quiescence. See
+    /// [`crate::retry::RETRY_TASK_CAPACITY`].
+    pub(crate) retry_task_permits: Arc<async_lock::Semaphore>,
+
+    /// Receipts dropped since the last successful retry-task admission,
+    /// for the aggregated saturation diagnostic. Reset on recovery.
+    pub(crate) retry_task_saturation_drops: AtomicUsize,
+
     /// Message IDs of sent group-history bundles and notices with their
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
     /// retry handling skip sender-key repair for pairwise bundles even on
@@ -2451,6 +2495,13 @@ pub struct Client {
     /// BadMac etc.). Matches WhatsApp Web's MAX_RETRY = 5 behavior.
     pub(crate) message_retry_counts:
         Cache<String, (u8, Option<wacore::protocol::retry::RetryReason>)>,
+
+    /// Lazily built bounded BadMac recovery tracker for the opt-in
+    /// diagnostic counters. It stays empty, and costs one atomic load on
+    /// the success path, until the first recorded failure builds it.
+    /// Compiled out unless `metrics` is enabled.
+    #[cfg(feature = "metrics")]
+    pub(crate) diag_recovery: std::sync::OnceLock<crate::diag::RecoveryTracker>,
 
     /// Per-peer timestamp of the last forced session recreate via the
     /// "no keys + retry≥2 + >1h since last" path (whatsmeow parity).
@@ -2787,7 +2838,17 @@ pub struct Client {
     pub(crate) synchronous_ack: bool,
 
     /// HTTP client for making HTTP requests (media upload/download, version fetching)
-    pub(crate) http_client: Arc<dyn crate::http::HttpClient>,
+    pub(crate) http_client: crate::http::AnyHttpClient,
+
+    /// Erased view of [`Self::http_client`] handed out by
+    /// [`Self::http_client`] accessor. Kept beside the typed field so the
+    /// accessor's `Arc<dyn HttpClient>` signature survives the frozen 0.9.0
+    /// compatibility baseline; internal paths dispatch on the typed field.
+    /// Gated on `ureq-client`: without the bundled adapter the typed field
+    /// cannot hold a direct arm, the accessor reaches the erased Arc through
+    /// it, and the extra slot would grow Client in retention builds.
+    #[cfg(feature = "ureq-client")]
+    pub(crate) http_client_erased: Arc<dyn crate::http::HttpClient>,
 
     /// Version override for testing or manual specification
     pub(crate) override_version: Option<(u32, u32, u32)>,

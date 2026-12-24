@@ -1,6 +1,6 @@
 [package]
 name = "whatsapp-rust-tokio-transport"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -38,6 +38,9 @@ tokio-websockets = { version = "0.13.3", features = [
     "sha1_smol",
 ] }
 wacore = { workspace = true }
+# Used by the default root store unless `danger-skip-tls-verify` removes it,
+# so an all-features build reports this crate as unused. That warning is the
+# resigned false positive; the lints table below allows it for this package.
 webpki-roots = "1.0.10"
 
 [dev-dependencies]

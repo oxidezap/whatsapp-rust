@@ -32,6 +32,9 @@ pub mod requests;
 #[cfg(feature = "voip-control")]
 pub mod voip_control;
 
+#[cfg(feature = "voip-control")]
+pub mod voip_builders;
+
 #[cfg(feature = "sdk")]
 pub mod groups_lookup;
 

@@ -121,7 +121,7 @@ fn signed_group_response(users: &[Jid]) -> DeviceListResponse {
     }
 }
 
-fn registry_record_with_device(user: &Jid, device: u16) -> DeviceListRecord {
+pub(super) fn registry_record_with_device(user: &Jid, device: u16) -> DeviceListRecord {
     DeviceListRecord {
         user: user.user.as_str().into(),
         devices: [DeviceInfo::new(0, None), DeviceInfo::new(device, Some(1))].into(),
@@ -578,7 +578,7 @@ async fn group_resolution_falls_back_to_the_primary_of_a_refused_participant() {
     client.signal_shutdown_sync();
 }
 
-async fn drive_refused_group_resolve(
+pub(super) async fn drive_refused_group_resolve(
     client: &Arc<Client>,
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
     users: Vec<Jid>,
@@ -897,6 +897,39 @@ async fn seed_reciprocal_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
         .await;
 }
 
+#[tokio::test]
+async fn supersession_matches_hosted_accounts_and_only_their_known_aliases() {
+    let (client, _) = create_iq_test_client().await;
+    let pn = Jid::pn("12025550127");
+    let alias = Jid::lid("100000000000127");
+    let unrelated = Jid::lid(pn.user.as_str());
+    seed_reciprocal_alias(&client, &pn, &alias).await;
+
+    let mapped = [pn.with_device(1), alias.with_device_hosting(2, true)];
+    let independent = [
+        unrelated.with_device(3),
+        unrelated.with_device_hosting(4, true),
+    ];
+    for account in [&pn, &alias, &unrelated] {
+        for hosted in [false, true] {
+            let mut cached = [mapped.as_slice(), independent.as_slice()].concat();
+            client
+                .remove_superseded_cached_devices(
+                    &mut cached,
+                    &[account.with_device_hosting(5, hosted)],
+                )
+                .await;
+            let expected = if account == &unrelated {
+                &mapped
+            } else {
+                &independent
+            };
+            assert_eq!(cached.as_slice(), expected, "{account}, hosted={hosted}");
+        }
+    }
+    client.signal_shutdown_sync();
+}
+
 /// A first identity installed only under the known LID alias ends the
 /// skip: the fallback reads both namespaces, so skipping on the phone
 /// namespace alone would silently drop the member.
@@ -1177,5 +1210,1013 @@ async fn group_absent_hosted_user_keeps_hosted_fallback_namespace() {
         "the fallback stays in the requested hosted namespace: {devices:?}"
     );
     assert!(!devices.contains(&Jid::pn("12025550234")));
+    client.signal_shutdown_sync();
+}
+
+/// The confirmed-absent batch rides to the result on the guarded verdict
+/// alone. The refused primary comes back directly, the cached sibling
+/// keeps its probed devices, no IQ is spent, and the view stays partial.
+#[tokio::test]
+async fn group_confirmed_absent_batch_keeps_primaries_directly() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550441");
+    let accepted = Jid::pn("12025550442");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert!(kinds.is_empty(), "confirmed batch spends no IQ: {kinds:?}");
+    let (devices, complete) = second.unwrap();
+    assert!(!complete, "the fallback view must not read as complete");
+    assert!(
+        devices.contains(&refused.to_non_ad()),
+        "confirmed primary preserved directly: {devices:?}"
+    );
+    assert!(devices.contains(&accepted.with_device(2)));
+    assert_eq!(
+        devices
+            .iter()
+            .filter(|device| device.user == refused.user)
+            .count(),
+        1,
+        "confirmed primary must not be duplicated: {devices:?}"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A generation move while the absent check waits must not combine warm
+/// rows probed under the old generation with the replacement fetch. The
+/// operation re-reads the full input under the live generation before
+/// claiming, so the cached sibling serves its replacement row, not the
+/// stale one from the first probe.
+#[tokio::test]
+async fn group_generation_change_rereads_cached_sibling_before_fetch() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550431");
+    let accepted = Jid::pn("12025550432");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    let (first_devices, _) = first.unwrap();
+    assert!(first_devices.contains(&accepted.with_device(2)));
+
+    let hosted = Jid::pn("12025550143");
+    let mut record = registry_record_with_device(&hosted, 7);
+    record.devices[1] = record.devices[1].with_hosting(true);
+    client.update_device_list(record).await.unwrap();
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let mut drive_users = users;
+    drive_users.push(hosted.with_device_hosting(0, true));
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client
+        .update_device_list(registry_record_with_device(&accepted, 9))
+        .await
+        .unwrap();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "the stale sample loses only the skip, on the live generation"
+    );
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    let hosted_devices: Vec<_> = devices
+        .iter()
+        .filter(|d| d.user == hosted.user)
+        .cloned()
+        .collect();
+    assert_eq!(
+        hosted_devices,
+        [hosted.clone(), hosted.with_device_hosting(7, true)]
+    );
+    assert!(
+        devices.contains(&accepted.with_device(9)),
+        "sibling serves its replacement row: {devices:?}"
+    );
+    assert!(
+        !devices.contains(&accepted.with_device(2)),
+        "stale sibling row leaked into the result: {devices:?}"
+    );
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
+/// Production-caller twin of the direct `reread_cold_input` hosted
+/// test below. A warm sibling whose record carries an ordinary primary
+/// and a hosted companion is recaptured after a generation move: the
+/// reread replaces the first probe wholesale, so the replacement
+/// companion replaces the stale one and every device appears once.
+#[tokio::test]
+async fn group_generation_change_recaptures_warm_hosted_companion_once() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550581");
+    let warm = Jid::pn("12025550582");
+    let hosted_record = |companion: u16| DeviceListRecord {
+        user: warm.user.as_str().into(),
+        devices: [
+            DeviceInfo::new(0, None),
+            DeviceInfo::new(companion, Some(1)).with_hosting(true),
+        ]
+        .into(),
+        raw_id: Some(1),
+        timestamp: 2,
+        phash: None,
+    };
+    let count = |devices: &[Jid], jid: &Jid| devices.iter().filter(|device| *device == jid).count();
+    client.update_device_list(hosted_record(7)).await.unwrap();
+    let users = vec![refused.clone(), warm.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    let (first_devices, _) = first.unwrap();
+    assert_eq!(count(&first_devices, &warm.with_device(0)), 1);
+    assert_eq!(
+        count(&first_devices, &warm.with_device_hosting(7, true)),
+        1,
+        "warm hosted companion served once before the move: {first_devices:?}"
+    );
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client.update_device_list(hosted_record(9)).await.unwrap();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "the stale sample loses only the skip, on the live generation"
+    );
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    let warm_devices: Vec<&Jid> = devices
+        .iter()
+        .filter(|device| device.user == warm.user)
+        .collect();
+    assert_eq!(
+        warm_devices.len(),
+        2,
+        "warm sibling recaptured with each device exactly once: {devices:?}"
+    );
+    assert_eq!(count(&devices, &warm.with_device(0)), 1);
+    assert_eq!(count(&devices, &warm.with_device_hosting(9, true)), 1);
+    assert_eq!(count(&devices, &warm.with_device_hosting(7, true)), 0);
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
+/// The same barrier with the shutdown signal fired and no generation
+/// move. The pre-claim restart must not claim a replacement fetch on the
+/// fired signal. The operation stops with the connection error and
+/// spends no IQ.
+#[tokio::test]
+async fn group_shutdown_during_absent_check_stops_without_a_fetch() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550451");
+    let accepted = Jid::pn("12025550452");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    let generation_before = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    client.notify_connection_shutdown();
+    assert_eq!(
+        client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire),
+        generation_before,
+        "this shutdown path must not bump the generation"
+    );
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert!(
+        kinds.is_empty(),
+        "no replacement fetch was claimed: {kinds:?}"
+    );
+    let error = second.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "operation stops with the connection error: {error}"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Real connection cleanup fires the old shutdown signal, moves the
+/// generation, and installs a fresh unfired signal. A scope captured
+/// before that cleanup must stop, not recapture into the fresh signal and
+/// claim a replacement fetch. The joiner is parked before its first
+/// claim, exactly like the generation-only sibling control.
+#[tokio::test]
+async fn group_fired_old_signal_with_generation_move_never_recaptures() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550461");
+    let accepted = Jid::pn("12025550462");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    // Cleanup order: fire the old signal, move the generation, install a
+    // fresh unfired signal. The parked operation captured the old signal.
+    client.notify_connection_shutdown();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    client.reset_connection_shutdown();
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert!(
+        kinds.is_empty(),
+        "no replacement fetch may be claimed: {kinds:?}"
+    );
+    let error = second.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "operation stops with the connection error: {error}"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Drive a parked identity bootstrap to completion: bundle replies
+/// are refused, identity queries answer empty, and any device-list
+/// query answers with signed rows.
+async fn drive_parked_identity_task<T>(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    requests: &mut usize,
+    parked: &mut tokio::task::JoinHandle<T>,
+) -> T {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                done = &mut *parked => break done.unwrap(),
+                iq = decode_sent_iq(transport, *requests) => {
+                    let node = iq.get().clone();
+                    let id = node.attrs().optional_string("id").unwrap().into_owned();
+                    *requests += 1;
+                    let response = if node.get_optional_child("usync").is_some() {
+                        let requested: Vec<Jid> = node
+                            .get_optional_child("usync")
+                            .unwrap()
+                            .get_optional_child("list")
+                            .unwrap()
+                            .children()
+                            .unwrap()
+                            .iter()
+                            .map(|user| user.attrs().optional_jid("jid").unwrap())
+                            .collect();
+                        let rows: Vec<_> = requested
+                            .iter()
+                            .map(|user| {
+                                adv_wire_response(user, signed_key_index_bytes(vec![1], 1))
+                                    .get_optional_child("usync")
+                                    .unwrap()
+                                    .get_optional_child("list")
+                                    .unwrap()
+                                    .children()
+                                    .unwrap()[0]
+                                    .clone()
+                            })
+                            .collect();
+                        NodeBuilder::new("iq")
+                            .attr("type", "result")
+                            .children([
+                                NodeBuilder::new("usync")
+                                    .children([NodeBuilder::new("list").children(rows).build()])
+                                    .build(),
+                            ])
+                            .build()
+                    } else if node.get_optional_child("identity").is_some() {
+                        NodeBuilder::new("iq")
+                            .attr("id", id.as_str())
+                            .attr("type", "result")
+                            .children([NodeBuilder::new("list").build()])
+                            .build()
+                    } else {
+                        NodeBuilder::new("iq")
+                            .attr("id", id.as_str())
+                            .attr("type", "error")
+                            .attr("from", "s.whatsapp.net")
+                            .children([NodeBuilder::new("error")
+                                .attr("code", "400")
+                                .attr("text", "bad-request")
+                                .build()])
+                            .build()
+                    };
+                    answer_iq(client, &id, &response).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("parked identity bootstrap must finish")
+}
+
+/// A hash-only device update forgets only the resolved contact, before
+/// enqueueing its refresh. An identity answer sampled before the update
+/// must not record its absent verdict over the forget, even when the
+/// contact has no registry row and no verdict was cached yet. An
+/// unrelated contact's remembered verdict survives untouched. The same
+/// empty identity answers without the update do record a reusable
+/// verdict, proven on a control contact first.
+#[tokio::test]
+async fn hashed_update_retries_an_inflight_contact_refresh() {
+    use crate::handlers::notification::handle_devices_notification;
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, transport) = create_iq_test_client().await;
+    // The online refresh binds a device-refresh scope at schedule
+    // time, which only captures on an authenticated connection.
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("12025550531");
+    let lid = Jid::lid("100000000000001");
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            lid.user.as_str(),
+            phone.user.as_str(),
+            LearningSource::DeviceNotification,
+        ))
+        .await;
+    seed_adv_primary(&client, &lid).await;
+    client
+        .schedule_unknown_device_sync(lid.clone(), false)
+        .await;
+    let first = decode_sent_iq(&transport, 0).await;
+    let notification = NodeBuilder::new("notification")
+        .attr("type", "devices")
+        .attr("from", "19990000046@s.whatsapp.net")
+        .children([NodeBuilder::new("update").attr("hash", "s7oK").build()])
+        .build();
+    handle_devices_notification(&client, &notification.as_node_ref()).await;
+    let first_id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &first_id,
+        &adv_wire_response(&lid, signed_key_index_bytes(vec![1], 1)),
+    )
+    .await;
+    let retry = decode_sent_iq(&transport, 1).await;
+    let retry_id = retry
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &retry_id,
+        &adv_wire_response(&lid, signed_key_index_bytes(vec![1], 1)),
+    )
+    .await;
+    crate::test_utils::poll_until("refresh to release its claim", || {
+        client.pending_device_sync.len() == 0
+    })
+    .await;
+    assert!(client.get_devices_from_registry(&lid).await.is_some());
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn hashed_update_forgets_resolved_contact_and_blocks_stale_verdict() {
+    use crate::handlers::notification::handle_devices_notification;
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, transport) = create_iq_test_client().await;
+    let unrelated = Jid::pn("12025550532");
+    let a_pn = Jid::pn("12025550531");
+    let a_lid = Jid::lid("100000000000001");
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![unrelated.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            a_lid.user.as_str(),
+            a_pn.user.as_str(),
+            LearningSource::DeviceNotification,
+        ))
+        .await;
+    // Control: the same empty identity answers through a group
+    // identity bootstrap, with no device update in between, record a
+    // reusable absent verdict.
+    let control_pn = Jid::pn("12025550533");
+    let control_lid = Jid::lid("100000000000003");
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            control_lid.user.as_str(),
+            control_pn.user.as_str(),
+            LearningSource::DeviceNotification,
+        ))
+        .await;
+    let mut control_parked = tokio::spawn({
+        let running = client.clone();
+        let control_pn = control_pn.clone();
+        async move {
+            running
+                .ensure_adv_account_identity_for_refresh(&control_pn, true, None)
+                .await
+        }
+    });
+    let control_result =
+        drive_parked_identity_task(&client, &transport, &mut requests, &mut control_parked).await;
+    let control_error = control_result.unwrap_err();
+    assert!(
+        control_error.to_string().contains("identity"),
+        "control bootstrap fails on the absent identity: {control_error}"
+    );
+    let (control_resolve, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![control_pn.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert!(
+        kinds.is_empty(),
+        "control verdict is reusable without the update: {kinds:?}"
+    );
+    control_resolve.unwrap();
+    // Park A's bundle reply on a group identity bootstrap: the miss
+    // snapshot is already taken, and no identity answer has landed
+    // yet. The bootstrap records the verdict over the empty answers,
+    // so a forget landing during the park must make that recorded
+    // verdict stale through its topology touch alone.
+    let mut parked = tokio::spawn({
+        let running = client.clone();
+        let a_pn = a_pn.clone();
+        async move {
+            running
+                .ensure_adv_account_identity_for_refresh(&a_pn, true, None)
+                .await
+        }
+    });
+    let mut bundle_iq = None;
+    for _ in 0..6 {
+        let iq = decode_sent_iq(&transport, requests).await;
+        let node = iq.get().clone();
+        requests += 1;
+        if node.get_optional_child("key").is_some() {
+            bundle_iq = Some(iq);
+            break;
+        }
+        assert!(
+            node.get_optional_child("usync").is_some(),
+            "unexpected IQ before bundle: {}",
+            node.tag.as_ref()
+        );
+        let id = node.attrs().optional_string("id").unwrap().into_owned();
+        let requested: Vec<Jid> = node
+            .get_optional_child("usync")
+            .unwrap()
+            .get_optional_child("list")
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .map(|user| user.attrs().optional_jid("jid").unwrap())
+            .collect();
+        let rows: Vec<_> = requested
+            .iter()
+            .map(|user| {
+                adv_wire_response(user, signed_key_index_bytes(vec![1], 1))
+                    .get_optional_child("usync")
+                    .unwrap()
+                    .get_optional_child("list")
+                    .unwrap()
+                    .children()
+                    .unwrap()[0]
+                    .clone()
+            })
+            .collect();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").children(rows).build()])
+                .build()])
+            .build();
+        answer_iq(&client, &id, &response).await;
+    }
+    let bundle_iq = bundle_iq.expect("bundle IQ must be parked");
+    client
+        .offline_sync_metrics
+        .active
+        .store(true, std::sync::atomic::Ordering::Release);
+    let notification = NodeBuilder::new("notification")
+        .attr("type", "devices")
+        .attr("from", "19990000046@s.whatsapp.net")
+        .children([NodeBuilder::new("update").attr("hash", "s7oK").build()])
+        .build();
+    handle_devices_notification(&client, &notification.as_node_ref()).await;
+    assert!(
+        client
+            .pending_device_sync
+            .contains_for_test(&a_lid.to_non_ad()),
+        "hashed contact enqueued for refresh"
+    );
+    let bundle_id = bundle_iq
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let refused = NodeBuilder::new("iq")
+        .attr("id", bundle_id.as_str())
+        .attr("type", "error")
+        .attr("from", "s.whatsapp.net")
+        .children([NodeBuilder::new("error")
+            .attr("code", "400")
+            .attr("text", "bad-request")
+            .build()])
+        .build();
+    answer_iq(&client, &bundle_id, &refused).await;
+    // Remaining identity answers land after the forget touch.
+    let parked_result =
+        drive_parked_identity_task(&client, &transport, &mut requests, &mut parked).await;
+    let parked_error = parked_result.unwrap_err();
+    assert!(
+        parked_error.to_string().contains("identity"),
+        "group bootstrap fails on the absent identity: {parked_error}"
+    );
+    // The recorded verdict is stale over the forget touch: the next
+    // resolve fetches again instead of skipping on it.
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![a_pn.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    let mut sorted_kinds = kinds.clone();
+    sorted_kinds.sort_unstable();
+    assert_eq!(
+        sorted_kinds,
+        ["bundle", "identity", "identity", "usync"],
+        "forgotten contact fetches again (alias and primary identity queries)"
+    );
+    second.unwrap();
+    // The unrelated verdict was not flushed by the hashed forget.
+    let (third, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![unrelated.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert!(kinds.is_empty(), "unrelated verdict retained: {kinds:?}");
+    third.unwrap();
+    client.signal_shutdown_sync();
+}
+
+/// Shutdown racing the absent check's guard acquisition. The check is
+/// parked on the refused primary's session lock when the signal fires;
+/// it must stop before the lock is released, with no wire query spent.
+#[tokio::test]
+async fn group_absent_check_stops_on_shutdown_before_lock_release() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550551");
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![a.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    let lock = client
+        .session_lock_for(a.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let victim = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), victim)
+        .await
+        .expect("victim must stop before the session lock is released")
+        .unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "victim stops with the connection error: {error}"
+    );
+    assert_eq!(transport.sent_count(), 3, "no replacement fetch was sent");
+    drop(guard);
+    client.signal_shutdown_sync();
+}
+
+/// Shutdown racing the absent check's identity read, after its guards
+/// are held. The backend read parks in the gate; firing shutdown must
+/// stop the caller, releasing the guards, before the read is released.
+#[tokio::test]
+async fn group_absent_check_stops_on_shutdown_during_identity_read() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    probe.gate_method = "load_identity";
+    probe.gate_once = true;
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let a = Jid::pn("12025550551");
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![a.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    client.signal_cache.clear().await;
+    gate_enabled.store(true, Ordering::Release);
+    let victim = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("identity read must reach the gate after guard acquisition")
+        .expect("gate channel open");
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), victim)
+        .await
+        .expect("victim must stop before the identity read is released")
+        .unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "victim stops with the connection error: {error}"
+    );
+    assert_eq!(transport.sent_count(), 3, "no replacement fetch was sent");
+    release_tx.send(()).await.unwrap();
+    client.signal_shutdown_sync();
+}
+
+/// Shutdown racing the group primary fallback read. B is omitted from
+/// the leader reply, so the resolve ends unresolved for B and falls
+/// back to B's primary after a stored-identity read. That read parks
+/// in the gate; firing shutdown must stop the resolve with the
+/// connection error before the read is released.
+#[tokio::test]
+async fn group_fallback_stops_on_shutdown_during_identity_read() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    probe.gate_method = "load_identity";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let a = Jid::pn("12025550751");
+    let b = Jid::pn("12025550752");
+    seed_adv_primary(&client, &a).await;
+    gate_enabled.store(true, Ordering::Release);
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let row_a = adv_wire_response(&a, signed_key_index_bytes(vec![1], 1))
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()[0]
+        .clone();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children([row_a]).build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &response).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("fallback identity read must reach the gate")
+        .expect("gate channel open");
+    assert!(
+        !leader.is_finished(),
+        "leader is parked in the fallback read"
+    );
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must stop on shutdown before the read is released")
+        .unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "leader stops with the connection error: {error}"
+    );
+    release_tx.send(()).await.unwrap();
+    client.signal_shutdown_sync();
+}
+
+/// Shutdown racing the pre-claim reread probe. The victim is parked in
+/// the absent check, its generation moves, and the restart reread parks
+/// in the backend gate. Firing shutdown must stop it with the connection
+/// error before the gate is released, with no replacement fetch.
+#[tokio::test]
+async fn reread_stops_on_shutdown_before_probe_release() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::types::jid::JidExt as _;
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    probe.gate_method = "after:get_devices_batch";
+    probe.gate_once = true;
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let refused = Jid::pn("12025550561");
+    let accepted = Jid::pn("12025550562");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    let mut sorted_kinds = kinds.clone();
+    sorted_kinds.sort_unstable();
+    assert_eq!(sorted_kinds, ["bundle", "identity", "usync"]);
+    first.unwrap();
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let victim = tokio::spawn({
+        let running = client.clone();
+        let users = users.clone();
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client
+        .update_device_list(registry_record_with_device(&accepted, 9))
+        .await
+        .unwrap();
+    client.connection_generation.fetch_add(1, Ordering::AcqRel);
+    gate_enabled.store(true, Ordering::Release);
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("reread probe must reach the gate")
+        .expect("gate channel open");
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), victim)
+        .await
+        .expect("victim must stop before the probe gate is released")
+        .unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "victim stops with the connection error: {error}"
+    );
+    assert_eq!(transport.sent_count(), requests, "no replacement fetch");
+    release_tx.send(()).await.unwrap();
+    client.signal_shutdown_sync();
+}
+
+/// Reread subjects are the caller's preserved normalized inputs, never
+/// forms inferred back from returned devices. A hosted sibling keeps its
+/// hosted namespace, a warm primary keeps its rows, and the cold subject
+/// comes back pending exactly once.
+#[tokio::test]
+async fn reread_preserves_input_subjects_including_hosted() {
+    let (client, _transport) = create_iq_test_client().await;
+    let warm = Jid::pn("12025550571");
+    let hosted = Jid::new("100000000000777", wacore_binary::Server::Hosted);
+    let cold = Jid::pn("12025550573");
+    client
+        .update_device_list(registry_record_with_device(&warm, 7))
+        .await
+        .unwrap();
+    client
+        .update_device_list(registry_record_with_device(&hosted, 9))
+        .await
+        .unwrap();
+    let scope = ColdFetchScope::capture(&client);
+    let mut all_devices = vec![hosted.with_device(9)];
+    let mut pending = vec![cold.clone()];
+    let mut unresolved = Vec::new();
+    client
+        .reread_cold_input(
+            &scope,
+            &[warm.clone(), hosted.clone(), cold.clone()],
+            &mut all_devices,
+            &mut pending,
+            &mut unresolved,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending, vec![cold.clone()]);
+    assert_eq!(all_devices.len(), 4, "no duplicates: {all_devices:?}");
+    assert!(all_devices.contains(&warm.with_device(0)));
+    assert!(all_devices.contains(&warm.with_device(7)));
+    // The registry reconstructs hosted records in PN form, as the entry
+    // probe does. Preserving the hosted subject keeps the sibling
+    // resolved (not pending) with exactly its two record devices.
+    let hosted_devices: Vec<&Jid> = all_devices
+        .iter()
+        .filter(|device| device.user == hosted.user)
+        .collect();
+    assert_eq!(
+        hosted_devices.len(),
+        2,
+        "hosted sibling once: {all_devices:?}"
+    );
+    assert!(hosted_devices.iter().any(|device| device.device == 9));
     client.signal_shutdown_sync();
 }

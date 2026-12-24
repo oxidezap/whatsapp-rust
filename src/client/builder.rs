@@ -225,7 +225,7 @@ pub struct ClientBuilder {
     runtime: Option<Arc<dyn Runtime>>,
     persistence_manager: Option<Arc<PersistenceManager>>,
     transport_factory: Option<Arc<dyn TransportFactory>>,
-    http_client: Option<Arc<dyn HttpClient>>,
+    http_client: Option<crate::http::AnyHttpClient>,
     options: ClientOptions,
     // Keep unused extension configuration to one null pointer. The typed
     // assembly payload is allocated only when an extension is registered.
@@ -403,16 +403,29 @@ impl ClientBuilder {
     }
 
     /// Move a concrete HTTP client into this builder, without requiring Clone.
+    /// The client is erased into
+    /// [`AnyHttpClient::Erased`](crate::http::AnyHttpClient::Erased); pass
+    /// [`Self::with_typed_http_client`] to keep a bundled adapter on its
+    /// direct dispatch arm.
     pub fn with_http_client<H>(mut self, http_client: H) -> Self
     where
         H: HttpClient + 'static,
     {
-        self.http_client = Some(Arc::new(http_client));
+        self.http_client = Some(crate::http::AnyHttpClient::erased(Arc::new(http_client)));
         self
     }
 
     /// Reuse an already-shared HTTP client and its pool across sessions.
     pub fn with_http_client_arc(mut self, http_client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = Some(crate::http::AnyHttpClient::erased(http_client));
+        self
+    }
+
+    /// Install an already-closed-dispatch HTTP client, for example an
+    /// `AnyHttpClient::ureq` over the bundled adapter when the `ureq-client`
+    /// feature is enabled, or a handle cloned from
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
+    pub fn with_typed_http_client(mut self, http_client: crate::http::AnyHttpClient) -> Self {
         self.http_client = Some(http_client);
         self
     }
@@ -647,9 +660,9 @@ impl ClientBuilder {
 
     /// A/B props to keep from the server's catalog, on top of the ones the
     /// library reads itself, so the application can read them with
-    /// [`Client::ab_prop_enabled`]. The client discards every prop it does not
-    /// watch while the catalog streams in, so the set is fixed here, before
-    /// the first fetch. Accumulates across calls.
+    /// [`Client::ab_prop_enabled`] or [`Client::ab_prop_str`]. The client
+    /// discards every prop it does not watch while the catalog streams in, so
+    /// the set is fixed here, before the first fetch. Accumulates across calls.
     pub fn with_watched_ab_props(mut self, props: impl IntoIterator<Item = AbProp>) -> Self {
         self.options.watched_ab_props.extend(props);
         self
@@ -896,7 +909,7 @@ impl ClientBuilder {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn TransportFactory>,
-        http_client: Arc<dyn HttpClient>,
+        http_client: crate::http::AnyHttpClient,
     ) -> Result<ClientBuild, ClientBuilderError> {
         let options = self.options;
         #[cfg(feature = "plugins")]
@@ -1464,6 +1477,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for CountingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.spawns.fetch_add(1, Ordering::SeqCst);
             TokioRuntime.spawn(future)
@@ -1930,6 +1948,14 @@ mod tests {
             client.ab_prop_enabled(AURA_PINNED_CHATS_ENABLED).await,
             None
         );
+        assert_eq!(
+            client
+                .ab_prop_str(AURA_PINNED_CHATS_BENEFIT_ACTIVE)
+                .await
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(client.ab_prop_str(AURA_PINNED_CHATS_ENABLED).await, None);
         client.signal_shutdown_sync();
     }
 
@@ -2049,7 +2075,7 @@ mod tests {
                 runtime,
                 persistence_manager.clone(),
                 Arc::new(MockTransportFactory::new()),
-                Arc::new(MockHttpClient),
+                crate::http::AnyHttpClient::erased(Arc::new(MockHttpClient)),
                 None,
                 CacheConfig::default(),
                 extensions,

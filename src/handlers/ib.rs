@@ -46,10 +46,14 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
     // and client expiration both await), so dirty work raised by this
     // bulletin stays attributed to the connection that sent it even if a
     // reconnect lands while a later child is handled. Both barrier classes
-    // share it. Spawned rather than awaited: the clean IQs are answered by
-    // the read loop this handler runs on, so awaiting one inline would
-    // deadlock waiting for a response nobody can deliver.
+    // share it. The per-connection shutdown signal is captured with it:
+    // a connection can end through that signal without a generation
+    // change, and admission must see both. Spawned rather than awaited:
+    // the clean IQs are answered by the read loop this handler runs on, so
+    // awaiting one inline would deadlock waiting for a response nobody
+    // can deliver.
     let scope = client.sync_scope(None);
+    let shutdown = client.connection_shutdown_signal();
     let mut waiting_bits: Vec<DirtyBit> = Vec::new();
     let mut immediate_bits: Vec<DirtyBit> = Vec::new();
     for child in node.children().unwrap_or_default() {
@@ -228,10 +232,16 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
     }
 
     if !immediate_bits.is_empty() {
-        spawn_dirty_batch_task(client.clone(), immediate_bits, false, scope);
+        spawn_dirty_batch_task(
+            client.clone(),
+            immediate_bits,
+            false,
+            scope,
+            shutdown.clone(),
+        );
     }
     if !waiting_bits.is_empty() {
-        spawn_dirty_batch_task(client, waiting_bits, true, scope);
+        spawn_dirty_batch_task(client, waiting_bits, true, scope, shutdown);
     }
 }
 
@@ -241,12 +251,16 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
 /// syncd marker drives the app-state resync in the worker, and parking it
 /// behind the drain would delay unrelated app-state progress. WA Web
 /// clears in one IQ after concurrent handlers settle. Grouping here is by
-/// barrier compatibility instead: at most two clean IQs per bulletin.
+/// barrier compatibility instead: at most two clean IQs per bulletin,
+/// except a waiting batch whose bounded wait times out still draining:
+/// its newsletter bits clean at once and its groups bits clean after
+/// actual completion, in the same task.
 fn spawn_dirty_batch_task(
     client: Arc<Client>,
     bits: Vec<DirtyBit>,
     wait_for_offline: bool,
     scope: crate::client::SyncScope,
+    shutdown: wacore::runtime::ShutdownSignal,
 ) {
     let runtime = client.runtime.clone();
     runtime
@@ -255,8 +269,37 @@ fn spawn_dirty_batch_task(
             bits,
             wait_for_offline,
             scope,
+            shutdown,
         )))
         .detach();
+}
+
+/// Register quiet retry work for the dirty resync, resampling the live
+/// generation when it moves between the caller's rebind and the
+/// registration check. The helper admits only the sampled scope, so a
+/// move landing in that gap used to drop the work after the server
+/// already accepted the clean. Retries until registered or the client
+/// is terminal.
+async fn retain_dirty_work_quietly(
+    client: &Arc<Client>,
+    scope: crate::client::SyncScope,
+    requested: &[WAPatchName],
+) {
+    let owed = crate::client::BatchedSyncOutcome::all_retryable(requested);
+    if !client
+        .retain_until_admitted(scope, &mut |scope| {
+            client.retain_background_retry_quiet(
+                scope,
+                crate::client::SyncSettles::JustTheCollections,
+                requested,
+                &owed,
+                None,
+            )
+        })
+        .await
+    {
+        warn!("dirty resync work could not be retained before the client finished");
+    }
 }
 
 /// One barrier class to completion: optional offline wait, admission on
@@ -268,10 +311,24 @@ async fn run_dirty_batch(
     bits: Vec<DirtyBit>,
     wait_for_offline: bool,
     scope: crate::client::SyncScope,
+    shutdown: wacore::runtime::ShutdownSignal,
 ) {
     let needs_resync = bits
         .iter()
         .any(|bit| bit.dirty_type == DirtyType::SyncdAppState);
+    // Captured before the clean IQ: the post-clean resync's retirement
+    // check reads this signal, because a planned retirement fires it
+    // without bumping the generation the scope rebind below keys on.
+    let attempt_signal = client_clone.connection_shutdown_signal();
+
+    // Both cleans bind to the connection this batch was admitted on,
+    // captured before any wait: a clean goes on that socket or not at
+    // all, never on a replacement installed while the batch waited.
+    let bound = crate::client::OwnedBoundConnection::capture(
+        &client_clone,
+        scope.generation(),
+        shutdown.clone(),
+    );
 
     // Groups/newsletter_metadata: wait for offline sync per WAWebHandleDirtyBits.
     if wait_for_offline {
@@ -290,7 +347,119 @@ async fn run_dirty_batch(
         return;
     }
 
-    if let Err(e) = client_clone.clean_dirty_bits_batch(bits).await
+    // Groups bits refresh once before the class cleans, after the offline
+    // wait and admission. A failed refresh withholds only the groups bits;
+    // newsletter bits in the same class still clean. WA Web awaits
+    // queryAndUpdateAllGroupMetadata under the same offline wait and only
+    // then clears.
+    let bits = if bits.iter().any(|bit| bit.dirty_type == DirtyType::Groups) {
+        // One guard for both paths: a wait that timed out with the drain
+        // still running has not reached the point Web refreshes at, and a
+        // refresh that outlasted its connection must not clean on the
+        // replacement socket. Other wait callers keep their
+        // timeout-and-proceed shape; only this batch waits on.
+        let mut bits = bits;
+        if wait_for_offline
+            && !client_clone
+                .offline_sync_completed
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // The bounded wait returned while the drain is still running,
+            // possibly by waking on this connection's shutdown. Check the
+            // captured signal before splitting anything off: a retired
+            // connection must not clean on its replacement socket.
+            if client_clone.is_shutting_down()
+                || shutdown.is_fired()
+                || client_clone.admits(scope).is_err()
+            {
+                return;
+            }
+            // Newsletter bits clean on their own now; the groups bits stay
+            // in this Vec and this task, then wait for actual completion
+            // instead of being dropped. A failed newsletter clean does not
+            // drop the group work.
+            let newsletter_bits: Vec<DirtyBit> = bits
+                .extract_if(.., |bit| bit.dirty_type != DirtyType::Groups)
+                .collect();
+            if !newsletter_bits.is_empty() {
+                // Independent of the completion wait below: an unanswered
+                // newsletter clean must not hold the groups refresh and
+                // clean behind its reply. The detached clean runs under
+                // the same bound connection, so retirement stops it too,
+                // and the groups bits stay out of it either way.
+                match bound.clone() {
+                    Some(bound) => {
+                        let client2 = Arc::clone(&client_clone);
+                        let runtime = client2.runtime.clone();
+                        runtime
+                            .spawn(Box::pin(async move {
+                                let bound = bound.bind(&client2);
+                                if let Err(e) = client2
+                                    .clean_dirty_bits_batch_in_scope(newsletter_bits, &bound)
+                                    .await
+                                    && !client2.is_shutting_down()
+                                {
+                                    warn!("Failed to send clean dirty bits IQ: {e:?}");
+                                }
+                            }))
+                            .detach();
+                    }
+                    None => {
+                        warn!("Failed to send clean dirty bits IQ: not connected");
+                    }
+                }
+            }
+            if !wait_for_offline_completion(&client_clone, scope, &shutdown).await {
+                return;
+            }
+        }
+        let drained = !wait_for_offline
+            || client_clone
+                .offline_sync_completed
+                .load(std::sync::atomic::Ordering::Acquire);
+        let refreshed = drained
+            && match client_clone
+                .groups()
+                .refresh_participating_groups(scope, &shutdown)
+                .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    if !client_clone.is_shutting_down() {
+                        warn!(
+                            "Groups dirty-bit refresh did not complete ({error}); leaving the groups bits dirty"
+                        );
+                    }
+                    false
+                }
+            };
+        if client_clone.is_shutting_down()
+            || shutdown.is_fired()
+            || client_clone.admits(scope).is_err()
+        {
+            return;
+        }
+        if refreshed {
+            bits
+        } else {
+            bits.into_iter()
+                .filter(|bit| bit.dirty_type != DirtyType::Groups)
+                .collect()
+        }
+    } else {
+        bits
+    };
+
+    let final_clean = match &bound {
+        Some(bound) => {
+            let bound = bound.bind(&client_clone);
+            client_clone
+                .clean_dirty_bits_batch_in_scope(bits, &bound)
+                .await
+        }
+        None => Err(crate::request::IqError::NotConnected),
+    };
+    if let Err(e) = final_clean
         && !client_clone.is_shutting_down()
     {
         warn!("Failed to send clean dirty bits IQ: {e:?}");
@@ -314,7 +483,7 @@ async fn run_dirty_batch(
         );
     }
 
-    if needs_resync && !client_clone.is_shutting_down() {
+    if needs_resync {
         info!("syncd_app_state dirty -- re-syncing all app state collections");
         let requested = vec![
             WAPatchName::CriticalBlock,
@@ -323,36 +492,79 @@ async fn run_dirty_batch(
             WAPatchName::RegularHigh,
             WAPatchName::Regular,
         ];
-        let result = client_clone
-            .sync_collections_batched(requested.clone(), scope)
+        // Retired before the attempt even starts (the clean IQ above is
+        // an await retirement can cross): the server already took the
+        // dirty bit as clean, so the owed sync is retained quietly for
+        // the replacement now instead of being dropped with the attempt.
+        // A terminal client stops here, as everywhere below.
+        if attempt_signal.is_fired() || client_clone.is_shutting_down() {
+            if !client_clone.is_terminal() {
+                retain_dirty_work_quietly(&client_clone, scope, &requested).await;
+            }
+            return;
+        }
+        let (outcome, error) = client_clone
+            .sync_collections_batched_attempt(requested.clone(), scope)
             .await;
-        // Rebound again after the batch. The scope was pinned before
-        // it, so a reconnect during the sync would have
-        // `report_background_sync` discard the outcome — and with it
-        // the retry — for collections whose dirty bit the server
-        // already considers clean. Reporting against the live
-        // connection keeps the retry, and the outcome describes the
-        // collections either way.
+        // A reconnect during the batch moved the generation, or the
+        // captured attempt signal fired without one: this outcome
+        // belongs to the retired socket either way. Drop its
+        // classification entirely and retain the owed work quietly on
+        // the live connection instead. Same generation, signal quiet,
+        // reports as before.
         let mut scope = scope;
-        scope.rebind(
+        let moved = scope.rebind(
             client_clone
                 .connection_generation
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
-        // Reported unless the client is going away for good. A planned
-        // reconnect used to drop this, which took the retry with it —
-        // and the server already considers the dirty bit clean, so
-        // nothing would ask again. The scheduler rebinds once the
-        // replacement is live.
-        if !client_clone.is_terminal() {
-            client_clone.report_background_sync(
+        if moved || attempt_signal.is_fired() {
+            if !client_clone.is_terminal() {
+                retain_dirty_work_quietly(&client_clone, scope, &requested).await;
+            }
+        } else if !client_clone.is_terminal() {
+            // Reported unless the client is going away for good. A planned
+            // reconnect used to drop this, which took the retry with it —
+            // and the server already considers the dirty bit clean, so
+            // nothing would ask again. The scheduler rebinds once the
+            // replacement is live.
+            client_clone.report_background_attempt(
                 "app state re-sync after dirty notification",
                 scope,
                 crate::client::SyncSettles::JustTheCollections,
                 &requested,
-                result,
+                (outcome, error),
             );
         }
+    }
+}
+
+/// Wait for actual offline completion on the original connection, with no
+/// further timeout. The listener is registered before each completion
+/// check, so a completion that lands during the newsletter clean above is
+/// seen by the check instead of being lost between waits. Retirement
+/// (generation change or the captured shutdown signal) ends the wait.
+#[inline(never)]
+async fn wait_for_offline_completion(
+    client: &Client,
+    scope: crate::client::SyncScope,
+    shutdown: &wacore::runtime::ShutdownSignal,
+) -> bool {
+    let nscope = crate::client::NotificationScope::new(scope.generation(), shutdown);
+    loop {
+        let listener = client.offline_sync_notifier.listen();
+        if !nscope.is_current(client) {
+            return false;
+        }
+        if client
+            .offline_sync_completed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
+        let Some(()) = nscope.run(client, listener).await else {
+            return false;
+        };
     }
 }
 
@@ -791,6 +1003,7 @@ mod tests {
     #[tokio::test]
     async fn mixed_bulletin_cleans_by_barrier_class_without_delaying_app_state() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_drain_mode_for_tests();
         let collector = Arc::new(TestEventCollector::default());
         let _subscription = client.subscribe_handler(collector.clone());
@@ -854,8 +1067,27 @@ mod tests {
         );
 
         client.complete_offline_sync(0).await;
-        crate::test_utils::poll_until("waiting clean frame", || transport.sent_count() >= 3).await;
-        let cleaned = answer_clean_iq(&client, &transport, 2).await;
+        // The waiting class refreshes groups once before it cleans.
+        crate::test_utils::poll_until("groups refresh frame", || transport.sent_count() >= 3).await;
+        let refresh_frame = crate::test_utils::decode_sent_iq(&transport, 2).await;
+        assert_eq!(
+            refresh_frame
+                .get()
+                .attrs()
+                .optional_string("xmlns")
+                .as_deref(),
+            Some("w:g2"),
+            "the frame after offline end is the groups refresh"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&refresh_frame),
+            &refresh_groups_result(&sent_iq_id(&refresh_frame), vec![]),
+        )
+        .await;
+
+        crate::test_utils::poll_until("waiting clean frame", || transport.sent_count() >= 4).await;
+        let cleaned = answer_clean_iq(&client, &transport, 3).await;
         assert_eq!(
             cleaned,
             vec![
@@ -865,12 +1097,12 @@ mod tests {
                     Some("1725000204".to_string())
                 ),
             ],
-            "the waiting class cleans as one grouped IQ after offline end"
+            "the waiting class cleans as one grouped IQ after the refresh"
         );
         assert_eq!(
             transport.sent_count(),
-            3,
-            "two cleans and one resync frame in total"
+            4,
+            "two cleans, one resync frame, and one refresh frame in total"
         );
         client.signal_shutdown_sync();
     }
@@ -881,6 +1113,7 @@ mod tests {
     #[tokio::test]
     async fn failed_grouped_clean_still_resyncs_syncd_app_state() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_live_mode_for_tests();
 
         let node = dirty_ib(&[
@@ -968,11 +1201,13 @@ mod tests {
         client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::SeqCst);
         client.complete_offline_sync(0).await;
 
+        let shutdown = client.connection_shutdown_signal();
         run_dirty_batch(
             client.clone(),
             vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000221)],
             true,
             scope,
+            shutdown.clone(),
         )
         .await;
         run_dirty_batch(
@@ -980,6 +1215,7 @@ mod tests {
             vec![DirtyBit::with_timestamp(DirtyType::AccountSync, 1725000222)],
             false,
             scope,
+            shutdown,
         )
         .await;
 
@@ -987,6 +1223,1202 @@ mod tests {
             transport.sent_count(),
             0,
             "a retired scope sends no clean in either class"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// One dirty batch against a scripted transport: the clean IQ answers
+    /// at once, the sync IQ answer is held until `release_sync` permits it.
+    async fn dirty_batch_fixture() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Arc<tokio::sync::Semaphore>,
+        crate::test_utils::AppStateFailureRecorder,
+        crate::types::events::Subscription,
+    ) {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        )
+        .await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let subscription = recorder.subscribe(&client);
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        (client, transport, answers, recorder, subscription)
+    }
+
+    fn spawn_dirty_server(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        sync_code: &'static str,
+        sync_backoff: Option<&'static str>,
+        answers: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<()> {
+        let client = Arc::clone(client);
+        let transport = Arc::clone(transport);
+        tokio::spawn(async move {
+            let mut frame = 0usize;
+            loop {
+                let node = crate::test_utils::decode_sent_iq(&transport, frame).await;
+                let node = node.get().to_owned();
+                let id = node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("every IQ carries an id")
+                    .into_owned();
+                let response = if frame == 0 {
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .build()
+                } else if frame == 1 {
+                    answers
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("answer gate is never closed")
+                        .forget();
+                    let mut error = NodeBuilder::new("error")
+                        .attr("code", sync_code)
+                        .attr("text", "global");
+                    if let Some(backoff) = sync_backoff {
+                        error = error.attr("backoff", backoff);
+                    }
+                    NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([error.build()])
+                        .build()
+                } else {
+                    let collections: Vec<_> = node
+                        .get_optional_child("sync")
+                        .expect("sync child")
+                        .get_children_by_tag("collection")
+                        .map(|collection| {
+                            NodeBuilder::new("collection")
+                                .attr(
+                                    "name",
+                                    collection
+                                        .attrs()
+                                        .optional_string("name")
+                                        .expect("every collection is named")
+                                        .into_owned(),
+                                )
+                                .build()
+                        })
+                        .collect();
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync").children(collections).build()])
+                        .build()
+                };
+                // A bound send whose connection signal fired drops its
+                // waiter before the held answer is released. The atomic
+                // optional answer skips it instead of panicking this
+                // server task, so later recovery frames still answer.
+                crate::test_utils::answer_iq_if_waiting(&client, &id, &response).await;
+                frame += 1;
+            }
+        })
+    }
+
+    fn syncd_dirty_node() -> wacore_binary::Node {
+        NodeBuilder::new("ib")
+            .children([NodeBuilder::new("dirty")
+                .attr("type", "syncd_app_state")
+                .build()])
+            .build()
+    }
+
+    async fn retire_generation(client: &Client) {
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A global 400 that lands after the generation moved belongs to the
+    /// retired socket. It publishes no fatal event on the replacement, and
+    /// the owed work is scheduled there as ordinary recovery.
+    #[tokio::test]
+    async fn dirty_sync_fatal_after_generation_change_schedules_recovery_without_event() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+
+        retire_generation(&client).await;
+        answers.add_permits(1);
+
+        // Ordinary recovery fetches on the replacement after its budget sleep.
+        crate::test_utils::poll_until("the recovery IQ", || transport.sent().len() >= 3).await;
+        assert!(
+            recorder.records().is_empty(),
+            "the stale fatal must not publish on the new generation: {:?}",
+            recorder.records()
+        );
+        server.abort();
+    }
+
+    /// The stale-classification twin for a retryable answer with a large
+    /// hint: no floor crosses the generation boundary either.
+    #[tokio::test]
+    async fn dirty_sync_backoff_after_generation_change_schedules_without_floor() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(
+            &client,
+            &transport,
+            "503",
+            Some("3600"),
+            Arc::clone(&answers),
+        );
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+
+        retire_generation(&client).await;
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the recovery IQ", || transport.sent().len() >= 3).await;
+        assert!(recorder.records().is_empty());
+        server.abort();
+    }
+
+    /// Same-generation control: the fatal publishes as before.
+    #[tokio::test]
+    async fn dirty_sync_fatal_same_generation_still_publishes() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+        assert_eq!(recorder.records()[0].fatal.len(), 5);
+        server.abort();
+    }
+
+    /// Same-generation shutdown race: a ready 400 lands after the captured
+    /// shutdown signal fired, with no generation change. The fatal belongs
+    /// to the retiring socket, so it publishes nothing, and the unfinished
+    /// work is retained quietly for the replacement instead of dropped.
+    /// The recovery frame and the persisted version are the completion
+    /// witnesses the batch task ran to its end.
+    #[tokio::test]
+    async fn dirty_sync_fatal_after_shutdown_retains_quietly_without_publishing() {
+        dirty_shutdown_scenario(true).await;
+    }
+
+    /// Cancellation ordering: retirement fires before the answer is
+    /// released, so the send may return a cancellation instead of the
+    /// fatal outcome. The dirty worker still retains the work quietly.
+    #[tokio::test]
+    async fn dirty_sync_cancelled_by_shutdown_before_answer_recovers_quietly() {
+        dirty_shutdown_scenario(false).await;
+    }
+
+    async fn dirty_shutdown_scenario(answer_first: bool) {
+        let runtime = crate::test_utils::GatedSleepRuntime::new();
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            crate::test_utils::create_test_backend().await,
+            runtime.clone(),
+        )
+        .await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let _subscription = recorder.subscribe(&client);
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+        // The gate parks the worker after the 400 is classified and
+        // before the dirty worker decides what to do with it. Firing
+        // retirement while it is parked proves the answer was received
+        // before the signal, with no reliance on task scheduling.
+        let gate = crate::client::FatalSyncOutcomeGate::new();
+        if answer_first {
+            client.install_fatal_sync_outcome_gate_for_test(Arc::clone(&gate));
+        }
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+        runtime.arm_next_sleep();
+        if answer_first {
+            answers.add_permits(1);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                gate.wait_until_classified(),
+            )
+            .await
+            .expect("the 400 must be classified behind the gate");
+            assert!(
+                recorder.records().is_empty(),
+                "nothing publishes while the caller decision is parked: {:?}",
+                recorder.records()
+            );
+            client.notify_connection_shutdown();
+            gate.release_worker();
+        } else {
+            client.notify_connection_shutdown();
+            answers.add_permits(1);
+        }
+
+        // The retained work registers a fresh scheduler: its gated
+        // budget sleep is the witness the batch task processed the
+        // racing 400 and handed the work over instead of publishing it.
+        crate::test_utils::poll_until("the retained scheduler budget sleep", || {
+            runtime.recorded_len() > 0
+        })
+        .await;
+        assert_eq!(runtime.recorded(), vec![std::time::Duration::from_secs(1)]);
+        assert!(
+            recorder.records().is_empty(),
+            "a fatal that lands after shutdown is retained quietly, not published: {:?}",
+            recorder.records()
+        );
+        retire_generation(&client).await;
+        client.reset_connection_shutdown();
+        runtime.release(1);
+        crate::test_utils::poll_until("the quietly retained recovery IQ", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        assert!(
+            recorder.records().is_empty(),
+            "a fatal that lands after shutdown is retained quietly, not published: {:?}",
+            recorder.records()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stored = client
+                    .persistence_manager
+                    .backend()
+                    .get_version(WAPatchName::Regular.as_str())
+                    .await
+                    .expect("the test backend should stay readable");
+                if stored.is_some() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retained recovery must persist a version");
+        assert!(
+            recorder.records().is_empty(),
+            "quiet retention publishes nothing at any point: {:?}",
+            recorder.records()
+        );
+        server.abort();
+    }
+
+    use wacore_binary::Jid;
+
+    fn refresh_full_group_node(group: &Jid, participants: &[Jid]) -> wacore_binary::Node {
+        NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Synthetic group")
+            .children(
+                participants
+                    .iter()
+                    .map(|participant| {
+                        NodeBuilder::new("participant")
+                            .attr("jid", participant.to_string())
+                            .build()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+    }
+
+    fn refresh_groups_result(id: &str, children: Vec<wacore_binary::Node>) -> wacore_binary::Node {
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .attr(
+                "from",
+                Jid::new("", wacore_binary::Server::Group).to_string(),
+            )
+            .children([NodeBuilder::new("groups").children(children).build()])
+            .build()
+    }
+
+    async fn refresh_cached_participants(client: &Arc<Client>, group: &Jid) -> Option<Vec<Jid>> {
+        client
+            .get_group_cache()
+            .get(group)
+            .await
+            .map(|info| info.participants.clone())
+    }
+
+    fn spawn_groups_batch(
+        client: &Arc<Client>,
+        bits: Vec<DirtyBit>,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::test_utils::authenticate_iq_test_client(client);
+        let scope = client.sync_scope(None);
+        let client = Arc::clone(client);
+        let shutdown = client.connection_shutdown_signal();
+        tokio::spawn(run_dirty_batch(client, bits, true, scope, shutdown))
+    }
+
+    #[tokio::test]
+    async fn groups_bit_refreshes_roster_before_the_grouped_clean() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "put_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000201@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000202"), Jid::pn("1555000203")];
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000201")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let node = dirty_ib(&[("groups", "1725000201")]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2"),
+            "the first frame is the refresh, not the clean"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(
+                &sent_iq_id(&frame),
+                vec![refresh_full_group_node(&group, &members)],
+            ),
+        )
+        .await;
+
+        // The roster write is parked in the backend. No clean frame may
+        // reach the wire while persistence is still blocked.
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the roster write reaches the gated backend")
+            .unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "no clean frame is sent while the roster write is blocked"
+        );
+        release_tx.send(()).await.unwrap();
+
+        crate::test_utils::poll_until("clean frame after the roster write", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_some(),
+            "the refreshed roster is persisted before the clean frame"
+        );
+        let cleaned = answer_clean_iq(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))]
+        );
+        assert_eq!(
+            refresh_cached_participants(&client, &group).await,
+            Some(members),
+            "the clean follows the published roster"
+        );
+        assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn repeated_groups_markers_clean_together_after_one_refresh() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000210@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000341")];
+
+        let node = dirty_ib(&[("groups", "1725000201"), ("groups", "1725000999")]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(
+                &sent_iq_id(&frame),
+                vec![refresh_full_group_node(&group, &members)],
+            ),
+        )
+        .await;
+
+        let cleaned = answer_clean_iq(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![
+                ("groups".to_string(), Some("1725000201".to_string())),
+                ("groups".to_string(), Some("1725000999".to_string())),
+            ],
+            "one grouped clean carries both timestamps after one refresh"
+        );
+        assert_eq!(transport.sent_count(), 2, "one refresh IQ and one clean IQ");
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn failed_groups_refresh_withholds_only_the_groups_bit() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000202@g.us".parse().unwrap();
+        let stale_member = Jid::pn("1555000211");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![stale_member.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let node = dirty_ib(&[
+            ("groups", "1725000201"),
+            ("newsletter_metadata", "1725000204"),
+        ]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        let error_response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", sent_iq_id(&frame))
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "synthetic failure")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&frame), &error_response).await;
+
+        let cleaned = answer_clean_iq(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![(
+                "newsletter_metadata".to_string(),
+                Some("1725000204".to_string())
+            )],
+            "the newsletter bit still cleans; the groups bit stays dirty"
+        );
+        assert_eq!(
+            refresh_cached_participants(&client, &group).await,
+            Some(vec![stale_member]),
+            "the stale roster stays untouched"
+        );
+        assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn groups_only_batch_is_not_cleaned_when_the_refresh_iq_fails() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+
+        let task = spawn_groups_batch(
+            &client,
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000201)],
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let error_response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", sent_iq_id(&frame))
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "synthetic failure")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&frame), &error_response).await;
+
+        task.await.unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "no clean follows a failed refresh"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn retired_connection_parked_on_the_group_lane_cleans_nothing() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000209@g.us".parse().unwrap();
+        let stale_member = Jid::pn("1555000291");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![stale_member.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        // Hold the group lane so the refresh parks on it deterministically.
+        let held = client.lock_group_metadata(&group).await;
+        let lane = client
+            .group_distribution_locks
+            .get(&group)
+            .await
+            .expect("lane exists under the held guard");
+        let baseline = Arc::strong_count(&lane);
+
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(
+                &sent_iq_id(&frame),
+                vec![refresh_full_group_node(&group, &[Jid::pn("1555000292")])],
+            ),
+        )
+        .await;
+        crate::test_utils::wait_for_lock_waiter(&lane, baseline).await;
+
+        client
+            .connection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+
+        task.await.unwrap();
+        assert_eq!(
+            refresh_cached_participants(&client, &group).await,
+            Some(vec![stale_member]),
+            "a retired connection publishes nothing"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "a retired scope cleans neither bit"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// Same parking as the generation case, but retirement arrives only
+    /// through the per-connection shutdown signal: generation unchanged,
+    /// no disconnect flags. The parked lane wait must cancel promptly
+    /// without the lane ever being released.
+    #[tokio::test]
+    async fn shutdown_signal_parked_on_the_group_lane_exits_without_release() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000211@g.us".parse().unwrap();
+        let stale_member = Jid::pn("1555000371");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![stale_member.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let held = client.lock_group_metadata(&group).await;
+        let lane = client
+            .group_distribution_locks
+            .get(&group)
+            .await
+            .expect("lane exists under the held guard");
+        let baseline = Arc::strong_count(&lane);
+
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(
+                &sent_iq_id(&frame),
+                vec![refresh_full_group_node(&group, &[Jid::pn("1555000372")])],
+            ),
+        )
+        .await;
+        crate::test_utils::wait_for_lock_waiter(&lane, baseline).await;
+
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        client.notify_connection_shutdown();
+        assert_eq!(
+            client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            generation,
+            "signal-only retirement leaves the generation unchanged"
+        );
+
+        // The lane is still held here: completion proves the wait itself
+        // cancelled instead of publishing after a later release.
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("parked lane wait cancels on the shutdown signal")
+            .unwrap();
+        assert_eq!(
+            refresh_cached_participants(&client, &group).await,
+            Some(vec![stale_member]),
+            "the retired answer is not published"
+        );
+        assert_eq!(transport.sent_count(), 1, "neither bit cleans");
+        drop(held);
+        client.signal_shutdown_sync();
+    }
+
+    /// Answers the empty refresh at `refresh_index` and then the grouped
+    /// clean right after it, returning the clean children.
+    async fn answer_refresh_then_groups_clean(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        refresh_index: usize,
+    ) -> Vec<(String, Option<String>)> {
+        let frame = crate::test_utils::decode_sent_iq(transport, refresh_index).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2"),
+            "frame {refresh_index} is the groups refresh"
+        );
+        crate::test_utils::answer_iq(
+            client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(&sent_iq_id(&frame), vec![]),
+        )
+        .await;
+        answer_clean_iq(client, transport, refresh_index + 1).await
+    }
+
+    /// The still-draining timeout path on a virtual clock: the 60-second
+    /// wait elapses with the drain incomplete, so the newsletter bit cleans
+    /// on its own while the groups bit is kept in the same task. When the
+    /// drain later completes, the task refreshes once and cleans groups
+    /// with their original timestamp.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_splits_newsletter_on_timeout_then_refreshes_groups() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        // The waiting batch subscribes to offline completion before it
+        // parks; only then is the virtual clock free to jump the full wait.
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        let cleaned = answer_clean_iq(&client, &transport, 0).await;
+        assert_eq!(
+            cleaned,
+            vec![(
+                "newsletter_metadata".to_string(),
+                Some("1725000204".to_string())
+            )],
+            "only the newsletter bit cleans after a still-draining timeout"
+        );
+
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("groups refresh after completion", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let cleaned = answer_refresh_then_groups_clean(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))],
+            "groups clean once, with the original timestamp, no duplicate newsletter"
+        );
+        task.await.unwrap();
+        assert_eq!(transport.sent_count(), 3);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_groups_only_batch_refreshes_after_late_completion() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000201)],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        // The bounded wait timed out with the drain still running: the
+        // groups-only batch must be parked in the extended wait, with
+        // no refresh sent early.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "no groups traffic before offline completion"
+        );
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("groups refresh after completion", || {
+            transport.sent_count() >= 1
+        })
+        .await;
+        let cleaned = answer_refresh_then_groups_clean(&client, &transport, 0).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))]
+        );
+        task.await.unwrap();
+        assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_retirement_during_extended_wait_sends_no_groups_traffic() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        let cleaned = answer_clean_iq(&client, &transport, 0).await;
+        assert_eq!(
+            cleaned,
+            vec![(
+                "newsletter_metadata".to_string(),
+                Some("1725000204".to_string())
+            )]
+        );
+        // Parked in the extended completion wait now; retirement must
+        // release it with no refresh and no groups clean.
+        crate::test_utils::poll_until("extended completion wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        client.notify_connection_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("extended wait exits on retirement")
+            .unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "only the newsletter clean was sent"
+        );
+
+        // The replacement connection refreshes and cleans normally.
+        client.reset_connection_shutdown();
+        client.complete_offline_sync(0).await;
+        let replacement = spawn_groups_batch(
+            &client,
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000201)],
+        );
+        crate::test_utils::poll_until("replacement refresh frame", || transport.sent_count() >= 2)
+            .await;
+        let cleaned = answer_refresh_then_groups_clean(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))]
+        );
+        replacement.await.unwrap();
+        assert_eq!(transport.sent_count(), 3);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_completion_racing_newsletter_reply_is_not_lost() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        // The newsletter clean is on the wire but unanswered when the
+        // drain completes underneath it.
+        let clean_frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            clean_frame
+                .get()
+                .attrs()
+                .optional_string("xmlns")
+                .as_deref(),
+            Some("urn:xmpp:whatsapp:dirty")
+        );
+        client.complete_offline_sync(0).await;
+        // Even a failed newsletter clean must not drop the group work.
+        let error_response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", sent_iq_id(&clean_frame))
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "synthetic failure")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&clean_frame), &error_response).await;
+
+        crate::test_utils::poll_until("groups refresh after raced completion", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let cleaned = answer_refresh_then_groups_clean(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))]
+        );
+        task.await.unwrap();
+        assert_eq!(transport.sent_count(), 3);
+        client.signal_shutdown_sync();
+    }
+
+    /// Retirement arriving through the captured signal while parked in the
+    /// first bounded wait wakes that wait on the same generation. The
+    /// batch must exit before splitting anything: zero frames, even after
+    /// the replacement signal is installed on the same generation.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_shutdown_during_first_wait_sends_nothing() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+
+        client.notify_connection_shutdown();
+        client.reset_connection_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("batch exits on the original shutdown signal")
+            .unwrap();
+        assert_eq!(
+            client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            generation,
+            "signal-only retirement leaves the generation unchanged"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "no newsletter split clean and no refresh on the replacement socket"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn waiting_batch_final_clean_is_bound_to_the_original_socket() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let task = spawn_groups_batch(
+            &client,
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000201)],
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2"),
+            "the first frame is the refresh"
+        );
+
+        // Replace the socket under the same generation while the refresh
+        // reply is pending, then answer it. The final clean captured the
+        // original socket and must not go out on the replacement.
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(&sent_iq_id(&frame), vec![]),
+        )
+        .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the batch settles after the refresh answer")
+            .unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "only the refresh frame was sent; no clean reaches the replacement socket"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_refresh_starts_while_newsletter_clean_is_unanswered() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+
+        // The newsletter clean is on the wire and stays unanswered. The
+        // refresh must still start as soon as offline delivery ends.
+        let clean_frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            clean_frame
+                .get()
+                .attrs()
+                .optional_string("xmlns")
+                .as_deref(),
+            Some("urn:xmpp:whatsapp:dirty"),
+            "the split frame is the newsletter clean"
+        );
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("groups refresh without the newsletter reply", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let cleaned = answer_refresh_then_groups_clean(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))],
+            "groups clean once, with no duplicate newsletter bit"
+        );
+        task.await.unwrap();
+        assert_eq!(transport.sent_count(), 3);
+
+        let result = NodeBuilder::new("iq").attr("type", "result").build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&clean_frame), &result).await;
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_newsletter_clean_is_bound_to_the_original_socket() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+
+        // Replace the socket under the same generation while the batch
+        // waits, then let the bounded wait time out into the split.
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        client.enter_drain_mode_for_tests();
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        crate::test_utils::poll_until("extended completion wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "no newsletter clean reaches the replacement socket"
+        );
+
+        client.notify_connection_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("extended wait exits on retirement")
+            .unwrap();
+        assert_eq!(transport.sent_count(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn groups_refresh_waits_for_offline_delivery_end() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client.enter_drain_mode_for_tests();
+
+        let node = dirty_ib(&[("groups", "1725000201")]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        let appeared = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+            loop {
+                if transport.sent_count() > 0 {
+                    break true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            appeared.is_err(),
+            "the refresh must wait for offline delivery end"
+        );
+
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("refresh frame after offline end", || {
+            transport.sent_count() >= 1
+        })
+        .await;
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(&sent_iq_id(&frame), vec![]),
+        )
+        .await;
+        let cleaned = answer_clean_iq(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))]
         );
         client.signal_shutdown_sync();
     }

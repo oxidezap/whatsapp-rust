@@ -17,6 +17,52 @@ fn privacy_read_receipts_disabled(
     }
 }
 
+/// What a dropped read-receipts guard must release. The three detached
+/// privacy tasks each arm one of these; a single guard type keeps one
+/// `Drop` copy instead of one per task.
+enum ReadReceiptsGuardKind {
+    SaveDrive,
+    AccountSyncRefresh { token: u64 },
+    Retry { token: u64, episode: u64 },
+}
+
+struct ReadReceiptsGuard {
+    pm: Arc<PersistenceManager>,
+    kind: ReadReceiptsGuardKind,
+    armed: bool,
+}
+
+impl ReadReceiptsGuard {
+    fn new(pm: Arc<PersistenceManager>, kind: ReadReceiptsGuardKind) -> Self {
+        Self {
+            pm,
+            kind,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReadReceiptsGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.kind {
+            ReadReceiptsGuardKind::SaveDrive => self.pm.release_read_receipts_save_drive(),
+            ReadReceiptsGuardKind::AccountSyncRefresh { token } => {
+                self.pm.abandon_account_sync_refresh(token)
+            }
+            ReadReceiptsGuardKind::Retry { token, episode } => {
+                self.pm.clear_read_receipts_retry(token, episode)
+            }
+        }
+    }
+}
+
 struct ReadReceiptsRetryEpisode {
     token: u64,
     stamp: u64,
@@ -132,6 +178,19 @@ impl Client {
     /// the registry default in that case, which is `prop.default`.
     pub async fn ab_prop_enabled(&self, prop: wacore::iq::abprops::AbProp) -> Option<bool> {
         self.ab_props.get_bool(prop).await
+    }
+
+    /// The server's raw string value for an A/B prop, or `None` when the client
+    /// holds none: the prop is not watched (see
+    /// [`ClientBuilder::with_watched_ab_props`](crate::ClientBuilder::with_watched_ab_props)),
+    /// the catalog has not been fetched yet (it is on every connect, unless
+    /// [`with_ab_props_fetch`](crate::ClientBuilder::with_ab_props_fetch)
+    /// turned that off), or the server did not send it.
+    pub async fn ab_prop_str(
+        &self,
+        prop: wacore::iq::abprops::AbProp,
+    ) -> Option<wacore_binary::CompactString> {
+        self.ab_props.get(prop).await
     }
 
     pub async fn fetch_privacy_settings(
@@ -253,33 +312,16 @@ impl Client {
     /// dirty after each flush, so a mutation that landed during a
     /// parked save is driven afterward.
     fn drive_read_receipts_save(&self) {
-        struct SaveDriveGuard {
-            pm: Arc<PersistenceManager>,
-            armed: bool,
-        }
-        impl SaveDriveGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl Drop for SaveDriveGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.pm.release_read_receipts_save_drive();
-                }
-            }
-        }
-
         if !self
             .persistence_manager
             .claim_or_request_read_receipts_save_drive()
         {
             return;
         }
-        let guard = SaveDriveGuard {
-            pm: self.persistence_manager.clone(),
-            armed: true,
-        };
+        let guard = ReadReceiptsGuard::new(
+            self.persistence_manager.clone(),
+            ReadReceiptsGuardKind::SaveDrive,
+        );
         self.runtime.spawn_detached(Box::pin(async move {
             let mut guard = guard;
             loop {
@@ -314,19 +356,6 @@ impl Client {
         bound: OwnedBoundConnection,
         snapshot: Arc<crate::store::Device>,
     ) {
-        struct RefreshGuard {
-            pm: Arc<PersistenceManager>,
-            token: u64,
-            armed: bool,
-        }
-        impl Drop for RefreshGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.pm.abandon_account_sync_refresh(self.token);
-                }
-            }
-        }
-
         let generation = bound.generation;
         let Some((ticket, token)) = self.persistence_manager.claim_account_sync_refresh(
             generation,
@@ -342,11 +371,10 @@ impl Client {
         // lock. The leader rechecks each ticket's own identity before
         // sending, so the stale snapshot is not pinned for the loop.
         drop(snapshot);
-        let guard = RefreshGuard {
-            pm: self.persistence_manager.clone(),
-            token,
-            armed: true,
-        };
+        let guard = ReadReceiptsGuard::new(
+            self.persistence_manager.clone(),
+            ReadReceiptsGuardKind::AccountSyncRefresh { token },
+        );
         let client = Arc::clone(self);
         self.runtime.spawn_detached(Box::pin(async move {
             let mut guard = guard;
@@ -365,7 +393,7 @@ impl Client {
                     None => break,
                 }
             }
-            guard.armed = false;
+            guard.disarm();
         }));
     }
 
@@ -386,32 +414,11 @@ impl Client {
         } = episode;
         use crate::store::persistence_manager::ReadReceiptsRetryDecision;
 
-        struct RetryGuard {
-            pm: Arc<PersistenceManager>,
-            token: u64,
-            episode: u64,
-            armed: bool,
-        }
-        impl RetryGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl Drop for RetryGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.pm.clear_read_receipts_retry(self.token, self.episode);
-                }
-            }
-        }
-
         let weak = Arc::downgrade(self);
-        let guard = RetryGuard {
-            pm: self.persistence_manager.clone(),
-            token,
-            episode,
-            armed: true,
-        };
+        let guard = ReadReceiptsGuard::new(
+            self.persistence_manager.clone(),
+            ReadReceiptsGuardKind::Retry { token, episode },
+        );
         self.runtime.spawn_detached(Box::pin(async move {
             let mut guard = guard;
             let identity = (pn, lid);
@@ -630,8 +637,11 @@ impl Client {
         // message that does not change the chat's timer, so fail fast instead.
         if !(chat.is_pn() || chat.is_lid()) {
             return Err(crate::send::SendError::InvalidRequest(
-                "set_chat_disappearing_timer is 1:1-only; use Groups::set_ephemeral for groups"
-                    .into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "set_chat_disappearing_timer",
+                    jid: Some(chat.clone()),
+                    required: crate::error::ChatRequirement::OneToOneChat,
+                },
             ));
         }
         let msg =
