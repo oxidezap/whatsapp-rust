@@ -358,6 +358,60 @@ fn group_audience_envelope_roundtrips_and_keeps_legacy_records_absent() {
     );
 }
 
+/// A same-id resend of the same payload addresses devices the
+/// first stanza missed; its accepted ack must admit them too,
+/// not report success over the first send's list. A different
+/// payload under the same id never rewrites the bound record.
+#[cfg(test)]
+#[tokio::test]
+async fn audience_rebind_unions_devices_for_the_same_payload_only() {
+    let client = crate::test_utils::create_test_client().await;
+    let group: Jid = "120363000000000001@g.us".parse().unwrap();
+    let first = Jid::pn_device("10001", 2);
+    let added = Jid::pn_device("10002", 3);
+    let other = Jid::pn_device("10003", 4);
+    let payload = waproto::codec::message_to_vec(&wa::Message::text("synthetic"));
+
+    assert!(
+        client
+            .store_group_audience_record(&group, "REBIND001", &payload, &[first.clone()])
+            .await
+    );
+    assert!(
+        client
+            .store_group_audience_record(&group, "REBIND001", &payload, &[added.clone()])
+            .await
+    );
+    let bytes = client
+        .recent_message_bytes(&group, "REBIND001")
+        .await
+        .unwrap();
+    assert_eq!(
+        group_audience_hit(&bytes, &[&first, &added]).map(|(hit, inner)| (hit, inner.to_vec())),
+        Some((true, payload.clone()))
+    );
+    assert_eq!(
+        group_audience_devices(&bytes),
+        Some(vec![first.clone(), added])
+    );
+
+    let different = waproto::codec::message_to_vec(&wa::Message::text("different"));
+    assert!(
+        client
+            .store_group_audience_record(&group, "REBIND001", &different, &[other.clone()])
+            .await
+    );
+    let bytes = client
+        .recent_message_bytes(&group, "REBIND001")
+        .await
+        .unwrap();
+    assert_eq!(strip_group_audience(&bytes), Some(payload.as_slice()));
+    assert_eq!(
+        group_audience_hit(&bytes, &[&other]).map(|(hit, _)| hit),
+        Some(false)
+    );
+}
+
 /// A LID requester whose verified PN alias is the roster form must
 /// pass the single participation decision, while the exact-device
 /// hit and content match remain mandatory. Without the verified
@@ -1003,6 +1057,20 @@ pub(crate) fn strip_group_audience(bytes: &[u8]) -> Option<&[u8]> {
         rest = remaining;
     }
     Some(rest)
+}
+
+/// Materialize the envelope's device list. Only the cold
+/// same-id rebind pays for it; admission checks scan raw bytes.
+pub(crate) fn group_audience_devices(bytes: &[u8]) -> Option<Vec<Jid>> {
+    let (count, mut rest) = group_audience_entries(bytes)?;
+    let mut devices = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (&len, after_len) = rest.split_first()?;
+        let (text, remaining) = after_len.split_at_checked(usize::from(len))?;
+        devices.push(std::str::from_utf8(text).ok()?.parse().ok()?);
+        rest = remaining;
+    }
+    Some(devices)
 }
 
 /// Point verification over the raw envelope: validates entry bounds
