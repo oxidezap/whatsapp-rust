@@ -2252,10 +2252,9 @@ impl Client {
                 || (publish_outcome == wacore::types::events::SectionDrain::Waiting
                     && !self.shutdown_signal().is_fired())
             {
-                // Shutdown abandoned the drain before every mailbox
-                // accepted. The journal rows stay for replay and nothing
-                // is acked; retained events remain queued for a later
-                // drain, so redelivery is at-least-once, never lost.
+                // Overflow, or a timeout outside shutdown: the journal
+                // rows stay for replay and nothing is acked, so
+                // redelivery is at-least-once, never lost.
                 return PendingCommitOutcome::BUFFERED;
             }
             if publish_outcome == wacore::types::events::SectionDrain::Waiting {
