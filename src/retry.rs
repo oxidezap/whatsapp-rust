@@ -4194,8 +4194,12 @@ impl Client {
             };
         }
         if public_group && message.message_history_bundle.is_unset() {
-            self.mark_forget_sender_key(&chat.to_string(), std::slice::from_ref(&encryption_jid))
-                .await?;
+            self.mark_forget_sender_key_scoped(
+                &chat.to_string(),
+                std::slice::from_ref(&encryption_jid),
+                history.then_some(retry_generation),
+            )
+            .await?;
         }
 
         if matches!(route, RetransmissionRoute::Status) {
@@ -9587,6 +9591,114 @@ mod tests {
                     .await
                     .unwrap(),
                 vec![(device, true)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_history_notice_preserves_new_delivery_after_a_generation_change() {
+        let (client, transport, owner) = setup_history_retry_contract_client(true).await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let requester = Jid::pn("15550000022");
+        let id = "HISTORY-RECONNECTED";
+        let notice = cold_history_request(&client, &group, &requester, id);
+        let request = MessageRetransmission::new(
+            group.clone(),
+            requester.clone(),
+            Arc::try_unwrap(notice.message).unwrap(),
+            crate::MessageId::new(id).unwrap(),
+            1,
+        );
+        let sender = client.clone();
+        let task = tokio::spawn(async move { sender.retransmit_message(request).await });
+        let reply = |id: &str| {
+            synthetic_history_group_query_response(id, &group, &owner, false, (&requester, None))
+        };
+        answer_history_iq(&client, &transport, 0, reply).await;
+        answer_history_iq(
+            &client,
+            &transport,
+            1,
+            synthetic_history_group_props_response,
+        )
+        .await;
+        crate::test_utils::pending_group_query(&transport, 2).await;
+        client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
+        let key = group.to_string();
+        let device = requester.to_string();
+        client
+            .persistence_manager
+            .set_sender_key_status(&key, &[(&device, true)])
+            .await
+            .unwrap();
+        answer_history_iq(&client, &transport, 2, reply).await;
+        tokio::time::pause();
+        let result = task.await.unwrap();
+        tokio::time::resume();
+        assert!(client.pending_sender_key_cold(&key).is_empty());
+        assert_eq!(
+            client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap(),
+            vec![(device, true)]
+        );
+        assert_retry_prepare_error(
+            &result.unwrap_err(),
+            &RetryPrepareError::HistoryConnectionChanged.to_string(),
+        );
+        assert_eq!(transport.sent_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn public_history_notice_cannot_defer_a_mark_under_a_new_generation() {
+        for timeout in [false, true] {
+            let (client, _, _) = setup_history_retry_contract_client(true).await;
+            let group: Jid = "120363021033254949@g.us".parse().unwrap();
+            let key = group.to_string();
+            let requester = Jid::pn("15550000022");
+            let device = requester.to_string();
+            let held = client.group_distribution_lock(&group).await;
+            tokio::time::pause();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            let marking = client.mark_forget_sender_key_scoped(
+                &key,
+                std::slice::from_ref(&requester),
+                Some(generation),
+            );
+            tokio::pin!(marking);
+            assert!(futures::poll!(&mut marking).is_pending());
+            client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
+            client
+                .persistence_manager
+                .set_sender_key_status(&key, &[(&device, true)])
+                .await
+                .unwrap();
+            if timeout {
+                tokio::time::advance(
+                    crate::send::OWNED_MARKING_WAIT + std::time::Duration::from_secs(1),
+                )
+                .await;
+            } else {
+                drop(held);
+            }
+            let result = marking.await;
+            tokio::time::resume();
+            assert!(client.pending_sender_key_cold(&key).is_empty());
+            assert_eq!(
+                client
+                    .persistence_manager
+                    .get_sender_key_devices(&key)
+                    .await
+                    .unwrap(),
+                vec![(device, true)]
+            );
+            assert_retry_prepare_error(
+                &result.unwrap_err(),
+                &RetryPrepareError::HistoryConnectionChanged.to_string(),
             );
         }
     }
