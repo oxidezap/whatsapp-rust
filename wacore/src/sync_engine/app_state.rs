@@ -92,13 +92,14 @@ pub enum ReservationWait {
 pub struct BatchedSyncRequest {
     pub rebuild: bool,
     pub wait_for_holder: bool,
-    /// With `rebuild`, recheck the link-preview bootstrap mark after
+    /// With `rebuild`, recheck the link-preview bootstrap state after
     /// the collection reservation is held and skip standing `regular`
-    /// down if a snapshot applied while waiting already settled it.
-    /// For the first-use settings backfill, whose replay is owed only
-    /// until any whole snapshot lands; an explicit snapshot resync
-    /// leaves this off and always rebuilds.
-    pub skip_rebuild_if_link_preview_bootstrapped: bool,
+    /// down if a snapshot applied while waiting already settled it or
+    /// left only its incremental tail owed. For the first-use settings
+    /// backfill, whose replay is owed only until any whole snapshot
+    /// lands; an explicit snapshot resync leaves this off and always
+    /// rebuilds.
+    pub skip_rebuild_if_link_preview_settled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

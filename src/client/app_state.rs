@@ -4812,7 +4812,7 @@ impl Client {
                             BatchedSyncRequest {
                                 rebuild: false,
                                 wait_for_holder: true,
-                                skip_rebuild_if_link_preview_bootstrapped: false,
+                                skip_rebuild_if_link_preview_settled: false,
                             },
                             Some(shared.as_ref()),
                             Some(&attempt_bound),
@@ -5920,12 +5920,14 @@ impl Client {
                 // The reservation is already held here, so this recheck
                 // cannot race the snapshot apply it is looking for: a
                 // whole `regular` snapshot that landed while this run
-                // waited for the holder settled the settings, and
-                // standing the collection down would replay it again.
+                // waited for the holder settled the settings or left
+                // only its tail owed, and standing the collection down
+                // would replay it again instead of resuming.
                 let rebuild = rebuild
-                    && !(request.skip_rebuild_if_link_preview_bootstrapped
+                    && !(request.skip_rebuild_if_link_preview_settled
                         && name == WAPatchName::Regular
-                        && self.link_preview_settings_bootstrapped());
+                        && (self.link_preview_settings_bootstrapped()
+                            || self.link_preview_snapshot_pending()));
                 if rebuild
                     && let StandDown::Declined(lost) = self
                         .stand_collection_down(&*backend, name, scope, guard)

@@ -268,7 +268,7 @@ impl Client {
                 BatchedSyncRequest {
                     rebuild: mode == AppStateResyncMode::Snapshot,
                     wait_for_holder: true,
-                    skip_rebuild_if_link_preview_bootstrapped: false,
+                    skip_rebuild_if_link_preview_settled: false,
                 },
             )
             .await?;

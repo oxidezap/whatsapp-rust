@@ -977,7 +977,7 @@ impl Client {
             .is_some_and(|settings| settings.link_preview_bootstrapped())
     }
 
-    fn link_preview_snapshot_pending(&self) -> bool {
+    pub(crate) fn link_preview_snapshot_pending(&self) -> bool {
         self.persistence_manager
             .link_preview_settings_snapshot()
             .is_some_and(|settings| settings.link_preview_snapshot_pending())
@@ -1063,7 +1063,7 @@ impl Client {
                 crate::client::BatchedSyncRequest {
                     rebuild: !snapshot_pending,
                     wait_for_holder: true,
-                    skip_rebuild_if_link_preview_bootstrapped: true,
+                    skip_rebuild_if_link_preview_settled: true,
                 },
             )
             .await;

@@ -52,14 +52,19 @@ pub trait Runtime: MaybeSendSync + 'static {
     /// Best-effort [`Self::spawn_detached`] for synchronous callers that
     /// may run outside the executor's context: returns `false` instead
     /// of panicking when no executor is reachable from this thread, and
-    /// the future is dropped unspawned. Runtimes whose spawn is safe
-    /// from any thread keep the default.
+    /// the future is dropped unspawned.
+    ///
+    /// The default never spawns: an adapter delegating `spawn` to an
+    /// executor-bound runtime would otherwise inherit a panic on
+    /// exactly the threads this exists for. Runtimes that can tell
+    /// whether spawning is safe here override it; callers treat
+    /// `false` as "retry from a later call", so an unoverridden
+    /// runtime only loses the opportunistic spawn, never correctness.
     fn try_spawn_detached(
         &self,
-        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        _future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> bool {
-        self.spawn_detached(future);
-        true
+        false
     }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn spawn_blocking(
