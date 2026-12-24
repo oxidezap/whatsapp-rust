@@ -69,7 +69,7 @@ pub enum SendError {
     /// An IQ issued as part of the send (e.g. a group-info query) failed.
     #[error("IQ request failed: {0}")]
     Iq(#[from] IqError),
-    /// The request itself was refused before encryption or network work.
+    /// The request itself was refused.
     /// The payload names the refused field, chat, recipient or material, so
     /// a caller can fix the input instead of parsing the message.
     #[error("invalid send request: {0}")]
@@ -182,6 +182,7 @@ impl std::fmt::Debug for SendError {
 }
 
 #[derive(Error)]
+#[non_exhaustive]
 pub enum SendInternalError {
     #[error("proven peer identity is missing")]
     ProvenPeerIdentityMissing,
@@ -4419,13 +4420,20 @@ impl Client {
         message_id: &str,
         mode: crate::features::GroupHistoryShareKind,
     ) -> Result<GroupDirectSendOutcome, GroupDirectSendError> {
-        if !to.is_group() || recipients.is_some_and(|recipients| recipients.is_empty()) {
+        if !to.is_group() {
             return Err(GroupDirectSendError::Send(SendError::InvalidRequest(
                 crate::error::InvalidSendRequest::WrongChatKind {
                     operation: "group-direct send",
                     jid: Some(to.clone()),
                     required: crate::error::ChatRequirement::GroupChat,
                 },
+            )));
+        }
+        if recipients.is_some_and(|recipients| recipients.is_empty()) {
+            return Err(GroupDirectSendError::Send(SendError::InvalidRequest(
+                crate::error::InvalidSendRequest::EmptyField(
+                    crate::error::EmptyField::NoGroupDirectRecipients,
+                ),
             )));
         }
         let sent_at = SendInstant::from_runtime(&self.runtime);
@@ -4589,9 +4597,9 @@ impl Client {
         } = groups
             .group_history_send_context(group, mode)
             .await
-            .map_err(|_| {
+            .map_err(|reason| {
                 SendError::InvalidRequest(crate::error::InvalidSendRequest::StaleGroupHistory(
-                    crate::error::GroupHistoryStale::AuthorizationChanged,
+                    crate::error::GroupHistoryStale::LookupFailed(reason),
                 ))
             })?;
         let now = self.runtime.wall_time_secs_u64();
@@ -20390,14 +20398,17 @@ mod tests {
             blocked.is_finished(),
             "cold send must fail on the bounded routing wait"
         );
+        // Either lock can be the one that times out (metadata guard on the
+        // cold path, distribution lock on the warm path), so pin the
+        // refusal text rather than the variant that carried it.
         match blocked.await.expect("blocked task must not panic") {
-            Err(SendError::Preparation(error)) => {
+            Err(error) => {
                 assert!(
                     error.to_string().contains("distribution lock"),
                     "unexpected cold-send error: {error}"
                 );
             }
-            other => panic!("cold send must fail closed, got: {other:?}"),
+            Ok(_) => panic!("cold send must fail closed"),
         }
         assert_eq!(
             scheduled_message_frame_count(&fixture.transport, "BLOCKED-SEND").await,

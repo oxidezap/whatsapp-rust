@@ -1108,6 +1108,7 @@ fn unsigned_hosted_flip(
 
 /// Group partial success applies only to trust conflicts, never storage faults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum DeviceListIdentityConflict {
     #[error("conflicting account alias during ADV verification")]
     Alias,
@@ -1118,6 +1119,7 @@ pub enum DeviceListIdentityConflict {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DeviceListIdentityError {
     #[error("{0}")]
     Cached(#[from] crate::prekeys::CachedAdvIdentityError),
@@ -1358,6 +1360,7 @@ impl From<DeviceSyncErrorKind> for DeviceSyncError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AdvIdentityPersistenceError {
     #[error("{0}")]
     Account(#[from] DeviceListIdentityError),
@@ -1368,6 +1371,7 @@ pub enum AdvIdentityPersistenceError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AdvBootstrapPersistenceError {
     #[error("client ownership unavailable during bootstrap")]
     ClientOwnershipUnavailable,

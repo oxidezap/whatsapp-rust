@@ -46,6 +46,7 @@ impl RetryRecord {
 }
 
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum SenderKeyResetError {
     #[error("{0}")]
     Store(#[from] wacore::store::error::StoreError),

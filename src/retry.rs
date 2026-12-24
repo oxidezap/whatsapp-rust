@@ -45,6 +45,7 @@ use wacore::protocol::retry::{
 pub(crate) use wacore::session_engine::retry::RetransmissionRoute;
 
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum RetryPrepareError {
     #[error("history retransmission requires its group route")]
     HistoryRequiresGroupRoute,

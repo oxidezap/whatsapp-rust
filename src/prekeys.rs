@@ -136,6 +136,7 @@ impl From<AdvPrimaryBundleError> for AdvIdentityQueryError {
 }
 
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum PrimaryIdentityError {
     #[error("{0}")]
     Signal(#[from] wacore::libsignal::protocol::SignalProtocolError),
@@ -153,6 +154,7 @@ impl std::fmt::Debug for PrimaryIdentityError {
 }
 
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum CachedAdvIdentityError {
     #[error("{0}")]
     Store(#[source] wacore::error::BoxedErrorSource<wacore::store::error::StoreError>),
@@ -900,6 +902,7 @@ fn authenticate_cold_primary_bundles(
 }
 
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum PreKeyFetchError {
     #[error("{0}")]
     Cached(#[from] CachedAdvIdentityError),

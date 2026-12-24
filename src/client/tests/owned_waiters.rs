@@ -857,20 +857,12 @@ fn reupload_error_debug_hides_opaque_causes_without_losing_downcasts() {
     )));
     for error in [storage, client] {
         assert!(!format!("{error:?}").contains(marker));
-        let source = error.source().unwrap();
-        let io = if let Some(client) = source.downcast_ref::<ClientError>() {
-            client
-                .source()
-                .unwrap()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-        } else {
-            source
-                .source()
-                .unwrap()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-        };
+        // The chain carries the marker at different depths per layer
+        // (StoreError, then SocketError for the client case), so search it
+        // instead of assuming one fixed hop to the I/O error.
+        let io = crate::error::ErrorChainExt::sources(&error)
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("the io cause stays in the chain");
         assert_eq!(io.to_string(), marker);
     }
 }

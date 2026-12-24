@@ -1193,10 +1193,10 @@ impl Client {
             ))
         })?;
         let author: Jid = if let Some(p) = target_key.participant.as_deref() {
-            p.parse::<Jid>().map_err(|e| {
+            p.parse::<Jid>().map_err(|_| {
                 SendError::InvalidRequest(crate::error::InvalidSendRequest::InvalidKeyFieldValue {
                     field: crate::error::KeyField::Participant,
-                    value: e.to_string(),
+                    value: p.to_owned(),
                 })
             })?
         } else if target_key.from_me == Some(true) {
@@ -1212,23 +1212,17 @@ impl Client {
                 ),
             ));
         } else {
-            target_key
-                .remote_jid
-                .as_deref()
-                .ok_or_else(|| {
-                    SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
-                        crate::error::KeyField::ParticipantAndRemoteJid,
-                    ))
-                })?
-                .parse::<Jid>()
-                .map_err(|e| {
-                    SendError::InvalidRequest(
-                        crate::error::InvalidSendRequest::InvalidKeyFieldValue {
-                            field: crate::error::KeyField::RemoteJid,
-                            value: e.to_string(),
-                        },
-                    )
-                })?
+            let remote_jid = target_key.remote_jid.as_deref().ok_or_else(|| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                    crate::error::KeyField::ParticipantAndRemoteJid,
+                ))
+            })?;
+            remote_jid.parse::<Jid>().map_err(|_| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::InvalidKeyFieldValue {
+                    field: crate::error::KeyField::RemoteJid,
+                    value: remote_jid.to_owned(),
+                })
+            })?
         };
 
         let backend = self.persistence_manager.backend();

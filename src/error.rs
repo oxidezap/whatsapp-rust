@@ -115,6 +115,7 @@ pub enum EmptyField {
     RetransmissionJids,
     NoStatusRecipients,
     EventName,
+    NoGroupDirectRecipients,
 }
 
 impl std::fmt::Display for EmptyField {
@@ -126,6 +127,7 @@ impl std::fmt::Display for EmptyField {
             Self::RetransmissionJids => "retransmission JIDs must not be empty",
             Self::NoStatusRecipients => "cannot send status with no recipients",
             Self::EventName => "event name must not be empty",
+            Self::NoGroupDirectRecipients => "group-direct send requires at least one recipient",
         };
         f.write_str(text)
     }
@@ -296,7 +298,7 @@ impl std::fmt::Display for InvalidArgument {
 /// audience and retrying is the remedy; nothing was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupHistoryStale {
-    AuthorizationChanged,
+    LookupFailed(crate::GroupHistorySkipReason),
     AuthorizationExpired,
     NoticeRecipientLeftGroup,
     RequiresAddWithHistoryApi,
@@ -304,26 +306,30 @@ pub enum GroupHistoryStale {
 
 impl std::fmt::Display for GroupHistoryStale {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::AuthorizationChanged => "group history authorization changed before publication",
-            Self::AuthorizationExpired => "group history expired before publication",
+        match self {
+            // The reason stays attached: a lookup outage and an authorization
+            // revocation ask for different retries, and the message alone
+            // used to conflate them.
+            Self::LookupFailed(reason) => {
+                write!(f, "group history send context unavailable: {reason:?}")
+            }
+            Self::AuthorizationExpired => f.write_str("group history expired before publication"),
             Self::NoticeRecipientLeftGroup => {
-                "group history notice recipient is no longer a group member"
+                f.write_str("group history notice recipient is no longer a group member")
             }
-            Self::RequiresAddWithHistoryApi => {
-                "group history requires the add-with-history API and its authorized audience"
-            }
-        };
-        f.write_str(text)
+            Self::RequiresAddWithHistoryApi => f.write_str(
+                "group history requires the add-with-history API and its authorized audience",
+            ),
+        }
     }
 }
 
-/// Why a send request was refused before any encryption or network work.
+/// Why a send request was refused.
 ///
 /// Grouped by the fix the caller has to make. The chat and recipient
 /// variants carry the address they refused, so a caller lines the refusal
 /// up with the input it supplied instead of parsing the message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum InvalidSendRequest {
     MissingKeyField(KeyField),
     InvalidKeyFieldValue {
@@ -363,16 +369,19 @@ impl std::fmt::Display for InvalidSendRequest {
                 write!(f, "invalid {field} in target key: {value}")
             }
             Self::EmptyField(field) => write!(f, "{field}"),
+            // The payload keeps the raw address for matching. Rendering
+            // goes through `observe()` so phones stay out of logs and
+            // traces unless the tracing-pii feature opts in.
             Self::WrongChatKind {
                 operation,
                 jid,
                 required,
             } => match jid {
-                Some(jid) => write!(f, "{operation} {required} (got {jid})"),
+                Some(jid) => write!(f, "{operation} {required} (got {})", jid.observe()),
                 None => write!(f, "{operation} {required}"),
             },
             Self::InvalidRecipient { jid, requirement } => match jid {
-                Some(jid) => write!(f, "invalid recipient {jid}: {requirement}"),
+                Some(jid) => write!(f, "invalid recipient {}: {requirement}", jid.observe()),
                 None => write!(f, "invalid recipient: {requirement}"),
             },
             Self::MissingMaterial(material) => write!(f, "{material}"),
@@ -383,6 +392,14 @@ impl std::fmt::Display for InvalidSendRequest {
 }
 
 impl StdError for InvalidSendRequest {}
+
+// Diagnostics render through Display, which redacts refused addresses. The
+// derived form would print the raw JID payload bypassing that.
+impl std::fmt::Debug for InvalidSendRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 /// Iterator over an error and everything reachable from its
 /// [`source`](StdError::source).

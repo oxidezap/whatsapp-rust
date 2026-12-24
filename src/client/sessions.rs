@@ -37,6 +37,7 @@ pub enum StartupSyncError {
 }
 
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum SessionEnsureError {
     #[error("{0}")]
     PreKeyFetch(#[from] crate::prekeys::PreKeyFetchError),
