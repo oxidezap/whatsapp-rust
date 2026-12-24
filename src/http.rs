@@ -456,17 +456,12 @@ mod tests {
 
     #[test]
     fn any_http_client_layout_is_pinned() {
-        // Every Client and MediaDownloader carries one inline. The ureq arm
-        // is an Arc behind the same dispatch as the erased arm, so the enum
-        // is one fat pointer plus discriminant; a by-value arm measured 72
-        // bytes and was rejected for exactly this pin.
-        #[cfg(feature = "ureq-client")]
-        assert_eq!(
-            size_of::<AnyHttpClient>(),
-            24,
-            "AnyHttpClient layout changed"
-        );
-        #[cfg(not(feature = "ureq-client"))]
+        // Every Client and MediaDownloader carries one inline. Both arms are
+        // pointer-sized (thin Arc and fat Arc<dyn>) and the discriminant
+        // packs into their niches: 16 B with or without the ureq arm. A
+        // by-value arm measured 72 bytes and was rejected for exactly this
+        // pin; a second fat-pointer arm measured 24 B without ureq and was
+        // collapsed into the erased arm for the same reason.
         assert_eq!(
             size_of::<AnyHttpClient>(),
             16,
