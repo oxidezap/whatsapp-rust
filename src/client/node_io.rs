@@ -3575,9 +3575,11 @@ impl Client {
 
         // Whether to proactively disconnect the transport after handling.
         let mut should_disconnect = false;
-        // CLOSE_SOCKET closes that are not expected disconnects (5xx,
-        // xml-not-well-formed) still owe the consumer a Disconnected event.
-        let mut close_cause = wacore::session_engine::lifecycle::CloseCause::Unmarked;
+        // CLOSE_SOCKET closes that are not expected disconnects (429, 5xx,
+        // xml-not-well-formed) still owe the consumer a Disconnected event
+        // carrying the stream error code. Outer None: no such close; inner
+        // None: the stanza carried no code (xml-not-well-formed).
+        let mut stream_error_close: Option<Option<u16>> = None;
 
         if !conflict_type.is_empty() {
             let kind = match conflict_type.as_str() {
@@ -3695,7 +3697,7 @@ impl Client {
                     // that backoff after this connection ends, exactly as
                     // for 503. Not expected, so no immediate redial.
                     should_disconnect = true;
-                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                    stream_error_close = Some(Some(429));
                 }
                 "503" => {
                     // Server is going down/restarting: mark logged-out so sends
@@ -3705,8 +3707,14 @@ impl Client {
                     // an expected disconnect: the reconnect owes its backoff.
                     info!("Got 503 service unavailable, closing socket to auto-reconnect.");
                     self.invalidate_session_authentication();
+                    self.core.event_bus.dispatch(Event::StreamError(
+                        crate::types::events::StreamError::builder()
+                            .code(code.to_string())
+                            .raw(node.to_owned())
+                            .build(),
+                    ));
                     should_disconnect = true;
-                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                    stream_error_close = Some(Some(503));
                 }
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
@@ -3718,9 +3726,8 @@ impl Client {
                     // WA Web (StreamError.js) knows <stream:error><ack/> (type "ack");
                     // name it instead of "Unknown". Root cause is usually an un-acked
                     // offline stanza; the server's <xmlstreamend/> drives the reconnect.
-                    if code
-                        .parse::<u32>()
-                        .is_ok_and(|code| (500..600).contains(&code))
+                    if let Ok(parsed) = code.parse::<u16>()
+                        && (500..600).contains(&parsed)
                     {
                         // 515/516 have their own arms above; every other 5xx
                         // is WA Web's CLOSE_SOCKET range. Code-less and
@@ -3730,7 +3737,7 @@ impl Client {
                         warn!("Stream error {code}: closing socket to recycle the stream");
                         self.invalidate_session_authentication();
                         should_disconnect = true;
-                        close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                        stream_error_close = Some(Some(parsed));
                     } else if node.get_optional_child("xml-not-well-formed").is_some() {
                         // WA Web (Handle/StreamError.js): "bad xml, closing socket"
                         // → CLOSE_SOCKET. A malformed frame desyncs the stream, so
@@ -3743,7 +3750,7 @@ impl Client {
                         );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
-                        close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                        stream_error_close = Some(None);
                     } else if let Some(ack) = node.get_optional_child("ack") {
                         warn!(
                             "Stream error carrying {}: the server is \
@@ -3769,8 +3776,8 @@ impl Client {
         // Unknown/ack-shaped errors fall through so the socket layer
         // notices a real teardown without us forcing one.
         if should_disconnect {
-            if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected {
-                self.mark_unexpected_close();
+            if let Some(code) = stream_error_close {
+                self.mark_stream_error_close(code);
             }
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
