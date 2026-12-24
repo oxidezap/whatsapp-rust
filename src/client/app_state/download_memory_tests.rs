@@ -754,6 +754,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
         vec![WAPatchName::RegularHigh, WAPatchName::RegularLow],
         client.sync_scope(None),
         false,
+        false,
         &mut outcome,
         None,
         false,
@@ -810,6 +811,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     let round = Box::pin(client.sync_collections_batched_inner(
         vec![WAPatchName::RegularHigh],
         client.sync_scope(None),
+        false,
         false,
         &mut outcome,
         None,
@@ -937,6 +939,7 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
                     WAPatchName::Regular,
                 ],
                 scope,
+                false,
                 false,
                 &mut outcome,
                 None,
