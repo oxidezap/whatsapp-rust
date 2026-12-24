@@ -2696,30 +2696,28 @@ impl GroupMetadataGuard<'_> {
     /// custom cache would block membership updates, and an unknown entry
     /// must not be mistaken for a peer's fresh publication.
     async fn current_bounded(&self) -> Option<Option<Arc<GroupRoutingInfo>>> {
-        // A Persisted rejection already suppresses the entry and carries
-        // the saved-roster fallback identity. Reporting unknown here would
-        // let the caller replace it with a plain Blocked mark.
-        if recovery_state::rejection_is_persisted(self.client, self.jid) {
+        // An existing rejection already suppresses the entry, and a
+        // Persisted one carries the saved-roster fallback identity.
+        // Reporting unknown here would let the caller replace it with a
+        // plain Blocked mark.
+        if recovery_state::warm_rejected_contains(self.client, self.jid) {
             return Some(None);
         }
-        let read = async {
-            match self.current().await {
-                Some(info) => Some(Some(info)),
-                None => matches!(
-                    self.client
-                        .get_group_cache()
-                        .contains_key_checked(self.jid)
-                        .await,
-                    Ok(false)
-                )
-                .then_some(None),
-            }
-        };
+        let read = self.client.get_group_cache().get_checked(self.jid);
         match wacore::runtime::timeout(&*self.client.runtime, crate::send::OWNED_MARKING_WAIT, read)
             .await
         {
-            Ok(entry) => entry,
-            Err(_) => None,
+            Ok(Ok(entry)) => {
+                // A rejection recorded during the read suppresses the
+                // entry just read; do not let the caller replace it.
+                if entry.is_some() && recovery_state::warm_rejected_contains(self.client, self.jid)
+                {
+                    Some(None)
+                } else {
+                    Some(entry)
+                }
+            }
+            Ok(Err(_)) | Err(_) => None,
         }
     }
 
@@ -2859,6 +2857,11 @@ impl GroupMetadataGuard<'_> {
         &self,
         addressing_only: bool,
     ) -> Result<Option<Arc<GroupRoutingInfo>>, RetryPrepareError> {
+        // A roster saved before a removal that this backend could not
+        // apply is unconfirmed, however exact its blob identity is.
+        if recovery_state::needs_confirmation(self.client, self.jid) {
+            return Err(RetryPrepareError::GroupRoutingUnavailable);
+        }
         if let Some(info) = self.current().await {
             return Ok(Some(info));
         }
@@ -4765,23 +4768,6 @@ mod recovery_state {
 
     pub(super) fn rejection(client: &Client, jid: &Jid) -> Option<Rejection> {
         warm_op(client, jid, WarmOp::Read)
-    }
-
-    /// Whether the shared entry carries a Persisted rejection, whoever
-    /// wrote it. `rejection` reports Blocked to other backends, but the
-    /// fallback identity must survive their rejected replies too.
-    pub(super) fn rejection_is_persisted(client: &Client, jid: &Jid) -> bool {
-        let cache = client.get_group_cache();
-        warm_with(|state| {
-            let key = WarmKey::new(cache);
-            state.as_ref().is_some_and(|entries| {
-                entries.iter().any(|(entry_cache, group, _, rejection)| {
-                    entry_cache.matches(&key)
-                        && super::same_exact_jid(group, jid)
-                        && matches!(rejection, Rejection::Persisted(_))
-                })
-            })
-        })
     }
 
     #[inline(never)]
@@ -15473,10 +15459,51 @@ mod tests {
             }
         );
         assert!(result.is_err());
-        assert!(recovery_state::rejection_is_persisted(&client, &group));
         assert!(matches!(
             recovery_state::rejection(&peer, &group),
             Some(recovery_state::Rejection::Persisted(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_snapshot_rejects_a_saved_roster_after_a_failed_removal() {
+        let store = Arc::new(CountingMapCacheStore::new());
+        let (client, _socket) = iq_client_with_group_store(store).await;
+        let group: Jid = "120363000000000316@g.us".parse().unwrap();
+        let info = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("1555000597")],
+            AddressingMode::Pn,
+        ));
+        assert!(
+            client
+                .lock_group_metadata(&group)
+                .await
+                .publish(info.clone())
+                .await
+        );
+        // Stale cache bytes expire behind a Persisted rejection, leaving
+        // only the saved roster for the linked-device fallback.
+        recovery_state::reject_cache(&client, &group, BlobId::of(&info));
+        client
+            .lock_group_metadata(&group)
+            .await
+            .evict_cache()
+            .await
+            .unwrap();
+        let groups = client.groups();
+        assert_eq!(
+            groups
+                .retry_routing_for_own_device(&group)
+                .await
+                .unwrap()
+                .unwrap()
+                .participants,
+            info.participants
+        );
+        drop(recovery_state::UnconfirmedChange(Some((&client, &group))));
+        assert!(matches!(
+            groups.retry_routing_for_own_device(&group).await,
+            Err(RetryPrepareError::GroupRoutingUnavailable)
         ));
     }
 

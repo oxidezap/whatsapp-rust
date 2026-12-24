@@ -411,6 +411,37 @@ where
         }
     }
 
+    /// Checked lookup in one store read: confirmed absence is `Ok(None)`,
+    /// while a failed read, suppressed bytes, or undecodable bytes are an
+    /// error, so callers never mistake an unknown entry for a miss.
+    pub(crate) async fn get_checked<Q>(&self, key: &Q) -> CacheResult<Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: std::hash::Hash + Eq + Display + ?Sized,
+    {
+        match &self.inner {
+            Inner::Local(cache) => Ok(cache.get(key).await),
+            Inner::Custom {
+                store, namespace, ..
+            } => {
+                let key_str = key.to_string();
+                if suppressed_is_suppressed(store, namespace, &key_str) {
+                    return Err(CacheError::new(std::io::Error::other(
+                        "cache entry is suppressed",
+                    )));
+                }
+                match store.get(namespace, &key_str).await? {
+                    Some(bytes) => decode_cached_value(namespace, &key_str, &bytes)
+                        .map(Some)
+                        .ok_or_else(|| {
+                            CacheError::new(std::io::Error::other("cache entry failed to decode"))
+                        }),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
     /// Publication must distinguish confirmed absence from an unavailable host
     /// cache. Any stored bytes count as present, including malformed values.
     pub(crate) async fn contains_key_checked<Q>(&self, key: &Q) -> CacheResult<bool>
