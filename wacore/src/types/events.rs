@@ -1511,23 +1511,35 @@ impl GuaranteedSection {
                     }
                 }
                 if remaining.is_empty() {
-                    let mut guard = inner.lock_capture();
-                    if let Some(capture) = guard.as_deref_mut() {
-                        // Only this drainer pops the head, and producers only
-                        // append, so the head is still the entry just accepted.
-                        debug_assert_eq!(capture.queue.front().map(|entry| entry.seq), Some(seq));
-                        capture.queue.pop_front();
-                        if capture.queue.is_empty() {
-                            capture.queue.shrink_to_fit();
-                            capture.overflow.shrink_to_fit();
-                            capture.active_starts.shrink_to_fit();
+                    // The popped entry can hold the last reference to a
+                    // handler whose destructor unsubscribes from this bus,
+                    // which retakes the capture lock to notify progress:
+                    // it must drop after the guard, never under it. The
+                    // replaced pending list below is the same shape.
+                    let popped = {
+                        let mut guard = inner.lock_capture();
+                        let mut popped = None;
+                        if let Some(capture) = guard.as_deref_mut() {
+                            // Only this drainer pops the head, and producers only
+                            // append, so the head is still the entry just accepted.
+                            debug_assert_eq!(
+                                capture.queue.front().map(|entry| entry.seq),
+                                Some(seq)
+                            );
+                            popped = capture.queue.pop_front();
+                            if capture.queue.is_empty() {
+                                capture.queue.shrink_to_fit();
+                                capture.overflow.shrink_to_fit();
+                                capture.active_starts.shrink_to_fit();
+                            }
+                            capture.drained_seq = Some(seq);
+                            inner
+                                .captured_len
+                                .store(capture.queue.len() as u32, Ordering::Release);
                         }
-                        capture.drained_seq = Some(seq);
-                        inner
-                            .captured_len
-                            .store(capture.queue.len() as u32, Ordering::Release);
-                    }
-                    drop(guard);
+                        popped
+                    };
+                    drop(popped);
                     inner.notify_capture_progress();
                     continue;
                 }
@@ -1546,15 +1558,23 @@ impl GuaranteedSection {
                         None => unsignalled = true,
                     }
                 }
-                {
+                let mut remaining = Some(remaining);
+                let replaced = {
                     let mut guard = inner.lock_capture();
                     if let Some(capture) = guard.as_deref_mut()
                         && let Some(entry) = capture.queue.front_mut()
                         && entry.seq == seq
                     {
-                        entry.pending = remaining;
+                        Some(std::mem::replace(
+                            &mut entry.pending,
+                            remaining.take().expect("remaining not yet taken"),
+                        ))
+                    } else {
+                        None
                     }
-                }
+                };
+                drop(replaced);
+                drop(remaining);
                 if beyond_target {
                     let guard = inner.lock_capture();
                     let outcome = self.outcome(guard.as_deref(), target);
@@ -5493,6 +5513,59 @@ mod tests {
         );
         assert_eq!(bus.captured_pending(), 0);
         assert_eq!(channel.stats().dropped_full, 1);
+    }
+
+    #[test]
+    fn drain_drops_retained_handler_outside_the_capture_lock() {
+        use std::sync::Mutex;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // A refusing handler that owns another subscription: after the
+        // host unsubscribes it and releases its own reference, the
+        // retained entry holds the last one. Popping that entry runs
+        // the destructor, which unsubscribes the owned subscription
+        // and retakes the capture lock to notify progress — under the
+        // lock that deadlocks the drain.
+        struct RefusingOwner(Mutex<Option<Subscription>>);
+        impl EventHandler for RefusingOwner {
+            fn handle_event(&self, _: Arc<Event>) {}
+            fn try_handle_event(&self, _: Arc<Event>) -> bool {
+                false
+            }
+        }
+        impl Drop for RefusingOwner {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+            }
+        }
+
+        let bus = CoreEventBus::new();
+        let owned = bus.subscribe_handler(ChannelEventHandler::new().0);
+        let owner = Arc::new(RefusingOwner(Mutex::new(Some(owned))));
+        let outer = bus.subscribe_handler(owner.clone());
+        let mut section = bus.begin_guaranteed_section();
+        bus.dispatch(Event::Connected(Connected::builder().build()));
+        assert_eq!(bus.captured_pending(), 1);
+        drop(outer);
+        drop(owner);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = futures::executor::block_on(section.drain());
+            let _ = done_tx.send(outcome);
+        });
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("drain deadlocked dropping the retained handler"),
+            SectionDrain::Accepted
+        );
+        assert_eq!(bus.captured_pending(), 0);
+        assert!(!bus.has_handlers());
     }
 
     #[test]
