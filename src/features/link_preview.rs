@@ -1632,10 +1632,14 @@ impl Client {
         // a stale `Some(true)` the owed backfill would correct, and
         // skipping generation on it would never start that backfill.
         let url = first_link_url(&text);
+        let captured_generation = self.link_preview_scope().generation;
         if url.is_some() {
             self.ensure_link_preview_settings().await;
         }
-        if self.app_state_settings().link_previews_disabled_snapshot() != Some(true)
+        // A replacement connection during the backfill must not
+        // inherit this send's preview ask; plain text still sends.
+        if self.link_preview_scope().generation == captured_generation
+            && self.app_state_settings().link_previews_disabled_snapshot() != Some(true)
             && let Some(url) = url
         {
             let mut options = options;
