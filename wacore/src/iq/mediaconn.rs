@@ -40,8 +40,11 @@ pub enum MediaConnParseError {
     MissingResponseNode,
     #[error("Missing 'auth' attribute in media_conn response")]
     MissingResponseAuth,
+    // A formatted message, not the typed error. `ProtocolNodeError` carries a
+    // `BinaryError` with an `io::Error`, which is not `UnwindSafe`. Storing it
+    // typed would remove `UnwindSafe` from this enum.
     #[error("{0}")]
-    Node(#[from] crate::protocol::ProtocolNodeError),
+    Node(String),
 }
 
 impl crate::protocol::ProtocolNodeErrorFactory for MediaConnParseError {
@@ -53,7 +56,7 @@ impl crate::protocol::ProtocolNodeErrorFactory for MediaConnParseError {
             crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
                 Self::UnexpectedTag { expected, actual }
             }
-            other => Self::Node(other),
+            other => Self::Node(other.to_string()),
         }
     }
 }

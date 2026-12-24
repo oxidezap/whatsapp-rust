@@ -200,8 +200,11 @@ pub enum PrivacySettingsParseError {
     MissingCategoryName,
     #[error("missing value in category")]
     MissingCategoryValue,
+    // A formatted message, not the typed error. `ProtocolNodeError` carries a
+    // `BinaryError` with an `io::Error`, which is not `UnwindSafe`. Storing it
+    // typed would remove `UnwindSafe` from this enum.
     #[error("{0}")]
-    Protocol(#[from] crate::protocol::ProtocolNodeError),
+    Protocol(String),
 }
 
 impl crate::protocol::ProtocolNodeErrorFactory for PrivacySettingsParseError {
@@ -213,7 +216,7 @@ impl crate::protocol::ProtocolNodeErrorFactory for PrivacySettingsParseError {
             crate::protocol::ProtocolNodeError::MissingAttribute { name: "value" } => {
                 Self::MissingCategoryValue
             }
-            other => Self::Protocol(other),
+            other => Self::Protocol(other.to_string()),
         }
     }
 }
