@@ -2690,12 +2690,39 @@ impl GroupMetadataGuard<'_> {
         true
     }
 
+    /// Bounded, checked read for the warm-reply decision. The outer `None`
+    /// means the entry is unknown (the read stalled or failed); the inner
+    /// `None` means it is confirmed absent. Holding the lane on a stalled
+    /// custom cache would block membership updates, and an unknown entry
+    /// must not be mistaken for a peer's fresh publication.
+    async fn current_bounded(&self) -> Option<Option<Arc<GroupRoutingInfo>>> {
+        let read = wacore::runtime::timeout(
+            &*self.client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            self.current(),
+        )
+        .await;
+        match read {
+            Ok(Some(info)) => Some(Some(info)),
+            Ok(None) => {
+                let present = wacore::runtime::timeout(
+                    &*self.client.runtime,
+                    crate::send::OWNED_MARKING_WAIT,
+                    self.client.get_group_cache().contains_key_checked(self.jid),
+                )
+                .await;
+                matches!(present, Ok(Ok(false))).then_some(None)
+            }
+            Err(_) => None,
+        }
+    }
+
     #[inline(never)]
     fn check_warm_reply(
         &self,
         cached: Option<&Arc<GroupRoutingInfo>>,
         reply: Option<&GroupRoutingInfo>,
-        current: Option<&Arc<GroupRoutingInfo>>,
+        current: Option<Option<&Arc<GroupRoutingInfo>>>,
     ) -> Result<(), GroupError> {
         use recovery_state::{Event, observe_caches};
         // A failed removal can leave the original cache entry intact. Only a
@@ -2713,8 +2740,12 @@ impl GroupMetadataGuard<'_> {
         // backend sharing the cache may have published a verified roster
         // while the IQ was in flight; rejecting the shared entry would hide
         // that fresh roster from every reader, while this caller still
-        // fails closed and its next query recovers cold.
-        if same_routing_snapshot(cached, current) {
+        // fails closed and its next query recovers cold. An unknown entry
+        // (failed or stalled read) is suppressed instead: the unchanged
+        // stale roster may still be there for other backends, which do not
+        // see this backend's failed-removal flag, and suppression is
+        // recoverable on the next full refresh.
+        if current.is_none() || same_routing_snapshot(cached, current.flatten()) {
             recovery_state::warm_rejected_remember(self.client, self.jid);
         }
         Err(GroupError::InvalidRequest(
@@ -5430,9 +5461,13 @@ impl<'a> Groups<'a> {
                         // snapshot and its persisted blob cannot change between this
                         // check and the decision below.
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        let current = metadata.current().await;
-                        metadata.check_warm_reply(cached.as_ref(), None, current.as_ref())?;
-                        if let Some(current) = current {
+                        let current = metadata.current_bounded().await;
+                        metadata.check_warm_reply(
+                            cached.as_ref(),
+                            None,
+                            current.as_ref().map(|entry| entry.as_ref()),
+                        )?;
+                        if let Some(Some(current)) = current {
                             // A warm snapshot can predate mappings learned since
                             // it was published; enrich a copy rather than serve
                             // stale LIDs to the device query.
@@ -5496,12 +5531,13 @@ impl<'a> Groups<'a> {
                     Some(metadata) => metadata,
                     None => {
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        let current = metadata.current().await;
+                        let current = metadata.current_bounded().await;
                         metadata.check_warm_reply(
                             cached.as_ref(),
                             prepared.as_ref().ok().map(|(info, _)| info.as_ref()),
-                            current.as_ref(),
+                            current.as_ref().map(|entry| entry.as_ref()),
                         )?;
+                        let current = current.flatten();
                         let unchanged = same_routing_snapshot(cached.as_ref(), current.as_ref());
                         if !unchanged {
                             drop(metadata);
@@ -15336,6 +15372,46 @@ mod tests {
                 vec![owner]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_current_read_still_suppresses_the_stale_shared_roster() {
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let make_client = |store: Arc<crate::test_utils::FailingCacheStore>| async move {
+            let mut config = crate::cache_config::CacheConfig::default();
+            config.cache_stores.group_cache = Some(store);
+            crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                crate::test_utils::create_test_backend().await,
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                config,
+            )
+            .await
+        };
+        let (client, socket) = make_client(store.clone()).await;
+        let (peer, _transport) = make_client(store.clone()).await;
+        let group: Jid = "120363000000000314@g.us".parse().unwrap();
+        let old = vec![Jid::pn("1555000597"), Jid::pn("1555000598")];
+        let info = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
+        assert!(client.lock_group_metadata(&group).await.publish(info).await);
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(
+            groups.routing_info_with_freshness(&group, crate::cache::Freshness::Refresh),
+            async {
+                let id = pending_group_query(&socket, 0).await;
+                drop(recovery_state::UnconfirmedChange(Some((&client, &group))));
+                // The post-IQ read of the shared entry fails, so it cannot
+                // be told apart from a peer's fresh publication.
+                store.fail_get.store(true, Ordering::Release);
+                crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &old))
+                    .await;
+            }
+        );
+        assert!(result.is_err());
+        store.fail_get.store(false, Ordering::Release);
+        assert!(recovery_state::needs_confirmation(&client, &group));
+        assert!(recovery_state::warm_rejected_contains(&peer, &group));
+        assert!(peer.groups().routing_snapshot(&group).await.is_none());
     }
 
     #[tokio::test]
