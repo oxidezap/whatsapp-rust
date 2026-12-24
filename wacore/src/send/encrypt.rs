@@ -1890,6 +1890,11 @@ mod cancellation_lock_tests {
 
     struct TokioRuntime;
     impl Runtime for TokioRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let task = tokio::spawn(future);
             AbortHandle::new(move || task.abort())

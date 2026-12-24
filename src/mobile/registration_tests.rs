@@ -18,6 +18,11 @@ use wacore::time::{Instant, VirtualClock};
 struct TestRuntime;
 #[async_trait]
 impl Runtime for TestRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, _: BoxFuture<'static, ()>) -> AbortHandle {
         panic!("driver must not spawn")
     }
@@ -922,6 +927,11 @@ async fn timeout_retains_exchange_and_recovery_rejects_unrelated_publication() {
     struct ElapsedTimer;
     #[async_trait]
     impl Runtime for ElapsedTimer {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: BoxFuture<'static, ()>) -> AbortHandle {
             panic!("unexpected spawn")
         }

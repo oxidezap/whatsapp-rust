@@ -487,6 +487,11 @@ async fn cancelling_active_prefetch_stops_io_and_releases_its_reservation() {
     struct ObservedRuntime(mpsc::Sender<()>);
     #[async_trait::async_trait]
     impl Runtime for ObservedRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn yield_now(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
             crate::TokioRuntime.yield_now()
         }

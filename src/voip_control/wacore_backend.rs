@@ -647,6 +647,11 @@ mod tests {
     use std::future::Future;
 
     impl wacore::runtime::Runtime for IdleRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -941,6 +946,11 @@ mod tests {
     }
 
     impl wacore::runtime::Runtime for RecordingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,

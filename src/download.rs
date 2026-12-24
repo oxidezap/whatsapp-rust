@@ -3456,6 +3456,11 @@ mod tests {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Runtime for CountRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: wacore::runtime::BoxFuture<'static, ()>,

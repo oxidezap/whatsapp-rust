@@ -54,21 +54,17 @@ pub trait Runtime: MaybeSendSync + 'static {
     /// of panicking when no executor is reachable from this thread, and
     /// the future is dropped unspawned.
     ///
-    /// The default attempts the spawn and reports a panic from it as
-    /// `false`: an adapter delegating `spawn` to an executor-bound
-    /// runtime keeps working inside its executor, and a synchronous
-    /// caller outside it gets a refusal instead of the panic.
-    /// Runtimes that can tell whether spawning is safe here override
-    /// it to refuse without panicking at all.
+    /// Required, with no default: only the runtime knows whether
+    /// spawning is safe from the calling thread, and a guessed
+    /// default either panics outside the executor (an adapter
+    /// delegating to an executor-bound runtime; unrecoverable under
+    /// `panic = "abort"`) or never spawns inside it. Adapters forward
+    /// to the wrapped runtime; a runtime whose spawn is safe from
+    /// any thread spawns and returns `true`.
     fn try_spawn_detached(
         &self,
         future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-    ) -> bool {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.spawn_detached(future);
-        }))
-        .is_ok()
-    }
+    ) -> bool;
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn spawn_blocking(
         &self,
@@ -550,6 +546,11 @@ mod tokio_runtime_tests {
 
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

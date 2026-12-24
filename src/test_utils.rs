@@ -467,6 +467,11 @@ impl GatedSleepRuntime {
 
 #[cfg(test)]
 impl wacore::runtime::Runtime for GatedSleepRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,

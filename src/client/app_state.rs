@@ -17571,6 +17571,11 @@ mod retry_scheduler_coalescing_tests {
 
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     impl Runtime for AdmissionSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
