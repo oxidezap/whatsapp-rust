@@ -5622,7 +5622,7 @@ impl<'a> Groups<'a> {
                     && scope.is_current(self.client)
                     && let Some(recovery_state::Rejection::Persisted(expected)) =
                         recovery_state::rejection(self.client, jid)
-                    && let Some(Ok(Some((saved, id)))) = scope
+                    && let Some(Ok(Ok(Some((saved, id))))) = scope
                         .run(
                             self.client,
                             wacore::runtime::timeout(
