@@ -1605,12 +1605,6 @@ mod tests {
         assert_eq!(coord.outstanding(), 200);
     }
 
-    /// A first send that fails keeps its booking and retries inside its own
-    /// task's budget; a duplicate preview during that budget claims no
-    /// parallel resend. Once the budget is spent the pull is recorded as
-    /// failed, and the next repeat preview claims exactly one resend of the
-    /// same booking. A delayed preview from the retired generation sends
-    /// nothing on the new one, which claims its own first batch.
     #[tokio::test]
     async fn a_failed_first_send_retries_then_resends_on_a_repeat_preview() {
         struct FlakyTransport {
@@ -1664,9 +1658,6 @@ mod tests {
             "the failed send keeps its booking"
         );
 
-        // A duplicate preview while the retry budget is still running adds
-        // its count but claims no resend of its own: the booking's one task
-        // is already retrying it.
         let note = client.offline_batch.note_preview(generation, 400);
         assert!(matches!(
             note,
@@ -1687,16 +1678,12 @@ mod tests {
         );
         assert_eq!(client.offline_batch.outstanding(), 200);
 
-        // The budget spends itself against the poisoned socket and the pull
-        // is recorded as failed, still booked exactly once.
         crate::test_utils::poll_until("the failed pull to be recorded", || {
             client.offline_batch.failed_pulls() == 1
         })
         .await;
         assert_eq!(client.offline_batch.outstanding(), 200);
 
-        // A live socket stands behind the generation again. The next repeat
-        // preview claims the recorded pull and resends the same booking.
         failing.store(false, Ordering::Release);
         install();
         let note = client.offline_batch.note_preview(generation, 10);

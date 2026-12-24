@@ -708,9 +708,10 @@ struct CoreEventBusInner {
     capture: std::sync::Mutex<Option<Box<CaptureState>>>,
     /// Next capture sequence in the low bits; the top bit mirrors a
     /// nonempty capture queue so dispatch only takes the capture lock when
-    /// a retained event could be overtaken. Read and advanced only under
-    /// the capture lock, so a section's close target and the overflow
-    /// record for that sequence cannot interleave.
+    /// a retained event could be overtaken. Advanced only under the
+    /// capture lock, so a section's close target and the overflow record
+    /// for that sequence cannot interleave; the mirror bit and the next
+    /// sequence are also read lock-free.
     next_seq: AtomicU64,
 }
 
@@ -5371,7 +5372,6 @@ mod tests {
             let mut section = bus.begin_guaranteed_section();
             bus.dispatch(Event::Connected(Connected::builder().build()));
             while futures::executor::block_on(section.drain()) == SectionDrain::Waiting {
-                // No space signal from a host-owned receiver: timer retry.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
@@ -5384,10 +5384,6 @@ mod tests {
 
     #[test]
     fn capture_state_is_released_when_the_bus_goes_idle() {
-        // The capture box exists only while a section is open or an event
-        // is retained: once the last section finishes with an empty queue,
-        // an idle bus retains no capture storage, and the sequence counter
-        // stays monotonic across the box being freed and rebuilt.
         let bus = CoreEventBus::new();
         let (channel, receiver) = ChannelEventHandler::with_capacity(1);
         let _subscription = bus.subscribe_handler(channel);
@@ -5529,12 +5525,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        // A refusing handler that owns another subscription: after the
-        // host unsubscribes it and releases its own reference, the
-        // retained entry holds the last one. Popping that entry runs
-        // the destructor, which unsubscribes the owned subscription
-        // and retakes the capture lock to notify progress — under the
-        // lock that deadlocks the drain.
+        // The retained entry holds the last reference to this handler.
         struct RefusingOwner(Mutex<Option<Subscription>>);
         impl EventHandler for RefusingOwner {
             fn handle_event(&self, _: Arc<Event>) {}

@@ -2554,7 +2554,6 @@ impl Client {
                         origin,
                         hook_committed,
                         Some(cleanup_tx),
-                        false,
                     )
                     .await
                 }
@@ -2647,28 +2646,21 @@ impl Client {
         }
         let accepted = match unpublished {
             Some(items) => {
-                // A graceful shutdown flush must still marshal the
-                // receipt: the event stays retained for the consumer,
-                // and withholding here only loses the receipt against
-                // the closing socket. The detached drain signals the
-                // gated acknowledgement on shutdown or acceptance.
+                // Shutdown is not mailbox acceptance: a retained event
+                // the consumer never took must keep its receipt
+                // withheld so the server redelivers it, instead of the
+                // acknowledgement clearing the failed-publication
+                // plaintext for an event dropped with the client.
                 let (outcome, tx) = self
                     .publish_pending_messages_guaranteed(
                         items,
                         origin,
                         hook_committed,
                         ack_tx.take(),
-                        true,
                     )
                     .await;
                 ack_tx = tx;
-                match outcome {
-                    wacore::types::events::SectionDrain::Accepted => true,
-                    wacore::types::events::SectionDrain::Waiting => {
-                        self.shutdown_signal().is_fired()
-                    }
-                    wacore::types::events::SectionDrain::Dropped => false,
-                }
+                outcome == wacore::types::events::SectionDrain::Accepted
             }
             None => true,
         };
@@ -2737,7 +2729,6 @@ impl Client {
         origin: BatchOrigin,
         hook_committed: bool,
         ack_tx: Option<futures::channel::oneshot::Sender<Option<bool>>>,
-        shutdown_accepts: bool,
     ) -> (
         wacore::types::events::SectionDrain,
         Option<futures::channel::oneshot::Sender<Option<bool>>>,
@@ -2773,7 +2764,7 @@ impl Client {
                                 };
                                 if client.shutdown_signal().is_fired() {
                                     if let Some(tx) = ack_tx.take() {
-                                        let _ = tx.send(Some(shutdown_accepts));
+                                        let _ = tx.send(Some(false));
                                     }
                                     return;
                                 }

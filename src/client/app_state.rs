@@ -9075,6 +9075,21 @@ impl Drop for CommittedDispatchGuard {
 }
 
 impl SyncInFlight {
+    pub(crate) fn pending_dispatch_mutations(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dispatch_queue
+            .as_ref()
+            .map_or(0, |queue| {
+                queue
+                    .batches
+                    .iter()
+                    .map(|batch| batch.mutations.len())
+                    .sum()
+            })
+    }
+
     fn acceptance_owed(&self) -> bool {
         self.state
             .lock()
