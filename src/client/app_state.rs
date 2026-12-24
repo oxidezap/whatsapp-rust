@@ -6316,8 +6316,34 @@ impl Client {
                 answered.insert(*name);
             }
             let mut baseline_error: Option<AppStateSyncFailure> = None;
+            let mut committed = CommittedDispatchGuard {
+                state: Arc::clone(&self.app_state_dispatch),
+                batches: results
+                    .iter_mut()
+                    .map(|(mutations, new_state, list)| {
+                        if list.error.is_some() {
+                            return None;
+                        }
+                        let mutations = std::mem::take(mutations);
+                        let total = mutations.len();
+                        let full_sync = replaying_snapshot.contains(list.name);
+                        Some(PendingAppStateDispatch {
+                            seq: self.app_state_dispatch.seq.fetch_add(1, Ordering::AcqRel),
+                            mutations: mutations.into(),
+                            collection: list.name,
+                            version: new_state.version,
+                            event_full_sync: full_sync,
+                            log_full_sync: full_sync,
+                            dispatched: 0,
+                            total,
+                        })
+                    })
+                    .collect(),
+            };
 
-            for (ref mut mutations, ref new_state, ref list) in results {
+            for (index, (ref mut _mutations, ref new_state, ref list)) in
+                results.into_iter().enumerate()
+            {
                 let name = list.name;
                 answered.insert(name);
 
@@ -6400,15 +6426,10 @@ impl Client {
                 // the page the snapshot itself arrived on. A `server_sync`
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
-                let full_sync = replaying_snapshot.contains(name);
-                let dispatched = Box::pin(self.dispatch_collection_mutations(
-                    std::mem::take(mutations),
-                    name,
-                    new_state.version,
-                    full_sync,
-                    full_sync,
-                ))
-                .await;
+                let batch = committed.batches[index]
+                    .take()
+                    .expect("committed batch for dispatched collection");
+                let dispatched = Box::pin(self.dispatch_pending_collection(batch)).await;
 
                 // No version write here. `process_one_patch_list` already
                 // persisted this exact state — alongside the mutation MACs it
@@ -8781,18 +8802,50 @@ pub(crate) struct DispatchQueueState {
 struct DispatchHolderGuard {
     state: Arc<AppStateDispatchState>,
     armed: bool,
+    batch: Option<PendingAppStateDispatch>,
 }
 
 impl Drop for DispatchHolderGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed && self.batch.is_none() {
             return;
         }
-        self.state
+        let mut queue = self
+            .state
             .queue
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .holder = false;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(batch) = self.batch.take()
+            && !batch.mutations.is_empty()
+        {
+            insert_pending_dispatch(&mut queue.batches, batch);
+        }
+        if self.armed {
+            queue.holder = false;
+        }
+    }
+}
+
+/// Retains every committed batch a multi-collection dispatch has not
+/// reached yet, so cancelling mid-loop cannot strand later collections
+/// behind their advanced cursors.
+struct CommittedDispatchGuard {
+    state: Arc<AppStateDispatchState>,
+    batches: Vec<Option<PendingAppStateDispatch>>,
+}
+
+impl Drop for CommittedDispatchGuard {
+    fn drop(&mut self) {
+        let mut queue = self
+            .state
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for batch in self.batches.iter_mut().filter_map(Option::take) {
+            if !batch.mutations.is_empty() {
+                insert_pending_dispatch(&mut queue.batches, batch);
+            }
+        }
     }
 }
 
@@ -8900,23 +8953,24 @@ impl Client {
         event_full_sync: bool,
         log_full_sync: bool,
     ) -> bool {
-        // Guard the incoming batch before any await that can suspend —
-        // the dispatch lock included: shutdown or cancellation while
-        // waiting retains this batch instead of dropping mutations whose
-        // cursor already advanced.
         let total = mutations.len();
+        Box::pin(self.dispatch_pending_collection(PendingAppStateDispatch {
+            seq: self.app_state_dispatch.seq.fetch_add(1, Ordering::AcqRel),
+            mutations: mutations.into(),
+            collection,
+            version,
+            event_full_sync,
+            log_full_sync,
+            dispatched: 0,
+            total,
+        }))
+        .await
+    }
+
+    async fn dispatch_pending_collection(&self, batch: PendingAppStateDispatch) -> bool {
         let mut incoming = IncomingDispatchGuard {
             state: Arc::clone(&self.app_state_dispatch),
-            batch: Some(PendingAppStateDispatch {
-                seq: self.app_state_dispatch.seq.fetch_add(1, Ordering::AcqRel),
-                mutations: mutations.into(),
-                collection,
-                version,
-                event_full_sync,
-                log_full_sync,
-                dispatched: 0,
-                total,
-            }),
+            batch: Some(batch),
         };
         // Serialize dispatch so a retained tail replay cannot be
         // overtaken, but never wait for the serializer: the holder may
@@ -8946,13 +9000,14 @@ impl Client {
             DispatchHolderGuard {
                 state: Arc::clone(&self.app_state_dispatch),
                 armed: true,
+                batch: incoming.batch.take(),
             }
         };
         // Retained tails replay before this batch when they were
         // committed earlier, or when they carry an older version of
         // this collection whose caller reached dispatch late.
         let (incoming_seq, incoming_collection, incoming_version) = {
-            let batch = incoming.batch.as_ref().expect("incoming batch present");
+            let batch = holder.batch.as_ref().expect("incoming batch present");
             (batch.seq, batch.collection, batch.version)
         };
         loop {
@@ -8976,15 +9031,10 @@ impl Client {
                 // Retain before releasing the serializer: guard drop
                 // order would otherwise let the next waiter dispatch a
                 // newer batch ahead of this one.
-                if let Some(batch) = incoming.batch.take()
-                    && !batch.mutations.is_empty()
-                {
-                    retain_pending_dispatch(&self.app_state_dispatch.queue, batch);
-                }
                 return false;
             }
         }
-        let batch = incoming.batch.take().expect("incoming batch present");
+        let batch = holder.batch.take().expect("incoming batch present");
         if !Box::pin(self.dispatch_mutation_batch(batch)).await {
             return false;
         }

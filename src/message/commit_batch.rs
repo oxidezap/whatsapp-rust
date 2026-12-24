@@ -2384,11 +2384,7 @@ impl Client {
                     }
                 }
                 if is_drain {
-                    let infos: Vec<usize> = pending
-                        .iter()
-                        .map(|item| Arc::as_ptr(&item.info) as usize)
-                        .collect();
-                    self.flush_offline_receipts_for(&infos);
+                    self.flush_offline_receipts();
                 }
                 let _ = tx.send(None);
             } else {
