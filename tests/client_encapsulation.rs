@@ -115,6 +115,7 @@ async fn reenable_does_not_shorten_backoff_or_resurrect_shutdown() {
 #[tokio::test]
 async fn injected_http_identity_and_builder_registry_remain_available() {
     let (client, _, http) = client().await;
+    assert!(Arc::ptr_eq(client.http_client(), &http));
     assert!(
         matches!(client.typed_http_client(), whatsapp_rust::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http)),
         "the builder must retain the injected allocation"

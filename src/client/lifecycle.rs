@@ -913,7 +913,13 @@ impl Client {
                 .build(),
             unsupported_ib_warnings: AtomicU8::new(0),
             synchronous_ack: false,
-            http_client_erased: Arc::new(http_client.clone()),
+            // The erased arm hands back the caller's own Arc, so accessor
+            // identity and single-box dispatch match the pre-typed layout;
+            // only the direct arms need the forwarding wrapper.
+            http_client_erased: match &http_client {
+                crate::http::AnyHttpClient::Erased(inner) => inner.clone(),
+                _ => Arc::new(http_client.clone()),
+            },
             http_client,
             override_version,
             app_version_fallback: std::sync::Mutex::new(None),
