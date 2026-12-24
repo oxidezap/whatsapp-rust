@@ -100,7 +100,7 @@ struct BatchState {
     /// No-journal publications the mailbox dropped or timed out on,
     /// retained so a duplicate redelivery replays the plaintext instead
     /// of acking a message no consumer saw.
-    failed: std::collections::VecDeque<PendingDelivery>,
+    failed: Option<Box<std::collections::VecDeque<PendingDelivery>>>,
     /// A dropped request must not outlive the reconnect that discarded it.
     commit_ticket: Option<InboundCommitTicket>,
     /// Carrier bytes plus encoded projection estimates, for the flush cap.
@@ -297,6 +297,7 @@ impl InboundCommitBatcher {
     pub(crate) fn storage_layout_delta() -> isize {
         (size_of::<Arc<async_lock::Mutex<PendingStorage>>>()
             + size_of::<Arc<PendingEncodeArena>>()
+            + size_of::<Option<Box<std::collections::VecDeque<PendingDelivery>>>>()
             + size_of::<live_retention::LiveRetention>()) as isize
             - size_of::<async_lock::Mutex<Vec<u8>>>() as isize
     }
@@ -334,41 +335,52 @@ impl InboundCommitBatcher {
 
     pub(super) fn retain_failed_publication(&self, entries: &[PendingDelivery]) {
         let mut state = self.lock();
-        for entry in entries {
-            if state.failed.len() >= 2048 {
-                state.failed.pop_front();
-            }
-            state.failed.push_back(entry.clone());
+        let failed = state.failed.get_or_insert_default();
+        // Whole batches only: evicting part of a multipart stanza would
+        // replay a prefix as if it were the message.
+        if failed.len() + entries.len() > 2048 {
+            return;
         }
+        failed.extend(entries.iter().cloned());
     }
 
     pub(super) fn take_failed_publication(&self, info: &MessageInfo) -> Vec<PendingDelivery> {
         let mut state = self.lock();
         let mut taken = Vec::new();
-        state.failed.retain(|entry| {
-            if entry.info.id == info.id
-                && entry.info.source.chat == info.source.chat
-                && entry.info.source.sender == info.source.sender
-            {
-                taken.push(entry.clone());
-                false
-            } else {
-                true
+        if let Some(failed) = state.failed.as_mut() {
+            failed.retain(|entry| {
+                if entry.info.id == info.id
+                    && entry.info.source.chat == info.source.chat
+                    && entry.info.source.sender == info.source.sender
+                {
+                    taken.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if failed.is_empty() {
+                state.failed = None;
             }
-        });
+        }
         taken
     }
 
     pub(super) fn clear_failed_publication(&self, entries: &[PendingDelivery]) {
         let mut state = self.lock();
-        state.failed.retain(|entry| {
-            !entries.iter().any(|done| {
-                Arc::ptr_eq(&entry.info, &done.info)
-                    || (entry.info.id == done.info.id
-                        && entry.info.source.chat == done.info.source.chat
-                        && entry.info.source.sender == done.info.source.sender)
-            })
-        });
+        if let Some(failed) = state.failed.as_mut() {
+            failed.retain(|entry| {
+                !entries.iter().any(|done| {
+                    Arc::ptr_eq(&entry.info, &done.info)
+                        || (entry.info.id == done.info.id
+                            && entry.info.source.chat == done.info.source.chat
+                            && entry.info.source.sender == done.info.source.sender)
+                })
+            });
+            if failed.is_empty() {
+                state.failed = None;
+            }
+        }
     }
 
     /// Entries waiting for commit and their encoded bytes, for
@@ -395,7 +407,12 @@ impl InboundCommitBatcher {
     ///   from the owned bytes and leases held by backend workers.
     pub(crate) fn pending_stats(&self) -> (usize, usize) {
         let state = self.lock();
-        (state.entries.len(), state.bytes)
+        let failed = state.failed.as_ref();
+        (
+            state.entries.len() + failed.map_or(0, |failed| failed.len()),
+            state.bytes
+                + failed.map_or(0, |failed| failed.capacity() * size_of::<PendingDelivery>()),
+        )
     }
 
     /// Switch to immediate (live) commits. Only the end-of-drain flush (or a
@@ -2479,9 +2496,6 @@ impl Client {
         }
         let section = self.core.event_bus.begin_guaranteed_section();
         self.publish_pending_messages(items, origin, hook_committed);
-        // On timeout a detached drain still delivers the retained
-        // events once the consumer catches up; the acknowledgement
-        // stays withheld, so redelivery is the backstop.
         let mut section = section;
         match section.completed_outcome() {
             Some(outcome @ wacore::types::events::SectionDrain::Accepted) => (outcome, ack_tx),

@@ -235,7 +235,32 @@ impl Client {
         } else {
             let failed = self.inbound_commit_batch.take_failed_publication(info);
             if !failed.is_empty() {
-                return self.replay_pending_batch(failed.into(), true).await;
+                // Restore the copy if replay is cancelled or panics.
+                let client = Arc::clone(self);
+                let restore = failed.clone();
+                let guard = scopeguard::guard((), move |()| {
+                    client
+                        .inbound_commit_batch
+                        .retain_failed_publication(&restore);
+                });
+                let delivered = if self.inbound_commit_batch.is_active() {
+                    let mut delivered = true;
+                    for item in failed {
+                        if matches!(
+                            self.commit_or_batch_pending(item, false).await,
+                            InboundCommitState::Failed
+                        ) {
+                            delivered = false;
+                        }
+                    }
+                    delivered
+                } else {
+                    self.replay_pending_batch(failed.into(), true).await
+                };
+                if delivered {
+                    scopeguard::ScopeGuard::into_inner(guard);
+                }
+                return delivered;
             }
             self.ack_received_message(info);
         }
