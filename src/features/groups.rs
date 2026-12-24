@@ -2693,18 +2693,30 @@ impl GroupMetadataGuard<'_> {
     #[inline(never)]
     fn check_warm_reply(
         &self,
-        cached: Option<&GroupRoutingInfo>,
+        cached: Option<&Arc<GroupRoutingInfo>>,
         reply: Option<&GroupRoutingInfo>,
+        current: Option<&Arc<GroupRoutingInfo>>,
     ) -> Result<(), GroupError> {
         use recovery_state::{Event, observe_caches};
         // A failed removal can leave the original cache entry intact. Only a
         // query started after that failure can confirm membership again.
         if !recovery_state::needs_confirmation(self.client, self.jid)
-            && observe_caches(self.client, self.jid, Event::Routing(cached, reply))
+            && observe_caches(
+                self.client,
+                self.jid,
+                Event::Routing(cached.map(Arc::as_ref), reply),
+            )
         {
             return Ok(());
         }
-        recovery_state::warm_rejected_remember(self.client, self.jid);
+        // Suppress only the snapshot this query actually read. Another
+        // backend sharing the cache may have published a verified roster
+        // while the IQ was in flight; rejecting the shared entry would hide
+        // that fresh roster from every reader, while this caller still
+        // fails closed and its next query recovers cold.
+        if same_routing_snapshot(cached, current) {
+            recovery_state::warm_rejected_remember(self.client, self.jid);
+        }
         Err(GroupError::InvalidRequest(
             "group changed during routing query".into(),
         ))
@@ -5418,8 +5430,9 @@ impl<'a> Groups<'a> {
                         // snapshot and its persisted blob cannot change between this
                         // check and the decision below.
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        metadata.check_warm_reply(cached.as_deref(), None)?;
-                        if let Some(current) = metadata.current().await {
+                        let current = metadata.current().await;
+                        metadata.check_warm_reply(cached.as_ref(), None, current.as_ref())?;
+                        if let Some(current) = current {
                             // A warm snapshot can predate mappings learned since
                             // it was published; enrich a copy rather than serve
                             // stale LIDs to the device query.
@@ -5483,11 +5496,12 @@ impl<'a> Groups<'a> {
                     Some(metadata) => metadata,
                     None => {
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        metadata.check_warm_reply(
-                            cached.as_deref(),
-                            prepared.as_ref().ok().map(|(info, _)| info.as_ref()),
-                        )?;
                         let current = metadata.current().await;
+                        metadata.check_warm_reply(
+                            cached.as_ref(),
+                            prepared.as_ref().ok().map(|(info, _)| info.as_ref()),
+                            current.as_ref(),
+                        )?;
                         let unchanged = same_routing_snapshot(cached.as_ref(), current.as_ref());
                         if !unchanged {
                             drop(metadata);
@@ -15254,6 +15268,73 @@ mod tests {
             assert!(fresh.can_distribute(&client, &group));
             assert!(!recovery_state::needs_confirmation(&client, &group));
             assert_eq!(socket.sent_count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn older_warm_reply_does_not_hide_a_peers_fresh_shared_roster() {
+        for (full, group_id) in [
+            (true, "120363000000000312@g.us"),
+            (false, "120363000000000313@g.us"),
+        ] {
+            let store = Arc::new(CountingMapCacheStore::new());
+            let (client, socket) = iq_client_with_group_store(store.clone()).await;
+            let (peer, transport) = iq_client_with_group_store(store).await;
+            let group: Jid = group_id.parse().unwrap();
+            let owner = Jid::pn("1555000597");
+            let removed = Jid::pn("1555000598");
+            let old = vec![owner.clone(), removed];
+            let info = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
+            assert!(client.lock_group_metadata(&group).await.publish(info).await);
+            let groups = client.groups();
+            let (result, ()) = tokio::join!(
+                groups.routing_info_with_freshness(&group, crate::cache::Freshness::Refresh),
+                async {
+                    let id = pending_group_query(&socket, 0).await;
+                    // Another backend sharing the cache publishes the
+                    // verified post-removal roster while this query is in
+                    // flight, then this backend's removal apply fails.
+                    let peer_groups = peer.groups();
+                    let (fresh, ()) = tokio::join!(
+                        peer_groups
+                            .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh),
+                        async {
+                            let other = pending_group_query(&transport, 0).await;
+                            crate::test_utils::answer_iq(
+                                &peer,
+                                &other,
+                                &routing_full_result(&other, &group, std::slice::from_ref(&owner)),
+                            )
+                            .await;
+                        }
+                    );
+                    assert_eq!(fresh.unwrap().participants, vec![owner.clone()]);
+                    drop(recovery_state::UnconfirmedChange(Some((&client, &group))));
+                    assert!(recovery_state::needs_confirmation(&client, &group));
+                    let reply = if full {
+                        routing_full_result(&id, &group, &old)
+                    } else {
+                        iq_result(&id, &group)
+                    };
+                    crate::test_utils::answer_iq(&client, &id, &reply).await;
+                }
+            );
+            assert!(result.is_err(), "the older reply must not be served");
+            assert!(recovery_state::needs_confirmation(&client, &group));
+            assert!(!recovery_state::warm_rejected_contains(&client, &group));
+            assert!(!recovery_state::warm_rejected_contains(&peer, &group));
+            assert_eq!(
+                peer.groups()
+                    .routing_snapshot(&group)
+                    .await
+                    .unwrap()
+                    .participants,
+                vec![owner.clone()]
+            );
+            assert_eq!(
+                groups.routing_snapshot(&group).await.unwrap().participants,
+                vec![owner]
+            );
         }
     }
 
