@@ -1202,8 +1202,6 @@ impl Client {
                         .dispatch(Event::HistorySync(Box::new(lazy_hs)));
                 }
 
-                // Call-log records ride the same section as the chunk that
-                // carried them.
                 for (index, record) in sync_result.call_log_records.into_iter().enumerate() {
                     // A handler may request shutdown during inline dispatch;
                     // stop the remaining callbacks and report the existing
