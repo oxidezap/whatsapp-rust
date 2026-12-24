@@ -5510,8 +5510,10 @@ impl Client {
                 let result = Box::pin(self.sync_collections_batched_inner(
                     vec![name],
                     scope,
-                    true,
-                    false,
+                    BatchedSyncRequest {
+                        rebuild: true,
+                        ..Default::default()
+                    },
                     &mut outcome,
                     Some(&guard.scope),
                     false,
@@ -5732,8 +5734,7 @@ impl Client {
         let inner_result = Box::pin(self.sync_collections_batched_inner(
             reserved,
             scope,
-            request.rebuild,
-            request.skip_rebuild_if_link_preview_bootstrapped,
+            request,
             &mut outcome,
             effective_guard,
             true,
@@ -5847,8 +5848,7 @@ impl Client {
         &self,
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
-        mut rebuild: bool,
-        skip_rebuild_if_link_preview_bootstrapped: bool,
+        request: BatchedSyncRequest,
         outcome: &mut BatchedSyncOutcome,
         guard: Option<&BoundConnection<'_>>,
         // Peer decode-key recovery stays with the caller that already
@@ -5859,6 +5859,7 @@ impl Client {
     ) -> Result<(), AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
         let authoritative = self.authoritative_app_state()?;
+        let mut rebuild = request.rebuild;
         // WA Web's own bound. Its loop reads `(l < y || (i.length > 0 && l < C))`
         // with `y = 5` and `C = 500`, and since the body only runs while there
         // is something left to refetch, that collapses to `l < 500` — the `y`
@@ -5922,7 +5923,7 @@ impl Client {
                 // waited for the holder settled the settings, and
                 // standing the collection down would replay it again.
                 let rebuild = rebuild
-                    && !(skip_rebuild_if_link_preview_bootstrapped
+                    && !(request.skip_rebuild_if_link_preview_bootstrapped
                         && name == WAPatchName::Regular
                         && self.link_preview_settings_bootstrapped());
                 if rebuild
