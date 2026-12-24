@@ -1071,11 +1071,15 @@ impl Client {
         // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
+        // An inline receipt (nothing observes it) emits no event, so a
+        // section here would only let an unrelated retained event park
+        // the socket reader behind a full mailbox.
         let mut section = (should_ack
             && matches!(
                 tag,
                 Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call)
-            ))
+            )
+            && !(tag == Some(StanzaTag::Receipt) && self.processes_inline(nr)))
         .then(|| self.core.event_bus.begin_guaranteed_section());
 
         // A claimed group notification still owes an ACK, so persistence must

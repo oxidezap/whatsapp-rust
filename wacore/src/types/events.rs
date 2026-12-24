@@ -357,6 +357,39 @@ impl EventKind {
         )
     }
 
+    /// Lifecycle and pairing notices a closed callback adapter absorbs
+    /// instead of refusing: refusing would retain the event in the
+    /// guaranteed capture queue with no worker to accept it, stalling
+    /// the producer's acknowledgement and every later drain behind it.
+    /// Every other kind — including kinds added later — is refused, so
+    /// a producer about to acknowledge an event nobody received keeps
+    /// its recovery path.
+    pub const fn absorbs_when_closed(self) -> bool {
+        matches!(
+            self,
+            Self::Connected
+                | Self::Disconnected
+                | Self::PairSuccess
+                | Self::PairError
+                | Self::LoggedOut
+                | Self::PairingQrCode
+                | Self::PairingCode
+                | Self::PairingCodeRefresh
+                | Self::QrScannedWithoutMultidevice
+                | Self::ClientOutdated
+                | Self::StreamReplaced
+                | Self::TemporaryBan
+                | Self::ConnectFailure
+                | Self::StreamError
+                | Self::PairPasskeyRequest
+                | Self::PairPasskeyConfirmation
+                | Self::PairPasskeyError
+                | Self::PairingQrCodesExhausted
+                | Self::PairingCodeError
+                | Self::ClientExpirationChanged
+        )
+    }
+
     /// Bit-index ceiling: [`EventInterest`] packs each kind's discriminant into a
     /// `u128`, so there can be at most 128 kinds.
     pub const CAPACITY: u8 = 128;

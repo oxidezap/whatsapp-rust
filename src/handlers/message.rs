@@ -1326,12 +1326,6 @@ mod tests {
         assert_eq!(dispatched, 2, "both scoped calls reached processing");
     }
 
-    /// A newsletter retained behind a full mailbox parks its lane worker
-    /// in the guaranteed drain. Ending the connection (pause/reconnect)
-    /// without terminal shutdown must release that worker with the ack
-    /// withheld — the plain drain only woke on terminal shutdown, so
-    /// the lane stayed parked past its connection. The retained event
-    /// itself is not lost: a later drain still delivers it.
     #[tokio::test]
     async fn newsletter_drain_releases_lane_worker_when_connection_ends() {
         let (client, transport) = newsletter_client().await;
@@ -1399,8 +1393,8 @@ mod tests {
             "abandoning the drain retains the event for a later drain"
         );
 
-        // Freeing the mailbox and draining delivers the retained event,
-        // still without an ack for the retired stanza.
+        // Freeing the mailbox lets the detached retry deliver the
+        // retained event, still without an ack for the retired stanza.
         let first = events.recv().await.expect("first event");
         assert_eq!(
             first
@@ -1409,15 +1403,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["NL-FULL-1"]
         );
-        let section = client.core.event_bus.begin_retained_drain_section();
-        assert!(
-            client
-                .drain_guaranteed_section_in_generation(section, None)
-                .await
-        );
         let second = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
-            .expect("retained event delivers on the later drain")
+            .expect("detached retry delivers the retained event")
             .expect("event channel stays open");
         assert_eq!(
             second

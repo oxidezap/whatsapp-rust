@@ -118,6 +118,20 @@ impl Client {
         if !self.core.event_bus.captured_contains(target) {
             return;
         }
+        self.spawn_detached_retained_drain(target);
+    }
+
+    /// A producer abandoning its drain at a connection boundary leaves
+    /// retained events with no worker retrying them; hand the queue to
+    /// the detached drain so acceptance does not wait for an unrelated
+    /// later producer (or shutdown) to happen by.
+    pub(crate) fn retry_retained_events_detached(&self) {
+        if let Some(target) = self.core.event_bus.oldest_captured_seq() {
+            self.spawn_detached_retained_drain(target);
+        }
+    }
+
+    fn spawn_detached_retained_drain(&self, target: u64) {
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };

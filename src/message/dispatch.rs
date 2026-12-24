@@ -438,15 +438,12 @@ impl Client {
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
-            // Scoped to the lane's connection, like the receipt and
-            // history drains: a pause or reconnect releases this worker
-            // with the acknowledgement withheld instead of parking it
-            // behind a full mailbox past the connection that owed it.
             let never = wacore::runtime::ShutdownSignal::never();
             if !self
                 .drain_guaranteed_section_scoped(section, lane_shutdown.unwrap_or(&never))
                 .await
             {
+                self.retry_retained_events_detached();
                 return InboundCommitState::Failed;
             }
             return InboundCommitState::Durable;

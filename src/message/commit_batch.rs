@@ -2835,8 +2835,6 @@ impl Client {
                                     return;
                                 }
                                 wacore::types::events::SectionDrain::Dropped => {
-                                    // The guard drops uncompleted, so
-                                    // redelivery may publish again.
                                     if let Some(tx) = ack_tx.take() {
                                         let _ = tx.send(Some(false));
                                     }
@@ -4680,11 +4678,6 @@ mod tests {
         ));
     }
 
-    /// Late acceptance after a reconnect: the receipt is withheld for
-    /// the retired connection, but acceptance already completed the
-    /// dispatch claim, so the retained failed-publication plaintext is
-    /// spent. Leaving it behind replayed an accepted message when the
-    /// server redelivered the unacked stanza.
     #[tokio::test]
     async fn late_acceptance_after_reconnect_clears_failed_publication_copy() {
         use wacore::types::events::EventInterest;

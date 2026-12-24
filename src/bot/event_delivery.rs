@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Client, Event, EventHandler, EventInterest, EventKind};
+use super::{Client, Event, EventHandler, EventInterest};
 use futures::FutureExt;
 use portable_atomic::AtomicU64;
 use std::future::Future;
@@ -340,33 +340,6 @@ impl Drop for CallbackEventHandler {
     }
 }
 
-/// A closed adapter must not report acceptance for an event a producer
-/// is about to acknowledge to the server: that would clear the recovery
-/// copy for a batch nobody received. Only terminal lifecycle notices,
-/// which owe no acknowledgement, are absorbed by a closed adapter.
-fn closed_absorbs(kind: EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Connected
-            | EventKind::Disconnected
-            | EventKind::PairSuccess
-            | EventKind::PairError
-            | EventKind::LoggedOut
-            | EventKind::PairingQrCode
-            | EventKind::PairingCode
-            | EventKind::PairingCodeRefresh
-            | EventKind::QrScannedWithoutMultidevice
-            | EventKind::ClientOutdated
-            | EventKind::StreamReplaced
-            | EventKind::TemporaryBan
-            | EventKind::ConnectFailure
-            | EventKind::StreamError
-            | EventKind::PairingQrCodesExhausted
-            | EventKind::PairingCodeError
-            | EventKind::ClientExpirationChanged
-    )
-}
-
 impl EventHandler for CallbackEventHandler {
     fn handle_event(&self, event: Arc<Event>) {
         if !self.try_handle_event(event) {
@@ -380,7 +353,7 @@ impl EventHandler for CallbackEventHandler {
         }
         if self.stop.subscribe().is_fired() || self.shutdown.is_fired() {
             self.counters.closed.fetch_add(1, Ordering::Relaxed);
-            return closed_absorbs(event.kind());
+            return event.kind().absorbs_when_closed();
         }
         match &self.delivery {
             Delivery::ConcurrentUnbounded(handlers) => {

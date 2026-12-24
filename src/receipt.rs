@@ -4730,9 +4730,6 @@ mod tests {
         assert_eq!(client.offline_receipt_buffer_capacity(), 0);
     }
 
-    /// The peer branch requeues its single entry the same way, and a
-    /// connection reset after the requeue drops it for redelivery instead
-    /// of leaking it into the next connection's flush.
     #[tokio::test]
     async fn a_failed_offline_peer_flush_requeues_until_a_reset_drops_it() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
@@ -4820,10 +4817,6 @@ mod tests {
         assert_eq!(ids, ["FAILED", "NEWER"]);
     }
 
-    /// The epoch fence at the client boundary, where the epoch lives:
-    /// a requeue stamped before a clear is refused even after a newer
-    /// receipt buffers, so a dead connection's receipts never leak
-    /// into the next window's aggregate.
     #[tokio::test]
     async fn stale_epoch_requeue_is_refused_after_clear() {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;

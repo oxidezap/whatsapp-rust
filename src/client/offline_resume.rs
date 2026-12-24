@@ -1176,8 +1176,6 @@ mod tests {
             async fn disconnect(&self) {}
         }
         let (client, _) = crate::test_utils::create_iq_test_client().await;
-        // The fixture client is live; a continuation send is only
-        // allowed while its generation's drain is still completing.
         client.enter_drain_mode_for_tests();
         let (started_tx, started) = async_channel::bounded(16);
         let (release, release_rx) = async_channel::bounded(16);
