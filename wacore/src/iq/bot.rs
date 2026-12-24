@@ -28,7 +28,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Jid, Node, NodeContent, NodeRef, Server};
+use wacore_binary::{Jid, NodeContent, NodeRef, Server};
 
 /// IQ namespace for bot directory operations.
 pub const BOT_IQ_NAMESPACE: &str = "bot";
@@ -690,6 +690,7 @@ fn is_valid_whatsapp_net_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wacore_binary::Node;
 
     fn bot_node(jid: &str, persona_id: &str) -> NodeBuilder {
         NodeBuilder::new("bot")
