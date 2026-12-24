@@ -397,8 +397,10 @@ impl InboundCommitBatcher {
         let mut state = self.lock();
         if let Some(failed) = state.failed.as_mut() {
             for done in entries {
-                if let Some(position) = failed.iter().position(|entry| {
-                    entry.info.id == done.info.id
+                failed.retain(|entry| {
+                    !(entry.origin.map(|origin| origin.position)
+                        == done.origin.map(|origin| origin.position)
+                        && entry.info.id == done.info.id
                         && entry.info.source.chat == done.info.source.chat
                         && entry.info.source.sender == done.info.source.sender
                         && waproto::codec::message_encoded_len(&entry.message)
@@ -409,10 +411,8 @@ impl InboundCommitBatcher {
                             waproto::codec::message_encode_into(&entry.message, &mut left);
                             waproto::codec::message_encode_into(&done.message, &mut right);
                             left == right
-                        }
-                }) {
-                    failed.remove(position);
-                }
+                        })
+                });
             }
             if failed.is_empty() {
                 state.failed = None;
