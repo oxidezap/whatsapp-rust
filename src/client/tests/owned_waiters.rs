@@ -852,9 +852,9 @@ fn reupload_error_debug_hides_opaque_causes_without_losing_downcasts() {
     let storage = MediaReuploadError::from(wacore::store::error::StoreError::Database(Box::new(
         std::io::Error::other(marker),
     )));
-    let client = MediaReuploadError::from(ClientError::Internal(Box::new(std::io::Error::other(
-        marker,
-    ))));
+    let client = MediaReuploadError::from(ClientError::Socket(SocketError::Io(
+        std::io::Error::other(marker),
+    )));
     for error in [storage, client] {
         assert!(!format!("{error:?}").contains(marker));
         let source = error.source().unwrap();

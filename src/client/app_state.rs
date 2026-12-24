@@ -25583,7 +25583,7 @@ mod critical_bootstrap_tests {
         assert!(
             matches!(
                 hydration_task.await.unwrap(),
-                Err(crate::send::SendError::Internal(_))
+                Err(crate::send::SendError::Preparation(_))
             ),
             "hydration unblocked after revocation must see revoked backend state instead of reviving stale root"
         );

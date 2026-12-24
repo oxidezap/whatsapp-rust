@@ -637,8 +637,11 @@ impl Client {
         // message that does not change the chat's timer, so fail fast instead.
         if !(chat.is_pn() || chat.is_lid()) {
             return Err(crate::send::SendError::InvalidRequest(
-                "set_chat_disappearing_timer is 1:1-only; use Groups::set_ephemeral for groups"
-                    .into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "set_chat_disappearing_timer",
+                    jid: Some(chat.clone()),
+                    required: crate::error::ChatRequirement::OneToOneChat,
+                },
             ));
         }
         let msg =

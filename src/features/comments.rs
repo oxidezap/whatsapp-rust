@@ -98,10 +98,11 @@ impl<'a> Comments<'a> {
         let (author, secret) = client
             .resolve_outgoing_addon_parent(chat, &parent_key)
             .await?;
-        let parent_id = parent_key
-            .id
-            .clone()
-            .ok_or_else(|| SendError::InvalidRequest("parent message key missing id".into()))?;
+        let parent_id = parent_key.id.clone().ok_or_else(|| {
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                crate::error::KeyField::MessageId,
+            ))
+        })?;
         // WA Web comments are authored under the LID identity
         // (getMeLidUserOrThrow); fall back to PN only when no LID is known.
         let commenter = client
@@ -183,13 +184,21 @@ impl Client {
             .id
             .as_deref()
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| SendError::InvalidRequest("comment thread key has no id".into()))?;
+            .ok_or_else(|| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                    crate::error::KeyField::MessageId,
+                ))
+            })?;
         let author = target
             .participant
             .as_deref()
             .and_then(|participant| participant.parse::<Jid>().ok())
             .map(|participant| participant.to_non_ad())
-            .ok_or_else(|| SendError::InvalidRequest("comment thread key has no author".into()))?;
+            .ok_or_else(|| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                    crate::error::KeyField::Author,
+                ))
+            })?;
         let lid = if author.is_lid() {
             Some(author)
         } else if self.pn().is_some_and(|own| own.to_non_ad() == author) {
@@ -200,7 +209,9 @@ impl Client {
                 .map(|entry| Jid::lid_device(entry.lid.as_ref(), 0))
         };
         let lid = lid.ok_or_else(|| {
-            SendError::InvalidRequest("no LID for the comment thread author".into())
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                crate::error::MissingMaterial::AuthorLid,
+            ))
         })?;
         Ok(NodeBuilder::new("meta")
             .attr("thread_msg_id", id)

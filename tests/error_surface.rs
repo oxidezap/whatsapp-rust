@@ -836,8 +836,8 @@ fn dm_and_transport_conversions_keep_their_variants() {
         ),
     ));
     assert!(
-        matches!(other, SendError::Internal(_)),
-        "non-distribution group failures stay in the catch-all"
+        matches!(other, SendError::GroupStanza(_)),
+        "non-distribution group failures stay typed as group stanza failures"
     );
 }
 

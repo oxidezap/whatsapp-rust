@@ -136,7 +136,7 @@ impl From<AdvPrimaryBundleError> for AdvIdentityQueryError {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum PrimaryIdentityError {
+pub enum PrimaryIdentityError {
     #[error("{0}")]
     Signal(#[from] wacore::libsignal::protocol::SignalProtocolError),
     #[error("invalid primary signed prekey signature length")]
@@ -153,7 +153,7 @@ impl std::fmt::Debug for PrimaryIdentityError {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum CachedAdvIdentityError {
+pub enum CachedAdvIdentityError {
     #[error("{0}")]
     Store(#[source] wacore::error::BoxedErrorSource<wacore::store::error::StoreError>),
     #[error("invalid stored primary identity")]
@@ -900,7 +900,7 @@ fn authenticate_cold_primary_bundles(
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum PreKeyFetchError {
+pub enum PreKeyFetchError {
     #[error("{0}")]
     Cached(#[from] CachedAdvIdentityError),
     #[error("{0}")]

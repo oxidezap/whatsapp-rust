@@ -1187,13 +1187,17 @@ impl Client {
         use crate::send::SendError;
         use wacore_binary::JidExt;
 
-        let target_id = target_key
-            .id
-            .as_deref()
-            .ok_or_else(|| SendError::InvalidRequest("target message key missing id".into()))?;
+        let target_id = target_key.id.as_deref().ok_or_else(|| {
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                crate::error::KeyField::MessageId,
+            ))
+        })?;
         let author: Jid = if let Some(p) = target_key.participant.as_deref() {
-            p.parse().map_err(|e| {
-                SendError::InvalidRequest(format!("invalid participant in target key: {e}"))
+            p.parse::<Jid>().map_err(|e| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::InvalidKeyFieldValue {
+                    field: crate::error::KeyField::Participant,
+                    value: e.to_string(),
+                })
             })?
         } else if target_key.from_me == Some(true) {
             self.addon_self_jid_for_chat(chat)
@@ -1203,20 +1207,27 @@ impl Client {
             // For group parents remote_jid is the group, not the author, so it
             // can't identify the sender whose messageSecret we need.
             return Err(SendError::InvalidRequest(
-                "target message key missing participant for group parent".into(),
+                crate::error::InvalidSendRequest::MissingKeyField(
+                    crate::error::KeyField::Participant,
+                ),
             ));
         } else {
             target_key
                 .remote_jid
                 .as_deref()
                 .ok_or_else(|| {
-                    SendError::InvalidRequest(
-                        "target message key missing participant and remote_jid".into(),
-                    )
+                    SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                        crate::error::KeyField::ParticipantAndRemoteJid,
+                    ))
                 })?
-                .parse()
+                .parse::<Jid>()
                 .map_err(|e| {
-                    SendError::InvalidRequest(format!("invalid remote_jid in target key: {e}"))
+                    SendError::InvalidRequest(
+                        crate::error::InvalidSendRequest::InvalidKeyFieldValue {
+                            field: crate::error::KeyField::RemoteJid,
+                            value: e.to_string(),
+                        },
+                    )
                 })?
         };
 
@@ -1262,10 +1273,10 @@ impl Client {
                 .await
                 .map(|found| found.secret.to_vec())
                 .ok_or_else(|| {
-                    SendError::InvalidRequest(format!(
-                        "no messageSecret stored for target {target_id}; the parent \
-                         message was not captured (received before this session, or \
-                         msg_secret_policy disabled without a resolver)"
+                    SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                        crate::error::MissingMaterial::StoredMessageSecret {
+                            target_id: target_id.to_owned(),
+                        },
                     ))
                 })?
             }

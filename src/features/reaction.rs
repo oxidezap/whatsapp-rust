@@ -106,10 +106,11 @@ impl Client {
         let (author, secret) = self
             .resolve_outgoing_addon_parent(chat, &target_key)
             .await?;
-        let target_id = target_key
-            .id
-            .clone()
-            .ok_or_else(|| SendError::InvalidRequest("target message key missing id".into()))?;
+        let target_id = target_key.id.clone().ok_or_else(|| {
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                crate::error::KeyField::MessageId,
+            ))
+        })?;
         // Receivers derive the addon key with the STANZA sender, which in a
         // CAG is our LID identity regardless of the parent author's namespace;
         // mirror the comment path (WA Web authors CAG addons under LID).
