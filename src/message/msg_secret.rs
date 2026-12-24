@@ -1330,18 +1330,17 @@ impl Client {
                                 .lookup(&chat_str, &alternate_str, target_id)
                                 .map(|(secret, _)| secret)
                             {
-                                Some(s) => {
-                                    alternate_failure = None;
-                                    Some(s)
-                                }
+                                // A miss under this identity says nothing
+                                // about the previous identity's failed read
+                                // (secrets are keyed by sender), so it must
+                                // not clear that failure. Only a found
+                                // secret settles the lookup, by succeeding.
+                                Some(s) => Some(s),
                                 None => match backend
                                     .get_msg_secret(&chat_str, &alternate_str, target_id)
                                     .await
                                 {
-                                    Ok(found) => {
-                                        alternate_failure = None;
-                                        found
-                                    }
+                                    Ok(found) => found,
                                     Err(e) => {
                                         alternate_failure = Some(e);
                                         None
@@ -1971,10 +1970,10 @@ mod wasa_live_root_tests {
             key.participant = Some("15550000001@s.whatsapp.net".into());
             task_client.resolve_outgoing_addon_parent(&chat, &key).await
         });
-        entry
-            .recv()
+        tokio::time::timeout(std::time::Duration::from_secs(10), entry.recv())
             .await
-            .expect("alternate read under the first identity must park");
+            .expect("alternate read under the first identity must park")
+            .expect("entered signal");
         client
             .add_lid_pn_mapping(
                 "10000000002",
@@ -1990,5 +1989,82 @@ mod wasa_live_root_tests {
             .expect("secret under the recovered identity resolves");
         assert_eq!(author.to_non_ad_string(), "15550000001@s.whatsapp.net");
         assert_eq!(secret.as_slice(), &[9u8; 32]);
+    }
+    #[tokio::test]
+    async fn alternate_failure_survives_identity_change_to_a_miss() {
+        // The alternate read under the first identity fails in the store.
+        // The mapping then changes, and the read under the new identity
+        // succeeds but misses. That miss proves nothing about the first
+        // identity (secrets are keyed by sender), so the first failure
+        // must still be reported as Store, not as a missing secret.
+        let failing = Arc::new(AtomicBool::new(false));
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        let (mut probe, _) = ProbeBackend::new();
+        let inner = probe.backend.clone();
+        probe.fail_before_method = Some(("get_msg_secret", Arc::clone(&failing)));
+        probe.gate_method = "get_msg_secret";
+        probe.gate_skip = 1;
+        probe.gate_enabled = Some(Arc::clone(&gate_enabled));
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lid-pn startup warm-up must finish");
+        inner
+            .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+                lid: "10000000001".into(),
+                phone_number: "15550000001".into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        gate_enabled.store(true, Ordering::SeqCst);
+        let chat: Jid = "12020700001@g.us".parse().unwrap();
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            let mut key = wa::MessageKey::default();
+            key.id = Some("ALTERNATE-FAIL-SURVIVES".into());
+            key.participant = Some("15550000001@s.whatsapp.net".into());
+            task_client.resolve_outgoing_addon_parent(&chat, &key).await
+        });
+        // First park: alternate read under the first identity. Fail it,
+        // rewrite the mapping, then release.
+        tokio::time::timeout(std::time::Duration::from_secs(10), entry.recv())
+            .await
+            .expect("alternate read under first identity must park")
+            .expect("entered signal");
+        failing.store(true, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(
+                "10000000002",
+                "15550000001",
+                wacore::types::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        unpark.send(()).await.unwrap();
+        // Second park: alternate read under the recovered identity.
+        // Let it succeed (as a miss): the first identity's failure must
+        // survive it.
+        tokio::time::timeout(std::time::Duration::from_secs(10), entry.recv())
+            .await
+            .expect("alternate read under second identity must park")
+            .expect("entered signal");
+        failing.store(false, Ordering::SeqCst);
+        unpark.send(()).await.unwrap();
+        let error = task.await.expect("resolve task").unwrap_err();
+        assert!(
+            matches!(error, crate::SendError::Store(_)),
+            "a miss under another identity must not hide the failed read, got {error:?}"
+        );
     }
 }
