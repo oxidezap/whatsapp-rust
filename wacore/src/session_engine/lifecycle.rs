@@ -135,9 +135,14 @@ pub enum DesiredConnection {
 pub enum CloseCause {
     #[default]
     Unmarked,
-    /// Ended unexpectedly (stream:error CLOSE_SOCKET range, watchdog
-    /// recycle): the consumer is owed a `Disconnected` event.
+    /// Ended unexpectedly (watchdog recycle): the consumer is owed a
+    /// `Disconnected` event, with no more specific reason known.
     Unexpected,
+    /// The client retired the socket for a `<stream:error>` in WA Web's
+    /// CLOSE_SOCKET range. The numeric code when the stanza carried one;
+    /// `xml-not-well-formed` has none. Kept in this `Copy` state instead of
+    /// a side channel so taking or clearing the cause cannot strand it.
+    StreamError(Option<u16>),
 }
 
 /// Why the reconnect backoff must not be forgiven. Typed because the two
@@ -889,7 +894,20 @@ impl Lifecycle {
     /// watchdog recycling a silenced socket), so the consumer is owed the
     /// `Disconnected` event the expected exit would swallow.
     pub fn mark_unexpected_close(&mut self) {
-        self.snapshot.close_cause = CloseCause::Unexpected;
+        // The watchdog can race a stream error that already retired this
+        // socket; its generic mark must not erase the specific reason.
+        if self.snapshot.close_cause == CloseCause::Unmarked {
+            self.snapshot.close_cause = CloseCause::Unexpected;
+        }
+    }
+
+    /// The stream error is the specific reason this socket was retired, so
+    /// it upgrades a watchdog mark; a second stream error in the same batch
+    /// does not replace the one that retired the socket.
+    pub fn mark_stream_error_close(&mut self, code: Option<u16>) {
+        if !matches!(self.snapshot.close_cause, CloseCause::StreamError(_)) {
+            self.snapshot.close_cause = CloseCause::StreamError(code);
+        }
     }
 
     /// Consume the mark at classification time: left standing, the next
@@ -1246,5 +1264,24 @@ mod tests {
             Err(LifecycleError::GenerationExhausted)
         );
         assert!(WorkerGeneration::new(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_stream_error_reason_survives_the_watchdog_in_either_order() {
+        let mut state = Lifecycle::default();
+        state.mark_stream_error_close(Some(503));
+        state.mark_unexpected_close();
+        assert_eq!(state.take_close_cause(), CloseCause::StreamError(Some(503)));
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
+
+        let mut state = Lifecycle::default();
+        state.mark_unexpected_close();
+        state.mark_stream_error_close(None);
+        state.mark_stream_error_close(Some(500));
+        assert_eq!(state.take_close_cause(), CloseCause::StreamError(None));
+
+        let mut state = Lifecycle::default();
+        state.mark_unexpected_close();
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
     }
 }

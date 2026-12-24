@@ -1535,7 +1535,7 @@ impl Client {
         let intentional = self.consume_intentional_session_disconnect();
         // Consumed on every exit, like intentional above: a close cause left
         // standing would be inherited by the next connection.
-        let (close_cause, close_reason) = self.take_close_cause_with_reason();
+        let close_cause = self.take_close_cause();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1568,14 +1568,22 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected
+                    if close_cause != wacore::session_engine::lifecycle::CloseCause::Unmarked
                         && !self.expected_session_disconnect(Ordering::Relaxed)
                         && !intentional
                     {
                         // The loop exits through the per-connection shutdown
                         // the stream-error handler or watchdog fired, so
-                        // report it instead of swallowing it.
-                        Some(close_reason.unwrap_or(DisconnectReason::Unknown))
+                        // report it instead of swallowing it, with the
+                        // stream error code when that is what retired it.
+                        Some(match close_cause {
+                            wacore::session_engine::lifecycle::CloseCause::StreamError(code) => {
+                                DisconnectReason::StreamError {
+                                    code: code.map(|code| code.to_string()),
+                                }
+                            }
+                            _ => DisconnectReason::Unknown,
+                        })
                     } else {
                         debug!("Message loop exited gracefully (expected disconnect).");
                         None
@@ -3775,7 +3783,7 @@ mod tests {
         assert_eq!(
             end.unexpected,
             Some(DisconnectReason::StreamError {
-                code: "429".to_string(),
+                code: Some("429".to_string()),
             })
         );
         assert_eq!(end.terminal_reason, None);
@@ -3828,7 +3836,7 @@ mod tests {
         assert_eq!(
             disconnects[0].reason,
             DisconnectReason::StreamError {
-                code: "429".to_string(),
+                code: Some("429".to_string()),
             }
         );
         assert!(
@@ -3845,19 +3853,19 @@ mod tests {
             (
                 NodeBuilder::new("stream:error").attr("code", "503").build(),
                 "503",
-                "503",
+                Some("503"),
             ),
             (
                 NodeBuilder::new("stream:error").attr("code", "500").build(),
                 "500",
-                "500",
+                Some("500"),
             ),
             (
                 NodeBuilder::new("stream:error")
                     .children([NodeBuilder::new("xml-not-well-formed").build()])
                     .build(),
                 "",
-                "xml-not-well-formed",
+                None,
             ),
         ];
 
@@ -3896,7 +3904,7 @@ mod tests {
             .expect("closing stream error must end the driven connection");
 
             let expected_reason = DisconnectReason::StreamError {
-                code: expected_reason_code.to_string(),
+                code: expected_reason_code.map(str::to_string),
             };
             assert_eq!(end.unexpected, Some(expected_reason.clone()));
             assert_eq!(end.terminal_reason, None);
@@ -3912,7 +3920,7 @@ mod tests {
             assert_eq!(
                 stream_errors.len(),
                 1,
-                "expected one StreamError for {expected_reason_code}, got {events:?}"
+                "expected one StreamError for {expected_reason_code:?}, got {events:?}"
             );
             assert_eq!(stream_errors[0].code, expected_event_code);
 
@@ -3926,7 +3934,7 @@ mod tests {
             assert_eq!(
                 disconnects.len(),
                 1,
-                "expected one Disconnected for {expected_reason_code}, got {events:?}"
+                "expected one Disconnected for {expected_reason_code:?}, got {events:?}"
             );
             assert_eq!(disconnects[0].reason, expected_reason);
         }

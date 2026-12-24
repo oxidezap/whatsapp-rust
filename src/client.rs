@@ -1984,10 +1984,6 @@ struct SessionState {
     reconnect_errors: AtomicU32,
     cleanup_serial: Mutex<()>,
     lifecycle_state: std::sync::Mutex<wacore::session_engine::lifecycle::Lifecycle>,
-    /// Why an unexpected close was marked (e.g. a stream error), kept alongside
-    /// `CloseCause::Unexpected` because `LifecycleSnapshot` is `Copy`. Always
-    /// accessed under `lifecycle_state` so clearing `CloseCause` clears this too.
-    unexpected_close_reason: std::sync::Mutex<Option<wacore::net::DisconnectReason>>,
 }
 
 impl SessionState {
@@ -2020,7 +2016,6 @@ impl SessionState {
             } else {
                 ReconnectPolicy::Disabled
             })),
-            unexpected_close_reason: std::sync::Mutex::new(None),
         }
     }
 
@@ -2073,7 +2068,7 @@ impl SessionState {
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
         }
-        if snapshot.close_cause() == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+        if snapshot.close_cause() != wacore::session_engine::lifecycle::CloseCause::Unmarked {
             bits |= Self::UNEXPECTED_CLOSE;
         }
         bits
@@ -2083,15 +2078,8 @@ impl SessionState {
         self.reconnect_errors
             .store(state.snapshot().backoff_attempt(), Ordering::Relaxed);
         let bits = Self::status_bits(state);
-        let prev = self.status.load(Ordering::Relaxed);
         #[cfg(feature = "mobile-core")]
-        let bits = bits | (prev & Self::PRIMARY_APP_STATE_FAILURE);
-        if (prev & Self::UNEXPECTED_CLOSE) != 0 && (bits & Self::UNEXPECTED_CLOSE) == 0 {
-            *self
-                .unexpected_close_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
+        let bits = bits | (self.status.load(Ordering::Relaxed) & Self::PRIMARY_APP_STATE_FAILURE);
         self.status.store(bits, ordering);
     }
 

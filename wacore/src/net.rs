@@ -98,15 +98,17 @@ pub enum DisconnectReason {
     StreamEnded,
     /// A transport-level read/IO error ended the connection.
     ReadError(String),
-    /// The client closed the socket after receiving a `<stream:error>` that
-    /// requires recycling the connection (e.g. `429`, `503`, other `5xx`, or
-    /// `xml-not-well-formed`).
-    StreamError { code: String },
     /// Local primary app-state initialization failed after authentication.
     /// The connection may be retried once its backend or key material recovers.
     PrimaryAppStateInitializationFailed,
     /// The reason was not reported by this transport (e.g. local shutdown).
     Unknown,
+    /// The client closed the socket itself after a `<stream:error>` in WA
+    /// Web's CLOSE_SOCKET range (`429`, `503`, other `5xx` outside
+    /// `515`/`516`). `code` is the stanza's code; `xml-not-well-formed`
+    /// carries none, so it is `None` rather than a synthetic string.
+    /// Appended last so existing serialized variant indices keep meaning.
+    StreamError { code: Option<String> },
 }
 
 impl std::fmt::Display for DisconnectReason {
@@ -120,13 +122,10 @@ impl std::fmt::Display for DisconnectReason {
             },
             Self::StreamEnded => write!(f, "stream ended (EOF)"),
             Self::ReadError(e) => write!(f, "read error: {e}"),
-            Self::StreamError { code } => {
-                if code.is_empty() {
-                    write!(f, "stream error")
-                } else {
-                    write!(f, "stream error: {code}")
-                }
-            }
+            Self::StreamError { code } => match code {
+                Some(code) => write!(f, "stream error: {code}"),
+                None => write!(f, "stream error"),
+            },
             Self::PrimaryAppStateInitializationFailed => {
                 write!(f, "primary app-state initialization failed")
             }
@@ -624,7 +623,7 @@ mod tests {
     #[test]
     fn stream_error_disconnect_reason_is_not_clean_and_serializes_code() {
         let reason = DisconnectReason::StreamError {
-            code: "503".to_string(),
+            code: Some("503".to_string()),
         };
         assert!(!reason.is_clean_shutdown());
         assert_eq!(reason.to_string(), "stream error: 503");
@@ -633,11 +632,13 @@ mod tests {
             r#"{"stream_error":{"code":"503"}}"#
         );
 
-        let empty = DisconnectReason::StreamError {
-            code: String::new(),
-        };
-        assert!(!empty.is_clean_shutdown());
-        assert_eq!(empty.to_string(), "stream error");
+        let codeless = DisconnectReason::StreamError { code: None };
+        assert!(!codeless.is_clean_shutdown());
+        assert_eq!(codeless.to_string(), "stream error");
+        assert_eq!(
+            serde_json::to_string(&codeless).unwrap(),
+            r#"{"stream_error":{"code":null}}"#
+        );
     }
 
     #[test]

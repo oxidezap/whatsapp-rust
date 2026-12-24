@@ -3411,7 +3411,7 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
     );
     assert_eq!(
         client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        wacore::session_engine::lifecycle::CloseCause::StreamError(Some(429)),
         "429 must report as an unexpected disconnect so the reconnect owes its backoff"
     );
     let after = client.reconnect_errors(Ordering::Relaxed);
@@ -3543,7 +3543,7 @@ async fn test_stream_error_503_keeps_reconnect() {
     );
     assert_eq!(
         client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        wacore::session_engine::lifecycle::CloseCause::StreamError(Some(503)),
         "503 must report as an unexpected disconnect, not swallow the event"
     );
     let events = collector.events();

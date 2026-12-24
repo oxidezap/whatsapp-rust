@@ -152,58 +152,28 @@ impl Client {
     }
 
     pub(crate) fn mark_unexpected_close(&self) {
-        self.session_state.transition(Ordering::SeqCst, |state| {
-            state.mark_unexpected_close();
-            *self
-                .session_state
-                .unexpected_close_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        });
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.mark_unexpected_close());
     }
 
-    pub(crate) fn mark_unexpected_close_with_reason(&self, reason: wacore::net::DisconnectReason) {
-        self.session_state.transition(Ordering::SeqCst, |state| {
-            state.mark_unexpected_close();
-            *self
-                .session_state
-                .unexpected_close_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
-        });
+    pub(crate) fn mark_stream_error_close(&self, code: Option<u16>) {
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.mark_stream_error_close(code));
     }
 
     #[cfg(test)]
     pub(crate) fn close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
-        use wacore::session_engine::lifecycle::CloseCause;
-        if self.session_state.status.load(Ordering::Acquire) & SessionState::UNEXPECTED_CLOSE != 0 {
-            CloseCause::Unexpected
-        } else {
-            CloseCause::Unmarked
-        }
+        self.session_state
+            .lifecycle_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+            .close_cause()
     }
 
-    #[cfg(test)]
     pub(crate) fn take_close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
-        self.take_close_cause_with_reason().0
-    }
-
-    pub(crate) fn take_close_cause_with_reason(
-        &self,
-    ) -> (
-        wacore::session_engine::lifecycle::CloseCause,
-        Option<wacore::net::DisconnectReason>,
-    ) {
-        self.session_state.transition(Ordering::SeqCst, |state| {
-            let cause = state.take_close_cause();
-            let reason = self
-                .session_state
-                .unexpected_close_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            (cause, reason)
-        })
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.take_close_cause())
     }
 
     pub(crate) fn forfeit_stable_connection(&self) {
