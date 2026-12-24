@@ -1995,11 +1995,6 @@ mod tests {
         }
     }
 
-    /// A late preview landing after the watchdog claimed inactivity
-    /// revokes the claim while admitting its backlog: completion cannot
-    /// confirm over accepted stanzas, and they remain requestable. Once
-    /// completion does confirm, a later preview is stale instead of being
-    /// accepted into a completing drain.
     #[test]
     fn late_preview_revokes_inactive_claim_and_stays_requestable() {
         let coord = OfflineBatchCoordinator::new();

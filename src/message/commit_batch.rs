@@ -2560,16 +2560,20 @@ impl Client {
             let siblings = self.inbound_commit_batch.take_failed_siblings(&pending);
             if !siblings.is_empty() {
                 let client = Arc::downgrade(self);
+                let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let completed_guard = Arc::clone(&completed);
                 let guard = scopeguard::guard(siblings.clone(), move |entries| {
-                    if let Some(client) = client.upgrade() {
+                    if !completed_guard.load(Ordering::Acquire)
+                        && let Some(client) = client.upgrade()
+                    {
                         client
                             .inbound_commit_batch
                             .retain_failed_publication(&entries);
                     }
                 });
-                if Box::pin(self.replay_pending_batch(Arc::from(siblings), true)).await {
-                    scopeguard::ScopeGuard::into_inner(guard);
-                }
+                Box::pin(self.replay_pending_batch(Arc::from(siblings), true)).await;
+                completed.store(true, Ordering::Release);
+                scopeguard::ScopeGuard::into_inner(guard);
             }
             self.complete_dispatch_publication(
                 publication,
