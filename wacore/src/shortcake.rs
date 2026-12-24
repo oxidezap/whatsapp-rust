@@ -49,6 +49,8 @@ const VERIFICATION_CODE_BYTES: usize = 5;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShortcakeError {
+    #[error("invalid primary public key: {0}")]
+    InvalidPrimaryKey(CurveError),
     #[error("X25519 agreement failed: {0}")]
     KeyAgreement(CurveError),
     #[error("HKDF expand failed for {0}")]
@@ -263,13 +265,8 @@ impl ShortcakeUtils {
                     expected: 32,
                     got: pk.len(),
                 })?;
-        let public_key = PublicKey::from_djb_public_key_bytes(&public_key_bytes).map_err(|_| {
-            ShortcakeError::Length {
-                what: "primary_public_key",
-                expected: 32,
-                got: pk.len(),
-            }
-        })?;
+        let public_key = PublicKey::from_djb_public_key_bytes(&public_key_bytes)
+            .map_err(ShortcakeError::InvalidPrimaryKey)?;
         let nonce_bytes: [u8; 32] =
             nc.as_slice()
                 .try_into()
