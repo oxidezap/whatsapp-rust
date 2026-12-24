@@ -501,10 +501,7 @@ impl Pacing {
     }
 
     /// Claim a drain as inactive, but only if no stanza has arrived since
-    /// `seen`. The claim lives in the pacing state, under the same lock
-    /// preview admission takes: a late preview revokes it while admitting
-    /// its backlog, and [`Self::confirm_inactive_completion`] then fails
-    /// instead of completing over accepted stanzas.
+    /// `seen`.
     fn try_claim_inactive(&self, seen: u64) -> bool {
         if self.stanza_activity() != seen {
             return false;

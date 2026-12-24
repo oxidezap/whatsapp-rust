@@ -2275,12 +2275,9 @@ impl Client {
                 }
             }
         }
-        // The no-hook path publishes before acknowledging: an acked batch
-        // is never redelivered, so mailbox acceptance is the last gate
-        // before the receipt. Every counted delivery still releases its
-        // receipt-scope pending count here, even when this commit does not
-        // itself acknowledge (replay): the release is what unblocks a
-        // protocol-only sibling's earlier ack request.
+        // Every counted delivery releases its receipt-scope pending
+        // count here, even when this commit does not itself acknowledge
+        // (replay).
         let accepted = match unpublished {
             Some(items) => {
                 // A graceful shutdown flush must still marshal the
