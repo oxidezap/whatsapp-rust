@@ -170,10 +170,14 @@ impl Client {
                         return false;
                     }
                 };
-                let scopes: Vec<_> = retained
-                    .iter()
-                    .filter_map(|entry| entry.receipt.clone())
-                    .collect();
+                let mut scopes: Vec<_> = Vec::new();
+                for entry in &retained {
+                    if let Some(scope) = &entry.receipt
+                        && !scopes.iter().any(|kept| Arc::ptr_eq(kept, scope))
+                    {
+                        scopes.push(Arc::clone(scope));
+                    }
+                }
                 let delivered = self.replay_pending_batch(retained.into(), true).await;
                 if delivered {
                     self.flush_offline_receipts_for_message(info, scopes.len().max(1));

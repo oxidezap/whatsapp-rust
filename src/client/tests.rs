@@ -10725,12 +10725,6 @@ async fn group_notifications_queued_in_a_lane_obey_the_same_bound() {
     .await;
 }
 
-/// A watchdog window without a stanza does not mean the server dropped what
-/// it still owes, and announced backlog that is still unbooked holds the
-/// drain open however quiet the wire is: completing would suppress the
-/// parked continuation and strand the unbooked remainder. No request leaves
-/// on top of the late responses either, so they can never add up to a third
-/// batch in one lane.
 #[tokio::test(start_paused = true)]
 async fn silence_with_unbooked_backlog_does_not_complete_the_drain() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
