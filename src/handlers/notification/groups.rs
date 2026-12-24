@@ -1105,10 +1105,11 @@ pub(crate) async fn handle_group_notification(
                 let mut publish_err = None;
                 let mut patched = false;
                 if let Some((old, new_participant)) = replacement {
-                    match scope.run(client, metadata.current()).await {
+                    match scope.run(client, metadata.warm_for_patch()).await {
                         None => return false,
-                        Some(None) => {}
-                        Some(Some(info)) => {
+                        Some(Err(error)) => publish_err = Some(error),
+                        Some(Ok(None)) => {}
+                        Some(Ok(Some(info))) => {
                             if !scope.is_current(client) {
                                 return false;
                             }
@@ -1161,7 +1162,7 @@ pub(crate) async fn handle_group_notification(
                         }
                     }
                 }
-                if !patched {
+                if !patched && publish_err.is_none() {
                     debug!(
                         target: "Client/Group",
                         "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",

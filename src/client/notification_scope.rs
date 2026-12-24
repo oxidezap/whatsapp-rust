@@ -2,9 +2,9 @@
 
 use super::Client;
 use std::future::{Future, poll_fn};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::Ordering;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use wacore::runtime::{ShutdownSignal, wait_for_shutdown};
 
 #[derive(Clone, Copy)]
@@ -30,14 +30,30 @@ impl<'a> NotificationScope<'a> {
             && client.connection_generation.load(Ordering::Acquire) == self.generation
     }
 
+    // Share listener setup and polling across all the futures passed to run.
+    #[inline(never)]
+    fn listener(self) -> impl Future<Output = ()> + use<> {
+        wait_for_shutdown(self.shutdown)
+    }
+
+    #[inline(never)]
+    fn cancelled(
+        self,
+        client: &Client,
+        shutdown: Pin<&mut impl Future<Output = ()>>,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        !self.is_current(client) || shutdown.poll(cx).is_ready()
+    }
+
     /// Cancel admission waits, reads and host capture on connection retirement.
     /// Already-started mutations must finish their storage/cache commit without
     /// this wrapper; dropping them can leave routing inconsistent with storage.
     pub(crate) async fn run<F: Future>(self, client: &Client, future: F) -> Option<F::Output> {
         let mut future = pin!(future);
-        let mut shutdown = pin!(wait_for_shutdown(self.shutdown));
+        let mut shutdown = pin!(self.listener());
         poll_fn(|cx| {
-            if !self.is_current(client) || shutdown.as_mut().poll(cx).is_ready() {
+            if self.cancelled(client, shutdown.as_mut(), cx) {
                 Poll::Ready(None)
             } else {
                 future.as_mut().poll(cx).map(Some)

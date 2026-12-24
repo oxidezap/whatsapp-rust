@@ -9036,11 +9036,16 @@ mod tests {
 
     #[tokio::test]
     async fn shared_refresh_can_replace_a_members_old_phone() {
-        check_shared_phone_change(true).await;
-        check_shared_phone_change(false).await;
+        check_shared_phone_change(true, false).await;
+        check_shared_phone_change(false, false).await;
     }
 
-    async fn check_shared_phone_change(supplied: bool) {
+    #[tokio::test]
+    async fn shared_join_accepts_an_independently_verified_alias() {
+        check_shared_phone_change(false, true).await;
+    }
+
+    async fn check_shared_phone_change(supplied: bool, joined: bool) {
         let mut config = crate::cache_config::CacheConfig::default();
         config.recent_messages.capacity = 1_000;
         config.cache_stores.group_cache =
@@ -9073,11 +9078,17 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let old = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
-            vec![f.peer_lid.clone()],
-            wacore::types::message::AddressingMode::Lid,
-            std::collections::HashMap::from([(f.peer_lid.user.clone(), Jid::pn("1555000999"))]),
-        );
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+        let old = if joined {
+            GroupRoutingInfo::new(vec![f.own_lid_primary.clone()], AddressingMode::Lid)
+        } else {
+            GroupRoutingInfo::with_lid_to_pn_map(
+                vec![f.peer_lid.clone()],
+                AddressingMode::Lid,
+                std::collections::HashMap::from([(f.peer_lid.user.clone(), Jid::pn("1555000999"))]),
+            )
+        };
         assert!(
             f.client
                 .lock_group_metadata(&group)
@@ -9102,7 +9113,7 @@ mod tests {
         );
         f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
         crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
-        if !supplied {
+        if !supplied && !joined {
             let id = "UNCONFIRMED-PHONE";
             bind_peer(&f, &group, id, &hello()).await;
             let result = f

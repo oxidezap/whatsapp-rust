@@ -5111,6 +5111,52 @@ async fn modify_warm_pn_patch_avoids_query() {
 }
 
 #[tokio::test]
+async fn modify_preserves_a_removal_committed_by_another_client() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, transport) = create_iq_test_client_with_backend(backend.clone()).await;
+    let peer = crate::test_utils::create_test_client_with_backend(backend).await;
+    let group: Jid = GROUP.parse().unwrap();
+    let old = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    seed_snapshot(&client, &group, old, true).await;
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+    {
+        let guard = peer.lock_group_membership_change(&group, None, true).await;
+        let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
+        let other: Jid = MODIFY_OTHER.parse().unwrap();
+        loaded
+            .info_mut()
+            .remove_participants(&[other.user.as_str()]);
+        guard.publish_patch_scoped(loaded, None).await.unwrap();
+    }
+    assert_eq!(
+        persisted_routing(&client, &group)
+            .await
+            .unwrap()
+            .participants,
+        jids(&[MODIFY_OLD])
+    );
+    let notif = modify_notification(
+        GROUP,
+        "modify-peer",
+        Some(MODIFY_OLD),
+        None,
+        false,
+        &[(MODIFY_NEW, None)],
+        None,
+    );
+    client.process_node(node_to_owned_ref(&notif)).await;
+    assert_single_ack(&transport, "modify-peer").await;
+    assert_roster(&client, &group, &[MODIFY_NEW]).await;
+    assert_own_sender_key_rotated(&client, GROUP).await;
+}
+
+#[tokio::test]
 async fn modify_cold_snapshot_is_invalidated_not_promoted() {
     use wacore::client::context::GroupRoutingInfo;
     use wacore::types::message::AddressingMode;
