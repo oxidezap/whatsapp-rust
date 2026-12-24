@@ -693,7 +693,6 @@ impl ChatAssignmentsView {
     pub async fn read_persisted<B: wacore::store::traits::Backend + ?Sized>(
         backend: &B,
     ) -> StoreResult<Option<Self>> {
-        use wacore::store::traits::{AppSyncStore, DeviceStore};
         let Some(bytes) = backend.read_business_directory().await? else {
             return Ok(None);
         };
@@ -3153,6 +3152,9 @@ mod tests {
             .persistence_manager
             .process_command(DeviceCommand::SetPushName("Owner".into()))
             .await;
+        // Commands only mark the snapshot dirty; flush so the read
+        // below sees the device as persisted, not as cached.
+        client.persistence_manager.flush().await.unwrap();
         drop(client);
 
         let view = ChatAssignmentsView::read_persisted(&*backend)
