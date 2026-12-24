@@ -2258,15 +2258,22 @@ impl Client {
                 // drain, so redelivery is at-least-once, never lost.
                 return PendingCommitOutcome::BUFFERED;
             }
-            self.complete_dispatch_publication(
-                std::mem::take(&mut publication),
-                pending.iter().map(|item| &item.info),
-                false,
-            );
-            self.inbound_commit_batch.live_retention.published(&pending);
-            if let Err(error) = self.cleanup_pending_group(rows, pending.share()).await {
-                log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
-                return PendingCommitOutcome::BUFFERED;
+            if publish_outcome == wacore::types::events::SectionDrain::Waiting {
+                // Shutdown flush with the event still retained: keep
+                // the journal rows replayable and fall through to
+                // marshal the receipt against the closing socket.
+                drop(rows);
+            } else {
+                self.complete_dispatch_publication(
+                    std::mem::take(&mut publication),
+                    pending.iter().map(|item| &item.info),
+                    false,
+                );
+                self.inbound_commit_batch.live_retention.published(&pending);
+                if let Err(error) = self.cleanup_pending_group(rows, pending.share()).await {
+                    log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
+                    return PendingCommitOutcome::BUFFERED;
+                }
             }
         }
         // The no-hook path publishes before acknowledging: an acked batch
