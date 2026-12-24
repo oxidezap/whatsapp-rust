@@ -880,13 +880,6 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
                     seen = current;
                     continue;
                 }
-                // Silence alone does not mean the server gave up: the drain may
-                // be waiting on local work that will release a parked request,
-                // or on announced backlog no request has booked yet.
-                // Completing it now would prevent that request from going out.
-                // A pull that never left is resent instead. Decided before
-                // the claim, so a drain that stays open is never left parked
-                // on the inactive sentinel.
                 match client.offline_batch.settle_silent_drain(generation) {
                     SilentDrain::RetryPull => {
                         resend_failed_pull(&client, generation).await;

@@ -930,8 +930,7 @@ impl CoreEventBus {
         // A handler with a retained event pending must not receive a newer
         // guaranteed event first: within one producer the retained entry is
         // already queued when the next dispatch runs, so queue behind it
-        // instead of trying the mailbox. Lossy observations keep their
-        // drop-on-full contract and never queue.
+        // instead of trying the mailbox.
         let blocked: Vec<usize> =
             if guaranteed && self.inner.captured_len.load(Ordering::Acquire) > 0 {
                 let capture = self
@@ -970,7 +969,7 @@ impl CoreEventBus {
         // opened the section before dispatching, so its own events always
         // observe the counter; a concurrent producer's guaranteed event may
         // be retained too, which only ever upgrades it to the same
-        // guarantee. Lossy kinds never retain.
+        // guarantee.
         if guaranteed
             && (self.inner.active_sections.load(Ordering::Acquire) > 0
                 || self.inner.captured_len.load(Ordering::Acquire) > 0)
