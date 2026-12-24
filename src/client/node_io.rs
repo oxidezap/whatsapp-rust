@@ -868,10 +868,6 @@ impl Client {
                                     );
                                 }
                                 if retry_failed_pull {
-                                    // The coordinator claimed one recorded
-                                    // failed pull in the same transition.
-                                    // Resend that booked request; nothing
-                                    // new is booked for it.
                                     offline_resume::spawn_failed_pull_retry(
                                         Arc::clone(self),
                                         generation,

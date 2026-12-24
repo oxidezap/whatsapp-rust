@@ -2273,7 +2273,13 @@ impl Client {
                     }
                 }
                 if is_drain {
-                    client.flush_offline_receipts();
+                    // Only this batch's receipts: newer buffered
+                    // receipts may cover Signal state not yet durable.
+                    let infos: Vec<usize> = pending
+                        .iter()
+                        .map(|item| Arc::as_ptr(&item.info) as usize)
+                        .collect();
+                    client.flush_offline_receipts_for(&infos);
                 }
             });
         }
@@ -2284,16 +2290,13 @@ impl Client {
             // ACK remains gated by every conditional deletion succeeding.
             let publish_outcome = match unpublished.take() {
                 Some(items) => {
-                    let (outcome, tx) = self
-                        .publish_pending_messages_guaranteed(
-                            items,
-                            origin,
-                            hook_committed,
-                            ack_tx.take(),
-                        )
-                        .await;
-                    ack_tx = tx;
-                    outcome
+                    // No late acknowledgement past a timeout here:
+                    // journal cleanup must gate the ACK, and a detached
+                    // signal would skip its conflict check. The rows
+                    // replay instead.
+                    self.publish_pending_messages_guaranteed(items, origin, hook_committed, None)
+                        .await
+                        .0
                 }
                 None => wacore::types::events::SectionDrain::Accepted,
             };
@@ -2304,6 +2307,9 @@ impl Client {
                 // Overflow, or a timeout outside shutdown: the journal
                 // rows stay for replay and nothing is acked, so
                 // redelivery is at-least-once, never lost.
+                if let Some(tx) = ack_tx.take() {
+                    let _ = tx.send(false);
+                }
                 return PendingCommitOutcome::BUFFERED;
             }
             if publish_outcome == wacore::types::events::SectionDrain::Waiting {
@@ -2407,7 +2413,7 @@ impl Client {
             _ => {
                 let outcome = self
                     .drain_guaranteed_section_bounded_outcome(
-                        section,
+                        &mut section,
                         std::time::Duration::from_secs(1),
                         true,
                     )
@@ -2419,6 +2425,7 @@ impl Client {
                     self.runtime
                         .spawn(Box::pin(async move {
                             let mut ack_tx = ack_tx;
+                            let mut section = section;
                             loop {
                                 let Some(client) = client.upgrade() else {
                                     return;
@@ -2431,10 +2438,12 @@ impl Client {
                                     }
                                     return;
                                 }
-                                let section = client.core.event_bus.begin_retained_drain_section();
+                                // The original section: its target is
+                                // fixed, so newer retained work cannot
+                                // extend this acknowledgement boundary.
                                 match client
                                     .drain_guaranteed_section_bounded_outcome(
-                                        section,
+                                        &mut section,
                                         std::time::Duration::from_secs(5),
                                         false,
                                     )
@@ -2447,21 +2456,12 @@ impl Client {
                                         return;
                                     }
                                     wacore::types::events::SectionDrain::Dropped => {
-                                        if client.core.event_bus.captured_pending() == 0 {
-                                            if let Some(tx) = ack_tx.take() {
-                                                let _ = tx.send(false);
-                                            }
-                                            return;
+                                        if let Some(tx) = ack_tx.take() {
+                                            let _ = tx.send(false);
                                         }
+                                        return;
                                     }
-                                    wacore::types::events::SectionDrain::Waiting => {
-                                        if client.core.event_bus.captured_pending() == 0 {
-                                            if let Some(tx) = ack_tx.take() {
-                                                let _ = tx.send(true);
-                                            }
-                                            return;
-                                        }
-                                    }
+                                    wacore::types::events::SectionDrain::Waiting => {}
                                 }
                                 // Yield between retries: a shutdown
                                 // drain returns immediately, and this

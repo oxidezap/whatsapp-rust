@@ -110,10 +110,10 @@ impl Client {
 
     pub(crate) async fn drain_guaranteed_section_in_generation(
         &self,
-        section: wacore::types::events::GuaranteedSection,
+        mut section: wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
     ) -> bool {
-        self.drain_guaranteed_section_outcome(section, generation, false)
+        self.drain_guaranteed_section_outcome(&mut section, generation, false)
             .await
             == wacore::types::events::SectionDrain::Accepted
     }
@@ -124,7 +124,7 @@ impl Client {
     #[inline(never)]
     pub(crate) async fn drain_guaranteed_section_outcome(
         &self,
-        mut section: wacore::types::events::GuaranteedSection,
+        section: &mut wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
         ignore_shutdown: bool,
     ) -> wacore::types::events::SectionDrain {
@@ -201,10 +201,10 @@ impl Client {
     /// republishes.
     pub(crate) async fn drain_guaranteed_section_bounded(
         &self,
-        section: wacore::types::events::GuaranteedSection,
+        mut section: wacore::types::events::GuaranteedSection,
         limit: Duration,
     ) -> bool {
-        self.drain_guaranteed_section_bounded_outcome(section, limit, false)
+        self.drain_guaranteed_section_bounded_outcome(&mut section, limit, false)
             .await
             == wacore::types::events::SectionDrain::Accepted
     }
@@ -212,7 +212,7 @@ impl Client {
     #[inline(never)]
     pub(crate) async fn drain_guaranteed_section_bounded_outcome(
         &self,
-        section: wacore::types::events::GuaranteedSection,
+        section: &mut wacore::types::events::GuaranteedSection,
         limit: Duration,
         ignore_shutdown: bool,
     ) -> wacore::types::events::SectionDrain {

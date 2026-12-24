@@ -523,6 +523,19 @@ impl OfflineReceiptBuffer {
         (self.epoch, std::mem::take(&mut self.entries))
     }
 
+    fn take_matching(&mut self, infos: &[usize]) -> (u64, Vec<Arc<MessageInfo>>) {
+        let mut taken = Vec::new();
+        self.entries.retain(|entry| {
+            if infos.contains(&(Arc::as_ptr(entry) as usize)) {
+                taken.push(Arc::clone(entry));
+                false
+            } else {
+                true
+            }
+        });
+        (self.epoch, taken)
+    }
+
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.entries = Vec::new();
@@ -1173,6 +1186,21 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        self.flush_offline_receipt_batch(epoch, infos);
+    }
+
+    /// Flush only the named buffered receipts, leaving newer entries
+    /// buffered until their own durable boundary.
+    pub(crate) fn flush_offline_receipts_for(&self, infos: &[usize]) {
+        let (epoch, infos) = self
+            .offline_receipt_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_matching(infos);
+        self.flush_offline_receipt_batch(epoch, infos);
+    }
+
+    fn flush_offline_receipt_batch(&self, epoch: u64, infos: Vec<Arc<MessageInfo>>) {
         if infos.is_empty() {
             return;
         }

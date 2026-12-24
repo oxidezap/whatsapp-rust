@@ -2128,6 +2128,12 @@ impl Client {
         let inbound = self
             .flush_inbound_commits_bounded(Duration::from_secs(5))
             .await;
+        // Let tracked acknowledgement tasks spawn their receipt sends
+        // while the scope is still open; closing first would refuse the
+        // child tracking and drop receipts the commit already accepted.
+        self.outbound_flush
+            .flush(&*self.runtime, Duration::from_secs(5))
+            .await;
         // Prevent late receipt producers from escaping the drain window.
         self.outbound_flush.close();
         let outbound = self
