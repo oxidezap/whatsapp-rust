@@ -356,9 +356,18 @@ impl NodeFilter {
                 .child
                 .is_none_or(|tag| node.get_optional_child(tag).is_some())
             && self.attrs.iter().all(|(k, v)| match v {
-                Some(value) => node
-                    .get_attr(k.as_str())
-                    .is_some_and(|attr| attr == value.as_str()),
+                Some(value) => {
+                    node.get_attr(k.as_str())
+                        .is_some_and(|attr| attr == value.as_str())
+                        || (k == "id"
+                            && node.tag == "receipt"
+                            && node.get_optional_child("list").is_some_and(|list| {
+                                list.get_children_by_tag("item").any(|item| {
+                                    item.get_attr("id")
+                                        .is_some_and(|attr| attr == value.as_str())
+                                })
+                            }))
+                }
                 None => node.get_attr(k.as_str()).is_none(),
             })
     }
