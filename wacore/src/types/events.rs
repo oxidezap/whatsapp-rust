@@ -734,9 +734,6 @@ impl CoreEventBusInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Wake drains waiting on capture progress, if any capture state
-    /// exists. No state means no drain can be parked on it: a parked drain
-    /// belongs to an unfinished section, whose start keeps the box alive.
     fn notify_capture_progress(&self) {
         let progress = self
             .lock_capture()
@@ -756,10 +753,6 @@ impl CoreEventBusInner {
         }
     }
 
-    /// Handle to the capture progress event, if capture state exists.
-    /// Cloned under the lock so the listener registers after dropping it;
-    /// the box cannot be freed while an unfinished section holds a start
-    /// in it, so the handle stays the live one for that section's drain.
     fn capture_progress(&self) -> Option<Arc<event_listener::Event>> {
         self.lock_capture()
             .as_ref()
@@ -983,7 +976,10 @@ impl CoreEventBus {
                         .queue
                         .iter()
                         .map(|entry| entry.pending.capacity() * size_of::<Arc<dyn EventHandler>>())
-                        .sum::<usize>(),
+                        .sum::<usize>()
+                    + capture.overflow.capacity() * size_of::<(u64, u64)>()
+                    + capture.active_starts.capacity() * size_of::<u64>()
+                    + size_of::<event_listener::Event>(),
             )
         });
         crate::stats::CollectionStats::new(

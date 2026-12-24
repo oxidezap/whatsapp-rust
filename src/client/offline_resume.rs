@@ -1176,8 +1176,8 @@ mod tests {
             async fn disconnect(&self) {}
         }
         let (client, _) = crate::test_utils::create_iq_test_client().await;
-        let (started_tx, started) = async_channel::bounded(1);
-        let (release, release_rx) = async_channel::bounded(1);
+        let (started_tx, started) = async_channel::bounded(16);
+        let (release, release_rx) = async_channel::bounded(16);
         let transport = Arc::new(GatedTransport {
             started: started_tx,
             release: release_rx,
@@ -1189,6 +1189,23 @@ mod tests {
             wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
         )));
         (client, started, release)
+    }
+
+    /// Release gated writes until `sender` finishes. A background frame
+    /// racing through the gated socket must not consume the one release
+    /// the continuation send is waiting on.
+    async fn release_until_done(
+        release: &async_channel::Sender<()>,
+        sender: tokio::task::JoinHandle<()>,
+    ) {
+        let mut sender = sender;
+        loop {
+            release.send(()).await.unwrap();
+            match tokio::time::timeout(Duration::from_millis(100), &mut sender).await {
+                Ok(result) => return result.unwrap(),
+                Err(_) => continue,
+            }
+        }
     }
 
     #[tokio::test]
@@ -1284,14 +1301,16 @@ mod tests {
             tokio::spawn(
                 async move { send_continuation(&send_client, generation, &shutdown).await },
             );
-        started.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.recv())
+            .await
+            .expect("continuation write must start")
+            .unwrap();
         let activity = client.offline_batch.stanza_activity();
         assert!(
             client.offline_batch.try_claim_first_arrival(),
             "the response may arrive before the send finishes"
         );
-        release.send(()).await.unwrap();
-        sender.await.unwrap();
+        release_until_done(&release, sender).await;
         assert_ne!(
             activity, seen,
             "the watchdog must see the request before the socket answers"
@@ -1313,13 +1332,15 @@ mod tests {
             tokio::spawn(
                 async move { send_continuation(&send_client, generation, &shutdown).await },
             );
-        started.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), started.recv())
+            .await
+            .expect("continuation write must start")
+            .unwrap();
         client.offline_batch.reset();
         client.set_generation_for_test(generation + 1, Ordering::Release);
         client.offline_batch.arm(generation + 1, 1_000);
         let seen = client.offline_batch.stanza_activity();
-        release.send(()).await.unwrap();
-        sender.await.unwrap();
+        release_until_done(&release, sender).await;
         assert_eq!(
             client.offline_batch.stanza_activity(),
             seen,

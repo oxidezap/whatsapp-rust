@@ -9311,8 +9311,6 @@ impl Client {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
             if queue.holder {
-                // Retain under the same lock the holder's final queue
-                // check takes, so this batch always has an owner.
                 if let Some(batch) = incoming.batch.take()
                     && !batch.mutations.is_empty()
                 {

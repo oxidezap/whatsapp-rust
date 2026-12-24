@@ -554,10 +554,15 @@ impl InboundCommitBatcher {
     ///   from the owned bytes and leases held by backend workers.
     pub(crate) fn pending_stats(&self) -> (usize, usize) {
         let state = self.lock();
-        let failed = state.storage.as_ref().map(|storage| &storage.failed);
+        let storage = state.storage.as_ref();
+        let failed = storage.map(|storage| &storage.failed);
         (
             state.entries_len() + failed.map_or(0, |failed| failed.len()),
             state.bytes
+                + storage.map_or(0, |storage| {
+                    size_of::<BatchStorage>()
+                        + storage.entries.capacity() * size_of::<PendingDelivery>()
+                })
                 + failed.map_or(0, |failed| {
                     failed.capacity() * size_of::<PendingDelivery>()
                         + failed
@@ -2553,7 +2558,9 @@ impl Client {
                 let publication = std::mem::take(&mut publication);
                 let ack_tx = ack_tx.take();
                 let connection = self.connection_shutdown_signal();
-                self.outbound_flush.spawn(&*self.runtime, async move {
+                let guard = self.outbound_flush.try_track();
+                self.runtime.spawn_detached(Box::pin(async move {
+                    let _guard = guard;
                     let accepted = {
                         use futures::FutureExt as _;
                         let cleanup = cleanup_rx.fuse();
@@ -2592,7 +2599,7 @@ impl Client {
                     if let Some(tx) = ack_tx {
                         let _ = tx.send(Some(ok));
                     }
-                });
+                }));
                 return PendingCommitOutcome::BUFFERED;
             }
             drop(cleanup_rx);
@@ -2748,12 +2755,15 @@ impl Client {
                         ),
                         None => (None, Vec::new()),
                     };
-                    // Tracked by the outbound flush scope: shutdown
-                    // must wait this drain (and the acknowledgement it
-                    // gates) before closing the socket, instead of
-                    // reporting the drain complete while the receipt
-                    // is still gated on a detached task.
-                    self.outbound_flush.spawn(&*self.runtime, async move {
+                    // Tracked by the outbound flush scope when it
+                    // still accepts work: shutdown must wait this
+                    // drain (and the acknowledgement it gates) before
+                    // closing the socket. A scope already closed by a
+                    // pause or reconnect must not silently drop the
+                    // publisher, so the drain runs detached then.
+                    let guard = self.outbound_flush.try_track();
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        let _guard = guard;
                         let mut ack_tx = ack_tx;
                         let mut section = section;
                         let mut publication = publication;
@@ -2837,7 +2847,7 @@ impl Client {
                             drop(client);
                             runtime.sleep(std::time::Duration::from_millis(50)).await;
                         }
-                    });
+                    }));
                     (outcome, None)
                 } else {
                     (outcome, ack_tx)
