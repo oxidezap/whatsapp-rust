@@ -1591,7 +1591,7 @@ impl Drop for RetryClaimGuard {
             SyncRegistryEntry::Reservation(..) => true,
         });
         if state.entries.is_empty() {
-            state.entries = HashMap::new();
+            state.entries.clear();
         } else if !any_claim_remaining {
             // That was the last claim. Hand back any bucket capacity the
             // claims forced beyond what the surviving reservations need, so
@@ -1712,30 +1712,95 @@ pub(crate) struct SyncInFlight {
     /// Notified whenever a reservation is released, so [`SyncInFlight::begin`]
     /// can wait for one instead of spinning.
     pub(crate) released: event_listener::Event,
-    /// Committed-batch dispatch ordering state. It rides this allocation
-    /// instead of its own: both are per-client app-state coordination
-    /// state with the same lifetime, and an idle client should not pay a
-    /// second allocation header for the dispatch queue.
-    pub(crate) dispatch: AppStateDispatchState,
 }
 
-/// The locked half of the registry. Marks live behind a pointer that stays
-/// `None` until a `server_sync` task actually skips behind a holder, and is
-/// taken back when the last mark clears, so an idle registry allocates no
-/// mark storage at all. Sharing this lock with the reservation entries also
-/// keeps claim validation and the entries on one critical section.
+/// The locked half of the registry. Marks and the dispatch queue live
+/// behind pointers that stay `None` until work actually needs them and
+/// are taken back when they empty, so an idle registry allocates no
+/// storage for either. One lock for reservations, claims, marks and the
+/// dispatch queue keeps claim validation and dispatch retention on the
+/// critical sections they already shared pairwise, and an idle client
+/// pays for one mutex, not two.
 #[allow(clippy::box_collection)]
 struct SyncInFlightState {
-    entries: HashMap<SyncRegistryKey, SyncRegistryEntry>,
+    entries: SyncRegistryEntries,
     /// Announced versions a `server_sync` task still owes a recheck for, one
     /// mark per collection. Duplicate announcements raise the mark and share
     /// the one active runner instead of each becoming a waiter that syncs.
     server_sync_marks: Option<Box<HashMap<WAPatchName, ServerSyncMark>>>,
+    /// Committed-batch dispatch ordering: the retained-batch queue and
+    /// its serializer. Commit sequences only order retained batches
+    /// against each other, so one process-wide counter serves every
+    /// client instead of a word in each.
+    dispatch_queue: Option<Box<DispatchQueueState>>,
+}
+
+/// Reservation and claim entries keyed by a bounded enum: at most one
+/// reservation and two claims per collection exist, so a short vector
+/// scanned linearly replaces a hash table header every idle client
+/// would retain.
+#[derive(Default)]
+struct SyncRegistryEntries(Vec<(SyncRegistryKey, SyncRegistryEntry)>);
+
+impl SyncRegistryEntries {
+    fn get(&self, key: &SyncRegistryKey) -> Option<&SyncRegistryEntry> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, entry)| entry)
+    }
+
+    fn insert(
+        &mut self,
+        key: SyncRegistryKey,
+        entry: SyncRegistryEntry,
+    ) -> Option<SyncRegistryEntry> {
+        if let Some(slot) = self.0.iter_mut().find(|(candidate, _)| *candidate == key) {
+            return Some(std::mem::replace(&mut slot.1, entry));
+        }
+        self.0.push((key, entry));
+        None
+    }
+
+    fn remove(&mut self, key: &SyncRegistryKey) -> Option<SyncRegistryEntry> {
+        let position = self.0.iter().position(|(candidate, _)| candidate == key)?;
+        Some(self.0.swap_remove(position).1)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&SyncRegistryKey, &mut SyncRegistryEntry) -> bool) {
+        self.0.retain_mut(|(key, entry)| keep(key, entry));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn contains_key(&self, key: &SyncRegistryKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &SyncRegistryEntry> {
+        self.0.iter().map(|(_, entry)| entry)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&SyncRegistryKey, &SyncRegistryEntry)> {
+        self.0.iter().map(|(key, entry)| (key, entry))
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+
+    /// Release the backing storage, as replacing an emptied map did.
+    fn clear(&mut self) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
 }
 
 #[inline(never)]
 fn insert_retry_claim(
-    entries: &mut HashMap<SyncRegistryKey, SyncRegistryEntry>,
+    entries: &mut SyncRegistryEntries,
     name: WAPatchName,
     shared: &Arc<RetrySchedulerShared>,
 ) {
@@ -1766,11 +1831,11 @@ impl SyncInFlight {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(SyncInFlightState {
-                entries: HashMap::new(),
+                entries: SyncRegistryEntries::default(),
                 server_sync_marks: None,
+                dispatch_queue: None,
             }),
             released: event_listener::Event::new(),
-            dispatch: AppStateDispatchState::new(),
         })
     }
 
@@ -2027,7 +2092,7 @@ impl SyncInFlight {
             .entries
             .retain(|_, entry| matches!(entry, SyncRegistryEntry::Claim(_)));
         if state.entries.is_empty() {
-            state.entries = HashMap::new();
+            state.entries.clear();
         }
         state.server_sync_marks = None;
         drop(state);
@@ -6414,7 +6479,7 @@ impl Client {
                         let total = mutations.len();
                         let full_sync = replaying_snapshot.contains(list.name);
                         Some(PendingAppStateDispatch {
-                            seq: self.app_state_syncing.dispatch.next_seq(),
+                            seq: next_dispatch_seq(),
                             mutations: mutations.into(),
                             collection: list.name,
                             version: new_state.version,
@@ -8903,18 +8968,11 @@ fn log_mutation_dispatched(
     }
 }
 
-/// Dispatch ordering state: the retained-batch queue and its serializer,
-/// in the [`SyncInFlight`] allocation. The queue itself sits behind a
-/// pointer that stays `None` until a dispatch actually runs and is taken
-/// back when the serializer releases with nothing retained, so an idle
-/// client retains no queue storage. Commit sequences only order retained
-/// batches against each other, so one process-wide counter serves every
-/// client instead of a word in each.
-pub(crate) struct AppStateDispatchState {
-    pub(crate) queue: std::sync::Mutex<Option<Box<DispatchQueueState>>>,
-}
-
 static NEXT_DISPATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_dispatch_seq() -> u64 {
+    NEXT_DISPATCH_SEQ.fetch_add(1, Ordering::AcqRel)
+}
 
 /// Retained batches plus the serializer holder flag, under one lock so
 /// a contended caller retaining its batch and the holder's final queue
@@ -8949,11 +9007,10 @@ impl Drop for DispatchHolderGuard {
         let released = {
             let mut guard = self
                 .state
-                .dispatch
-                .queue
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let queue = guard.get_or_insert_with(Default::default);
+            let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
             if let Some(batch) = self.batch.take()
                 && !batch.mutations.is_empty()
             {
@@ -8962,7 +9019,7 @@ impl Drop for DispatchHolderGuard {
             if self.armed {
                 queue.holder = false;
             }
-            release_dispatch_queue_if_idle(&mut guard)
+            release_dispatch_queue_if_idle(&mut guard.dispatch_queue)
         };
         drop(released);
     }
@@ -9005,11 +9062,10 @@ impl Drop for CommittedDispatchGuard {
         }
         let mut guard = self
             .state
-            .dispatch
-            .queue
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let queue = guard.get_or_insert_with(Default::default);
+        let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
         for batch in self.batches.iter_mut().filter_map(Option::take) {
             if !batch.mutations.is_empty() {
                 insert_pending_dispatch(queue, batch);
@@ -9018,57 +9074,62 @@ impl Drop for CommittedDispatchGuard {
     }
 }
 
-impl AppStateDispatchState {
-    pub(crate) fn new() -> Self {
-        Self {
-            queue: std::sync::Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn next_seq(&self) -> u64 {
-        NEXT_DISPATCH_SEQ.fetch_add(1, Ordering::AcqRel)
-    }
-
-    fn lock_queue(&self) -> std::sync::MutexGuard<'_, Option<Box<DispatchQueueState>>> {
-        self.queue
+impl SyncInFlight {
+    fn acceptance_owed(&self) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub(crate) fn acceptance_owed(&self) -> bool {
-        self.lock_queue()
+            .dispatch_queue
             .as_ref()
             .is_some_and(|queue| queue.acceptance_owed)
     }
 
-    pub(crate) fn set_acceptance_owed(&self, owed: bool) {
+    fn set_acceptance_owed(&self, owed: bool) {
         let released = {
-            let mut guard = self.lock_queue();
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if owed {
-                guard.get_or_insert_with(Default::default).acceptance_owed = true;
+                guard
+                    .dispatch_queue
+                    .get_or_insert_with(Default::default)
+                    .acceptance_owed = true;
                 None
             } else {
-                if let Some(queue) = guard.as_deref_mut() {
+                if let Some(queue) = guard.dispatch_queue.as_deref_mut() {
                     queue.acceptance_owed = false;
                 }
-                release_dispatch_queue_if_idle(&mut guard)
+                release_dispatch_queue_if_idle(&mut guard.dispatch_queue)
             }
         };
         drop(released);
     }
 
-    pub(crate) fn swap_acceptance_owed(&self, owed: bool) -> bool {
+    fn swap_acceptance_owed(&self, owed: bool) -> bool {
         let (previous, released) = {
-            let mut guard = self.lock_queue();
-            let previous = guard.as_ref().is_some_and(|queue| queue.acceptance_owed);
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = guard
+                .dispatch_queue
+                .as_ref()
+                .is_some_and(|queue| queue.acceptance_owed);
             if owed {
-                guard.get_or_insert_with(Default::default).acceptance_owed = true;
+                guard
+                    .dispatch_queue
+                    .get_or_insert_with(Default::default)
+                    .acceptance_owed = true;
                 (previous, None)
             } else {
-                if let Some(queue) = guard.as_deref_mut() {
+                if let Some(queue) = guard.dispatch_queue.as_deref_mut() {
                     queue.acceptance_owed = false;
                 }
-                (previous, release_dispatch_queue_if_idle(&mut guard))
+                (
+                    previous,
+                    release_dispatch_queue_if_idle(&mut guard.dispatch_queue),
+                )
             }
         };
         drop(released);
@@ -9109,14 +9170,15 @@ struct IncomingDispatchGuard {
     batch: Option<PendingAppStateDispatch>,
 }
 
-fn retain_pending_dispatch(
-    queue: &std::sync::Mutex<Option<Box<DispatchQueueState>>>,
-    batch: PendingAppStateDispatch,
-) {
-    let mut guard = queue
+fn retain_pending_dispatch(registry: &SyncInFlight, batch: PendingAppStateDispatch) {
+    let mut guard = registry
+        .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    insert_pending_dispatch(guard.get_or_insert_with(Default::default), batch);
+    insert_pending_dispatch(
+        guard.dispatch_queue.get_or_insert_with(Default::default),
+        batch,
+    );
 }
 
 fn insert_pending_dispatch(queue: &mut DispatchQueueState, batch: PendingAppStateDispatch) {
@@ -9135,7 +9197,7 @@ impl Drop for IncomingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            retain_pending_dispatch(&self.state.dispatch.queue, batch);
+            retain_pending_dispatch(&self.state, batch);
         }
     }
 }
@@ -9145,7 +9207,7 @@ impl Drop for PendingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            retain_pending_dispatch(&self.state.dispatch.queue, batch);
+            retain_pending_dispatch(&self.state, batch);
         }
     }
 }
@@ -9175,7 +9237,7 @@ impl Client {
     ) -> bool {
         let total = mutations.len();
         Box::pin(self.dispatch_pending_collection(PendingAppStateDispatch {
-            seq: self.app_state_syncing.dispatch.next_seq(),
+            seq: next_dispatch_seq(),
             mutations: mutations.into(),
             collection,
             version,
@@ -9204,11 +9266,10 @@ impl Client {
         let mut holder = {
             let mut guard = self
                 .app_state_syncing
-                .dispatch
-                .queue
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let queue = guard.get_or_insert_with(Default::default);
+            let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
             if queue.holder {
                 // Retain under the same lock the holder's final queue
                 // check takes, so this batch always has an owner.
@@ -9237,11 +9298,10 @@ impl Client {
             let pending = {
                 let mut guard = self
                     .app_state_syncing
-                    .dispatch
-                    .queue
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let queue = guard.get_or_insert_with(Default::default);
+                let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
                 let position = queue.batches.iter().position(|pending| {
                     pending.seq < incoming_seq
                         || (pending.collection == incoming_collection
@@ -9269,11 +9329,9 @@ impl Client {
         // whose mutations dispatched no event opens no section that
         // would cover it.
         if self.core.event_bus.captured_pending() == 0 {
-            self.app_state_syncing.dispatch.set_acceptance_owed(false);
+            self.app_state_syncing.set_acceptance_owed(false);
         }
-        if self.app_state_syncing.dispatch.acceptance_owed()
-            && self.core.event_bus.captured_pending() > 0
-        {
+        if self.app_state_syncing.acceptance_owed() && self.core.event_bus.captured_pending() > 0 {
             let section = self.core.event_bus.begin_retained_drain_section();
             if !self
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
@@ -9281,7 +9339,7 @@ impl Client {
             {
                 return false;
             }
-            self.app_state_syncing.dispatch.set_acceptance_owed(false);
+            self.app_state_syncing.set_acceptance_owed(false);
         }
         // Batches retained while this dispatch held the serializer
         // (contended callers above, cancellations) dispatch now, in
@@ -9290,14 +9348,16 @@ impl Client {
             let (pending, released) = {
                 let mut guard = self
                     .app_state_syncing
-                    .dispatch
-                    .queue
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let queue = guard.get_or_insert_with(Default::default);
+                let queue = guard.dispatch_queue.get_or_insert_with(Default::default);
                 if queue.batches.is_empty() {
                     queue.holder = false;
-                    (None, release_dispatch_queue_if_idle(&mut guard))
+                    (
+                        None,
+                        release_dispatch_queue_if_idle(&mut guard.dispatch_queue),
+                    )
                 } else {
                     (Some(queue.batches.remove(0)), None)
                 }
@@ -9356,7 +9416,7 @@ impl Client {
             let replay_copy = mutation.clone();
             // Owed before the await: cancellation mid-drain must leave
             // the acceptance requirement behind for the next sync.
-            let owed_before = self.app_state_syncing.dispatch.swap_acceptance_owed(true);
+            let owed_before = self.app_state_syncing.swap_acceptance_owed(true);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
@@ -9375,7 +9435,7 @@ impl Client {
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
             {
-                self.app_state_syncing.dispatch.set_acceptance_owed(true);
+                self.app_state_syncing.set_acceptance_owed(true);
                 if let Some(batch) = guard.batch.as_mut() {
                     batch.dispatched = batch.dispatched.saturating_sub(1);
                     batch.head_replayed = true;
@@ -9396,7 +9456,7 @@ impl Client {
                     .oldest_captured_seq()
                     .is_none_or(|seq| seq > target)
             {
-                self.app_state_syncing.dispatch.set_acceptance_owed(false);
+                self.app_state_syncing.set_acceptance_owed(false);
             }
         }
         let batch = guard.batch.take().expect("batch present until complete");
@@ -26668,10 +26728,10 @@ mod critical_bootstrap_tests {
         let _ = dispatching.await;
         let retained: usize = client
             .app_state_syncing
-            .dispatch
-            .queue
+            .state
             .lock()
             .unwrap()
+            .dispatch_queue
             .as_ref()
             .map_or(0, |queue| {
                 queue

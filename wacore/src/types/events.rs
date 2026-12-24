@@ -696,9 +696,13 @@ impl CaptureState {
 const CAPTURE_NONEMPTY: u64 = 1 << 63;
 const CAPTURE_SEQ_MASK: u64 = !CAPTURE_NONEMPTY;
 
+/// Subscription ids only have to differ within one bus, because that is
+/// the snapshot they are compared against. One process-wide counter keeps
+/// every bus free of a counter field while staying unique per subscribe.
+static NEXT_HANDLER_ID: AtomicU64 = AtomicU64::new(1);
+
 struct CoreEventBusInner {
     handlers: RwLock<Arc<HandlerSnapshot>>,
-    next_id: AtomicU64,
     interest_low: AtomicU64,
     interest_high: AtomicU64,
     capture: std::sync::Mutex<Option<Box<CaptureState>>>,
@@ -714,7 +718,6 @@ impl Default for CoreEventBusInner {
     fn default() -> Self {
         Self {
             handlers: RwLock::new(Arc::new(HandlerSnapshot::default())),
-            next_id: AtomicU64::new(1),
             interest_low: AtomicU64::new(0),
             interest_high: AtomicU64::new(0),
             capture: std::sync::Mutex::new(None),
@@ -930,7 +933,7 @@ impl CoreEventBus {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let current = &**guard;
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLER_ID.fetch_add(1, Ordering::Relaxed);
         let mut handlers = Vec::with_capacity(current.handlers.len() + 1);
         handlers.extend(current.handlers.iter().cloned());
         handlers.push(HandlerEntry {
