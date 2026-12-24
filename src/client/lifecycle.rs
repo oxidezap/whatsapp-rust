@@ -948,6 +948,8 @@ impl Client {
         arc.lid_pn_cache
             .attach_topology(Arc::clone(&arc.device_topology));
         let _ = arc.self_weak.set(Arc::downgrade(&arc));
+        // A custom store may hold group data before the first cache read.
+        arc.register_custom_group_cache();
 
         ClientAssembly::new(arc, rx)
     }

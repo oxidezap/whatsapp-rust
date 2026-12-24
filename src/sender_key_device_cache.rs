@@ -193,9 +193,7 @@ impl SenderKeyDeviceMap {
         self.devices.is_empty()
     }
 
-    /// Single (user, device) lookup. Production resolves both lookups
-    /// via `device_and_primary_warm`; tests read this per-device truth.
-    #[cfg(test)]
+    /// A known cold device is distinct from an untracked device on retry.
     pub fn device_has_key(&self, user: &str, device: u16) -> Option<bool> {
         Some(
             device_state(self.devices.get(user)?.as_slice(), device)?

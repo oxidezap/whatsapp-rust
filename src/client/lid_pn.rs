@@ -1672,7 +1672,7 @@ impl Client {
     }
 
     #[inline(never)]
-    async fn mapping_pair_is_current_guarded(
+    pub(crate) async fn mapping_pair_is_current_guarded(
         &self,
         pn: &str,
         lid: &str,

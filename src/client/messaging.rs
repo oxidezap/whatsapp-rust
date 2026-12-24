@@ -226,8 +226,7 @@ impl Client {
         node: Node,
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
     ) -> Result<(), ClientError> {
-        let plaintext = self.marshal_node_for_send(node)?;
-        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
         let receiver = socket
             .enqueue_send_observed(plaintext.into(), observer)
@@ -290,8 +289,7 @@ impl Client {
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
-        let plaintext = self.marshal_node_for_send(node)?;
-        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        let plaintext = self.marshal_checked_node(node)?;
         self.send_plaintext_on_socket_accepted(
             plaintext.into(),
             observer,
@@ -300,6 +298,12 @@ impl Client {
             admission,
         )
         .await
+    }
+
+    pub(crate) fn marshal_checked_node(&self, node: Node) -> Result<Vec<u8>, ClientError> {
+        let plaintext = self.marshal_node_for_send(node)?;
+        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        Ok(plaintext)
     }
 
     pub(crate) fn sent_node_observed(&self) -> bool {
