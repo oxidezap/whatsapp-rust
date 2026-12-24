@@ -913,6 +913,7 @@ impl Client {
                 .build(),
             unsupported_ib_warnings: AtomicU8::new(0),
             synchronous_ack: false,
+            http_client_erased: Arc::new(http_client.clone()),
             http_client,
             override_version,
             app_version_fallback: std::sync::Mutex::new(None),

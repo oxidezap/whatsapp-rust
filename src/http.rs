@@ -81,10 +81,11 @@ impl std::fmt::Debug for ProfiledHttpClient {
 /// names the ureq adapter: wacore defines the trait and must stay free of any
 /// concrete HTTP implementation.
 ///
-/// Cloning is shallow for every arm: the ureq and erased arms bump an `Arc`,
-/// and the profiled arm clones the profile's shared strings. The ureq arm
-/// holds an `Arc` rather than a value so the enum stays pointer-sized;
-/// dispatch dereferences it to the concrete adapter with no vtable.
+/// Cloning is shallow for every arm: each arm bumps an `Arc` and allocates
+/// nothing, including on the per-attempt clone into a streaming download job.
+/// The ureq arm holds an `Arc` rather than a value so the enum stays
+/// pointer-sized; dispatch dereferences it to the concrete adapter with no
+/// vtable.
 #[derive(Clone)]
 pub enum AnyHttpClient {
     /// The bundled ureq adapter, dispatched without a vtable.
@@ -93,7 +94,7 @@ pub enum AnyHttpClient {
     /// A consumer-supplied client behind the [`HttpClient`] trait object.
     Erased(Arc<dyn HttpClient>),
     /// Any arm with a mobile media profile applied to every request.
-    Profiled(Box<ProfiledHttpClient>),
+    Profiled(Arc<ProfiledHttpClient>),
 }
 
 impl std::fmt::Debug for AnyHttpClient {
@@ -125,7 +126,7 @@ impl AnyHttpClient {
     /// Wrapping an already profiled client stacks profiles, innermost last,
     /// matching the decorator this replaces.
     pub fn profiled(self, profile: MobileMediaHttpProfile) -> Self {
-        Self::Profiled(Box::new(ProfiledHttpClient {
+        Self::Profiled(Arc::new(ProfiledHttpClient {
             inner: self,
             profile,
         }))

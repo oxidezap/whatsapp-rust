@@ -2,7 +2,13 @@
 //! trait object it replaces on the bundled-adapter path.
 //!
 //! The sync benches loop the capability queries every media path asks before
-//! it commits to a strategy. The execute benches drive one buffered request
+//! it commits to a strategy, over a stateful mock whose answers load from
+//! the receiver each iteration and with the receiver hidden behind
+//! `black_box`, so neither arm can be hoisted or folded out of the loop.
+//! There is deliberately no ureq capability row: the bundled adapter's
+//! answers ignore `self`, so the compiler may fold them for any concrete
+//! receiver and that row would measure loop overhead, not dispatch. The
+//! execute benches drive one buffered request
 //! per iteration through a Tokio runtime: an erased mock for the parity
 //! check, and the real ureq adapter against an unsupported method for the
 //! typed arm, where the request is refused before any socket opens so the
@@ -23,7 +29,17 @@ static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
 
 const BATCH: usize = 1024;
 
-struct ReadyHttp;
+struct ReadyHttp {
+    streaming: std::sync::atomic::AtomicBool,
+}
+
+impl ReadyHttp {
+    fn new() -> Self {
+        Self {
+            streaming: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
 
 #[whatsapp_rust::async_trait]
 impl HttpClient for ReadyHttp {
@@ -35,11 +51,11 @@ impl HttpClient for ReadyHttp {
     }
 
     fn supports_streaming(&self) -> bool {
-        true
+        self.streaming.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn supports_upload_streaming(&self) -> bool {
-        true
+        self.streaming.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -52,7 +68,7 @@ fn capability_queries(http: &dyn HttpClient) -> bool {
 
 #[divan::bench]
 fn capability_queries_dyn_erased(bencher: divan::Bencher) {
-    let http: Arc<dyn HttpClient> = Arc::new(ReadyHttp);
+    let http: Arc<dyn HttpClient> = Arc::new(ReadyHttp::new());
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
             black_box(capability_queries(black_box(&*http)));
@@ -62,25 +78,10 @@ fn capability_queries_dyn_erased(bencher: divan::Bencher) {
 
 #[divan::bench]
 fn capability_queries_any_erased(bencher: divan::Bencher) {
-    let http = AnyHttpClient::erased(Arc::new(ReadyHttp));
+    let http = AnyHttpClient::erased(Arc::new(ReadyHttp::new()));
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            black_box(
-                http.supports_streaming()
-                    && !http.supports_async_streaming()
-                    && http.supports_upload_streaming()
-                    && http.streaming_admission().is_none(),
-            );
-        }
-    });
-}
-
-#[cfg(feature = "ureq-client")]
-#[divan::bench]
-fn capability_queries_any_ureq(bencher: divan::Bencher) {
-    let http = AnyHttpClient::ureq(whatsapp_rust::http::UreqHttpClient::new());
-    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
-        for _ in 0..BATCH {
+            let http = black_box(&http);
             black_box(
                 http.supports_streaming()
                     && !http.supports_async_streaming()
@@ -103,7 +104,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 #[divan::bench(sample_count = 12, sample_size = 1)]
 fn execute_dyn_erased(bencher: divan::Bencher) {
-    let http: Arc<dyn HttpClient> = Arc::new(ReadyHttp);
+    let http: Arc<dyn HttpClient> = Arc::new(ReadyHttp::new());
     bencher.counter(ItemsCount::new(BATCH)).bench_local(|| {
         runtime().block_on(async {
             for _ in 0..BATCH {
@@ -118,7 +119,7 @@ fn execute_dyn_erased(bencher: divan::Bencher) {
 
 #[divan::bench(sample_count = 12, sample_size = 1)]
 fn execute_any_erased(bencher: divan::Bencher) {
-    let http = AnyHttpClient::erased(Arc::new(ReadyHttp));
+    let http = AnyHttpClient::erased(Arc::new(ReadyHttp::new()));
     bencher.counter(ItemsCount::new(BATCH)).bench_local(|| {
         runtime().block_on(async {
             for _ in 0..BATCH {
