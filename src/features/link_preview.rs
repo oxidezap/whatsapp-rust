@@ -470,6 +470,7 @@ struct SettingsBackfillGateInner {
     running: Option<u64>,
     next_claim: u64,
     retry_after: Option<wacore::time::Instant>,
+    last_unsettled_claim: Option<u64>,
 }
 
 enum SettingsBackfillClaim {
@@ -494,6 +495,17 @@ impl SettingsBackfillGuard {
     fn settle(mut self, settled: bool) {
         self.settled = settled;
     }
+
+    fn claim_id(&self) -> u64 {
+        self.claim
+    }
+
+    /// Release without a cooldown: the attempt never ran (no executor
+    /// reachable from the calling thread), so a later use on a thread
+    /// that can spawn must not wait out a failure that never happened.
+    fn release_without_cooldown(self) {
+        self.settle(true);
+    }
 }
 
 impl Drop for SettingsBackfillGuard {
@@ -509,6 +521,7 @@ impl Drop for SettingsBackfillGuard {
                 inner.retry_after = if self.settled {
                     None
                 } else {
+                    inner.last_unsettled_claim = Some(self.claim);
                     Some(self.retry_after)
                 };
             }
@@ -954,7 +967,7 @@ impl Client {
         self.app_state_settings().link_previews_disabled_snapshot() == Some(true)
     }
 
-    fn link_preview_settings_bootstrapped(&self) -> bool {
+    pub(crate) fn link_preview_settings_bootstrapped(&self) -> bool {
         self.persistence_manager
             .link_preview_settings_snapshot()
             .is_some_and(|settings| settings.link_preview_bootstrapped())
@@ -983,6 +996,14 @@ impl Client {
     /// incremental sync will never redeliver the unchanged setting or
     /// flag list. Returns whether the question is settled: the mark is
     /// set, so no later use replays again.
+    ///
+    /// Scope-bound to the connection that asked: a drop mid-replay
+    /// reports retryable instead of parking on the next connection or
+    /// rebuilding on a replacement. No stored version is not a reason
+    /// to skip — it is also the state a failed rebuild leaves behind,
+    /// and the snapshot this asks for is what settles either case. A
+    /// snapshot already in flight is waited on, and the rebuild is
+    /// skipped if it settled the mark while waiting.
     #[inline(never)]
     async fn run_link_preview_settings_backfill(&self) -> bool {
         if self.link_preview_settings_bootstrapped() {
@@ -992,49 +1013,81 @@ impl Client {
         if account.is_empty() || !self.can_reach_server() {
             return false;
         }
-        // No stored version means `regular` was never synced here; its
-        // first sync applies a snapshot and marks the bootstrap there,
-        // so there is nothing to replay yet.
-        let has_regular_version = self
-            .persistence_manager
-            .backend_lease()
-            .get_version("regular")
-            .await
-            .map(|version| version.is_some())
-            .unwrap_or(false);
-        if !has_regular_version || !self.can_reach_server() {
-            return false;
+        let scope = self.sync_scope(None);
+        let (outcome, error) = self
+            .sync_collections_batched_with_outcome(
+                vec![wacore::appstate::patch_decode::WAPatchName::Regular],
+                scope,
+                crate::client::BatchedSyncRequest {
+                    rebuild: true,
+                    wait_for_holder: true,
+                    skip_rebuild_if_link_preview_bootstrapped: true,
+                },
+            )
+            .await;
+        if error.is_none() && outcome.all_synced() {
+            // The snapshot apply marks the bootstrap itself. The
+            // account recheck keeps a mark earned by one account
+            // from settling another that paired in between.
+            if Self::account_label(&self.persistence_manager.get_device_snapshot()) != account {
+                return false;
+            }
+            // A patches-only answer to the snapshot request synced
+            // without replaying the settings, so it leaves the mark
+            // unset and this returns false: a later use retries.
+            return self.link_preview_settings_bootstrapped();
         }
-        match self
-            .resync_app_state_collection(wacore::appstate::patch_decode::WAPatchName::Regular)
-            .await
-        {
-            Ok(report) if report.all_synced() => {
-                // The snapshot apply already marks the bootstrap; this
-                // covers an empty answer that synced without one. The
-                // account recheck keeps a mark earned by one account
-                // from settling another that paired in between.
-                if Self::account_label(&self.persistence_manager.get_device_snapshot()) != account {
-                    return false;
-                }
-                self.note_regular_snapshot_applied().await;
-                self.link_preview_settings_bootstrapped()
+        debug!("Link-preview settings backfill did not settle; will retry on a later use");
+        false
+    }
+
+    /// Spawn the claimed backfill detached from any caller, so dropping
+    /// a preview call (a timeout, a plain-text send giving up) cannot
+    /// interrupt the replay halfway through standing the collection
+    /// down. Returns the completion listener to wait on, or `None`
+    /// when no executor is reachable from this thread and the claim
+    /// was released without a cooldown.
+    fn spawn_link_preview_settings_backfill(
+        &self,
+        guard: SettingsBackfillGuard,
+    ) -> Option<event_listener::EventListener> {
+        let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
+            guard.release_without_cooldown();
+            return None;
+        };
+        // Listened before spawning: the guard's drop notifies, and a
+        // listener created after that notify would wait forever.
+        let done = self.link_preview_state().settings_backfill.done.listen();
+        let claim = guard.claim_id();
+        let spawned = self.runtime.try_spawn_detached(Box::pin(async move {
+            let settled = client.run_link_preview_settings_backfill().await;
+            guard.settle(settled);
+        }));
+        if spawned {
+            Some(done)
+        } else {
+            // The future was dropped unspawned, guard included, and
+            // its drop read as a failure. The attempt never ran, so
+            // clear exactly that claim's cooldown: a later read on a
+            // thread that can spawn retries at once.
+            let gate = &self.link_preview_state().settings_backfill;
+            let mut inner = gate
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.last_unsettled_claim == Some(claim) && inner.running.is_none() {
+                inner.retry_after = None;
+                inner.last_unsettled_claim = None;
             }
-            Ok(_) => {
-                debug!("Link-preview settings backfill still stale; will retry on a later use");
-                false
-            }
-            Err(error) => {
-                debug!("Link-preview settings backfill failed; will retry on a later use: {error}");
-                false
-            }
+            None
         }
     }
 
-    /// Settle the settings before an async first use reads them. A
-    /// concurrent backfill is waited on, not duplicated; a failed one
-    /// cools down instead of replaying on every call, and the caller
-    /// proceeds with whatever settings are already known.
+    /// Settle the settings before an async first use reads them. The
+    /// replay runs detached; this waits for it, or for a concurrent
+    /// one, instead of duplicating it. A failed replay cools down
+    /// instead of running on every call, and the caller proceeds with
+    /// whatever settings are already known.
     #[inline(never)]
     pub(crate) async fn ensure_link_preview_settings(&self) {
         if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
@@ -1046,17 +1099,16 @@ impl Client {
                 .claim_settings_backfill(self.runtime.monotonic_time())
             {
                 SettingsBackfillClaim::Run(guard) => {
-                    let settled = self.run_link_preview_settings_backfill().await;
-                    guard.settle(settled);
-                    return;
-                }
-                SettingsBackfillClaim::Wait(done) => {
-                    done.await;
-                    if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
-                        return;
+                    match self.spawn_link_preview_settings_backfill(guard) {
+                        Some(done) => done.await,
+                        None => return,
                     }
                 }
+                SettingsBackfillClaim::Wait(done) => done.await,
                 SettingsBackfillClaim::Skip => return,
+            }
+            if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
+                return;
             }
         }
     }
@@ -1064,24 +1116,21 @@ impl Client {
     /// Start the backfill behind a synchronous first read of the
     /// settings. The read itself answers from what is already known;
     /// the replay lands in the persisted record for the next one.
+    /// Safe outside the executor's context: with no executor reachable
+    /// from this thread the trigger is skipped, never a panic, and a
+    /// later read retries.
     #[inline(never)]
     pub(crate) fn trigger_link_preview_settings_backfill(&self) {
         if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
             return;
         }
-        let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
-            return;
-        };
         let SettingsBackfillClaim::Run(guard) = self
             .link_preview_state()
             .claim_settings_backfill(self.runtime.monotonic_time())
         else {
             return;
         };
-        self.runtime.spawn_detached(Box::pin(async move {
-            let settled = client.run_link_preview_settings_backfill().await;
-            guard.settle(settled);
-        }));
+        let _ = self.spawn_link_preview_settings_backfill(guard);
     }
 
     async fn wait_for_pending(
@@ -1156,7 +1205,22 @@ impl Client {
         if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(LinkPreviewError::InvalidUrl(url.to_string()));
         }
+        // Captured before the backfill await, like the timeout wait
+        // below: a connection replaced while it runs must not receive
+        // this ask, which was made under the old generation.
+        let captured_generation = self.link_preview_scope().generation;
         self.ensure_link_preview_settings().await;
+        if self.link_preview_scope().generation != captured_generation {
+            return if self.link_previews_now_disabled() {
+                Err(LinkPreviewError::Disabled)
+            } else if options.minimal_fallback {
+                Ok(minimal_link_preview(url))
+            } else {
+                Err(LinkPreviewError::Failed(
+                    "connection changed while settling link preview settings".into(),
+                ))
+            };
+        }
         if self.link_previews_now_disabled() {
             return Err(LinkPreviewError::Disabled);
         }
@@ -1494,8 +1558,15 @@ impl Client {
         options: LinkPreviewOptions,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         let text = text.into();
+        // Settle before the disabled check: a partial record can hold
+        // a stale `Some(true)` the owed backfill would correct, and
+        // skipping generation on it would never start that backfill.
+        let url = first_link_url(&text);
+        if url.is_some() {
+            self.ensure_link_preview_settings().await;
+        }
         if self.app_state_settings().link_previews_disabled_snapshot() != Some(true)
-            && let Some(url) = first_link_url(&text)
+            && let Some(url) = url
         {
             let mut options = options;
             options.minimal_fallback = true;
@@ -2884,17 +2955,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_regular_version_means_no_backfill_yet() {
+    async fn no_regular_version_still_settles_on_first_use() {
+        // No version is also what a failed rebuild leaves behind after
+        // standing the collection down, so first use drives the
+        // snapshot either way instead of treating the account as
+        // never synced and staying missing.
         let (client, transport) = reachable_client_with_regular_version(None).await;
 
-        client.ensure_link_preview_settings().await;
+        let ensure = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.ensure_link_preview_settings().await })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        ensure.await.expect("ensure task");
+        assert!(client.link_preview_settings_bootstrapped());
+    }
 
+    #[tokio::test]
+    async fn a_settings_read_outside_the_executor_does_not_panic() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+
+        // A plain thread has no Tokio context: the getter must answer
+        // from the snapshot and skip the trigger, not panic in spawn.
+        let reader = {
+            let client = Arc::clone(&client);
+            std::thread::spawn(move || client.app_state_settings().link_previews_disabled())
+        };
+        assert_eq!(reader.join().expect("reader thread"), None);
         assert_eq!(
             transport.sent().len(),
             0,
-            "a never-synced collection is settled by its first snapshot, not a replay"
+            "no executor reachable, no replay started"
         );
-        assert!(!client.link_preview_settings_bootstrapped());
+
+        // The skipped trigger left no cooldown: a read inside the
+        // executor starts the backfill at once.
+        assert_eq!(client.app_state_settings().link_previews_disabled(), None);
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(asked_for_snapshot(&collection));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.link_preview_settings_bootstrapped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the backfill settles the bootstrap");
     }
 
     #[tokio::test]

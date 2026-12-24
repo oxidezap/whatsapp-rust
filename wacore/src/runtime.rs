@@ -48,6 +48,19 @@ pub trait Runtime: MaybeSendSync + 'static {
     fn spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
         self.spawn(future).detach();
     }
+
+    /// Best-effort [`Self::spawn_detached`] for synchronous callers that
+    /// may run outside the executor's context: returns `false` instead
+    /// of panicking when no executor is reachable from this thread, and
+    /// the future is dropped unspawned. Runtimes whose spawn is safe
+    /// from any thread keep the default.
+    fn try_spawn_detached(
+        &self,
+        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn spawn_blocking(
         &self,
@@ -100,6 +113,13 @@ pub trait Runtime: MaybeSendSync + 'static {
     /// See the native variant: skips building an [`AbortHandle`] nobody keeps.
     fn spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) {
         self.spawn(future).detach();
+    }
+
+    /// See the native variant: best-effort spawn that reports instead
+    /// of panicking when no executor is reachable from this thread.
+    fn try_spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> bool {
+        self.spawn_detached(future);
+        true
     }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>>;
     fn spawn_blocking(&self, f: Box<dyn FnOnce() + 'static>) -> Pin<Box<dyn Future<Output = ()>>>;

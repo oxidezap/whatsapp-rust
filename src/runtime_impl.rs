@@ -81,6 +81,19 @@ mod tokio_impl {
             tokio::spawn(future);
         }
 
+        fn try_spawn_detached(
+            &self,
+            future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> bool {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(future);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
         fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(tokio::time::sleep(duration))
         }

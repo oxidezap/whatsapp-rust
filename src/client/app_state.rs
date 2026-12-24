@@ -4812,6 +4812,7 @@ impl Client {
                             BatchedSyncRequest {
                                 rebuild: false,
                                 wait_for_holder: true,
+                                skip_rebuild_if_link_preview_bootstrapped: false,
                             },
                             Some(shared.as_ref()),
                             Some(&attempt_bound),
@@ -5510,6 +5511,7 @@ impl Client {
                     vec![name],
                     scope,
                     true,
+                    false,
                     &mut outcome,
                     Some(&guard.scope),
                     false,
@@ -5731,6 +5733,7 @@ impl Client {
             reserved,
             scope,
             request.rebuild,
+            request.skip_rebuild_if_link_preview_bootstrapped,
             &mut outcome,
             effective_guard,
             true,
@@ -5845,6 +5848,7 @@ impl Client {
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
         mut rebuild: bool,
+        skip_rebuild_if_link_preview_bootstrapped: bool,
         outcome: &mut BatchedSyncOutcome,
         guard: Option<&BoundConnection<'_>>,
         // Peer decode-key recovery stays with the caller that already
@@ -5904,6 +5908,15 @@ impl Client {
             let mut requested = CollectionSet::default();
             let mut requested_snapshots = CollectionSet::default();
             for &name in &pending {
+                // The reservation is already held here, so this recheck
+                // cannot race the snapshot apply it is looking for: a
+                // whole `regular` snapshot that landed while this run
+                // waited for the holder settled the settings, and
+                // standing the collection down would replay it again.
+                let rebuild = rebuild
+                    && !(skip_rebuild_if_link_preview_bootstrapped
+                        && name == WAPatchName::Regular
+                        && self.link_preview_settings_bootstrapped());
                 if rebuild
                     && let StandDown::Declined(lost) = self
                         .stand_collection_down(&*backend, name, scope, guard)
@@ -6090,6 +6103,11 @@ impl Client {
                 wacore::appstate::patch_decode::iter_sync_patch_lists_ref(resp.get())?;
             let mut patch_lists = Vec::with_capacity(pending.len());
             let mut responded = CollectionSet::default();
+            // Whether this round's answer actually carried a `regular`
+            // snapshot, as opposed to patches answering a snapshot
+            // request. Only the former settles the link-preview
+            // settings; the request alone proves nothing was replayed.
+            let mut regular_snapshot_served = false;
             for entry in parsed_lists {
                 let (mut list, server_version) = entry?;
                 // Only accepted entries may change snapshot recovery state or
@@ -6113,6 +6131,12 @@ impl Client {
 
                 let remembered =
                     &mut unserved_snapshot_versions[list.name.reservation_rank() as usize];
+                if list.name == WAPatchName::Regular
+                    && list.error.is_none()
+                    && (list.snapshot.is_some() || list.snapshot_ref.is_some())
+                {
+                    regular_snapshot_served = true;
+                }
                 let served_data = list.error.is_none()
                     && (list.snapshot.is_some()
                         || list.snapshot_ref.is_some()
@@ -6420,11 +6444,18 @@ impl Client {
                 // and put the older version back, next to the newer MACs.
 
                 // Check if this collection needs more patches
-                if !list.has_more_patches && full_sync && name == WAPatchName::Regular {
-                    // The whole collection was just applied, link-preview
-                    // settings included; no backfill replay is owed for
-                    // this account, whatever the assignments finish below
-                    // makes of the outcome.
+                if full_sync
+                    && name == WAPatchName::Regular
+                    && (regular_snapshot_served
+                        || (!list.has_more_patches && new_state.version == 0))
+                {
+                    // A whole snapshot was just applied (or the
+                    // collection is empty at genesis), link-preview
+                    // settings included; no backfill replay is owed
+                    // for this account, whatever the assignments
+                    // finish below makes of the outcome. Marked on
+                    // the snapshot page itself, not the final page,
+                    // so a resume after a drop does not replay it.
                     self.note_regular_snapshot_applied().await;
                 }
                 if list.has_more_patches {
@@ -6884,6 +6915,11 @@ impl Client {
                 full_sync,
             ))
             .await;
+            if name == WAPatchName::Regular && baseline_established && list.error.is_none() {
+                // The snapshot (or genesis) page applied; mark now so
+                // a drop before the final page does not replay it.
+                self.note_regular_snapshot_applied().await;
+            }
             if name == WAPatchName::Regular {
                 snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                 if list.has_more_patches {
