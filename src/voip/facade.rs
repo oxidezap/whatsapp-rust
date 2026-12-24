@@ -480,7 +480,7 @@ async fn start_direct_accept(
 /// `<preaccept>` then `<accept>`, and starts the media plane. Borrows the client so it can't
 /// outlive it.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// # fn no_audio<'a>(builder: whatsapp_rust::voip::AcceptCall<'a>) {
 /// let _future = builder.start();
 /// # }
@@ -498,9 +498,11 @@ pub struct AcceptCall<'a> {
 /// plain field here, not an `Option`, so `start` needs no runtime presence check and a second
 /// audio call cannot replace the endpoints.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// # fn twice<'a>(builder: whatsapp_rust::voip::ReadyAcceptCall<'a>) {
-/// let _ready = builder.audio((), ());
+/// let (source, _keep_tx) = whatsapp_rust::async_channel::unbounded::<Vec<i16>>();
+/// let (sink, _keep_rx) = whatsapp_rust::async_channel::unbounded::<Vec<i16>>();
+/// let _ready = builder.audio(source, sink);
 /// # }
 /// ```
 pub struct ReadyAcceptCall<'a> {
@@ -970,7 +972,7 @@ async fn build_accept_spec(
 /// per peer device, sends the `<offer>`, and registers the call. Borrows the client so it can't
 /// outlive it.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// # fn no_audio<'a>(builder: whatsapp_rust::voip::OutgoingCall<'a>) {
 /// let _future = builder.start();
 /// # }
@@ -1042,7 +1044,7 @@ impl<'a> ReadyOutgoingCall<'a> {
 /// least one. [`audio`](Self::audio) consumes it into a [`ReadyOutgoingGroupCall`]; only the ready
 /// builder can [`start`](ReadyOutgoingGroupCall::start).
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// # fn no_audio<'a>(builder: whatsapp_rust::voip::OutgoingGroupCall<'a>) {
 /// let _future = builder.start();
 /// # }
@@ -1459,7 +1461,7 @@ async fn start_group_call(
 /// [`audio`](Self::audio) consumes it into a [`ReadyGroupBoundCall`]; only the ready builder can
 /// [`start`](ReadyGroupBoundCall::start).
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// # fn no_audio<'a>(builder: whatsapp_rust::voip::GroupBoundCall<'a>) {
 /// let _future = builder.start();
 /// # }
@@ -1526,7 +1528,7 @@ impl<'a> ReadyGroupBoundCall<'a> {
 /// [`audio`](Self::audio) consumes it into a [`ReadyCallLinkCall`]; only the ready builder can
 /// [`start`](ReadyCallLinkCall::start).
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// # fn no_audio<'a>(builder: whatsapp_rust::voip::CallLinkCall<'a>) {
 /// let _future = builder.start();
 /// # }
@@ -5637,7 +5639,7 @@ impl CallHandle {
     /// ```
     ///
     /// The former cloning accessor is intentionally unavailable:
-    /// ```compile_fail
+    /// ```compile_fail,E0599
     /// # fn legacy(call: &whatsapp_rust::voip::CallHandle) {
     /// let independent_observer = call.events();
     /// # }
