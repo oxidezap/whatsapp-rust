@@ -8903,24 +8903,18 @@ fn log_mutation_dispatched(
     }
 }
 
-/// Dispatch ordering state: the retained-batch queue, its serializer and
-/// the commit sequence, in the [`SyncInFlight`] allocation. The queue
-/// itself sits behind a pointer that stays `None` until a dispatch
-/// actually runs and is taken back when the serializer releases with
-/// nothing retained, so an idle client retains no queue storage.
+/// Dispatch ordering state: the retained-batch queue and its serializer,
+/// in the [`SyncInFlight`] allocation. The queue itself sits behind a
+/// pointer that stays `None` until a dispatch actually runs and is taken
+/// back when the serializer releases with nothing retained, so an idle
+/// client retains no queue storage. Commit sequences only order retained
+/// batches against each other, so one process-wide counter serves every
+/// client instead of a word in each.
 pub(crate) struct AppStateDispatchState {
     pub(crate) queue: std::sync::Mutex<Option<Box<DispatchQueueState>>>,
-    /// Commit sequence in the low bits; the top bit is the
-    /// acceptance-owed flag: a mutation drain failed with its event
-    /// possibly retained in the bus, so the next dispatch owes that
-    /// acceptance before reporting complete. Unrelated retained events
-    /// do not set it. Sequences only order retained batches against each
-    /// other, so masking the flag out of every issued sequence keeps the
-    /// comparison exact for any reachable batch count.
-    seq: AtomicU64,
 }
 
-const ACCEPTANCE_OWED: u64 = 1 << 63;
+static NEXT_DISPATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Retained batches plus the serializer holder flag, under one lock so
 /// a contended caller retaining its batch and the holder's final queue
@@ -8933,6 +8927,11 @@ pub(crate) struct DispatchQueueState {
     /// every client retains.
     pub(crate) batches: Vec<PendingAppStateDispatch>,
     holder: bool,
+    /// A mutation drain failed with its event possibly retained in the
+    /// bus, so the next dispatch owes that acceptance before reporting
+    /// complete. Unrelated retained events do not set it. It lives in
+    /// the queue box, which therefore stays allocated while owed.
+    acceptance_owed: bool,
 }
 
 /// Releases the serializer on drop, including cancellation.
@@ -8978,7 +8977,7 @@ fn release_dispatch_queue_if_idle(
 ) -> Option<Box<DispatchQueueState>> {
     if guard
         .as_ref()
-        .is_some_and(|queue| queue.batches.is_empty() && !queue.holder)
+        .is_some_and(|queue| queue.batches.is_empty() && !queue.holder && !queue.acceptance_owed)
     {
         guard.take()
     } else {
@@ -9023,33 +9022,57 @@ impl AppStateDispatchState {
     pub(crate) fn new() -> Self {
         Self {
             queue: std::sync::Mutex::new(None),
-            seq: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn next_seq(&self) -> u64 {
-        self.seq.fetch_add(1, Ordering::AcqRel) & !ACCEPTANCE_OWED
+        NEXT_DISPATCH_SEQ.fetch_add(1, Ordering::AcqRel)
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, Option<Box<DispatchQueueState>>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(crate) fn acceptance_owed(&self) -> bool {
-        self.seq.load(Ordering::Acquire) & ACCEPTANCE_OWED != 0
+        self.lock_queue()
+            .as_ref()
+            .is_some_and(|queue| queue.acceptance_owed)
     }
 
     pub(crate) fn set_acceptance_owed(&self, owed: bool) {
-        if owed {
-            self.seq.fetch_or(ACCEPTANCE_OWED, Ordering::AcqRel);
-        } else {
-            self.seq.fetch_and(!ACCEPTANCE_OWED, Ordering::AcqRel);
-        }
+        let released = {
+            let mut guard = self.lock_queue();
+            if owed {
+                guard.get_or_insert_with(Default::default).acceptance_owed = true;
+                None
+            } else {
+                if let Some(queue) = guard.as_deref_mut() {
+                    queue.acceptance_owed = false;
+                }
+                release_dispatch_queue_if_idle(&mut guard)
+            }
+        };
+        drop(released);
     }
 
     pub(crate) fn swap_acceptance_owed(&self, owed: bool) -> bool {
-        let previous = if owed {
-            self.seq.fetch_or(ACCEPTANCE_OWED, Ordering::AcqRel)
-        } else {
-            self.seq.fetch_and(!ACCEPTANCE_OWED, Ordering::AcqRel)
+        let (previous, released) = {
+            let mut guard = self.lock_queue();
+            let previous = guard.as_ref().is_some_and(|queue| queue.acceptance_owed);
+            if owed {
+                guard.get_or_insert_with(Default::default).acceptance_owed = true;
+                (previous, None)
+            } else {
+                if let Some(queue) = guard.as_deref_mut() {
+                    queue.acceptance_owed = false;
+                }
+                (previous, release_dispatch_queue_if_idle(&mut guard))
+            }
         };
-        previous & ACCEPTANCE_OWED != 0
+        drop(released);
+        previous
     }
 }
 

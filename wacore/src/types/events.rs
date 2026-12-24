@@ -693,19 +693,20 @@ impl CaptureState {
     }
 }
 
+const CAPTURE_NONEMPTY: u64 = 1 << 63;
+const CAPTURE_SEQ_MASK: u64 = !CAPTURE_NONEMPTY;
+
 struct CoreEventBusInner {
     handlers: RwLock<Arc<HandlerSnapshot>>,
     next_id: AtomicU64,
     interest_low: AtomicU64,
     interest_high: AtomicU64,
     capture: std::sync::Mutex<Option<Box<CaptureState>>>,
-    /// Mirror of the capture queue length so dispatch only takes the capture
-    /// lock when a retained event could be overtaken. Bounded by
-    /// `MAX_CAPTURED_EVENTS`, so a word is plenty.
-    captured_len: std::sync::atomic::AtomicU32,
-    /// Next capture sequence a refused guaranteed event will take. Read and
-    /// advanced only under the capture lock, so a section's close target and
-    /// the overflow record for that sequence cannot interleave.
+    /// Next capture sequence in the low bits; the top bit mirrors a
+    /// nonempty capture queue so dispatch only takes the capture lock when
+    /// a retained event could be overtaken. Read and advanced only under
+    /// the capture lock, so a section's close target and the overflow
+    /// record for that sequence cannot interleave.
     next_seq: AtomicU64,
 }
 
@@ -717,7 +718,6 @@ impl Default for CoreEventBusInner {
             interest_low: AtomicU64::new(0),
             interest_high: AtomicU64::new(0),
             capture: std::sync::Mutex::new(None),
-            captured_len: std::sync::atomic::AtomicU32::new(0),
             next_seq: AtomicU64::new(0),
         }
     }
@@ -1014,7 +1014,7 @@ impl CoreEventBus {
         // already queued when the next dispatch runs, so queue behind it
         // instead of trying the mailbox.
         let blocked: Vec<usize> =
-            if guaranteed && self.inner.captured_len.load(Ordering::Acquire) > 0 {
+            if guaranteed && self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_NONEMPTY != 0 {
                 let capture = self.inner.lock_capture();
                 capture
                     .iter()
@@ -1056,7 +1056,7 @@ impl CoreEventBus {
                 !capture.active_starts.is_empty() || !capture.queue.is_empty()
             });
             if in_section {
-                let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
+                let seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
                 let capture = CoreEventBusInner::capture_state(&mut guard);
                 if capture.queue.len() < MAX_CAPTURED_EVENTS {
                     capture.queue.push_back(CapturedEvent {
@@ -1065,10 +1065,14 @@ impl CoreEventBus {
                         pending,
                     });
                     self.inner
-                        .captured_len
-                        .store(capture.queue.len() as u32, Ordering::Release);
+                        .next_seq
+                        .store((seq + 1) | CAPTURE_NONEMPTY, Ordering::Release);
                     return Some(seq);
                 }
+                self.inner.next_seq.store(
+                    (seq + 1) | (self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_NONEMPTY),
+                    Ordering::Release,
+                );
                 capture.record_overflow(seq);
                 drop(guard);
                 for handler in pending {
@@ -1116,7 +1120,7 @@ impl CoreEventBus {
     pub fn begin_guaranteed_section(&self) -> GuaranteedSection {
         let start_seq = {
             let mut guard = self.inner.lock_capture();
-            let start_seq = self.inner.next_seq.load(Ordering::Acquire);
+            let start_seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
             let capture = CoreEventBusInner::capture_state(&mut guard);
             capture.active_starts.push(start_seq);
             capture.prune_overflow();
@@ -1138,7 +1142,7 @@ impl CoreEventBus {
     pub fn begin_retained_drain_section(&self) -> GuaranteedSection {
         let start_seq = {
             let mut guard = self.inner.lock_capture();
-            let next_seq = self.inner.next_seq.load(Ordering::Acquire);
+            let next_seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
             let capture = CoreEventBusInner::capture_state(&mut guard);
             // Overflow before the first retained event was already
             // reported to its producer; it must not block this drain.
@@ -1167,7 +1171,7 @@ impl CoreEventBus {
 
     /// Next capture sequence a refused guaranteed event will take.
     pub fn captured_next_seq(&self) -> u64 {
-        self.inner.next_seq.load(Ordering::Acquire)
+        self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK
     }
 
     /// Events currently retained for guaranteed sections. Zero on the warm
@@ -1271,12 +1275,8 @@ impl GuaranteedSection {
             // assignment: a refusal either records its overflow before
             // this target is fixed, or takes a sequence past it.
             let _capture = self.bus.inner.lock_capture();
-            self.target = self
-                .bus
-                .inner
-                .next_seq
-                .load(Ordering::Acquire)
-                .checked_sub(1);
+            self.target =
+                (self.bus.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK).checked_sub(1);
         }
         self.target
     }
@@ -1456,8 +1456,9 @@ impl GuaranteedSection {
                     if beyond {
                         // Fixed tail snapshot: later arrivals belong to
                         // a separate drain, so this poll stays bounded.
-                        let limit = *opportunistic_limit
-                            .get_or_insert_with(|| inner.next_seq.load(Ordering::Acquire));
+                        let limit = *opportunistic_limit.get_or_insert_with(|| {
+                            inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK
+                        });
                         if capture
                             .queue
                             .front()
@@ -1534,9 +1535,12 @@ impl GuaranteedSection {
                                 capture.active_starts.shrink_to_fit();
                             }
                             capture.drained_seq = Some(seq);
-                            inner
-                                .captured_len
-                                .store(capture.queue.len() as u32, Ordering::Release);
+                            if capture.queue.is_empty() {
+                                inner.next_seq.store(
+                                    inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK,
+                                    Ordering::Release,
+                                );
+                            }
                         }
                         popped
                     };

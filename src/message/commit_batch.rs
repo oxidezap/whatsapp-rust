@@ -335,6 +335,9 @@ impl InboundCommitBatcher {
     }
 
     pub(super) fn retain_failed_publication(&self, entries: &[PendingDelivery]) {
+        if entries.is_empty() {
+            return;
+        }
         let mut state = self.lock();
         let failed = state.failed.get_or_insert_default();
         // Whole batches only: evicting part of a multipart stanza would
@@ -351,9 +354,15 @@ impl InboundCommitBatcher {
             .cloned()
             .collect();
         if failed.len() + fresh.len() > 2048 {
+            if failed.is_empty() {
+                state.failed = None;
+            }
             return;
         }
         failed.extend(fresh);
+        if failed.is_empty() {
+            state.failed = None;
+        }
     }
 
     pub(super) fn take_failed_publication(&self, info: &MessageInfo) -> Vec<PendingDelivery> {

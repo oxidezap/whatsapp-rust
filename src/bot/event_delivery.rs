@@ -105,23 +105,20 @@ struct Counters {
     active: AtomicU64,
     /// Woken whenever a worker frees a mailbox slot (or the adapter is
     /// cancelled), so a guaranteed producer waiting to retry a refused
-    /// event observes the space without polling. Lives with the counters
-    /// the workers already share, so the adapter pays no second allocation
-    /// for it.
-    space: event_listener::Event,
-    /// Set when a producer first registers a space listener. Workers only
-    /// notify once it is set: notifying an event nobody listens to still
-    /// allocates its listener inner, which an adapter that never refused
-    /// an event would then retain for life. Registration precedes the
-    /// producer's retry, so a slot freed before the flag is set is seen
-    /// by that retry instead of needing the wakeup.
-    space_waiters: std::sync::atomic::AtomicBool,
+    /// event observes the space without polling. Built on first
+    /// listener registration: notifying an event nobody listens to
+    /// still allocates its listener inner, which an adapter that never
+    /// refused an event would then retain for life. Registration
+    /// precedes the producer's retry, so a slot freed before the
+    /// event exists is seen by that retry instead of needing the
+    /// wakeup. Lives with the counters the workers already share.
+    space: std::sync::OnceLock<Arc<event_listener::Event>>,
 }
 
 impl Counters {
     fn notify_space(&self) {
-        if self.space_waiters.load(Ordering::Acquire) {
-            self.space.notify(usize::MAX);
+        if let Some(space) = self.space.get() {
+            space.notify(usize::MAX);
         }
     }
 }
@@ -418,10 +415,12 @@ impl EventHandler for CallbackEventHandler {
 
     fn space_listener(&self) -> Option<event_listener::EventListener> {
         match &self.delivery {
-            Delivery::Queued(_) => {
-                self.counters.space_waiters.store(true, Ordering::Release);
-                Some(self.counters.space.listen())
-            }
+            Delivery::Queued(_) => Some(
+                self.counters
+                    .space
+                    .get_or_init(|| Arc::new(event_listener::Event::new()))
+                    .listen(),
+            ),
             Delivery::ConcurrentUnbounded(_) => None,
         }
     }
