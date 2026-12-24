@@ -6506,6 +6506,7 @@ impl Client {
                 // the page the snapshot itself arrived on. A `server_sync`
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
+                let full_sync = replaying_snapshot.contains(name);
                 let batch = committed.batches[index]
                     .take()
                     .expect("committed batch for dispatched collection");
