@@ -172,6 +172,7 @@ impl Client {
             .close_cause()
     }
 
+    #[cfg(test)]
     pub(crate) fn take_close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
         self.session_state
             .transition(Ordering::SeqCst, |state| state.take_close_cause())
