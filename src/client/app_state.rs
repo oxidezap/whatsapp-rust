@@ -1788,7 +1788,12 @@ impl SyncRegistryEntries {
         self.0.capacity()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
     fn iter(&self) -> impl Iterator<Item = (&SyncRegistryKey, &SyncRegistryEntry)> {
         self.0.iter().map(|(key, entry)| (key, entry))
     }

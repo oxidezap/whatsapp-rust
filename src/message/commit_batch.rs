@@ -2573,7 +2573,7 @@ impl Client {
                 let publication = std::mem::take(&mut publication);
                 let ack_tx = ack_tx.take();
                 let connection = self.connection_shutdown_signal();
-                self.runtime.spawn_detached(Box::pin(async move {
+                self.outbound_flush.spawn(&*self.runtime, async move {
                     let accepted = {
                         use futures::FutureExt as _;
                         let cleanup = cleanup_rx.fuse();
@@ -2612,7 +2612,7 @@ impl Client {
                     if let Some(tx) = ack_tx {
                         let _ = tx.send(Some(ok));
                     }
-                }));
+                });
                 return PendingCommitOutcome::BUFFERED;
             }
             drop(cleanup_rx);
@@ -2754,51 +2754,69 @@ impl Client {
                     // Weak: a detached drain must not keep the client
                     // alive past the host dropping its last reference.
                     let client = Arc::downgrade(self);
-                    self.runtime
-                        .spawn(Box::pin(async move {
-                            let mut ack_tx = ack_tx;
-                            let mut section = section;
-                            loop {
-                                let Some(client) = client.upgrade() else {
+                    // Tracked by the outbound flush scope: shutdown
+                    // must wait this drain (and the acknowledgement it
+                    // gates) before closing the socket, instead of
+                    // reporting the drain complete while the receipt
+                    // is still gated on a detached task.
+                    self.outbound_flush.spawn(&*self.runtime, async move {
+                        let mut ack_tx = ack_tx;
+                        let mut section = section;
+                        loop {
+                            let Some(client) = client.upgrade() else {
+                                return;
+                            };
+                            if client.shutdown_signal().is_fired() {
+                                // One final bounded attempt inside
+                                // the shutdown flush window: a
+                                // consumer draining during shutdown
+                                // still accepts, and only a mailbox
+                                // that stays full withholds the
+                                // receipt for redelivery.
+                                let outcome = client
+                                    .drain_guaranteed_section_bounded_outcome(
+                                        &mut section,
+                                        std::time::Duration::from_secs(1),
+                                        true,
+                                    )
+                                    .await;
+                                if let Some(tx) = ack_tx.take() {
+                                    let _ = tx.send(Some(
+                                        outcome == wacore::types::events::SectionDrain::Accepted,
+                                    ));
+                                }
+                                return;
+                            }
+                            match client
+                                .drain_guaranteed_section_bounded_outcome(
+                                    &mut section,
+                                    std::time::Duration::from_secs(5),
+                                    false,
+                                )
+                                .await
+                            {
+                                wacore::types::events::SectionDrain::Accepted => {
+                                    if let Some(tx) = ack_tx.take() {
+                                        let _ = tx.send(Some(true));
+                                    }
                                     return;
-                                };
-                                if client.shutdown_signal().is_fired() {
+                                }
+                                wacore::types::events::SectionDrain::Dropped => {
                                     if let Some(tx) = ack_tx.take() {
                                         let _ = tx.send(Some(false));
                                     }
                                     return;
                                 }
-                                match client
-                                    .drain_guaranteed_section_bounded_outcome(
-                                        &mut section,
-                                        std::time::Duration::from_secs(5),
-                                        false,
-                                    )
-                                    .await
-                                {
-                                    wacore::types::events::SectionDrain::Accepted => {
-                                        if let Some(tx) = ack_tx.take() {
-                                            let _ = tx.send(Some(true));
-                                        }
-                                        return;
-                                    }
-                                    wacore::types::events::SectionDrain::Dropped => {
-                                        if let Some(tx) = ack_tx.take() {
-                                            let _ = tx.send(Some(false));
-                                        }
-                                        return;
-                                    }
-                                    wacore::types::events::SectionDrain::Waiting => {}
-                                }
-                                // Yield between retries: a shutdown
-                                // drain returns immediately, and this
-                                // loop must never spin a worker.
-                                let runtime = client.runtime.clone();
-                                drop(client);
-                                runtime.sleep(std::time::Duration::from_millis(50)).await;
+                                wacore::types::events::SectionDrain::Waiting => {}
                             }
-                        }))
-                        .detach();
+                            // Yield between retries: a shutdown
+                            // drain returns immediately, and this
+                            // loop must never spin a worker.
+                            let runtime = client.runtime.clone();
+                            drop(client);
+                            runtime.sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    });
                     (outcome, None)
                 } else {
                     (outcome, ack_tx)
