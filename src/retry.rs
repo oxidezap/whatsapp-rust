@@ -3702,26 +3702,30 @@ impl Client {
                                 .device_has_key(&info.requester.user, info.requester.device())
                                 .is_some();
                         let groups = self.groups();
-                        // Retirement first, on its own slice of the
-                        // deadline: neither a stalled hint read nor a
-                        // stalled intent read may skip the other check.
+                        // Retirement and hint run concurrently, each
+                        // bounded: neither a stalled intent read nor a
+                        // stalled cache read may skip the other check.
                         // A recorded duty also suppresses the unknown
                         // rotation below, which would erase state a
                         // normal send installed after retirement.
-                        if tracked
-                            && matches!(
-                                wacore::runtime::timeout(
-                                    &*self.runtime,
-                                    crate::send::OWNED_MARKING_WAIT / 3,
-                                    groups.finish_pending_retry_retirement(&info.chat),
+                        let finish = async {
+                            tracked
+                                && matches!(
+                                    wacore::runtime::timeout(
+                                        &*self.runtime,
+                                        crate::send::OWNED_MARKING_WAIT * 5 / 6,
+                                        groups.finish_pending_retry_retirement(&info.chat),
+                                    )
+                                    .await,
+                                    Ok(true)
                                 )
-                                .await,
-                                Ok(true)
-                            )
-                        {
+                        };
+                        let hint = groups.retry_membership_hint(&info.chat);
+                        let (duty, hint) = futures::join!(finish, hint);
+                        if duty {
                             return true;
                         }
-                        match groups.retry_membership_hint(&info.chat).await {
+                        match hint {
                             None => tracked,
                             Some(hint) => {
                                 hint.participants
