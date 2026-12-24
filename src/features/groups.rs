@@ -2571,7 +2571,7 @@ pub(crate) enum PatchableSnapshot {
     /// that record. Remove-only; Add and Promote delete during recovery
     /// as before.
     RecoveryRequired { token: Option<[u8; 16]> },
-    /// A peer snapshot could not be checked or a recovery delete failed.
+    /// The roster could not be checked or a recovery delete failed.
     /// Remove still retires the key and withholds the ACK for redelivery.
     /// Carries the durable intent token when one was recorded before the
     /// failure, so the forced retirement reuses it instead of recording a
@@ -2855,11 +2855,13 @@ impl GroupMetadataGuard<'_> {
             // An absent, failed or cancelled read must not expose this copy again.
             recovery_state::warm_rejected_remember(self.client, self.jid);
         }
-        // A failed or cancelled peer read leaves the notification unapplied.
-        // A later unrelated edit cannot certify the missing change.
-        let mut pending =
-            recovery_state::UnconfirmedChange(base.as_ref().map(|_| (self.client, self.jid)));
+        // Even a cold reader with no peer proof can leave a removal unapplied.
+        // An unrelated edit cannot confirm a failed or cancelled read.
+        let mut pending = recovery_state::UnconfirmedChange(Some((self.client, self.jid)));
         let Some((mut info, id)) = self.read_persisted().await? else {
+            if base.is_none() {
+                pending.0 = None;
+            }
             return Ok(None);
         };
         // A private cache can predate another client's removal. Only patch
@@ -3647,7 +3649,7 @@ impl GroupMetadataGuard<'_> {
     /// `publish_patch_scoped` until conditional routing validates it. The
     /// scope cancels only the read. A started recovery delete finishes under
     /// this lane, and the caller rechecks the scope before dispatching or
-    /// ACKing. A failed peer read or recovery delete must still let Remove
+    /// ACKing. A failed roster read or recovery delete must still let Remove
     /// retire its sender key under the lane while withholding the ACK.
     pub(crate) async fn patchable_snapshot_scoped(
         &self,
@@ -3688,9 +3690,11 @@ impl GroupMetadataGuard<'_> {
             Err(GroupMetadataStoreError::Corrupt { .. }) => {
                 self.recover_snapshot(scope, owe_rotation).await
             }
-            Err(_)
-                if owe_rotation && recovery_state::patch_base(self.client, self.jid).is_some() =>
-            {
+            Err(
+                GroupMetadataStoreError::ReadTimeout
+                | GroupMetadataStoreError::StalePatchBase
+                | GroupMetadataStoreError::Store(_),
+            ) if owe_rotation && scope.is_current(self.client) => {
                 Ok(PatchableSnapshot::RecoveryFailed { token: None })
             }
             Err(error) => Err(error),

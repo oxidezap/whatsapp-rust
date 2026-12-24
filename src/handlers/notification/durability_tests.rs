@@ -5126,6 +5126,16 @@ async fn stalled_peer_read_releases_the_lane_and_retires_on_remove() {
 }
 
 #[tokio::test]
+async fn cold_remove_timeout_retires_and_keeps_the_peer_veto_after_an_add() {
+    check_failed_peer_read(PeerReadFailure::ColdTimeout).await;
+}
+
+#[tokio::test]
+async fn retiring_during_a_peer_read_leaves_the_sender_key_untouched() {
+    check_failed_peer_read(PeerReadFailure::RetiredRemove).await;
+}
+
+#[tokio::test]
 async fn cancelled_peer_read_keeps_removal_pending_across_an_add() {
     check_failed_peer_read(PeerReadFailure::CancelledRemove).await;
 }
@@ -5135,6 +5145,8 @@ enum PeerReadFailure {
     Remove,
     StalledRemove,
     CancelledRemove,
+    RetiredRemove,
+    ColdTimeout,
 }
 
 async fn check_failed_peer_read(failure: PeerReadFailure) {
@@ -5144,12 +5156,15 @@ async fn check_failed_peer_read(failure: PeerReadFailure) {
 
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let failing = Arc::new(AtomicBool::new(false));
-    let (_release, gate) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
     let (entered, seen) = async_channel::bounded(1);
-    if matches!(
+    let stall = matches!(
         failure,
-        PeerReadFailure::StalledRemove | PeerReadFailure::CancelledRemove
-    ) {
+        PeerReadFailure::StalledRemove | PeerReadFailure::ColdTimeout
+    );
+    let retire = matches!(failure, PeerReadFailure::RetiredRemove);
+    let cold = matches!(failure, PeerReadFailure::ColdTimeout);
+    if stall || retire || matches!(failure, PeerReadFailure::CancelledRemove) {
         probe.gate_method = "get_group_metadata";
         probe.gate_enabled = Some(failing.clone());
         probe.gate_once = true;
@@ -5168,10 +5183,14 @@ async fn check_failed_peer_read(failure: PeerReadFailure) {
         vec![member.clone(), other.clone()],
         AddressingMode::Pn,
     ));
-    seed_snapshot(&client, &group, old.clone(), true).await;
-    peer.get_group_cache().insert(group.clone(), old).await;
+    seed_snapshot(&client, &group, old.clone(), !cold).await;
+    peer.get_group_cache()
+        .insert(group.clone(), old.clone())
+        .await;
     seed_own_sender_key(&client, GROUP, &member).await;
-    let warm = {
+    let warm = if cold {
+        old
+    } else {
         let guard = peer.lock_group_membership_change(&group, None, true).await;
         let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
         loaded
@@ -5205,7 +5224,7 @@ async fn check_failed_peer_read(failure: PeerReadFailure) {
         ))
     };
     failing.store(true, Ordering::Release);
-    if matches!(failure, PeerReadFailure::CancelledRemove) {
+    if retire || matches!(failure, PeerReadFailure::CancelledRemove) {
         let task = tokio::spawn({
             let client = client.clone();
             async move { client.process_node(notification).await }
@@ -5214,8 +5233,32 @@ async fn check_failed_peer_read(failure: PeerReadFailure) {
             .await
             .unwrap()
             .unwrap();
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        if retire {
+            client.advance_generation_for_test(1, Ordering::AcqRel);
+            release.send(()).await.unwrap();
+            task.await.unwrap();
+            assert!(
+                client
+                    .persistence_manager
+                    .get_sender_key_devices(GROUP)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, warm)| *warm)
+            );
+            assert!(
+                client
+                    .persistence_manager
+                    .backend()
+                    .group_retirement_intent(GROUP)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
     } else {
         tokio::time::pause();
         tokio::time::timeout(
@@ -5224,7 +5267,7 @@ async fn check_failed_peer_read(failure: PeerReadFailure) {
         )
         .await
         .expect("the patch read must release the group lock");
-        if matches!(failure, PeerReadFailure::StalledRemove) {
+        if stall {
             seen.try_recv().expect("storage read reached the gate");
         }
         tokio::time::resume();

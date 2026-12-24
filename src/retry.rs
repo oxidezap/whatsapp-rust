@@ -3847,6 +3847,8 @@ impl Client {
                 let membership =
                     history_notice_membership(self, &policy.metadata.participants, recipients)
                         .await;
+                // A conditional routing answer can omit the roster and its
+                // count. Keep both full replies for the retirement decision.
                 if let (NoticeMembership::Absent(addresses), Some(generation)) =
                     (&membership, cold_receipt_generation)
                     && addresses[0].is_pn()
@@ -3854,36 +3856,31 @@ impl Client {
                     && let Some(guard) = groups
                         .lock_history_retirement(chat, &policy.metadata)
                         .await?
-                {
-                    // A conditional routing answer can omit the roster and its
-                    // count. Keep both full replies for the retirement decision.
-                    let second = wacore::runtime::timeout(
+                    && let Ok(Ok(routing)) = wacore::runtime::timeout(
                         &*self.runtime,
                         crate::send::OWNED_MARKING_WAIT,
                         groups.query_metadata_uncoalesced(chat),
                     )
-                    .await;
-                    if let Ok(Ok(routing)) = second
-                        && notice_confirms_departure(
-                            chat,
-                            message,
-                            &policy.metadata,
-                            &routing,
-                            addresses,
-                        )
-                        && self
-                            .connection_generation
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            == generation
-                        && owner_matches()
-                        && let Err(error) = guard.force_retire_sender_key_on_remove().await
-                    {
-                        warn!(
-                            "Failed to retire group sender key after history retry for {}: {}",
-                            chat.observe(),
-                            crate::features::sender_key_failure_reason(&error)
-                        );
-                    }
+                    .await
+                    && notice_confirms_departure(
+                        chat,
+                        message,
+                        &policy.metadata,
+                        &routing,
+                        addresses,
+                    )
+                    && self
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == generation
+                    && owner_matches()
+                    && let Err(error) = guard.force_retire_sender_key_on_remove().await
+                {
+                    warn!(
+                        "Failed to retire group sender key after history retry for {}: {}",
+                        chat.observe(),
+                        crate::features::sender_key_failure_reason(&error)
+                    );
                 }
                 if !matches!(membership, NoticeMembership::Member)
                     || !crate::features::notice_receivers_are_current(
@@ -4449,8 +4446,9 @@ impl Client {
                 .metadata_guard(&chat, true)
                 .await
                 .map_err(|_| RetryPrepareError::GroupRecipientUnauthorized)?;
-            if let Some(alias) = &alias_check
-                && self.groups().retry_alias_pending(&chat, alias)
+            if alias_check
+                .as_ref()
+                .is_some_and(|alias| self.groups().retry_alias_pending(&chat, alias))
             {
                 return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
             }
