@@ -3693,9 +3693,23 @@ impl Client {
                     // cannot distinguish a departed device from a
                     // current member whose write failed.
                     if let Some(hint) = self.groups().retry_membership_hint(&info.chat).await {
-                        hint.participants
+                        let member = hint
+                            .participants
                             .iter()
-                            .any(|p| p.user == info.requester.user)
+                            .any(|p| p.user == info.requester.user);
+                        // A stale listing must not skip a retirement a
+                        // peer already recorded for this tracked device.
+                        if member {
+                            let devices = self.skdm_device_map(&group_jid).await;
+                            if [&info.requester, &resolved_jid].iter().any(|jid| {
+                                devices.device_has_key(&jid.user, jid.device()).is_some()
+                            }) {
+                                self.groups()
+                                    .finish_pending_retry_retirement(&info.chat)
+                                    .await;
+                            }
+                        }
+                        member
                     } else {
                         let devices = self.skdm_device_map(&group_jid).await;
                         let tracked = [&info.requester, &resolved_jid]
