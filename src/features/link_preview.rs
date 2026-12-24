@@ -177,22 +177,6 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = start + 1;
             continue;
         };
-        // A scheme glued to a preceding letter, digit or `+` belongs to a
-        // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
-        // Skip the whole token: resuming after the scheme would preview a
-        // URL nested in its query instead of the next standalone one.
-        if start > 0 {
-            let prev = bytes[start - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'+' {
-                let token_len = rest
-                    .find(|c: char| {
-                        c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
-                    })
-                    .unwrap_or(rest.len());
-                search_from = start + token_len;
-                continue;
-            }
-        }
         while span < excluded.len() && start >= excluded[span].1 {
             span += 1;
         }
@@ -211,6 +195,51 @@ fn first_link_url(text: &str) -> Option<String> {
         let bound = excluded.get(span).map_or(rest.len(), |(lo, _)| {
             lo.saturating_sub(start).min(rest.len())
         });
+        // A scheme glued to a preceding letter, digit or `+` belongs to a
+        // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
+        // Skip the whole token: resuming after the scheme would preview a
+        // URL nested in its query instead of the next standalone one. The
+        // token ends at the same delimiters as a standalone candidate, at
+        // the next excluded span (`bound`), or at a closing bracket with
+        // no opener inside the token: that bracket closes a group opened
+        // before the token, as in `(shttp://a)(https://b)`, so the next
+        // group is a separate link, not part of this token's query.
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'+' {
+                let mut depths = [0usize; 3];
+                let mut token_len = bound;
+                for (i, c) in rest[..bound].char_indices() {
+                    match c {
+                        '(' => depths[0] += 1,
+                        '[' => depths[1] += 1,
+                        '{' => depths[2] += 1,
+                        ')' | ']' | '}' => {
+                            let kind = match c {
+                                ')' => 0,
+                                ']' => 1,
+                                _ => 2,
+                            };
+                            if depths[kind] == 0 {
+                                token_len = i;
+                                break;
+                            }
+                            depths[kind] -= 1;
+                        }
+                        _ if c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '<' | '>' | '"' | '\'') =>
+                        {
+                            token_len = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                search_from = start + token_len;
+                continue;
+            }
+        }
         let end = rest[..bound]
             .find(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
@@ -2497,6 +2526,51 @@ mod tests {
         assert_eq!(
             first_link_url("path/https://example.com/d").as_deref(),
             Some("https://example.com/d")
+        );
+        // A rejected scheme inside an excluded span, or right before one,
+        // must not consume the visible link after the span.
+        assert_eq!(
+            first_link_url("||shttp://example.com/a||https://example.org/b").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("||git+https://example.com/repo||https://example.org/open").as_deref(),
+            Some("https://example.org/open")
+        );
+        assert_eq!(
+            first_link_url("`shttp://example.com/a`https://example.org/b").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("shttp://example.com/a||hidden||https://example.org/b").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("shttp://example.com/a`hidden`https://example.org/b").as_deref(),
+            Some("https://example.org/b")
+        );
+        // Adjacent bracketed groups are separate tokens: the second group
+        // is not part of the rejected token's query.
+        assert_eq!(
+            first_link_url("(shttp://example.com/a)(https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("[shttp://example.com/a][https://example.org/b]").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("{shttp://example.com/a}{https://example.org/b}").as_deref(),
+            Some("https://example.org/b")
+        );
+        // Balanced brackets inside the rejected token do not end it, so a
+        // URL nested after them is still part of that token.
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo_(v1)?docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
         );
     }
 
