@@ -5635,7 +5635,9 @@ impl<'a> Groups<'a> {
                     && id == expected
                     && saved.addressing_mode == info.addressing_mode
                     && saved.participants == info.participants
-                    && saved.is_community_announce == info.is_community_announce
+                    && saved
+                        .is_community_announce
+                        .is_none_or(|flag| Some(flag) == info.is_community_announce)
                 {
                     recovery_state::confirm_roster(self.client, jid, &info);
                 }
