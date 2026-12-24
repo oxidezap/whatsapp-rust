@@ -992,9 +992,6 @@ impl CoreEventBus {
                     .store(capture.queue.len() as u64, Ordering::Release);
                 return Some(seq);
             }
-            // Past the cap the event drops, but the sequence is recorded so
-            // every overlapping section's drain fails instead of
-            // acknowledging a delivery that never completed.
             capture.record_overflow(seq);
             drop(capture);
             for handler in pending {
@@ -1429,12 +1426,7 @@ impl GuaranteedSection {
                     .iter()
                     .map(|entry| Arc::as_ptr(&entry.handler) as *const () as usize)
                     .collect();
-                // Listeners first, retry second: space freeing between the
-                // failed retry and registration would otherwise notify
-                // nobody and stall the drain behind an idle consumer. Each
-                // listener stays paired with its handler, so the wait below
-                // only ever parks on handlers still refusing after the
-                // retry — never on one that just accepted.
+                // Each listener stays paired with its handler.
                 let listeners: Vec<(usize, Option<event_listener::EventListener>)> = pending
                     .iter()
                     .map(|handler| {
