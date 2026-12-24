@@ -2236,10 +2236,46 @@ impl Client {
         }
         let items = retained.map(Arc::from).unwrap_or(items);
         let mut unpublished = Some(items);
-        if is_drain {
-            // Schedule buffered delivery receipts before the synchronous
-            // event callback can block or panic.
-            self.flush_offline_receipts();
+        // Schedule the acknowledgement before the synchronous event
+        // callback can block or panic, but gate its send on mailbox
+        // acceptance: the tracked task below only acks once this commit
+        // (or the detached drain after a publication timeout) reports
+        // acceptance, and fails the receipt scopes otherwise.
+        let (ack_tx, ack_rx) = futures::channel::oneshot::channel::<bool>();
+        let mut ack_tx = Some(ack_tx);
+        {
+            let client = Arc::downgrade(self);
+            let pending = pending.share();
+            self.outbound_flush.spawn(&*self.runtime, async move {
+                let accepted = ack_rx.await.unwrap_or(false);
+                if !accepted {
+                    for item in pending.iter() {
+                        if item.receipt_pending
+                            && let Some(scope) = &item.receipt
+                        {
+                            scope.delivery_dropped();
+                        }
+                    }
+                    return;
+                }
+                let Some(client) = client.upgrade() else {
+                    return;
+                };
+                match &*pending {
+                    [] => {}
+                    [item] => client.acknowledge_pending_delivery(item, acknowledge, &mut None),
+                    entries => {
+                        let mut sent =
+                            Some(std::collections::HashSet::with_capacity(entries.len()));
+                        for item in entries {
+                            client.acknowledge_pending_delivery(item, acknowledge, &mut sent);
+                        }
+                    }
+                }
+                if is_drain {
+                    client.flush_offline_receipts();
+                }
+            });
         }
         if let Some(rows) = cleanup {
             // The hook has committed the complete batch. Publish and finalize
@@ -2248,8 +2284,16 @@ impl Client {
             // ACK remains gated by every conditional deletion succeeding.
             let publish_outcome = match unpublished.take() {
                 Some(items) => {
-                    self.publish_pending_messages_guaranteed(items, origin, hook_committed)
-                        .await
+                    let (outcome, tx) = self
+                        .publish_pending_messages_guaranteed(
+                            items,
+                            origin,
+                            hook_committed,
+                            ack_tx.take(),
+                        )
+                        .await;
+                    ack_tx = tx;
+                    outcome
                 }
                 None => wacore::types::events::SectionDrain::Accepted,
             };
@@ -2273,6 +2317,9 @@ impl Client {
                 self.inbound_commit_batch.live_retention.published(&pending);
                 if let Err(error) = self.cleanup_pending_group(rows, pending.share()).await {
                     log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
+                    if let Some(tx) = ack_tx.take() {
+                        let _ = tx.send(false);
+                    }
                     return PendingCommitOutcome::BUFFERED;
                 }
             }
@@ -2285,12 +2332,18 @@ impl Client {
                 // A graceful shutdown flush must still marshal the
                 // receipt: the event stays retained for the consumer,
                 // and withholding here only loses the receipt against
-                // the closing socket. Timeout without shutdown still
-                // withholds for redelivery.
-                match self
-                    .publish_pending_messages_guaranteed(items, origin, hook_committed)
-                    .await
-                {
+                // the closing socket. The detached drain signals the
+                // gated acknowledgement on shutdown or acceptance.
+                let (outcome, tx) = self
+                    .publish_pending_messages_guaranteed(
+                        items,
+                        origin,
+                        hook_committed,
+                        ack_tx.take(),
+                    )
+                    .await;
+                ack_tx = tx;
+                match outcome {
                     wacore::types::events::SectionDrain::Accepted => true,
                     wacore::types::events::SectionDrain::Waiting => {
                         self.shutdown_signal().is_fired()
@@ -2300,34 +2353,12 @@ impl Client {
             }
             None => true,
         };
-        if !accepted {
-            // Mailbox acceptance failed: fail the receipt scopes so a
-            // protocol-only sibling's earlier ack request cannot send
-            // the stanza acknowledgement and kill the redelivery that
-            // recovers the dropped event.
-            for item in pending.iter() {
-                if item.receipt_pending
-                    && let Some(scope) = &item.receipt
-                {
-                    scope.delivery_dropped();
-                }
-            }
-        }
-        let acknowledge = acknowledge && accepted;
-        match &*pending {
-            [] => {}
-            [item] if accepted => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
-            [_] => {}
-            entries if accepted => {
-                let mut sent = Some(std::collections::HashSet::with_capacity(entries.len()));
-                for item in entries {
-                    self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
-                }
-            }
-            _ => {}
-        }
-        if is_drain && accepted {
-            self.flush_offline_receipts();
+        // Release the gated acknowledgement. A sender already taken by
+        // the detached drain signals on eventual acceptance instead; a
+        // Dropped outcome still held here fails the receipt scopes so a
+        // protocol-only sibling cannot kill the redelivery.
+        if let Some(tx) = ack_tx.take() {
+            let _ = tx.send(accepted);
         }
         if accepted {
             self.complete_dispatch_publication(
@@ -2356,9 +2387,13 @@ impl Client {
         items: Arc<[InboundMessage]>,
         origin: BatchOrigin,
         hook_committed: bool,
-    ) -> wacore::types::events::SectionDrain {
+        ack_tx: Option<futures::channel::oneshot::Sender<bool>>,
+    ) -> (
+        wacore::types::events::SectionDrain,
+        Option<futures::channel::oneshot::Sender<bool>>,
+    ) {
         if items.is_empty() {
-            return wacore::types::events::SectionDrain::Accepted;
+            return (wacore::types::events::SectionDrain::Accepted, ack_tx);
         }
         let section = self.core.event_bus.begin_guaranteed_section();
         self.publish_pending_messages(items, origin, hook_committed);
@@ -2367,8 +2402,8 @@ impl Client {
         // stays withheld, so redelivery is the backstop.
         let mut section = section;
         match section.completed_outcome() {
-            Some(outcome @ wacore::types::events::SectionDrain::Accepted) => outcome,
-            Some(outcome @ wacore::types::events::SectionDrain::Dropped) => outcome,
+            Some(outcome @ wacore::types::events::SectionDrain::Accepted) => (outcome, ack_tx),
+            Some(outcome @ wacore::types::events::SectionDrain::Dropped) => (outcome, ack_tx),
             _ => {
                 let outcome = self
                     .drain_guaranteed_section_bounded_outcome(
@@ -2383,21 +2418,50 @@ impl Client {
                     let client = Arc::downgrade(self);
                     self.runtime
                         .spawn(Box::pin(async move {
+                            let mut ack_tx = ack_tx;
                             loop {
                                 let Some(client) = client.upgrade() else {
                                     return;
                                 };
-                                let section = client.core.event_bus.begin_retained_drain_section();
-                                if client.shutdown_signal().is_fired()
-                                    || client
-                                        .drain_guaranteed_section_bounded(
-                                            section,
-                                            std::time::Duration::from_secs(5),
-                                        )
-                                        .await
-                                    || client.core.event_bus.captured_pending() == 0
-                                {
+                                if client.shutdown_signal().is_fired() {
+                                    // Graceful shutdown still marshals
+                                    // the receipt for the retained event.
+                                    if let Some(tx) = ack_tx.take() {
+                                        let _ = tx.send(true);
+                                    }
                                     return;
+                                }
+                                let section = client.core.event_bus.begin_retained_drain_section();
+                                match client
+                                    .drain_guaranteed_section_bounded_outcome(
+                                        section,
+                                        std::time::Duration::from_secs(5),
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    wacore::types::events::SectionDrain::Accepted => {
+                                        if let Some(tx) = ack_tx.take() {
+                                            let _ = tx.send(true);
+                                        }
+                                        return;
+                                    }
+                                    wacore::types::events::SectionDrain::Dropped => {
+                                        if client.core.event_bus.captured_pending() == 0 {
+                                            if let Some(tx) = ack_tx.take() {
+                                                let _ = tx.send(false);
+                                            }
+                                            return;
+                                        }
+                                    }
+                                    wacore::types::events::SectionDrain::Waiting => {
+                                        if client.core.event_bus.captured_pending() == 0 {
+                                            if let Some(tx) = ack_tx.take() {
+                                                let _ = tx.send(true);
+                                            }
+                                            return;
+                                        }
+                                    }
                                 }
                                 // Yield between retries: a shutdown
                                 // drain returns immediately, and this
@@ -2408,8 +2472,10 @@ impl Client {
                             }
                         }))
                         .detach();
+                    (outcome, None)
+                } else {
+                    (outcome, ack_tx)
                 }
-                outcome
             }
         }
     }
