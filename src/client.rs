@@ -2068,7 +2068,7 @@ impl SessionState {
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
         }
-        if snapshot.close_cause() != wacore::session_engine::lifecycle::CloseCause::UNMARKED {
+        if snapshot.close_cause() != wacore::session_engine::lifecycle::CloseCause::Unmarked {
             bits |= Self::UNEXPECTED_CLOSE;
         }
         bits

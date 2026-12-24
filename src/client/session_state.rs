@@ -177,6 +177,30 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.take_close_cause())
     }
 
+    /// The cause and, when a stream error retired the socket, its code,
+    /// taken in one transition so neither can be stranded or inherited.
+    pub(crate) fn take_close_cause_with_stream_error(
+        &self,
+    ) -> (
+        wacore::session_engine::lifecycle::CloseCause,
+        Option<Option<u16>>,
+    ) {
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            let code = state.snapshot().stream_error_code();
+            (state.take_close_cause(), code)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_error_code(&self) -> Option<Option<u16>> {
+        self.session_state
+            .lifecycle_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+            .stream_error_code()
+    }
+
     pub(crate) fn forfeit_stable_connection(&self) {
         self.session_state
             .transition(Ordering::SeqCst, |state| state.forfeit_stability_anchor());

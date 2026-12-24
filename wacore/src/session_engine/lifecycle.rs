@@ -131,24 +131,28 @@ pub enum DesiredConnection {
 /// the read loop exits through the per-connection shutdown. Typed rather
 /// than a flag so classification matches on the cause, and taking it is
 /// what keeps the next connection from inheriting it.
-///
-/// Packed into two bytes: an enum carrying the stream-error code would
-/// grow `LifecycleSnapshot` past its alignment boundary and stay inline
-/// in the live client even when unmarked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CloseCause(u16);
+pub enum CloseCause {
+    #[default]
+    Unmarked,
+    /// Ended unexpectedly (stream:error CLOSE_SOCKET range, watchdog
+    /// recycle): the consumer is owed a `Disconnected` event.
+    Unexpected,
+}
 
-impl CloseCause {
-    pub const UNMARKED: Self = Self(0);
-    /// Ended unexpectedly (watchdog recycle): the consumer is owed a
-    /// `Disconnected` event, with no more specific reason known.
-    pub const UNEXPECTED: Self = Self(1);
+/// The stored form of [`CloseCause`], packed into two bytes so carrying
+/// the stream-error code does not grow `LifecycleSnapshot` past its
+/// alignment boundary inline in the live client. Private: the public
+/// surface is the enum above plus `stream_error_code()` accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PackedCloseCause(u16);
+
+impl PackedCloseCause {
+    const UNMARKED: Self = Self(0);
+    const UNEXPECTED: Self = Self(1);
     const STREAM_ERROR_NO_CODE: Self = Self(2);
 
-    /// The client retired the socket for a `<stream:error>` in WA Web's
-    /// CLOSE_SOCKET range. The numeric code when the stanza carried one;
-    /// `xml-not-well-formed` has none.
-    pub fn stream_error(code: Option<u16>) -> Self {
+    fn stream_error(code: Option<u16>) -> Self {
         match code {
             // The offset keeps small codes clear of the sentinels above;
             // CLOSE_SOCKET codes are three digits, far from saturation.
@@ -157,9 +161,18 @@ impl CloseCause {
         }
     }
 
+    fn close_cause(self) -> CloseCause {
+        if self == Self::UNMARKED {
+            CloseCause::Unmarked
+        } else {
+            CloseCause::Unexpected
+        }
+    }
+
     /// `Some(code)` when a stream error retired the socket, with the
-    /// stanza's numeric code when it carried one.
-    pub fn stream_error_code(self) -> Option<Option<u16>> {
+    /// stanza's numeric code when it carried one (`xml-not-well-formed`
+    /// has none).
+    fn stream_error_code(self) -> Option<Option<u16>> {
         match self {
             Self::UNMARKED | Self::UNEXPECTED => None,
             Self::STREAM_ERROR_NO_CODE => Some(None),
@@ -261,7 +274,7 @@ pub struct LifecycleSnapshot {
     penalty: BackoffPenalty,
     ready_reached: bool,
     orphaned: bool,
-    close_cause: CloseCause,
+    close_cause: PackedCloseCause,
 }
 
 impl LifecycleSnapshot {
@@ -308,7 +321,13 @@ impl LifecycleSnapshot {
         self.orphaned
     }
     pub fn close_cause(self) -> CloseCause {
-        self.close_cause
+        self.close_cause.close_cause()
+    }
+
+    /// `Some(code)` when a stream error retired the socket, with the
+    /// stanza's numeric code when it carried one.
+    pub fn stream_error_code(self) -> Option<Option<u16>> {
+        self.close_cause.stream_error_code()
     }
 
     pub fn driving(self) -> bool {
@@ -384,7 +403,7 @@ impl Lifecycle {
                 penalty: BackoffPenalty::None,
                 ready_reached: false,
                 orphaned: false,
-                close_cause: CloseCause::UNMARKED,
+                close_cause: PackedCloseCause::UNMARKED,
             },
             next_operation: 0,
             attempt: None,
@@ -548,7 +567,7 @@ impl Lifecycle {
         self.snapshot.intent = DisconnectIntent::Unexpected;
         // A cancelled reader never took the previous connection's cause;
         // the new attempt must not inherit its disconnect reason.
-        self.snapshot.close_cause = CloseCause::UNMARKED;
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         if let DriveState::Supervisor { lease, .. } = self.snapshot.drive {
             self.snapshot.drive = DriveState::Supervisor {
                 lease,
@@ -649,7 +668,7 @@ impl Lifecycle {
             return false;
         }
         self.snapshot.authentication = AuthenticationPhase::Admitted(ticket);
-        self.snapshot.close_cause = CloseCause::UNMARKED;
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         self.connected_at = Some(now);
         self.snapshot.penalty = BackoffPenalty::None;
         true
@@ -904,7 +923,7 @@ impl Lifecycle {
     }
 
     pub fn reset_backoff(&mut self) {
-        self.snapshot.close_cause = CloseCause::UNMARKED;
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         self.snapshot.backoff_attempt = 0;
         self.connected_at = None;
         self.backoff = None;
@@ -922,8 +941,8 @@ impl Lifecycle {
     pub fn mark_unexpected_close(&mut self) {
         // The watchdog can race a stream error that already retired this
         // socket; its generic mark must not erase the specific reason.
-        if self.snapshot.close_cause == CloseCause::UNMARKED {
-            self.snapshot.close_cause = CloseCause::UNEXPECTED;
+        if self.snapshot.close_cause == PackedCloseCause::UNMARKED {
+            self.snapshot.close_cause = PackedCloseCause::UNEXPECTED;
         }
     }
 
@@ -932,14 +951,14 @@ impl Lifecycle {
     /// does not replace the one that retired the socket.
     pub fn mark_stream_error_close(&mut self, code: Option<u16>) {
         if self.snapshot.close_cause.stream_error_code().is_none() {
-            self.snapshot.close_cause = CloseCause::stream_error(code);
+            self.snapshot.close_cause = PackedCloseCause::stream_error(code);
         }
     }
 
     /// Consume the mark at classification time: left standing, the next
     /// connection would inherit this one's close cause.
     pub fn take_close_cause(&mut self) -> CloseCause {
-        std::mem::take(&mut self.snapshot.close_cause)
+        std::mem::take(&mut self.snapshot.close_cause).close_cause()
     }
 
     pub fn forfeit_stability_anchor(&mut self) {
@@ -1297,21 +1316,21 @@ mod tests {
         let mut state = Lifecycle::default();
         state.mark_stream_error_close(Some(503));
         state.mark_unexpected_close();
-        assert_eq!(
-            state.take_close_cause(),
-            CloseCause::stream_error(Some(503))
-        );
-        assert_eq!(state.take_close_cause(), CloseCause::UNMARKED);
+        assert_eq!(state.snapshot().stream_error_code(), Some(Some(503)));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+        assert_eq!(state.snapshot().stream_error_code(), None);
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
 
         let mut state = Lifecycle::default();
         state.mark_unexpected_close();
         state.mark_stream_error_close(None);
         state.mark_stream_error_close(Some(500));
-        assert_eq!(state.take_close_cause(), CloseCause::stream_error(None));
+        assert_eq!(state.snapshot().stream_error_code(), Some(None));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
 
         let mut state = Lifecycle::default();
         state.mark_unexpected_close();
-        assert_eq!(state.take_close_cause(), CloseCause::UNEXPECTED);
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
     }
 
     #[test]
@@ -1320,12 +1339,12 @@ mod tests {
         state.start_drive(DriveKind::Supervisor).unwrap();
         state.mark_stream_error_close(Some(503));
         state.begin_attempt().unwrap();
-        assert_eq!(state.take_close_cause(), CloseCause::UNMARKED);
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
     }
 
     #[test]
     fn the_close_cause_stays_packed_inside_the_snapshot() {
-        assert_eq!(size_of::<CloseCause>(), 2);
+        assert_eq!(size_of::<PackedCloseCause>(), 2);
         #[cfg(target_pointer_width = "64")]
         assert!(size_of::<LifecycleSnapshot>() <= 64);
     }
