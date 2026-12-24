@@ -2696,23 +2696,29 @@ impl GroupMetadataGuard<'_> {
     /// custom cache would block membership updates, and an unknown entry
     /// must not be mistaken for a peer's fresh publication.
     async fn current_bounded(&self) -> Option<Option<Arc<GroupRoutingInfo>>> {
-        let read = wacore::runtime::timeout(
-            &*self.client.runtime,
-            crate::send::OWNED_MARKING_WAIT,
-            self.current(),
-        )
-        .await;
-        match read {
-            Ok(Some(info)) => Some(Some(info)),
-            Ok(None) => {
-                let present = wacore::runtime::timeout(
-                    &*self.client.runtime,
-                    crate::send::OWNED_MARKING_WAIT,
-                    self.client.get_group_cache().contains_key_checked(self.jid),
+        // A Persisted rejection already suppresses the entry and carries
+        // the saved-roster fallback identity. Reporting unknown here would
+        // let the caller replace it with a plain Blocked mark.
+        if recovery_state::rejection_is_persisted(self.client, self.jid) {
+            return Some(None);
+        }
+        let read = async {
+            match self.current().await {
+                Some(info) => Some(Some(info)),
+                None => matches!(
+                    self.client
+                        .get_group_cache()
+                        .contains_key_checked(self.jid)
+                        .await,
+                    Ok(false)
                 )
-                .await;
-                matches!(present, Ok(Ok(false))).then_some(None)
+                .then_some(None),
             }
+        };
+        match wacore::runtime::timeout(&*self.client.runtime, crate::send::OWNED_MARKING_WAIT, read)
+            .await
+        {
+            Ok(entry) => entry,
             Err(_) => None,
         }
     }
@@ -4761,6 +4767,23 @@ mod recovery_state {
         warm_op(client, jid, WarmOp::Read)
     }
 
+    /// Whether the shared entry carries a Persisted rejection, whoever
+    /// wrote it. `rejection` reports Blocked to other backends, but the
+    /// fallback identity must survive their rejected replies too.
+    pub(super) fn rejection_is_persisted(client: &Client, jid: &Jid) -> bool {
+        let cache = client.get_group_cache();
+        warm_with(|state| {
+            let key = WarmKey::new(cache);
+            state.as_ref().is_some_and(|entries| {
+                entries.iter().any(|(entry_cache, group, _, rejection)| {
+                    entry_cache.matches(&key)
+                        && super::same_exact_jid(group, jid)
+                        && matches!(rejection, Rejection::Persisted(_))
+                })
+            })
+        })
+    }
+
     #[inline(never)]
     pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
         rejection(client, jid).is_some()
@@ -5392,16 +5415,24 @@ impl<'a> Groups<'a> {
                     }
                     cached = None;
                 };
-                if !recover
-                    && let Some(metadata) = &cold_metadata
-                    && let Some(current) = metadata.current().await
-                {
-                    cached = Some(current);
-                    continue;
+                let mut cold_current_unknown = false;
+                if !recover && let Some(metadata) = &cold_metadata {
+                    match metadata.current_bounded().await {
+                        Some(Some(current)) => {
+                            cached = Some(current);
+                            continue;
+                        }
+                        Some(None) => {}
+                        // A stalled or failed read is not a confirmed
+                        // eviction: do not feed the persisted phash either,
+                        // the full answer below replaces whatever is there.
+                        None => cold_current_unknown = true,
+                    }
                 }
                 // The linked-device exception proves addressing only. A
                 // participant hash cannot validate the announcement flag.
                 let persisted = if !recover
+                    && !cold_current_unknown
                     && let Some(metadata) = &cold_metadata
                     && !recovery_state::warm_rejected_contains(self.client, jid)
                 {
@@ -15412,6 +15443,41 @@ mod tests {
         assert!(recovery_state::needs_confirmation(&client, &group));
         assert!(recovery_state::warm_rejected_contains(&peer, &group));
         assert!(peer.groups().routing_snapshot(&group).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_warm_reply_preserves_a_persisted_rejection() {
+        let store = Arc::new(CountingMapCacheStore::new());
+        let (client, socket) = iq_client_with_group_store(store.clone()).await;
+        let (peer, _transport) = iq_client_with_group_store(store).await;
+        let group: Jid = "120363000000000315@g.us".parse().unwrap();
+        let old = vec![Jid::pn("1555000597"), Jid::pn("1555000598")];
+        let info = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
+        assert!(
+            peer.lock_group_metadata(&group)
+                .await
+                .publish(info.clone())
+                .await
+        );
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(
+            groups.routing_info_with_freshness(&group, crate::cache::Freshness::Refresh),
+            async {
+                let id = pending_group_query(&socket, 0).await;
+                // A failed insert on the peer leaves stale bytes behind a
+                // Persisted rejection; this backend's removal then fails.
+                recovery_state::reject_cache(&peer, &group, BlobId::of(&info));
+                drop(recovery_state::UnconfirmedChange(Some((&client, &group))));
+                crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &old))
+                    .await;
+            }
+        );
+        assert!(result.is_err());
+        assert!(recovery_state::rejection_is_persisted(&client, &group));
+        assert!(matches!(
+            recovery_state::rejection(&peer, &group),
+            Some(recovery_state::Rejection::Persisted(_))
+        ));
     }
 
     #[tokio::test]
