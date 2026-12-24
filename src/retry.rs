@@ -3727,27 +3727,30 @@ impl Client {
                                 .device_has_key(&info.requester.user, info.requester.device())
                                 .is_some();
                         let groups = self.groups();
-                        if tracked
-                            && self
-                                .finish_pending_retry_retirement(&info.chat, deadline, permit)
-                                .await
-                        {
-                            return true;
-                        }
-                        match groups.retry_membership_hint(&info.chat).await {
-                            None => tracked,
-                            Some(hint) => {
-                                hint.participants
-                                    .iter()
-                                    .any(|p| same_participant_jid(p, &info.requester))
-                                    || (tracked_lid
-                                        && groups.tracked_lid_in_hint(
-                                            &info.chat,
-                                            &hint,
-                                            &info.requester,
-                                            &resolved_jid,
-                                        ))
+                        let member = async {
+                            match groups.retry_membership_hint(&info.chat).await {
+                                None => tracked,
+                                Some(hint) => {
+                                    hint.participants
+                                        .iter()
+                                        .any(|p| same_participant_jid(p, &info.requester))
+                                        || (tracked_lid
+                                            && groups.tracked_lid_in_hint(
+                                                &info.chat,
+                                                &hint,
+                                                &info.requester,
+                                                &resolved_jid,
+                                            ))
+                                }
                             }
+                        };
+                        if tracked {
+                            self.finish_pending_retry_retirement(
+                                &info.chat, deadline, permit, member,
+                            )
+                            .await
+                        } else {
+                            member.await
                         }
                     };
                     wacore::runtime::timeout(&*self.runtime, crate::send::OWNED_MARKING_WAIT, check)
@@ -9616,6 +9619,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn delayed_tracking_and_stalled_intent_leave_time_for_departure_evidence() {
+        check_delayed_tracking(false).await;
+    }
+
+    #[tokio::test]
+    async fn departure_after_an_intent_timeout_clears_the_previous_retirement() {
+        check_delayed_tracking(true).await;
+    }
+
+    async fn check_delayed_tracking(recorded: bool) {
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
         let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
@@ -9653,6 +9665,11 @@ pub(crate) mod tests {
         raw.set_sender_key_status(&key, &[(participant, true)])
             .await
             .unwrap();
+        if recorded {
+            raw.put_group_retirement_intent(&key, &[5; 16])
+                .await
+                .unwrap();
+        }
         tokio::time::pause();
         tokio::time::timeout(
             crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
@@ -9672,6 +9689,7 @@ pub(crate) mod tests {
         tokio::time::resume();
         seen.try_recv().unwrap();
         assert!(raw.get_sender_key_devices(&key).await.unwrap().is_empty());
+        assert!(raw.group_retirement_intent(&key).await.unwrap().is_none());
     }
 
     #[tokio::test]

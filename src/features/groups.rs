@@ -8740,24 +8740,45 @@ impl Client {
         }
     }
 
+    /// Returns whether the receipt can skip the unknown-device rotation.
     /// A recorded duty takes precedence over optional membership evidence.
     pub(crate) async fn finish_pending_retry_retirement(
         self: &Arc<Self>,
         jid: &Jid,
         deadline: impl Future<Output = ()> + Unpin,
         permit: &Arc<async_lock::SemaphoreGuardArc>,
+        member: impl Future<Output = bool>,
     ) -> bool {
         use futures::future::{Either, select};
-        // Bound only the read. Once a write starts, a late completion must
-        // not fall through to a second rotation against new tracking.
-        let guard = self.lock_group_metadata(jid).await;
-        if !recovery_state::rotation_contains(self, jid)
-            && !matches!(
-                select(std::pin::pin!(guard.retirement_intent_pending()), deadline).await,
-                Either::Left((Some(true), _))
-            )
-        {
-            return false;
+        let mut guard = self.lock_group_metadata(jid).await;
+        let pending = if recovery_state::rotation_contains(self, jid) {
+            Some(true)
+        } else {
+            match select(std::pin::pin!(guard.retirement_intent_pending()), deadline).await {
+                Either::Left((pending, _)) => pending,
+                Either::Right(_) => None,
+            }
+        };
+        match pending {
+            Some(true) => {}
+            Some(false) => {
+                drop(guard);
+                return member.await;
+            }
+            None => {
+                // A read failure alone cannot justify rotation. If the roster
+                // independently excludes the device, replace any unreadable
+                // intent and clear the matching token with the reset.
+                let checkpoint = guard._guard.checkpoint();
+                drop(guard);
+                if member.await {
+                    return true;
+                }
+                guard = self.lock_group_metadata(jid).await;
+                if !checkpoint.unchanged() || !self.groups().retry_needs_confirmation(jid) {
+                    return true;
+                }
+            }
         }
         let held = guard._guard;
         let (done, wait) = futures::channel::oneshot::channel();
