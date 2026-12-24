@@ -177,6 +177,15 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = start + 1;
             continue;
         };
+        // A scheme glued to a preceding letter, digit or `+` belongs to a
+        // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'+' {
+                search_from = start + scheme_len;
+                continue;
+            }
+        }
         while span < excluded.len() && start >= excluded[span].1 {
             span += 1;
         }
@@ -2441,6 +2450,37 @@ mod tests {
             first_link_url("go to WWW.EXAMPLE.COM now"),
             None,
             "bare hosts get no preview from the convenience path"
+        );
+    }
+
+    #[test]
+    fn first_link_url_ignores_schemes_glued_to_a_preceding_token() {
+        assert_eq!(first_link_url("use shttp://example.com/a"), None);
+        assert_eq!(
+            first_link_url("clone git+https://example.com/repo.git"),
+            None
+        );
+        assert_eq!(first_link_url("see 1https://example.com/a"), None);
+        assert_eq!(
+            first_link_url("skip shttp://example.com/a and pick https://example.com/b").as_deref(),
+            Some("https://example.com/b")
+        );
+        // Delimiters and formatting markers before the scheme still start a URL.
+        assert_eq!(
+            first_link_url("(https://example.com/a)").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("_https://example.com/b_").as_deref(),
+            Some("https://example.com/b")
+        );
+        assert_eq!(
+            first_link_url("-https://example.com/c").as_deref(),
+            Some("https://example.com/c")
+        );
+        assert_eq!(
+            first_link_url("path/https://example.com/d").as_deref(),
+            Some("https://example.com/d")
         );
     }
 
