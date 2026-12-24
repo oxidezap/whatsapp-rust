@@ -2697,9 +2697,11 @@ impl GroupMetadataGuard<'_> {
         reply: Option<&GroupRoutingInfo>,
     ) -> Result<(), GroupError> {
         use recovery_state::{Event, observe_caches};
-        // A peer confirmation can corroborate an overlapping IQ only when
-        // both the request's roster and the response still name those members.
-        if observe_caches(self.client, self.jid, Event::Routing(cached, reply)) {
+        // A failed removal can leave the original cache entry intact. Only a
+        // query started after that failure can confirm membership again.
+        if !recovery_state::needs_confirmation(self.client, self.jid)
+            && observe_caches(self.client, self.jid, Event::Routing(cached, reply))
+        {
             return Ok(());
         }
         recovery_state::warm_rejected_remember(self.client, self.jid);
@@ -15170,6 +15172,89 @@ mod tests {
         let reader = client.lock_group_metadata(&group).await;
         assert!(!reader.matches_retry_snapshot(&expected).await);
         assert!(reader.current().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_routing_reply_cannot_confirm_a_removal_that_failed_during_the_query() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore_binary::builder::NodeBuilder;
+        for (full, fail_write) in [(true, true), (true, false), (false, false)] {
+            let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+            let fail_get = Arc::new(AtomicBool::new(false));
+            let fail_put = Arc::new(AtomicBool::new(false));
+            backend.fail_before_method = Some(("get_group_metadata", fail_get.clone()));
+            backend.fail_before_method_2 = Some(("put_group_metadata", fail_put.clone()));
+            let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+            let mut config = crate::cache_config::CacheConfig::default();
+            config.cache_stores.group_cache = Some(store.clone());
+            let (client, socket) =
+                crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                    Arc::new(backend),
+                    Arc::new(crate::runtime_impl::TokioRuntime),
+                    config,
+                )
+                .await;
+            let group: Jid = "120363000000000309@g.us".parse().unwrap();
+            let owner = Jid::pn("1555000597");
+            let removed = Jid::pn("1555000598");
+            let old = vec![owner.clone(), removed.clone()];
+            let info = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
+            assert!(client.lock_group_metadata(&group).await.publish(info).await);
+            let groups = client.groups();
+            let (result, ()) = tokio::join!(
+                groups.routing_for_send(&group, crate::cache::Freshness::Refresh),
+                async {
+                    let id = pending_group_query(&socket, 0).await;
+                    let removal = NodeBuilder::new("notification")
+                        .attr("type", "w:gp2")
+                        .attr("from", &group)
+                        .attr("id", "overlapping-remove")
+                        .children([NodeBuilder::new("remove")
+                            .children([NodeBuilder::new("participant")
+                                .attr("jid", &removed)
+                                .build()])
+                            .build()])
+                        .build();
+                    store.fail_get.store(true, Ordering::Release);
+                    fail_get.store(true, Ordering::Release);
+                    client
+                        .process_node(crate::test_utils::node_to_owned_ref(&removal))
+                        .await;
+                    store.fail_get.store(false, Ordering::Release);
+                    fail_get.store(false, Ordering::Release);
+                    assert!(recovery_state::needs_confirmation(&client, &group));
+                    fail_put.store(fail_write, Ordering::Release);
+                    let reply = if full {
+                        routing_full_result(&id, &group, &old)
+                    } else {
+                        iq_result(&id, &group)
+                    };
+                    crate::test_utils::answer_iq(&client, &id, &reply).await;
+                }
+            );
+            assert!(
+                result.is_err(),
+                "the overlapping reply must not reach distribution"
+            );
+            assert!(recovery_state::needs_confirmation(&client, &group));
+            assert!(groups.routing_snapshot(&group).await.is_none());
+            assert_eq!(store.set_calls.load(Ordering::Acquire), 1);
+            assert_eq!(socket.sent_count(), 1);
+            fail_put.store(false, Ordering::Release);
+            let (fresh, ()) = tokio::join!(
+                groups.routing_for_send(&group, crate::cache::Freshness::CachePreferred),
+                async {
+                    let id = pending_group_query(&socket, 1).await;
+                    let reply = routing_full_result(&id, &group, std::slice::from_ref(&owner));
+                    crate::test_utils::answer_iq(&client, &id, &reply).await;
+                }
+            );
+            let fresh = fresh.unwrap();
+            assert_eq!(fresh.info.participants, vec![owner]);
+            assert!(fresh.can_distribute(&client, &group));
+            assert!(!recovery_state::needs_confirmation(&client, &group));
+            assert_eq!(socket.sent_count(), 2);
+        }
     }
 
     #[tokio::test]

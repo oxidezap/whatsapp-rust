@@ -686,10 +686,11 @@ use crate::transport::mock::MockTransportFactory;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-/// In-memory cache store with switchable set/delete failures, for
+/// In-memory cache store with switchable read/write/delete failures, for
 /// publish and invalidation failure tests.
 #[derive(Debug, Default)]
 pub struct FailingCacheStore {
+    pub fail_get: AtomicBool,
     pub fail_set: Arc<AtomicBool>,
     pub fail_set_on_call: Option<usize>,
     pub fail_set_for_keys: Arc<Mutex<Vec<String>>>,
@@ -705,6 +706,11 @@ impl crate::cache_store::CacheStore for FailingCacheStore {
         namespace: &str,
         key: &str,
     ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        if self.fail_get.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache read failure",
+            )));
+        }
         Ok(self
             .map
             .lock()
