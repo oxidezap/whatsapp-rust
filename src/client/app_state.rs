@@ -6506,7 +6506,6 @@ impl Client {
                 // the page the snapshot itself arrived on. A `server_sync`
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
-                let full_sync = replaying_snapshot.contains(name);
                 let batch = committed.batches[index]
                     .take()
                     .expect("committed batch for dispatched collection");
@@ -6521,7 +6520,7 @@ impl Client {
                 // collection and move it on; this write would then land after it
                 // and put the older version back, next to the newer MACs.
 
-                // Check if this collection needs more patches
+                let full_sync = replaying_snapshot.contains(name);
                 if full_sync
                     && name == WAPatchName::Regular
                     && list.has_more_patches
