@@ -485,6 +485,11 @@ struct SettingsBackfillGuard {
     gate: Arc<SettingsBackfillGate>,
     claim: u64,
     settled: bool,
+    // Inline fallback only: dropping the caller mid-replay is its
+    // choice, not a failed attempt, so the next use retries at once
+    // instead of waiting out the failure cooldown. `settle` clears
+    // it, so a completed unsettled run still cools down.
+    cancelled_without_cooldown: bool,
     // The cooldown is measured from completion, sampled on the
     // runtime clock at drop: an attempt that itself outlasts the
     // cooldown must not wake its waiters into an immediate retry.
@@ -494,10 +499,7 @@ struct SettingsBackfillGuard {
 impl SettingsBackfillGuard {
     fn settle(mut self, settled: bool) {
         self.settled = settled;
-    }
-
-    fn claim_id(&self) -> u64 {
-        self.claim
+        self.cancelled_without_cooldown = false;
     }
 
     /// Release without a cooldown: the attempt never ran (no executor
@@ -518,7 +520,7 @@ impl Drop for SettingsBackfillGuard {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if inner.running == Some(self.claim) {
                 inner.running = None;
-                inner.retry_after = if self.settled {
+                inner.retry_after = if self.settled || self.cancelled_without_cooldown {
                     None
                 } else {
                     inner.last_unsettled_claim = Some(self.claim);
@@ -568,6 +570,7 @@ impl LinkPreviewState {
             gate: Arc::clone(&self.settings_backfill),
             claim,
             settled: false,
+            cancelled_without_cooldown: false,
             runtime: Arc::clone(runtime),
         })
     }
@@ -1091,42 +1094,41 @@ impl Client {
     /// Spawn the claimed backfill detached from any caller, so dropping
     /// a preview call (a timeout, a plain-text send giving up) cannot
     /// interrupt the replay halfway through standing the collection
-    /// down. Returns the completion listener to wait on, or `None`
-    /// when no executor is reachable from this thread and the claim
-    /// was released without a cooldown.
+    /// down. On failure the claim is handed back still running, so
+    /// waiters never observe a released claim before the caller
+    /// decides what to do with it.
     fn spawn_link_preview_settings_backfill(
         &self,
         guard: SettingsBackfillGuard,
-    ) -> Option<event_listener::EventListener> {
+    ) -> Result<event_listener::EventListener, SettingsBackfillGuard> {
         let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
-            guard.release_without_cooldown();
-            return None;
+            return Err(guard);
         };
         // Listened before spawning: the guard's drop notifies, and a
         // listener created after that notify would wait forever.
         let done = self.link_preview_state().settings_backfill.done.listen();
-        let claim = guard.claim_id();
+        // The guard rides in a slot the task empties when it starts:
+        // a future dropped unspawned leaves the guard recoverable
+        // instead of releasing the claim into a cooldown.
+        let slot = Arc::new(Mutex::new(Some(guard)));
+        let task_slot = Arc::clone(&slot);
         let spawned = self.runtime.try_spawn_detached(Box::pin(async move {
+            let guard = task_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("backfill guard present until the task starts");
             let settled = client.run_link_preview_settings_backfill().await;
             guard.settle(settled);
         }));
         if spawned {
-            Some(done)
+            Ok(done)
         } else {
-            // The future was dropped unspawned, guard included, and
-            // its drop read as a failure. The attempt never ran, so
-            // clear exactly that claim's cooldown: a later read on a
-            // thread that can spawn retries at once.
-            let gate = &self.link_preview_state().settings_backfill;
-            let mut inner = gate
-                .inner
+            Err(slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if inner.last_unsettled_claim == Some(claim) && inner.running.is_none() {
-                inner.retry_after = None;
-                inner.last_unsettled_claim = None;
-            }
-            None
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("unspawned backfill guard still in its slot"))
         }
     }
 
@@ -1140,26 +1142,37 @@ impl Client {
         if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
             return;
         }
-        // Detached first, so dropping this caller cannot interrupt
-        // the replay. A runtime that cannot spawn from here — never
-        // overrode the best-effort path, or this future is polled
-        // outside its executor — falls back to running the replay
-        // inline instead of leaving the settings stale or panicking
-        // in a guaranteed spawn.
-        let mut inline = false;
         loop {
             match self
                 .link_preview_state()
                 .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
             {
-                SettingsBackfillClaim::Run(guard) if inline => {
-                    let settled = self.run_link_preview_settings_backfill().await;
-                    guard.settle(settled);
-                }
                 SettingsBackfillClaim::Run(guard) => {
                     match self.spawn_link_preview_settings_backfill(guard) {
-                        Some(done) => done.await,
-                        None => inline = true,
+                        Ok(done) => done.await,
+                        // Detached first, so dropping this caller
+                        // cannot interrupt the replay. A runtime that
+                        // cannot spawn from here — never overrode the
+                        // best-effort path, or this future is polled
+                        // outside its executor — runs the replay
+                        // inline under the same claim instead of
+                        // leaving the settings stale or panicking in
+                        // a guaranteed spawn. A panic from an
+                        // executor-bound runtime polled outside its
+                        // executor settles as a failed attempt; the
+                        // next use inside it replays from the
+                        // snapshot the stand-down left owed.
+                        Err(mut guard) => {
+                            use futures::FutureExt as _;
+                            guard.cancelled_without_cooldown = true;
+                            let settled = std::panic::AssertUnwindSafe(
+                                self.run_link_preview_settings_backfill(),
+                            )
+                            .catch_unwind()
+                            .await
+                            .unwrap_or(false);
+                            guard.settle(settled);
+                        }
                     }
                 }
                 SettingsBackfillClaim::Wait(done) => done.await,
@@ -1188,7 +1201,9 @@ impl Client {
         else {
             return;
         };
-        let _ = self.spawn_link_preview_settings_backfill(guard);
+        if let Err(guard) = self.spawn_link_preview_settings_backfill(guard) {
+            guard.release_without_cooldown();
+        }
     }
 
     async fn wait_for_pending(
