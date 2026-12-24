@@ -103,6 +103,27 @@ struct Counters {
     panicked: AtomicU64,
     cancelled: AtomicU64,
     active: AtomicU64,
+    /// Woken whenever a worker frees a mailbox slot (or the adapter is
+    /// cancelled), so a guaranteed producer waiting to retry a refused
+    /// event observes the space without polling. Lives with the counters
+    /// the workers already share, so the adapter pays no second allocation
+    /// for it.
+    space: event_listener::Event,
+    /// Set when a producer first registers a space listener. Workers only
+    /// notify once it is set: notifying an event nobody listens to still
+    /// allocates its listener inner, which an adapter that never refused
+    /// an event would then retain for life. Registration precedes the
+    /// producer's retry, so a slot freed before the flag is set is seen
+    /// by that retry instead of needing the wakeup.
+    space_waiters: std::sync::atomic::AtomicBool,
+}
+
+impl Counters {
+    fn notify_space(&self) {
+        if self.space_waiters.load(Ordering::Acquire) {
+            self.space.notify(usize::MAX);
+        }
+    }
 }
 
 struct QueuedEvent {
@@ -180,10 +201,6 @@ pub struct CallbackEventHandler {
     shutdown: ShutdownSignal,
     counters: Arc<Counters>,
     workers: Vec<AbortHandle>,
-    /// Woken whenever a worker frees a mailbox slot (or the adapter is
-    /// cancelled), so a guaranteed producer waiting to retry a refused
-    /// event observes the space without polling.
-    space: Arc<event_listener::Event>,
 }
 
 impl CallbackEventHandler {
@@ -233,7 +250,6 @@ impl CallbackEventHandler {
         let stop = ShutdownNotifier::new();
         let shutdown = client.shutdown_signal();
         let counters = Arc::new(Counters::default());
-        let space = Arc::new(event_listener::Event::new());
         let mut workers = Vec::new();
         let delivery = match policy {
             EventDelivery::ConcurrentUnbounded => Delivery::ConcurrentUnbounded(handlers),
@@ -254,7 +270,6 @@ impl CallbackEventHandler {
                         let cancelled = stop.subscribe();
                         let shutdown = shutdown.clone();
                         let counters = counters.clone();
-                        let space = space.clone();
                         // Construct before spawn so cancellation before first poll
                         // closes/drains the mailbox too.
                         let cleanup = QueueCleanup(rx.clone());
@@ -270,7 +285,7 @@ impl CallbackEventHandler {
                                     _ = terminal => break,
                                     result = receive => match result { Ok(event) => event, Err(_) => break },
                                 };
-                                space.notify(usize::MAX);
+                                counters.notify_space();
                                 if cancelled.is_fired() || shutdown.is_fired() { break; }
                                 if !run_queued_event(&weak, &handlers, queued, &counters, &cancelled, &shutdown).await {
                                     return;
@@ -290,7 +305,6 @@ impl CallbackEventHandler {
             shutdown,
             counters,
             workers,
-            space,
         }
     }
 
@@ -301,7 +315,7 @@ impl CallbackEventHandler {
         if let Delivery::Queued(tx) = &self.delivery {
             tx.close();
         }
-        self.space.notify(usize::MAX);
+        self.counters.notify_space();
         for worker in &self.workers {
             worker.abort();
         }
@@ -404,7 +418,10 @@ impl EventHandler for CallbackEventHandler {
 
     fn space_listener(&self) -> Option<event_listener::EventListener> {
         match &self.delivery {
-            Delivery::Queued(_) => Some(self.space.listen()),
+            Delivery::Queued(_) => {
+                self.counters.space_waiters.store(true, Ordering::Release);
+                Some(self.counters.space.listen())
+            }
             Delivery::ConcurrentUnbounded(_) => None,
         }
     }

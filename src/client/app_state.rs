@@ -8906,7 +8906,11 @@ pub(crate) struct AppStateDispatchState {
 /// check cannot interleave into a batch nobody owns.
 #[derive(Default)]
 pub(crate) struct DispatchQueueState {
-    pub(crate) batches: std::collections::VecDeque<PendingAppStateDispatch>,
+    /// Retained batches in commit order. A plain `Vec`: the queue only
+    /// holds batches a contended or cancelled dispatch left behind, so it
+    /// stays short, and it is one word smaller than a deque in a state
+    /// every client retains.
+    pub(crate) batches: Vec<PendingAppStateDispatch>,
     holder: bool,
 }
 
@@ -9132,7 +9136,7 @@ impl Client {
                         || (pending.collection == incoming_collection
                             && pending.version < incoming_version)
                 });
-                position.and_then(|position| queue.batches.remove(position))
+                position.map(|position| queue.batches.remove(position))
             };
             let Some(pending) = pending else {
                 break;
@@ -9185,16 +9189,18 @@ impl Client {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match queue.batches.pop_front() {
-                    Some(pending) => Some(pending),
-                    None => {
-                        // Release under the same lock that saw the
-                        // queue empty: a contender retaining after
-                        // this point becomes the next holder instead
-                        // of stranding its batch.
-                        queue.holder = false;
-                        None
-                    }
+                if queue.batches.is_empty() {
+                    // Release under the same lock that saw the
+                    // queue empty: a contender retaining after
+                    // this point becomes the next holder instead
+                    // of stranding its batch. The capacity goes back
+                    // with it: retained tails are the exception, so an
+                    // idle client keeps no queue storage.
+                    queue.batches.shrink_to_fit();
+                    queue.holder = false;
+                    None
+                } else {
+                    Some(queue.batches.remove(0))
                 }
             };
             let Some(pending) = pending else {

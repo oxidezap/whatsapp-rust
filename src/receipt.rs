@@ -531,6 +531,11 @@ impl OfflineReceiptBuffer {
                 true
             }
         });
+        if self.entries.is_empty() {
+            // The buffer is empty outside the offline window; its
+            // capacity should not outlive the flush that emptied it.
+            self.entries.shrink_to_fit();
+        }
         (self.epoch, taken)
     }
 
