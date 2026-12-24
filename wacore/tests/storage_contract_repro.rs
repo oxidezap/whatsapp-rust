@@ -395,7 +395,7 @@ async fn legacy_received_write_regresses_newer_token() {
 struct InlineRuntime;
 impl wacore::runtime::Runtime for InlineRuntime {
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
         self.spawn_detached(future);
         true
     }

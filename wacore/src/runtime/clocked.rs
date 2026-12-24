@@ -106,7 +106,7 @@ mod tests {
     struct RecordingRuntime(Arc<Calls>);
     impl Runtime for RecordingRuntime {
         #[cfg(not(target_arch = "wasm32"))]
-        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
             self.spawn_detached(future);
             true
         }

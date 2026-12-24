@@ -19,7 +19,7 @@ struct TestRuntime;
 #[async_trait]
 impl Runtime for TestRuntime {
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
         self.spawn_detached(future);
         true
     }
@@ -928,7 +928,7 @@ async fn timeout_retains_exchange_and_recovery_rejects_unrelated_publication() {
     #[async_trait]
     impl Runtime for ElapsedTimer {
         #[cfg(not(target_arch = "wasm32"))]
-        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
             self.spawn_detached(future);
             true
         }

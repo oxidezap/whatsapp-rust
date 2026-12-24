@@ -522,7 +522,7 @@ mod mobile_boundary_tests {
     struct NoRuntime;
     impl Runtime for NoRuntime {
         #[cfg(not(target_arch = "wasm32"))]
-        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
             self.spawn_detached(future);
             true
         }
@@ -630,7 +630,7 @@ mod pq_runner_tests {
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
         #[cfg(not(target_arch = "wasm32"))]
-        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
             self.spawn_detached(future);
             true
         }
