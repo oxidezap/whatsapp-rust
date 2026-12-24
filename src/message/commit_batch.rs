@@ -2407,7 +2407,17 @@ impl Client {
         {
             let client = Arc::downgrade(self);
             let connection = self.connection_shutdown_signal();
-            let pending = pending.share();
+            // The ack task must not pin retention charges: admission for
+            // the next stanza retries as soon as this commit returns, and
+            // a queued task holding the batch would keep the budget full.
+            let pending: Arc<[PendingDelivery]> = pending
+                .iter()
+                .map(|item| {
+                    let mut item = item.clone();
+                    item.retention = None;
+                    item
+                })
+                .collect();
             self.outbound_flush.spawn(&*self.runtime, async move {
                 let accepted = ack_rx.await.unwrap_or(Some(false));
                 if accepted.is_none() {
