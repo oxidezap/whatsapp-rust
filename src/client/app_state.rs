@@ -6419,9 +6419,6 @@ impl Client {
                 // collection and move it on; this write would then land after it
                 // and put the older version back, next to the newer MACs.
 
-                // Check if this collection needs more patches. A drain
-                // abandoned by shutdown never reports synced, whatever the
-                // cursor says: its mutations were not all accepted.
                 if !dispatched {
                     outcome.retryable.push(name);
                 } else if list.has_more_patches {
@@ -6882,8 +6879,6 @@ impl Client {
             ))
             .await;
             if !dispatched {
-                // Abandoned drain: the tail is retained for replay, and
-                // this run reports deferred instead of completed.
                 outcome = SyncOutcome::Deferred;
             }
             if name == WAPatchName::Regular {
@@ -8032,8 +8027,6 @@ impl Client {
                             self.converge_after_dropped_recovery_weak(patch_name);
                         }
                     } else {
-                        // Tail retained for replay; do not finish the
-                        // snapshot over undelivered mutations.
                         self.converge_after_dropped_recovery_weak(patch_name);
                     }
                 }

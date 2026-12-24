@@ -93,12 +93,11 @@ impl Client {
     /// full mailbox on an idle connection: if it queues, a detached
     /// drain retries until its sequence leaves the capture queue.
     pub(crate) fn dispatch_guaranteed_detached(&self, event: Event) {
-        let mut section = self.core.event_bus.begin_guaranteed_section();
-        self.core.event_bus.dispatch(event);
-        let Some(target) = section.target_seq() else {
+        let _section = self.core.event_bus.begin_guaranteed_section();
+        let Some(target) = self.core.event_bus.dispatch_captured_seq(event) else {
             return;
         };
-        if section.completed_outcome() == Some(wacore::types::events::SectionDrain::Accepted) {
+        if !self.core.event_bus.captured_contains(target) {
             return;
         }
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {

@@ -918,9 +918,15 @@ impl CoreEventBus {
     }
 
     pub fn dispatch(&self, event: Event) {
+        let _ = self.dispatch_captured_seq(event);
+    }
+
+    /// Dispatch, returning the capture sequence when a guaranteed event
+    /// was refused and retained (or overflow-dropped).
+    pub fn dispatch_captured_seq(&self, event: Event) -> Option<u64> {
         let kind = event.kind();
         if !self.has_handler_for(kind) {
-            return;
+            return None;
         }
         let snapshot = self.snapshot();
         let event = Arc::new(event);
@@ -962,7 +968,7 @@ impl CoreEventBus {
             }
         }
         let Some(pending) = refused else {
-            return;
+            return None;
         };
         // A guaranteed refusal inside a section — or behind an already
         // retained event, whose ordering this event now shares — is
@@ -991,17 +997,33 @@ impl CoreEventBus {
                 self.inner
                     .captured_len
                     .store(capture.queue.len() as u64, Ordering::Release);
-                return;
+                return Some(seq);
             }
             // Past the cap the event drops, but the sequence is recorded so
             // every overlapping section's drain fails instead of
             // acknowledging a delivery that never completed.
             capture.record_overflow(seq);
             drop(capture);
+            for handler in pending {
+                handler.on_event_dropped();
+            }
+            return Some(seq);
         }
         for handler in pending {
             handler.on_event_dropped();
         }
+        None
+    }
+
+    /// Whether the capture queue still holds `seq`.
+    pub fn captured_contains(&self, seq: u64) -> bool {
+        self.inner
+            .capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queue
+            .iter()
+            .any(|entry| entry.seq == seq)
     }
 
     /// Open a guaranteed section: events a bounded handler refuses while any
@@ -1407,9 +1429,6 @@ impl GuaranteedSection {
                 // capture progress, and this same listener is awaited
                 // below, so the wakeup cannot be missed.
                 let progress = inner.capture_progress.listen();
-                // A handler unsubscribed since refusing has nobody left to
-                // guarantee delivery to; release it as dropped instead of
-                // letting a stale entry block every later producer.
                 let subscribed: Vec<usize> = self
                     .bus
                     .snapshot()

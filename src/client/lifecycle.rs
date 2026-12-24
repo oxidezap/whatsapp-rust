@@ -552,7 +552,7 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.core.event_bus.dispatch(Event::Connected(
+        self.dispatch_guaranteed_detached(Event::Connected(
             crate::types::events::Connected::builder()
                 .maybe_app_version_fallback(app_version_fallback)
                 .build(),
@@ -2276,6 +2276,9 @@ impl Client {
         // Preserve durable commits before receipts and bound every flush before
         // closing the transport, even when storage or the socket stalls.
         self.flush_inbound_commits_bounded(Duration::from_secs(2))
+            .await;
+        self.outbound_flush
+            .flush(&*self.runtime, Duration::from_secs(2))
             .await;
         self.outbound_flush.close();
         self.outbound_flush
