@@ -48,7 +48,8 @@ use wacore::protocol::retry::{
 pub(crate) use wacore::session_engine::retry::RetransmissionRoute;
 
 #[derive(thiserror::Error)]
-pub(crate) enum RetryPrepareError {
+#[non_exhaustive]
+pub enum RetryPrepareError {
     #[error("history retransmission requires its group route")]
     HistoryRequiresGroupRoute,
     #[error("nested group history payloads cannot be retransmitted")]
@@ -1869,9 +1870,11 @@ fn validate_retransmission(
     recipient: Option<&Jid>,
 ) -> Result<RetransmissionRoute, SendError> {
     if !(1..MAX_RETRY_COUNT).contains(&retry_count) {
-        return Err(SendError::InvalidRequest(format!(
-            "retry count must be in 1..{MAX_RETRY_COUNT}"
-        )));
+        return Err(SendError::InvalidRequest(
+            crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::RetryCountOutOfRange,
+            ),
+        ));
     }
     validate_retransmission_route(chat, requester, message_id, recipient)
 }
@@ -1887,12 +1890,16 @@ fn validate_retransmission_route(
 ) -> Result<RetransmissionRoute, SendError> {
     if chat.is_empty() || requester.is_empty() {
         return Err(SendError::InvalidRequest(
-            "retransmission JIDs must not be empty".into(),
+            crate::error::InvalidSendRequest::EmptyField(
+                crate::error::EmptyField::RetransmissionJids,
+            ),
         ));
     }
     if message_id.is_empty() {
         return Err(SendError::InvalidRequest(
-            "retransmission message ID must not be empty".into(),
+            crate::error::InvalidSendRequest::EmptyField(
+                crate::error::EmptyField::RetransmissionMessageId,
+            ),
         ));
     }
 
@@ -1906,7 +1913,10 @@ fn validate_retransmission_route(
     );
     if !requester_is_user {
         return Err(SendError::InvalidRequest(
-            "retransmission requester must be a user device JID".into(),
+            crate::error::InvalidSendRequest::InvalidRecipient {
+                jid: Some(requester.clone()),
+                requirement: crate::error::RecipientRequirement::UserDeviceJid,
+            },
         ));
     }
 
@@ -1918,7 +1928,10 @@ fn validate_retransmission_route(
             wacore_binary::Server::Pn | wacore_binary::Server::Lid
         ) {
             return Err(SendError::InvalidRequest(
-                "status retransmission requester must be a PN or LID device".into(),
+                crate::error::InvalidSendRequest::InvalidRecipient {
+                    jid: Some(requester.clone()),
+                    requirement: crate::error::RecipientRequirement::PnOrLidDevice,
+                },
             ));
         }
         RetransmissionRoute::Status
@@ -1928,7 +1941,10 @@ fn validate_retransmission_route(
             wacore_binary::Server::Pn | wacore_binary::Server::Lid
         ) {
             return Err(SendError::InvalidRequest(
-                "broadcast retransmission requester must be a PN or LID device".into(),
+                crate::error::InvalidSendRequest::InvalidRecipient {
+                    jid: Some(requester.clone()),
+                    requirement: crate::error::RecipientRequirement::PnOrLidDevice,
+                },
             ));
         }
         RetransmissionRoute::BroadcastList
@@ -1943,13 +1959,19 @@ fn validate_retransmission_route(
         RetransmissionRoute::Direct
     } else {
         return Err(SendError::InvalidRequest(
-            "unsupported retransmission chat class".into(),
+            crate::error::InvalidSendRequest::WrongChatKind {
+                operation: "retransmission",
+                jid: Some(chat.clone()),
+                required: crate::error::ChatRequirement::SupportedChatClass,
+            },
         ));
     };
 
     if recipient.is_some() && !matches!(route, RetransmissionRoute::Direct) {
         return Err(SendError::InvalidRequest(
-            "recipient is only valid for direct retransmissions".into(),
+            crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::RecipientOnlyForDirectRetransmission,
+            ),
         ));
     }
     if recipient.is_some_and(|recipient| {
@@ -1964,7 +1986,10 @@ fn validate_retransmission_route(
             )
     }) {
         return Err(SendError::InvalidRequest(
-            "retransmission recipient must be a user JID".into(),
+            crate::error::InvalidSendRequest::InvalidRecipient {
+                jid: recipient.cloned(),
+                requirement: crate::error::RecipientRequirement::UserJid,
+            },
         ));
     }
 
@@ -2451,7 +2476,9 @@ impl Client {
             payload_digest: None,
         };
         let bytes = provenance.encode(message).ok_or_else(|| {
-            SendError::InvalidRequest("group history retry record exceeds encoding limits".into())
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::GroupHistoryRetryRecordTooLarge,
+            ))
         })?;
         let gate = Arc::new(async_lock::Mutex::new(()));
         let key = HistoryPayloadKey {
@@ -2829,13 +2856,17 @@ impl Client {
             if request.recipient.is_some() {
                 if !requester_is_local && !request.requester.is_bot() {
                     return Err(SendError::InvalidRequest(
-                        "a direct retransmission recipient is only valid for a local device or bot"
-                            .into(),
+                        crate::error::InvalidSendRequest::InvalidRecipient {
+                            jid: Some(request.requester.clone()),
+                            requirement: crate::error::RecipientRequirement::LocalDeviceOrBot,
+                        },
                     ));
                 }
             } else if requester_is_local {
                 return Err(SendError::InvalidRequest(
-                    "a direct retransmission to another local device requires a recipient".into(),
+                    crate::error::InvalidSendRequest::MissingMaterial(
+                        crate::error::MissingMaterial::RetransmissionRecipient,
+                    ),
                 ));
             }
 
@@ -2846,7 +2877,11 @@ impl Client {
                 .map_err(|error| SendError::Store(wacore::error::BoxedErrorSource::new(error)))?
             {
                 return Err(SendError::InvalidRequest(
-                    "direct retransmission chat does not match its routing identity".into(),
+                    crate::error::InvalidSendRequest::WrongChatKind {
+                        operation: "direct retransmission",
+                        jid: Some(request.chat.clone()),
+                        required: crate::error::ChatRequirement::RoutingIdentityMatch,
+                    },
                 ));
             }
         }
@@ -2891,12 +2926,16 @@ impl Client {
                 Some((Some(retry), payload)) if payload == encoded.as_slice() => Some(retry),
                 Some((Some(_), _)) => {
                     return Err(SendError::InvalidRequest(
-                        "scheduled retransmission must use the original sealed envelope".into(),
+                        crate::error::InvalidSendRequest::MissingMaterial(
+                            crate::error::MissingMaterial::OriginalSealedEnvelope,
+                        ),
                     ));
                 }
                 _ if crate::ScheduledMessage::from_message(&request.message).is_some() => {
                     return Err(SendError::InvalidRequest(
-                        "scheduled retransmission requires the original retry record".into(),
+                        crate::error::InvalidSendRequest::MissingMaterial(
+                            crate::error::MissingMaterial::OriginalRetryRecord,
+                        ),
                     ));
                 }
                 _ => None,
@@ -4055,12 +4094,9 @@ impl Client {
                 .await
             {
                 Ok(authorization) => authorization,
-                Err(SendError::Internal(source))
+                Err(SendError::RetryPreparation(source))
                     if matches!(request.group_info, Some(RetryRoster::Receipt { .. }))
-                        && matches!(
-                            source.downcast_ref::<RetryPrepareError>(),
-                            Some(RetryPrepareError::HistoryRoutingTimeout)
-                        ) =>
+                        && matches!(source.as_ref(), RetryPrepareError::HistoryRoutingTimeout) =>
                 {
                     return Ok(Some(Box::new(request)));
                 }
@@ -12502,14 +12538,16 @@ mod tests {
 
     fn assert_retry_prepare_error(err: &SendError, expected_substr: &str) {
         match err {
-            SendError::Internal(inner) => {
+            SendError::RetryPreparation(inner) => {
                 let msg = inner.to_string();
                 assert!(
                     msg.contains(expected_substr),
                     "expected RetryPrepareError containing {expected_substr:?}, got {msg:?}"
                 );
             }
-            other => panic!("expected SendError::Internal(RetryPrepareError), got {other:?}"),
+            other => {
+                panic!("expected SendError::RetryPreparation(RetryPrepareError), got {other:?}")
+            }
         }
     }
 
@@ -13255,7 +13293,7 @@ mod tests {
             .expect("retry task")
             .expect_err("no Signal session is installed in this synthetic client");
         assert!(
-            !matches!(err, SendError::Internal(ref inner) if inner.is::<RetryPrepareError>()),
+            !matches!(err, SendError::RetryPreparation(_)),
             "PostJoin Notice for a current group member must pass history policy checks, got {err:?}"
         );
     }

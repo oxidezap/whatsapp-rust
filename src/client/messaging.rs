@@ -380,7 +380,10 @@ impl Client {
         if let Some((creator, secret)) = request.encryption {
             if creator.user.is_empty() || !(creator.is_pn() || creator.is_lid()) {
                 return Err(crate::SendError::InvalidRequest(
-                    "invalid original creator".into(),
+                    crate::error::InvalidSendRequest::InvalidRecipient {
+                        jid: Some(creator.clone()),
+                        requirement: crate::error::RecipientRequirement::UserJid,
+                    },
                 ));
             }
             // Secret-specific routing must not enlarge the ordinary edit frame.
@@ -396,7 +399,9 @@ impl Client {
         }
         if to.is_group() && self.is_community_announce_group(to).await? {
             return Err(crate::SendError::InvalidRequest(
-                "community announcement group edits require EditRequest::with_secret and the original message secret".into(),
+                crate::error::InvalidSendRequest::MissingMaterial(
+                    crate::error::MissingMaterial::OriginalMessageSecret,
+                ),
             ));
         }
         self.edit_message_inner(to.clone(), id, move || request.content, stanza_id)
@@ -530,15 +535,21 @@ impl Client {
         // a clear boundary error instead of the cryptic downstream rejection.
         if to.is_newsletter() {
             return Err(SendError::InvalidRequest(
-                "edit_message_encrypted is not valid for newsletters/channels; use newsletter().edit_message"
-                    .into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "edit_message_encrypted",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::NotNewsletter,
+                },
             ));
         }
         if message_secret.len() != 32 {
-            return Err(SendError::InvalidRequest(format!(
-                "message_secret must be exactly 32 bytes, got {}",
-                message_secret.len()
-            )));
+            return Err(SendError::InvalidRequest(
+                crate::error::InvalidSendRequest::InvalidArgument(
+                    crate::error::InvalidArgument::MessageSecretLength {
+                        got: message_secret.len(),
+                    },
+                ),
+            ));
         }
 
         let self_jid = if to.is_group() {

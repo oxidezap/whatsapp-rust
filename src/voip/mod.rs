@@ -60,7 +60,8 @@ pub use audio::{AudioSink, AudioSource, EncodedAudioSink, EncodedAudioSource};
 pub use events::CallEvents;
 pub use facade::{
     AcceptCall, CallHandle, CallLinkCall, CallTermination, GroupBoundCall, OutgoingCall,
-    OutgoingGroupCall, VIDEO_UPGRADE_TIMEOUT,
+    OutgoingGroupCall, ReadyAcceptCall, ReadyCallLinkCall, ReadyGroupBoundCall, ReadyOutgoingCall,
+    ReadyOutgoingGroupCall, VIDEO_UPGRADE_TIMEOUT,
 };
 pub use video::{TimedVideoFrame, VideoFrame, VideoOrientation, VideoSink, VideoSource};
 // Surface core types carried by the facade next to the builders and handle that expose them.

@@ -1643,6 +1643,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for SizingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.sizes
                 .lock()

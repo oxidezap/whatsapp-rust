@@ -659,7 +659,7 @@ mod mobile_transport_tests {
             outbound,
             incoming,
             events,
-            runtime: Arc::new(wacore::runtime::ClockedRuntime::new(
+            runtime: Arc::new(wacore::runtime::ClockedRuntime::new_erased(
                 Arc::new(crate::TokioRuntime),
                 clock,
             )),

@@ -820,6 +820,11 @@ impl ProtocolNode for GroupParticipantResponse {
 }
 
 /// Disappearing-message settings carried by a group's `<ephemeral>` node.
+///
+/// Stays hand-written. The derive reads a non-numeric bound as absent, but
+/// group metadata must reject malformed settings with `InvalidInteger` and
+/// preserve the configured maximum on overflow (see the
+/// `optional_bounded_u32_attr` helper, shared with the size and evolution reads).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupEphemeralSettings {
     pub expiration: Option<u32>,
@@ -3188,6 +3193,10 @@ define_group_property_toggle_iq!(
 // ---------------------------------------------------------------------------
 
 /// Response for a single group in a link/unlink operation.
+///
+/// Parsed by hand in the link/unlink specs. Each row reports its own outcome,
+/// so an `error` attribute that does not parse as `u32` reads as `None` on
+/// that row instead of discarding every other result with it.
 #[derive(Debug, Clone)]
 pub struct LinkedGroupResult {
     pub jid: Jid,
@@ -6576,6 +6585,60 @@ mod tests {
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].jid, sub);
         assert_eq!(result.groups[0].error, Some(406));
+    }
+
+    #[test]
+    fn linked_group_oversized_error_code_keeps_sibling_rows() {
+        // Each row reports its own outcome. An error code that does not fit
+        // u32 reads as None on that row and must not discard the valid rows.
+        let parent: Jid = "120363000000000001@g.us".parse().unwrap();
+        let oversized: Jid = "120363000000000002@g.us".parse().unwrap();
+        let valid: Jid = "120363000000000003@g.us".parse().unwrap();
+
+        let group_row = |jid: &Jid, error: &str| {
+            NodeBuilder::new("group")
+                .attr("jid", jid.to_string())
+                .attr("error", error)
+                .build()
+        };
+
+        let link_response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("links")
+                .children([NodeBuilder::new("link")
+                    .attr("link_type", "sub_group")
+                    .children([
+                        group_row(&oversized, "4294967296"),
+                        group_row(&valid, "406"),
+                    ])
+                    .build()])
+                .build()])
+            .build();
+        let linked = LinkSubgroupsIq::new(&parent, &[oversized.clone(), valid.clone()])
+            .parse_response(&link_response.as_node_ref())
+            .unwrap();
+        assert_eq!(linked.groups.len(), 2);
+        assert_eq!(linked.groups[0].jid, oversized);
+        assert_eq!(linked.groups[0].error, None);
+        assert_eq!(linked.groups[1].jid, valid);
+        assert_eq!(linked.groups[1].error, Some(406));
+
+        let unlink_response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("unlink")
+                .attr("unlink_type", "sub_group")
+                .children([
+                    group_row(&oversized, "4294967296"),
+                    group_row(&valid, "406"),
+                ])
+                .build()])
+            .build();
+        let unlinked = UnlinkSubgroupsIq::new(&parent, &[oversized.clone(), valid.clone()], false)
+            .parse_response(&unlink_response.as_node_ref())
+            .unwrap();
+        assert_eq!(unlinked.groups.len(), 2);
+        assert_eq!(unlinked.groups[0].jid, oversized);
+        assert_eq!(unlinked.groups[0].error, None);
+        assert_eq!(unlinked.groups[1].jid, valid);
+        assert_eq!(unlinked.groups[1].error, Some(406));
     }
 
     #[test]

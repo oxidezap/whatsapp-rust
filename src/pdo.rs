@@ -4128,7 +4128,7 @@ mod tests {
             Arc<MessageInfo>,
         ) {
             let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
-            let runtime = Arc::new(crate::ClockedRuntime::new(
+            let runtime = Arc::new(crate::ClockedRuntime::new_erased(
                 Arc::new(crate::runtime_impl::TokioRuntime),
                 clock,
             ));

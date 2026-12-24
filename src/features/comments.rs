@@ -98,10 +98,11 @@ impl<'a> Comments<'a> {
         let (author, secret) = client
             .resolve_outgoing_addon_parent(chat, &parent_key)
             .await?;
-        let parent_id = parent_key
-            .id
-            .clone()
-            .ok_or_else(|| SendError::InvalidRequest("parent message key missing id".into()))?;
+        let parent_id = parent_key.id.clone().ok_or_else(|| {
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingKeyField(
+                crate::error::KeyField::MessageId,
+            ))
+        })?;
         // WA Web comments are authored under the LID identity
         // (getMeLidUserOrThrow); fall back to PN only when no LID is known.
         let commenter = client
@@ -179,17 +180,45 @@ impl Client {
         &self,
         target: &wa::MessageKey,
     ) -> Result<Node, SendError> {
-        let id = target
-            .id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| SendError::InvalidRequest("comment thread key has no id".into()))?;
-        let author = target
-            .participant
-            .as_deref()
-            .and_then(|participant| participant.parse::<Jid>().ok())
-            .map(|participant| participant.to_non_ad())
-            .ok_or_else(|| SendError::InvalidRequest("comment thread key has no author".into()))?;
+        // Empty and malformed are different refusals from absent: keep
+        // them apart so the caller fixes the field it actually sent.
+        let id = match target.id.as_deref() {
+            Some(id) if !id.is_empty() => id,
+            Some(_) => {
+                return Err(SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::EmptyField(
+                        crate::error::EmptyField::MessageId,
+                    ),
+                ));
+            }
+            None => {
+                return Err(SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::MissingKeyField(
+                        crate::error::KeyField::MessageId,
+                    ),
+                ));
+            }
+        };
+        let author = match target.participant.as_deref() {
+            Some(participant) => match participant.parse::<Jid>() {
+                Ok(participant) => participant.to_non_ad(),
+                Err(_) => {
+                    return Err(SendError::InvalidRequest(
+                        crate::error::InvalidSendRequest::InvalidKeyFieldValue {
+                            field: crate::error::KeyField::Author,
+                            value: participant.to_owned(),
+                        },
+                    ));
+                }
+            },
+            None => {
+                return Err(SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::MissingKeyField(
+                        crate::error::KeyField::Author,
+                    ),
+                ));
+            }
+        };
         let lid = if author.is_lid() {
             Some(author)
         } else if self.pn().is_some_and(|own| own.to_non_ad() == author) {
@@ -200,7 +229,9 @@ impl Client {
                 .map(|entry| Jid::lid_device(entry.lid.as_ref(), 0))
         };
         let lid = lid.ok_or_else(|| {
-            SendError::InvalidRequest("no LID for the comment thread author".into())
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                crate::error::MissingMaterial::AuthorLid,
+            ))
         })?;
         Ok(NodeBuilder::new("meta")
             .attr("thread_msg_id", id)

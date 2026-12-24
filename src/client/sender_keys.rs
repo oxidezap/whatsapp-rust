@@ -46,7 +46,8 @@ impl RetryRecord {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum SenderKeyResetError {
+#[non_exhaustive]
+pub enum SenderKeyResetError {
     #[error("{0}")]
     Store(#[from] wacore::store::error::StoreError),
     #[error("sender-key tracker clear failed ({clear}); fallback read failed: {fallback}")]

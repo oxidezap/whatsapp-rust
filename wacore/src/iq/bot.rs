@@ -19,7 +19,7 @@
 
 use crate::WireEnum;
 use crate::download::{Downloadable, MediaType};
-use crate::iq::node::{IqParseError, optional_attr, required_child};
+use crate::iq::node::{IqParseError, required_child};
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
@@ -28,7 +28,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Jid, Node, NodeContent, NodeContentRef, NodeRef, Server};
+use wacore_binary::{Jid, NodeContent, NodeRef, Server};
 
 /// IQ namespace for bot directory operations.
 pub const BOT_IQ_NAMESPACE: &str = "bot";
@@ -55,6 +55,15 @@ pub enum BotParseError {
         tag: &'static str,
         attribute: &'static str,
     },
+    #[error("expected <{expected}>, got <{actual}>")]
+    UnexpectedTag {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("attribute '{name}' value exceeds u32::MAX")]
+    AttributeOverflow { name: &'static str },
+    #[error("{0}")]
+    UnknownWireValue(#[from] crate::protocol::UnknownWireValue),
     #[error("<bot v=\"2\"> is missing its <default> child")]
     MissingDefault,
     #[error("<bot v=\"3\"> is missing the bhash attribute")]
@@ -65,6 +74,27 @@ pub enum BotParseError {
     Binary(#[from] wacore_binary::error::BinaryError),
     #[error("{0}")]
     Node(#[from] crate::protocol::ProtocolNodeError),
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for BotParseError {
+    fn from_node_error(tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        match error {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name } => {
+                Self::MissingAttribute {
+                    tag,
+                    attribute: name,
+                }
+            }
+            crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            crate::protocol::ProtocolNodeError::AttributeOverflow { name } => {
+                Self::AttributeOverflow { name }
+            }
+            crate::protocol::ProtocolNodeError::Binary(e) => Self::Binary(e),
+            crate::protocol::ProtocolNodeError::UnknownWireValue(e) => Self::UnknownWireValue(e),
+        }
+    }
 }
 
 /// Protocol version WhatsApp Web asks for. The official client pins `"2"` on
@@ -140,82 +170,39 @@ pub enum BotThemeMode {
 /// Wire format:
 /// `<theme mode="light"><background>…</background><primary_text>…</primary_text>
 ///  <secondary_text>…</secondary_text></theme>`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "theme", error = "BotParseError", empty_children)]
 #[non_exhaustive]
 pub struct BotTheme {
+    #[attr(name = "mode", string_enum)]
     pub mode: BotThemeMode,
+    #[child(name = "background", text)]
     pub background: Option<String>,
+    #[child(name = "primary_text", text)]
     pub primary_text: Option<String>,
+    #[child(name = "secondary_text", text)]
     pub secondary_text: Option<String>,
-}
-
-fn node_text(node: &NodeRef<'_>) -> Option<String> {
-    match node.content.as_ref() {
-        Some(NodeContentRef::String(s)) => Some(s.to_string()),
-        Some(NodeContentRef::Bytes(b)) => std::str::from_utf8(b).ok().map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-fn text_child(node: &NodeRef<'_>, tag: &str) -> Option<String> {
-    node.get_optional_child(tag).and_then(node_text)
-}
-
-fn text_node(tag: &'static str, value: String) -> Node {
-    NodeBuilder::new(tag).string_content(value).build()
-}
-
-impl ProtocolNode for BotTheme {
-    type Error = BotParseError;
-
-    fn tag(&self) -> &'static str {
-        "theme"
-    }
-
-    fn into_node(self) -> Node {
-        let mut children = Vec::with_capacity(3);
-        if let Some(background) = self.background {
-            children.push(text_node("background", background));
-        }
-        if let Some(primary_text) = self.primary_text {
-            children.push(text_node("primary_text", primary_text));
-        }
-        if let Some(secondary_text) = self.secondary_text {
-            children.push(text_node("secondary_text", secondary_text));
-        }
-        NodeBuilder::new("theme")
-            .attr("mode", self.mode.as_str())
-            .children(children)
-            .build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let mode = optional_attr(node, "mode").ok_or(BotParseError::MissingAttribute {
-            tag: "theme",
-            attribute: "mode",
-        })?;
-        Ok(Self {
-            mode: BotThemeMode::from(mode.as_ref()),
-            background: text_child(node, "background"),
-            primary_text: text_child(node, "primary_text"),
-            secondary_text: text_child(node, "secondary_text"),
-        })
-    }
 }
 
 /// One bot in the directory.
 ///
 /// Wire format: `<bot jid="…" persona_id="…" card_title="…" count="…">…themes…</bot>`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "bot", error = "BotParseError")]
 #[non_exhaustive]
 pub struct BotListEntry {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
     /// Identifier to hand to the bot-profile MEX operation.
+    #[attr(name = "persona_id")]
     pub persona_id: String,
     /// `v="3"` only.
+    #[attr(name = "card_title", optional)]
     pub card_title: Option<String>,
+    #[attr(name = "count", u64, optional)]
     pub count: Option<u64>,
     /// `v="2"` only; empty otherwise.
+    #[child(name = "theme")]
     pub themes: Vec<BotTheme>,
 }
 
@@ -231,104 +218,22 @@ impl BotListEntry {
     }
 }
 
-impl ProtocolNode for BotListEntry {
-    type Error = BotParseError;
-
-    fn tag(&self) -> &'static str {
-        "bot"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("bot")
-            .attr("jid", self.jid.to_string())
-            .attr("persona_id", &self.persona_id);
-        if let Some(card_title) = self.card_title {
-            builder = builder.attr("card_title", card_title);
-        }
-        if let Some(count) = self.count {
-            builder = builder.attr("count", count.to_string());
-        }
-        if !self.themes.is_empty() {
-            builder = builder.children(self.themes.into_iter().map(ProtocolNode::into_node));
-        }
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let mut attrs = node.attrs();
-        let jid = attrs.required_jid("jid")?;
-        let persona_id = attrs
-            .optional_string("persona_id")
-            .ok_or(BotParseError::MissingAttribute {
-                tag: "bot",
-                attribute: "persona_id",
-            })?
-            .to_string();
-        let card_title = attrs.optional_string("card_title").map(|v| v.to_string());
-        let count = attrs.optional_u64("count");
-        let themes = node
-            .get_children_by_tag("theme")
-            .map(BotTheme::try_from_node_ref)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            jid,
-            persona_id,
-            card_title,
-            count,
-            themes,
-        })
-    }
-}
-
 /// A display group of bots.
 ///
 /// Wire format: `<section name="…" type="all" display_type="listview">…bots…</section>`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "section", error = "BotParseError", empty_children)]
 #[non_exhaustive]
 pub struct BotListSection {
-    pub name: Option<String>,
+    #[attr(name = "type", string_enum)]
     pub section_type: BotSectionType,
+    #[attr(name = "name", optional)]
+    pub name: Option<String>,
     /// `v="3"` only.
+    #[attr(name = "display_type", string_enum, optional)]
     pub display_type: Option<BotSectionDisplayType>,
+    #[child(name = "bot")]
     pub bots: Vec<BotListEntry>,
-}
-
-impl ProtocolNode for BotListSection {
-    type Error = BotParseError;
-
-    fn tag(&self) -> &'static str {
-        "section"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("section").attr("type", self.section_type.as_str());
-        if let Some(name) = self.name {
-            builder = builder.attr("name", name);
-        }
-        if let Some(display_type) = self.display_type {
-            builder = builder.attr("display_type", display_type.as_str());
-        }
-        builder
-            .children(self.bots.into_iter().map(ProtocolNode::into_node))
-            .build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let section_type = optional_attr(node, "type").ok_or(BotParseError::MissingAttribute {
-            tag: "section",
-            attribute: "type",
-        })?;
-        Ok(Self {
-            name: optional_attr(node, "name").map(|v| v.to_string()),
-            section_type: BotSectionType::from(section_type.as_ref()),
-            display_type: optional_attr(node, "display_type")
-                .map(|v| BotSectionDisplayType::from(v.as_ref())),
-            bots: node
-                .get_children_by_tag("bot")
-                .map(BotListEntry::try_from_node_ref)
-                .collect::<Result<Vec<_>, _>>()?,
-        })
-    }
 }
 
 /// The bot the client offers by default.
@@ -360,16 +265,40 @@ impl BotDefault {
 /// only uses `type` for presentation, so filtering to `type="all"` here would
 /// silently drop the bots that a `category` or `featured` section is the sole
 /// carrier of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(
+    tag = "bot",
+    error = "BotParseError",
+    empty_children,
+    validate = "validate"
+)]
 #[non_exhaustive]
 pub struct BotList {
+    #[attr(name = "v", string_enum)]
     pub version: BotListVersion,
     /// Cache handle for the directory; `v="3"` only.
+    #[attr(name = "bhash", optional)]
     pub bhash: Option<String>,
     /// The bot the client should offer by default. Mandatory in `v="2"`,
     /// optional in `v="3"`, and not necessarily repeated inside a section.
+    #[child(name = "default")]
     pub default_bot: Option<BotDefault>,
+    #[child(name = "section")]
     pub sections: Vec<BotListSection>,
+}
+
+impl BotList {
+    // Each version has one attribute the other does not require, and the official
+    // parser rejects its whole variant when that one is absent: <default> for v2,
+    // bhash for v3. An unknown version is an unknown contract, so it is held to
+    // neither rule.
+    fn validate(&self) -> Result<(), BotParseError> {
+        match self.version {
+            BotListVersion::V2 if self.default_bot.is_none() => Err(BotParseError::MissingDefault),
+            BotListVersion::V3 if self.bhash.is_none() => Err(BotParseError::MissingBhash),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl BotList {
@@ -400,62 +329,6 @@ impl BotList {
     /// The default bot's JID, if the server named one.
     pub fn default_jid(&self) -> Option<&Jid> {
         self.default_bot.as_ref().map(|bot| &bot.jid)
-    }
-}
-
-impl ProtocolNode for BotList {
-    type Error = BotParseError;
-
-    fn tag(&self) -> &'static str {
-        "bot"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("bot").attr("v", self.version.as_str());
-        if let Some(bhash) = self.bhash {
-            builder = builder.attr("bhash", bhash);
-        }
-        let mut children = Vec::with_capacity(self.sections.len() + 1);
-        if let Some(default_bot) = self.default_bot {
-            children.push(default_bot.into_node());
-        }
-        children.extend(self.sections.into_iter().map(ProtocolNode::into_node));
-        builder.children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let version = optional_attr(node, "v").ok_or(BotParseError::MissingAttribute {
-            tag: "bot",
-            attribute: "v",
-        })?;
-        let version = BotListVersion::from(version.as_ref());
-        let default_bot = node
-            .get_optional_child("default")
-            .map(BotDefault::try_from_node_ref)
-            .transpose()?;
-        let bhash = optional_attr(node, "bhash").map(|v| v.to_string());
-        // Each version has one attribute the other does not require, and the official
-        // parser rejects its whole variant when that one is absent: <default> for v2,
-        // bhash for v3. An unknown version is an unknown contract, so it is held to
-        // neither rule.
-        match version {
-            BotListVersion::V2 if default_bot.is_none() => {
-                return Err(BotParseError::MissingDefault);
-            }
-            BotListVersion::V3 if bhash.is_none() => {
-                return Err(BotParseError::MissingBhash);
-            }
-            _ => {}
-        }
-        Ok(Self {
-            version,
-            bhash,
-            default_bot,
-            sections: node
-                .get_children_by_tag("section")
-                .map(BotListSection::try_from_node_ref)
-                .collect::<Result<Vec<_>, _>>()?,
-        })
     }
 }
 
@@ -817,6 +690,7 @@ fn is_valid_whatsapp_net_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wacore_binary::Node;
 
     fn bot_node(jid: &str, persona_id: &str) -> NodeBuilder {
         NodeBuilder::new("bot")

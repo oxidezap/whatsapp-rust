@@ -487,6 +487,11 @@ async fn cancelling_active_prefetch_stops_io_and_releases_its_reservation() {
     struct ObservedRuntime(mpsc::Sender<()>);
     #[async_trait::async_trait]
     impl Runtime for ObservedRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn yield_now(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
             crate::TokioRuntime.yield_now()
         }
@@ -753,7 +758,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     let round = Box::pin(client.sync_collections_batched_inner(
         vec![WAPatchName::RegularHigh, WAPatchName::RegularLow],
         client.sync_scope(None),
-        false,
+        Default::default(),
         &mut outcome,
         None,
         false,
@@ -810,7 +815,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     let round = Box::pin(client.sync_collections_batched_inner(
         vec![WAPatchName::RegularHigh],
         client.sync_scope(None),
-        false,
+        Default::default(),
         &mut outcome,
         None,
         false,
@@ -937,7 +942,7 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
                     WAPatchName::Regular,
                 ],
                 scope,
-                false,
+                Default::default(),
                 &mut outcome,
                 None,
                 true,

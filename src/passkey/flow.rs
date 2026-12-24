@@ -23,8 +23,11 @@ use log::warn;
 use rand::RngExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use wacore::libsignal::protocol::KeyPair;
-use wacore::shortcake::ShortcakeUtils;
+use wacore::libsignal::protocol::{IdentityKey, KeyPair, PublicKey};
+use wacore::shortcake::{
+    AdvSecret, CompanionNonce, HandoffKey, PairingEncryptionKey, PairingHandoffProof,
+    ShortcakeUtils,
+};
 use wacore::stanza::wire_tags::NotificationType;
 use wacore::sync_marker::MaybeSendSync;
 use wacore_binary::builder::NodeBuilder;
@@ -50,8 +53,8 @@ const CODE_GROUP_LEN: usize = 4;
 /// and the reported platform.
 #[derive(Clone)]
 struct DeviceMaterial {
-    noise_public: [u8; 32],
-    identity_public: [u8; 32],
+    noise_public: PublicKey,
+    identity_public: IdentityKey,
     device_type: wa::device_props::PlatformType,
 }
 
@@ -62,7 +65,7 @@ struct DeviceMaterial {
 trait ShortcakeIo: MaybeSendSync {
     async fn query(&self, query: InfoQuery<'static>) -> Result<Arc<OwnedNodeRef>, PasskeyError>;
     fn device_material(&self) -> Result<DeviceMaterial, PasskeyError>;
-    async fn commit_adv_secret(&self, secret: [u8; 32]);
+    async fn commit_adv_secret(&self, secret: AdvSecret);
 }
 
 #[derive(PartialEq, Eq)]
@@ -78,13 +81,13 @@ enum Stage {
 /// abandoned attempt never rotates to a secret the primary never received.
 struct ShortcakeSession {
     keypair: KeyPair,
-    companion_nonce: [u8; 32],
+    companion_nonce: CompanionNonce,
     pairing_ref: String,
     device_type: wa::device_props::PlatformType,
-    new_adv_secret: [u8; 32],
+    new_adv_secret: AdvSecret,
     skip_handoff_ux: bool,
     stage: Stage,
-    encryption_key: Option<[u8; 32]>,
+    encryption_key: Option<PairingEncryptionKey>,
 }
 
 impl ShortcakeSession {
@@ -93,19 +96,19 @@ impl ShortcakeSession {
     async fn open(
         io: &dyn ShortcakeIo,
         assertion: Assertion,
-        handoff_key: Option<[u8; 32]>,
+        handoff_key: Option<HandoffKey>,
     ) -> Result<Self, PasskeyError> {
         let device_type = io.device_material()?.device_type;
         let pairing_ref = fetch_ref(io).await?;
 
         let keypair = ShortcakeUtils::generate_companion_ephemeral_keypair();
         let companion_nonce = ShortcakeUtils::generate_companion_nonce();
-        let mut new_adv_secret = [0u8; 32];
-        rand::make_rng::<rand::rngs::StdRng>().fill(&mut new_adv_secret);
+        let mut new_adv_secret_bytes = [0u8; 32];
+        rand::make_rng::<rand::rngs::StdRng>().fill(&mut new_adv_secret_bytes);
+        let new_adv_secret = AdvSecret::from_bytes(new_adv_secret_bytes);
 
-        let companion_pub = *keypair.public_key.public_key_bytes();
         let identity = ShortcakeUtils::build_companion_ephemeral_identity(
-            &companion_pub,
+            &keypair.public_key,
             device_type,
             &pairing_ref,
         );
@@ -160,7 +163,7 @@ impl ShortcakeSession {
             .map_err(|e| PasskeyError::Flow(format!("primary ephemeral identity: {e}")))?;
 
         let nonce_node = NodeBuilder::new(TAG_COMPANION_NONCE)
-            .bytes(self.companion_nonce.to_vec())
+            .bytes(self.companion_nonce.as_bytes().to_vec())
             .build();
         io.query(InfoQuery::set(
             MD_NAMESPACE,
@@ -249,7 +252,7 @@ pub(crate) struct PasskeyState {
 struct PasskeyFlowState {
     /// HMAC key from the pre-rotation ADV secret; presence marks the re-link path
     /// that lets the server skip the verification-code UX. Consumed once.
-    handoff_key: Option<[u8; 32]>,
+    handoff_key: Option<HandoffKey>,
     session: Option<ShortcakeSession>,
     authenticator: Option<Arc<dyn PasskeyAuthenticator>>,
 }
@@ -319,7 +322,7 @@ fn build_prologue_node(
     credential_id: Vec<u8>,
     webauthn_assertion: Vec<u8>,
     prologue_payload: Vec<u8>,
-    handoff_proof: Option<[u8; 32]>,
+    handoff_proof: Option<PairingHandoffProof>,
 ) -> Node {
     let mut children = vec![
         NodeBuilder::new(TAG_CREDENTIAL_ID)
@@ -335,7 +338,7 @@ fn build_prologue_node(
     if let Some(proof) = handoff_proof {
         children.push(
             NodeBuilder::new(TAG_PAIRING_HANDOFF_PROOF)
-                .bytes(proof.to_vec())
+                .bytes(proof.into_bytes().to_vec())
                 .build(),
         );
     }
@@ -385,11 +388,9 @@ impl ShortcakeIo for Client {
 
     fn device_material(&self) -> Result<DeviceMaterial, PasskeyError> {
         let snapshot = self.persistence_manager.get_device_snapshot();
-        let noise_public = *snapshot.noise_key.public_key.public_key_bytes();
-        let identity_public = *snapshot.identity_key.public_key.public_key_bytes();
         Ok(DeviceMaterial {
-            noise_public,
-            identity_public,
+            noise_public: snapshot.noise_key.public_key,
+            identity_public: IdentityKey::new(snapshot.identity_key.public_key),
             device_type: snapshot
                 .device_props
                 .platform_type
@@ -397,9 +398,9 @@ impl ShortcakeIo for Client {
         })
     }
 
-    async fn commit_adv_secret(&self, secret: [u8; 32]) {
+    async fn commit_adv_secret(&self, secret: AdvSecret) {
         self.persistence_manager
-            .process_command(DeviceCommand::SetAdvSecretKey(secret))
+            .process_command(DeviceCommand::SetAdvSecretKey(secret.into_bytes()))
             .await;
     }
 }
@@ -555,9 +556,11 @@ async fn drive_passkey_request(client: &Arc<Client>, options_json: String) {
     let previously_linked =
         snapshot.account.is_some() || snapshot.pn.is_some() || snapshot.lid.is_some();
     let handoff_key = if previously_linked {
-        ShortcakeUtils::derive_pairing_handoff_hmac_key(&snapshot.adv_secret_key)
-            .inspect_err(|e| warn!("failed to derive pairing-handoff key: {e}"))
-            .ok()
+        ShortcakeUtils::derive_pairing_handoff_hmac_key(&AdvSecret::from_bytes(
+            snapshot.adv_secret_key,
+        ))
+        .inspect_err(|e| warn!("failed to derive pairing-handoff key: {e}"))
+        .ok()
     } else {
         None
     };
@@ -648,6 +651,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use wacore::libsignal::protocol::PublicKey;
+    use wacore::shortcake::SharedSecret;
     use wacore::stanza::wire_tags::NotificationType;
     use waproto::protobuf::Message as _;
     use waproto::whatsapp as wa;
@@ -679,7 +683,7 @@ mod tests {
         pairing_ref: String,
         options_json: String,
         sent: Mutex<Vec<Node>>,
-        committed: Mutex<Option<[u8; 32]>>,
+        committed: Mutex<Option<AdvSecret>>,
     }
 
     impl MockIo {
@@ -739,7 +743,7 @@ mod tests {
             Ok(self.device.clone())
         }
 
-        async fn commit_adv_secret(&self, secret: [u8; 32]) {
+        async fn commit_adv_secret(&self, secret: AdvSecret) {
             *self.committed.lock().unwrap() = Some(secret);
         }
     }
@@ -752,8 +756,10 @@ mod tests {
     async fn full_handshake_drives_the_iq_sequence_and_delivers_the_committed_secret() {
         // Companion static keys (arbitrary but distinct) + a primary playing the peer.
         let device = DeviceMaterial {
-            noise_public: [0x11; 32],
-            identity_public: [0x12; 32],
+            noise_public: PublicKey::from_djb_public_key_bytes(&[0x11; 32]).unwrap(),
+            identity_public: IdentityKey::new(
+                PublicKey::from_djb_public_key_bytes(&[0x12; 32]).unwrap(),
+            ),
             device_type: wa::device_props::PlatformType::CHROME,
         };
         let io = MockIo {
@@ -765,7 +771,7 @@ mod tests {
         };
 
         // A re-link: pass a handoff key so the prologue carries the proof.
-        let handoff_key = [0x55u8; 32];
+        let handoff_key = HandoffKey::from_bytes([0x55u8; 32]);
         let assertion = Assertion {
             assertion_json: br#"{"type":"public-key"}"#.to_vec(),
             credential_id: b"cred-id".to_vec(),
@@ -843,7 +849,7 @@ mod tests {
             .calculate_agreement(&PublicKey::from_djb_public_key_bytes(&companion_eph_pub).unwrap())
             .unwrap();
         let key = ShortcakeUtils::derive_encryption_key_from_shared_secret(
-            &shared,
+            &SharedSecret::from_bytes(shared),
             wa::device_props::PlatformType::CHROME,
             "REF-XYZ",
         )
@@ -856,7 +862,7 @@ mod tests {
         let iv: [u8; 12] = epr.iv.unwrap().as_slice().try_into().unwrap();
         let mut plaintext = Vec::new();
         wacore::libsignal::crypto::aes_256_gcm_decrypt(
-            &key,
+            key.as_bytes(),
             &iv,
             b"",
             &epr.encrypted_payload.unwrap(),
@@ -864,10 +870,10 @@ mod tests {
         )
         .unwrap();
         let pr = wa::PairingRequest::decode_from_slice(plaintext.as_slice()).unwrap();
-        assert_eq!(pr.adv_secret.as_deref(), Some(&committed[..]));
+        assert_eq!(pr.adv_secret.as_deref(), Some(&committed.as_bytes()[..]));
         assert_eq!(
             pr.companion_public_key.as_deref(),
-            Some(&device.noise_public[..])
+            Some(&device.noise_public.public_key_bytes()[..])
         );
     }
 
@@ -877,10 +883,10 @@ mod tests {
         // A session that hasn't reached the confirmation stage yet.
         client.passkey().flow.lock().await.session = Some(ShortcakeSession {
             keypair: KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()),
-            companion_nonce: [0; 32],
+            companion_nonce: CompanionNonce::from_bytes([0; 32]),
             pairing_ref: "r".into(),
             device_type: wa::device_props::PlatformType::CHROME,
-            new_adv_secret: [1; 32],
+            new_adv_secret: AdvSecret::from_bytes([1; 32]),
             skip_handoff_ux: false,
             stage: Stage::AwaitingPrimaryIdentity,
             encryption_key: None,
@@ -1044,7 +1050,7 @@ mod tests {
             b"cred-id".to_vec(),
             b"{\"type\":\"public-key\"}".to_vec(),
             b"prologue-proto".to_vec(),
-            Some([0x42; 32]),
+            Some(PairingHandoffProof::from_bytes([0x42; 32])),
         );
         let nr = node.as_node_ref();
         assert_eq!(nr.tag.as_ref(), TAG_PASSKEY_PROLOGUE);

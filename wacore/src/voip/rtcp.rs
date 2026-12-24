@@ -741,6 +741,7 @@ impl RtpReceptionStats {
             if ahead == 0 {
                 self.adapt_window(0);
                 self.settle();
+                self.frame_span = None;
                 return false;
             }
             if ahead < 0x8000 {
@@ -772,6 +773,7 @@ impl RtpReceptionStats {
                 } else if behind < SEEN_SEQUENCE_BITS && self.is_seen(behind) {
                     self.adapt_window(behind as u32);
                     self.settle();
+                    self.frame_span = None;
                     return false;
                 }
                 if behind < SEEN_SEQUENCE_BITS {
@@ -1420,6 +1422,49 @@ mod frame_span_tests {
         observe(&mut stats, 1, 1_000, SSRC);
         observe(&mut stats, 2, 1_000, SSRC);
         assert_eq!(stats.frame_span(), None);
+    }
+
+    #[test]
+    fn duplicate_of_max_sequence_clears_frame_span() {
+        let mut stats = RtpReceptionStats::default();
+        observe(&mut stats, 1, 1_000, SSRC);
+        observe(&mut stats, 2, 1_960, SSRC);
+        assert_eq!(stats.frame_span(), Some(960));
+
+        assert!(!stats.observe(SSRC, 2, 1_960, 180, CLOCK));
+        assert_eq!(
+            stats.frame_span(),
+            None,
+            "a duplicate of the newest packet must not borrow the previous packet's span"
+        );
+
+        // The timestamp baseline stays on packet 2 so the next in-order packet still measures 960.
+        observe(&mut stats, 3, 2_920, SSRC);
+        assert_eq!(stats.frame_span(), Some(960));
+    }
+
+    #[test]
+    fn duplicate_of_earlier_seen_sequence_clears_frame_span() {
+        let mut stats = RtpReceptionStats::default();
+        // A reordered arrival grows the reorder window to 2, and missing packet 5 keeps the
+        // settle cursor at 5 while packets 6 and 7 are tracked as seen inside the window.
+        observe(&mut stats, 1, 1_000, SSRC);
+        observe(&mut stats, 4, 3_880, SSRC);
+        observe(&mut stats, 2, 1_960, SSRC);
+        observe(&mut stats, 6, 5_800, SSRC);
+        observe(&mut stats, 7, 6_760, SSRC);
+        assert_eq!(stats.frame_span(), Some(960));
+
+        assert!(!stats.observe(SSRC, 6, 5_800, 180, CLOCK));
+        assert_eq!(
+            stats.frame_span(),
+            None,
+            "a duplicate of an earlier seen packet must not borrow the previous packet's span"
+        );
+
+        // The timestamp baseline stays on packet 7 so the next in-order packet still measures 960.
+        observe(&mut stats, 8, 7_720, SSRC);
+        assert_eq!(stats.frame_span(), Some(960));
     }
 }
 

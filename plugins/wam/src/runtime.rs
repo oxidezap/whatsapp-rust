@@ -635,7 +635,7 @@ impl WamRuntime {
         match self.deliver(writer, uploader, now_secs, &bytes).await {
             Delivery::Accepted => writer.last_upload_secs = Some(now_secs),
             Delivery::Retryable => self.retain(bytes).await,
-            Delivery::Unsendable => {}
+            Delivery::Oversized | Delivery::Permanent => {}
         }
     }
 
@@ -659,7 +659,7 @@ impl WamRuntime {
             );
             self.lock().stats.discarded += 1;
             self.report_buffer_drop();
-            return Delivery::Unsendable;
+            return Delivery::Oversized;
         }
         match uploader.upload(now_secs, bytes).await {
             Ok(()) => {
@@ -694,7 +694,7 @@ impl WamRuntime {
                 if matches!(failure, UploadFailure::Permanent(_)) {
                     self.lock().stats.discarded += 1;
                     self.report_buffer_drop();
-                    return Delivery::Unsendable;
+                    return Delivery::Permanent;
                 }
                 Delivery::Retryable
             }
@@ -816,7 +816,11 @@ impl WamRuntime {
                     // many times.
                     return Drained::AfterAFailure;
                 }
-                Delivery::Unsendable => {
+                Delivery::Permanent => {
+                    let _ = self.forget(buffer.key).await;
+                    return Drained::AfterAFailure;
+                }
+                Delivery::Oversized => {
                     if !self.forget(buffer.key).await {
                         return Drained::WithoutFailing;
                     }
@@ -853,9 +857,11 @@ enum Delivery {
     Accepted,
     /// Refused for a reason that may not repeat, so the buffer is kept.
     Retryable,
-    /// Not worth keeping: the server refused this buffer and will refuse it
-    /// again, or it was never sendable in the first place.
-    Unsendable,
+    /// Past the upload ceiling and never sent, so no cooldown was started.
+    Oversized,
+    /// The server refused this buffer and will refuse it again, starting a
+    /// cooldown.
+    Permanent,
 }
 
 /// A key no retained buffer is using.
@@ -2099,6 +2105,115 @@ mod tests {
         // than nowhere.
         assert_eq!(next_key(&[held(u64::MAX)]), Some(1));
         assert_eq!(next_key(&[held(1), held(2), held(u64::MAX)]), Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_permanent_refusal_during_drain_honors_cooldown_for_remaining_buffers() {
+        let store = Arc::new(InMemoryWamStore::new());
+        for key in [1, 2] {
+            store
+                .put_pending(PendingBuffer {
+                    key,
+                    channel: Channel::Regular,
+                    bytes: vec![b'W', b'A', b'M', 5, 1, 0, 0, key as u8],
+                })
+                .await
+                .expect("seed");
+        }
+        let runtime = WamRuntime::new(WamIdentity::web(), store.clone(), 64);
+        let mut writer = WamWriter::default();
+        let uploader =
+            ScriptedUploader::with([Err(UploadFailure::Permanent("400".into())), Ok(()), Ok(())]);
+
+        runtime
+            .tick(
+                &mut writer,
+                &uploader,
+                1_755_000_000,
+                &mut keep_all(),
+                TickKind::Scheduled,
+            )
+            .await;
+
+        assert_eq!(
+            uploader.seen().len(),
+            1,
+            "the cooldown started by the permanent refusal must hold back remaining buffers"
+        );
+        let pending = store.pending().await.expect("pending");
+        assert_eq!(
+            pending[0].key, 2,
+            "key 1 was forgotten and key 2 stays retained"
+        );
+        assert!(
+            pending.iter().all(|b| b.key != 1),
+            "permanently refused buffer must not remain retained"
+        );
+        let stats = runtime.stats();
+        assert_eq!(stats.discarded, 1);
+        assert_eq!(stats.upload_failures, 1);
+        assert_eq!(stats.uploaded, 0);
+
+        runtime
+            .tick(
+                &mut writer,
+                &uploader,
+                1_755_000_000 + backoff(0),
+                &mut keep_all(),
+                TickKind::Scheduled,
+            )
+            .await;
+
+        let seen = uploader.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1], vec![b'W', b'A', b'M', 5, 1, 0, 0, 2]);
+        assert!(store.pending().await.expect("pending").is_empty());
+        assert_eq!(runtime.stats().uploaded, 2);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_retained_buffer_does_not_block_draining_subsequent_buffers() {
+        let store = Arc::new(InMemoryWamStore::new());
+        store
+            .put_pending(PendingBuffer {
+                key: 1,
+                channel: Channel::Regular,
+                bytes: vec![0u8; MAX_UPLOAD_SIZE + 1],
+            })
+            .await
+            .expect("seed oversized");
+        store
+            .put_pending(PendingBuffer {
+                key: 2,
+                channel: Channel::Regular,
+                bytes: vec![b'W', b'A', b'M', 5, 1, 0, 0, 2],
+            })
+            .await
+            .expect("seed valid");
+        let runtime = WamRuntime::new(WamIdentity::web(), store.clone(), 64);
+        let mut writer = WamWriter::default();
+        let uploader = ScriptedUploader::with([Ok(())]);
+
+        runtime
+            .tick(
+                &mut writer,
+                &uploader,
+                1_755_000_000,
+                &mut keep_all(),
+                TickKind::Scheduled,
+            )
+            .await;
+
+        assert_eq!(
+            uploader.seen().len(),
+            1,
+            "dropping an oversized buffer without contacting the server starts no cooldown"
+        );
+        assert!(store.pending().await.expect("pending").is_empty());
+        let stats = runtime.stats();
+        assert_eq!(stats.discarded, 1);
+        assert_eq!(stats.upload_failures, 0);
+        assert_eq!(stats.uploaded, 1);
     }
 
     #[test]

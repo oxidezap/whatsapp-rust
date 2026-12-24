@@ -26,6 +26,13 @@ mod native {
     // retaining the trait's default spawn_detached implementation.
     struct ExternalRuntime;
     impl Runtime for ExternalRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(
+            &self,
+            future: wacore::runtime::BoxFuture<'static, ()>,
+        ) -> bool {
+            TokioRuntime.try_spawn_detached(future)
+        }
         fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
             TokioRuntime.spawn(future)
         }

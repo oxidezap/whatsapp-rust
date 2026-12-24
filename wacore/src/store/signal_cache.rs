@@ -9813,6 +9813,11 @@ struct IdentityTestRuntime;
 
 #[cfg(test)]
 impl crate::runtime::Runtime for IdentityTestRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, future: crate::runtime::BoxFuture<'static, ()>) -> crate::runtime::AbortHandle {
         let task = tokio::spawn(future);
         crate::runtime::AbortHandle::new(move || task.abort())
