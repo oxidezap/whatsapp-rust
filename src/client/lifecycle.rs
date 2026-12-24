@@ -1568,7 +1568,7 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    if close_cause != wacore::session_engine::lifecycle::CloseCause::Unmarked
+                    if close_cause != wacore::session_engine::lifecycle::CloseCause::UNMARKED
                         && !self.expected_session_disconnect(Ordering::Relaxed)
                         && !intentional
                     {
@@ -1576,13 +1576,11 @@ impl Client {
                         // the stream-error handler or watchdog fired, so
                         // report it instead of swallowing it, with the
                         // stream error code when that is what retired it.
-                        Some(match close_cause {
-                            wacore::session_engine::lifecycle::CloseCause::StreamError(code) => {
-                                DisconnectReason::StreamError {
-                                    code: code.map(|code| code.to_string()),
-                                }
-                            }
-                            _ => DisconnectReason::Unknown,
+                        Some(match close_cause.stream_error_code() {
+                            Some(code) => DisconnectReason::StreamError {
+                                code: code.map(|code| code.to_string()),
+                            },
+                            None => DisconnectReason::Unknown,
                         })
                     } else {
                         debug!("Message loop exited gracefully (expected disconnect).");
@@ -6415,16 +6413,16 @@ mod tests {
         );
         assert_eq!(
             client.close_cause(),
-            wacore::session_engine::lifecycle::CloseCause::Unexpected,
+            wacore::session_engine::lifecycle::CloseCause::UNEXPECTED,
             "watchdog recycle must report as an unexpected disconnect"
         );
         assert_eq!(
             client.take_close_cause(),
-            wacore::session_engine::lifecycle::CloseCause::Unexpected
+            wacore::session_engine::lifecycle::CloseCause::UNEXPECTED
         );
         assert_eq!(
             client.close_cause(),
-            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            wacore::session_engine::lifecycle::CloseCause::UNMARKED,
             "the close cause is consumed, not inherited by the next connection"
         );
         // A watchdog verdict for a retired generation marks nothing.
@@ -6433,7 +6431,7 @@ mod tests {
             .await;
         assert_eq!(
             client.close_cause(),
-            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            wacore::session_engine::lifecycle::CloseCause::UNMARKED,
             "a stale watchdog must not mark the next connection"
         );
     }

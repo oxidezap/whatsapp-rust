@@ -3806,7 +3806,7 @@ impl Client {
                         );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
-                        stream_error_close = Some(code.parse::<u16>().ok());
+                        stream_error_close = Some(None);
                     } else if let Some(ack) = node.get_optional_child("ack") {
                         warn!(
                             "Stream error carrying {}: the server is \

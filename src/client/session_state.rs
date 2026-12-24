@@ -157,8 +157,9 @@ impl Client {
     }
 
     pub(crate) fn mark_stream_error_close(&self, code: Option<u16>) {
-        self.session_state
-            .transition(Ordering::SeqCst, |state| state.mark_stream_error_close(code));
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            state.mark_stream_error_close(code)
+        });
     }
 
     #[cfg(test)]
