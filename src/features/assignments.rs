@@ -11,7 +11,6 @@ use std::sync::Arc;
 use wa::syncd_mutation::SyncdOperation;
 use wacore::appstate::schemas;
 use wacore::store::error::{Result as StoreResult, StoreError};
-use wacore::store::traits::Backend;
 pub use wacore::types::events::BusinessAgent;
 use wacore::types::events::{ChatAssignmentUpdate, DeviceAgentUpdate, Event};
 use wacore_binary::Jid;
@@ -648,13 +647,17 @@ pub enum ChatAssignmentsReadiness {
 #[non_exhaustive]
 pub struct ChatAssignment {
     pub chat_jid: Jid,
-    /// The owning agent's ID. The agent record itself may not have
-    /// synced yet, so this ID is not guaranteed to appear in
+    /// The owning agent's ID, or `None` for an explicit clear
+    /// (unassignment). A clear is kept, not dropped: recorded under
+    /// one alias form, it can supersede an older assignment under
+    /// the other form, and dropping it would report that older
+    /// owner as current. The agent record itself may not have
+    /// synced yet, so an ID here is not guaranteed to appear in
     /// [`ChatAssignmentsView::agents`].
-    pub agent_id: String,
+    pub agent_id: Option<String>,
     /// Orders competing alias forms (PN and LID) of the same chat:
-    /// when both forms carry an assignment, the higher sequence is
-    /// the later one. Only relative order within one view matters.
+    /// when both forms carry an entry, the higher sequence is the
+    /// later one. Only relative order within one view matters.
     pub sequence: u64,
 }
 
@@ -669,9 +672,9 @@ pub struct ChatAssignment {
 /// whole. Agents include soft-deleted records, sorted by ID, with
 /// `is_me` and the primary agent's name resolved from the stored
 /// device exactly as [`ChatAssignments::agents`] resolves them.
-/// Assignments are sorted lexically by chat JID; explicit clears
-/// (unassigned chats) are omitted, and both alias forms of a chat
-/// may appear (see [`ChatAssignment::sequence`]).
+/// Assignments are sorted lexically by chat JID and include
+/// explicit clears; both alias forms of a chat may appear, with
+/// [`ChatAssignment::sequence`] ordering them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct ChatAssignmentsView {
@@ -687,7 +690,10 @@ impl ChatAssignmentsView {
     /// backend does not persist the directory. A row that cannot be
     /// decoded is a typed [`StoreError::Serialization`], the same
     /// error the live reads report for it.
-    pub async fn read_persisted<B: Backend + ?Sized>(backend: &B) -> StoreResult<Option<Self>> {
+    pub async fn read_persisted<B: wacore::store::traits::Backend + ?Sized>(
+        backend: &B,
+    ) -> StoreResult<Option<Self>> {
+        use wacore::store::traits::{AppSyncStore, DeviceStore};
         let Some(bytes) = backend.read_business_directory().await? else {
             return Ok(None);
         };
@@ -696,11 +702,14 @@ impl ChatAssignmentsView {
         // primary agent's name); a store whose device row is gone
         // still yields its directory, unresolved.
         let device = backend.load().await?;
-        Ok(Some(Self::from_directory(&directory, device.as_ref())))
+        Ok(Some(Self::from_directory(&directory, device.as_ref())?))
     }
 
-    fn from_directory(directory: &Directory, device: Option<&wacore::store::Device>) -> Self {
-        Self {
+    fn from_directory(
+        directory: &Directory,
+        device: Option<&wacore::store::Device>,
+    ) -> StoreResult<Self> {
+        Ok(Self {
             readiness: ChatAssignmentsReadiness::Incomplete,
             agents: directory
                 .sorted_agents()
@@ -710,16 +719,15 @@ impl ChatAssignmentsView {
             assignments: directory
                 .sorted_chats()
                 .into_iter()
-                .filter(|(_, entry)| !entry.agent.is_empty())
-                .filter_map(|(key, entry)| {
-                    Some(ChatAssignment {
-                        chat_jid: key.parse().ok()?,
-                        agent_id: entry.agent.clone(),
+                .map(|(key, entry)| {
+                    Ok(ChatAssignment {
+                        chat_jid: parse_persisted_chat_key(key)?,
+                        agent_id: (!entry.agent.is_empty()).then(|| entry.agent.clone()),
                         sequence: entry.sequence & !LIVE_ORDER_TAG,
                     })
                 })
-                .collect(),
-        }
+                .collect::<StoreResult<Vec<_>>>()?,
+        })
     }
 }
 
@@ -738,7 +746,30 @@ fn decode_directory(bytes: &[u8]) -> StoreResult<Directory> {
             "nested pending directory comparison",
         ))));
     }
+    // Chat keys deserialize as plain strings; sync only ever writes
+    // JIDs, so a key that is not one is corruption, reported typed
+    // instead of silently dropping that assignment from every read.
+    for key in directory.chats.keys().chain(
+        directory
+            .pending
+            .iter()
+            .flat_map(|pending| pending.chats.keys()),
+    ) {
+        parse_persisted_chat_key(key)?;
+    }
     Ok(directory)
+}
+
+fn parse_persisted_chat_key(key: &str) -> StoreResult<Jid> {
+    key.parse::<Jid>()
+        .ok()
+        .filter(|jid| !jid.user.is_empty())
+        .ok_or_else(|| {
+            StoreError::Serialization(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "persisted assignment key is not a JID",
+            )))
+        })
 }
 
 /// Present one stored agent record. With the account's device, the
@@ -3110,14 +3141,19 @@ mod tests {
             api.readiness().await.unwrap(),
             ChatAssignmentsReadiness::Complete
         );
-        drop(client);
-
         // The stored device resolves the primary agent exactly as the
         // live read does, even with no client holding the store.
-        let mut device = wacore::store::Device::new();
-        device.pn = Some("owner@s.whatsapp.net".parse().unwrap());
-        device.push_name = "Owner".to_owned();
-        backend.save(&device).await.unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(
+                "owner@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetPushName("Owner".into()))
+            .await;
+        drop(client);
 
         let view = ChatAssignmentsView::read_persisted(&*backend)
             .await
@@ -3144,18 +3180,19 @@ mod tests {
                 .iter()
                 .map(|assignment| (
                     assignment.chat_jid.to_string(),
-                    assignment.agent_id.as_str()
+                    assignment.agent_id.as_deref()
                 ))
                 .collect::<Vec<_>>(),
             vec![
-                ("ghost@s.whatsapp.net".to_owned(), "missing"),
-                ("peer@lid".to_owned(), "a"),
-                ("peer@s.whatsapp.net".to_owned(), "b"),
+                ("alpha@s.whatsapp.net".to_owned(), None),
+                ("ghost@s.whatsapp.net".to_owned(), Some("missing")),
+                ("peer@lid".to_owned(), Some("a")),
+                ("peer@s.whatsapp.net".to_owned(), Some("b")),
             ],
-            "clears are omitted and an unsynced agent stays referenced"
+            "clears stay visible and an unsynced agent stays referenced"
         );
-        let lid = &view.assignments[1];
-        let pn = &view.assignments[2];
+        let lid = &view.assignments[2];
+        let pn = &view.assignments[3];
         assert!(
             lid.sequence < pn.sequence,
             "sequence orders the alias forms: the later assignment wins"
@@ -3173,12 +3210,14 @@ mod tests {
             "no directory row is absence, not an empty directory"
         );
 
-        // Seed rows the live loader would reject: undecodable bytes
-        // and a nested pending comparison.
+        // Seed rows the live loader would reject: undecodable bytes,
+        // a nested pending comparison, and a chat key that is not a
+        // JID.
         for bytes in [
             b"not json".to_vec(),
             br#"{"agents":{},"chats":{},"pending":{"agents":{},"chats":{},"pending":{"agents":{},"chats":{}}}}"#
                 .to_vec(),
+            br#"{"agents":{},"chats":{"not-a-jid":"a"}}"#.to_vec(),
         ] {
             let state = wacore::appstate::hash::HashState {
                 version: 1,
