@@ -1245,13 +1245,13 @@ impl Client {
                             .build(),
                     ));
                     if (index + 1).is_multiple_of(256) {
-                        if !self.drain_guaranteed_section(section).await {
+                        if !self.drain_guaranteed_section_until(section, &stopped).await {
                             drain_failed = true;
                         }
                         section = self.core.event_bus.begin_guaranteed_section();
                     }
                 }
-                if !self.drain_guaranteed_section(section).await || drain_failed {
+                if !self.drain_guaranteed_section_until(section, &stopped).await || drain_failed {
                     return HistoryTaskOutcome::Failed;
                 }
             }
@@ -2260,6 +2260,66 @@ mod tests {
             1,
             "only the first call-log callback dispatches before shutdown stops the rest"
         );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn transient_shutdown_releases_history_workers_waiting_on_a_full_mailbox() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        let client =
+            crate::test_utils::create_test_client_with_name("call_history_transient_stop").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        // One mailbox slot: the first chunk's HistorySync event fills
+        // it, and both chunks then wait in their section drains
+        // holding every processing permit.
+        let (channel, _receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let records = || {
+            vec![{
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            }]
+        };
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                let records = records();
+                tokio::spawn(async move {
+                    process_call_history_chunk(&client, records, 7).await;
+                })
+            })
+            .collect();
+        crate::test_utils::poll_until("both history workers waiting on the mailbox", || {
+            client.core.event_bus.captured_pending() > 0
+                && client
+                    .history_sync_activity
+                    .processing_permits
+                    .try_acquire_arc()
+                    .is_none()
+        })
+        .await;
+        // A pause/reconnect retires session work without firing the
+        // terminal shutdown signal.
+        client.expect_session_disconnect();
+        client.notify_session_state();
+        for worker in workers {
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+                .await
+                .expect("session worker stops instead of holding its permit")
+                .unwrap();
+        }
+        let permits: Vec<_> = (0..2)
+            .map(|_| {
+                client
+                    .history_sync_activity
+                    .processing_permits
+                    .try_acquire_arc()
+                    .expect("processing permit released for the next connection")
+            })
+            .collect();
+        assert_eq!(permits.len(), 2);
         assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
     }
 

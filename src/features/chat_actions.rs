@@ -169,7 +169,7 @@ const CHAT_ACTION_KINDS: &[&str] = &[
 #[cfg(test)]
 pub(crate) fn dispatch_chat_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_chat_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
@@ -178,7 +178,7 @@ pub(crate) fn dispatch_chat_mutation_outcome(
 pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     if m.index.is_empty() {
@@ -263,8 +263,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
 
     match kind.as_str() {
         "mute" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.mute_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.mute_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(MuteUpdate, mute, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("MuteUpdate")
@@ -273,8 +273,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "pin" | "pin_v1" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.pin_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.pin_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(PinUpdate, pin, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("PinUpdate")
@@ -283,8 +283,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "archive" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.archive_chat_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.archive_chat_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     ArchiveUpdate,
@@ -307,8 +307,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             else {
                 return AppStateDispatchOutcome::Skipped("bad-message-key");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.star_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.star_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     StarUpdate,
@@ -338,8 +338,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             AppStateDispatchOutcome::Event("ContactRemoved")
         }
         "contact" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.contact_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.contact_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     ContactUpdate,
@@ -353,8 +353,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "mark_chat_as_read" | "markChatAsRead" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.mark_chat_as_read_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.mark_chat_as_read_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     MarkChatAsReadUpdate,
@@ -368,8 +368,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "deleteChat" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.delete_chat_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.delete_chat_action.as_option().cloned()
             {
                 // delete_media is in index[2], not in the proto (which only has messageRange)
                 let delete_media = m.index.get(2).is_none_or(|v| v != "0");
@@ -385,8 +385,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "clearChat" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.clear_chat_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.clear_chat_action.as_option().cloned()
             {
                 // deleteStarred/deleteMedia live in the index (index[2]/index[3]),
                 // not in ClearChatAction (which only has messageRange). WA Web's send
@@ -426,8 +426,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             }
         }
         "userStatusMute" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.user_status_mute_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.user_status_mute_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     UserStatusMuteUpdate,
@@ -448,8 +448,8 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             else {
                 return AppStateDispatchOutcome::Skipped("bad-message-key");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.delete_message_for_me_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.delete_message_for_me_action.as_option().cloned()
             {
                 event_bus.dispatch(chat_event!(
                     DeleteMessageForMeUpdate,

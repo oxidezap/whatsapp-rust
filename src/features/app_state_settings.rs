@@ -31,7 +31,7 @@ use waproto::whatsapp as wa;
 pub(crate) fn dispatch_app_state_setting_mutation_outcome(
     current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_app_state_setting_mutation_outcome_with_clock(
@@ -47,7 +47,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set {
@@ -74,8 +74,8 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     if unarchive {
         // Same rule as the link-preview flag below: with the flag absent there
         // is no choice to report, and a default would invent one.
-        return if let Some(val) = &mut m.action_value
-            && let Some(act) = val.unarchive_chats_setting.take()
+        return if let Some(val) = &m.action_value
+            && let Some(act) = val.unarchive_chats_setting.as_option().cloned()
             && let Some(unarchive_chats) = act.unarchive_chats
         {
             event_bus.dispatch(Event::UnarchiveChatsSettingUpdate(
@@ -94,8 +94,11 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
 
     // WA Web counts a mutation whose `isPreviewsDisabled` is absent as a
     // malformed action value and applies nothing, so there is no flag to report.
-    if let Some(val) = &mut m.action_value
-        && let Some(act) = val.privacy_setting_disable_link_previews_action.take()
+    if let Some(val) = &m.action_value
+        && let Some(act) = val
+            .privacy_setting_disable_link_previews_action
+            .as_option()
+            .cloned()
         && let Some(disabled) = act.is_previews_disabled
     {
         // The precommit hook already persisted before the cursor moved.

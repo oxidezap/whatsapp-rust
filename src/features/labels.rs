@@ -34,7 +34,7 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_label_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_label_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
@@ -43,7 +43,7 @@ pub(crate) fn dispatch_label_mutation_outcome(
 pub(crate) fn dispatch_label_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     if m.index
@@ -75,8 +75,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
 
     match kind {
         "label_edit" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_edit_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_edit_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::LabelEditUpdate(
                     LabelEditUpdate::builder()
@@ -103,8 +103,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                 log::warn!("Skipping label_message mutation: missing or empty message id in index");
                 return AppStateDispatchOutcome::Skipped("missing-message-id");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_association_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_association_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::MessageLabelAssociationUpdate(
                     MessageLabelAssociationUpdate::builder()
@@ -126,8 +126,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
             let Some(chat_jid) = parse_association_chat_jid(kind, &m.index) else {
                 return AppStateDispatchOutcome::Skipped("bad-chat-jid");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_association_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_association_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::LabelAssociationUpdate(
                     LabelAssociationUpdate::builder()

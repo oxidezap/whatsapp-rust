@@ -2454,43 +2454,21 @@ impl Client {
                     return;
                 }
                 if accepted == Some(false) {
-                    for item in pending.iter() {
-                        if item.receipt_pending
-                            && let Some(scope) = &item.receipt
-                        {
-                            scope.delivery_dropped();
-                        }
-                    }
+                    Self::fail_pending_receipt_scopes(&pending);
                     return;
                 }
                 let Some(client) = client.upgrade() else {
                     return;
                 };
                 if connection.is_fired() && !client.shutdown_signal().is_fired() {
-                    for item in pending.iter() {
-                        if item.receipt_pending
-                            && let Some(scope) = &item.receipt
-                        {
-                            scope.delivery_dropped();
-                        }
-                    }
+                    Self::fail_pending_receipt_scopes(&pending);
                     return;
                 }
                 client
                     .inbound_commit_batch
                     .clear_failed_publication(&pending);
                 let _children = client.outbound_flush.allow_children();
-                match &*pending {
-                    [] => {}
-                    [item] => client.acknowledge_pending_delivery(item, acknowledge, &mut None),
-                    entries => {
-                        let mut sent =
-                            Some(std::collections::HashSet::with_capacity(entries.len()));
-                        for item in entries {
-                            client.acknowledge_pending_delivery(item, acknowledge, &mut sent);
-                        }
-                    }
-                }
+                client.acknowledge_pending_batch(&pending, acknowledge);
                 if is_drain {
                     let infos: Vec<usize> = pending
                         .iter()
@@ -2515,6 +2493,7 @@ impl Client {
                         hook_committed,
                         Some(cleanup_tx),
                         false,
+                        None,
                     )
                     .await
                 }
@@ -2592,12 +2571,17 @@ impl Client {
                     false,
                 );
                 self.inbound_commit_batch.live_retention.published(&pending);
-                if let Err(error) = self.cleanup_pending_group(rows, pending.share()).await {
-                    log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
-                    if let Some(tx) = ack_tx.take() {
-                        let _ = tx.send(Some(false));
+                match self.cleanup_pending_group(rows, pending.share()).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        log::warn!(
+                            "Pending occurrence cleanup conflict; suppressing ACK: {error:?}"
+                        );
+                        if let Some(tx) = ack_tx.take() {
+                            let _ = tx.send(Some(false));
+                        }
+                        return PendingCommitOutcome::BUFFERED;
                     }
-                    return PendingCommitOutcome::BUFFERED;
                 }
             }
         }
@@ -2619,6 +2603,7 @@ impl Client {
                         hook_committed,
                         ack_tx.take(),
                         true,
+                        Some((&mut publication, &pending)),
                     )
                     .await;
                 ack_tx = tx;
@@ -2634,17 +2619,7 @@ impl Client {
         };
         if let Some(tx) = ack_tx.take() {
             if accepted {
-                match &*pending {
-                    [] => {}
-                    [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
-                    entries => {
-                        let mut sent =
-                            Some(std::collections::HashSet::with_capacity(entries.len()));
-                        for item in entries {
-                            self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
-                        }
-                    }
-                }
+                self.acknowledge_pending_batch(&pending, acknowledge);
                 if is_drain {
                     self.flush_offline_receipts();
                 }
@@ -2679,6 +2654,8 @@ impl Client {
                 false,
             );
         } else {
+            // Empty when the detached drain owns the claim; dropping a
+            // live guard abandons it so redelivery can publish again.
             drop(publication);
         }
         if accepted {
@@ -2690,6 +2667,14 @@ impl Client {
 
     /// Publish one committed batch inside a guaranteed section and wait for
     /// every interested mailbox to accept it.
+    ///
+    /// When the bounded wait times out, the detached drain owns both the
+    /// acceptance signal and, if the caller hands it over, the
+    /// publication guard: late acceptance must complete the dispatch
+    /// claim, or a redelivery after a lost receipt duplicates a message
+    /// the consumer already accepted. Synchronous outcomes leave the
+    /// guard with the caller. The journal caller passes `None` because
+    /// its cleanup task completes the claim instead.
     #[inline(never)]
     async fn publish_pending_messages_guaranteed(
         self: &Arc<Self>,
@@ -2698,6 +2683,7 @@ impl Client {
         hook_committed: bool,
         ack_tx: Option<futures::channel::oneshot::Sender<Option<bool>>>,
         shutdown_accepts: bool,
+        publication: Option<(&mut PublicationGuard, &[PendingDelivery])>,
     ) -> (
         wacore::types::events::SectionDrain,
         Option<futures::channel::oneshot::Sender<Option<bool>>>,
@@ -2723,15 +2709,32 @@ impl Client {
                     // Weak: a detached drain must not keep the client
                     // alive past the host dropping its last reference.
                     let client = Arc::downgrade(self);
+                    let (publication, infos) = match publication {
+                        Some((guard, pending)) => (
+                            Some(std::mem::take(guard)),
+                            pending.iter().map(|item| Arc::clone(&item.info)).collect(),
+                        ),
+                        None => (None, Vec::new()),
+                    };
                     self.runtime
                         .spawn(Box::pin(async move {
                             let mut ack_tx = ack_tx;
                             let mut section = section;
+                            let mut publication = publication;
                             loop {
                                 let Some(client) = client.upgrade() else {
                                     return;
                                 };
                                 if client.shutdown_signal().is_fired() {
+                                    if shutdown_accepts
+                                        && let Some(publication) = publication.take()
+                                    {
+                                        client.complete_dispatch_publication(
+                                            publication,
+                                            infos.iter(),
+                                            false,
+                                        );
+                                    }
                                     if let Some(tx) = ack_tx.take() {
                                         let _ = tx.send(Some(shutdown_accepts));
                                     }
@@ -2746,12 +2749,24 @@ impl Client {
                                     .await
                                 {
                                     wacore::types::events::SectionDrain::Accepted => {
+                                        // Complete before signalling: the
+                                        // receipt and any redelivery race
+                                        // the claim, not the mailbox.
+                                        if let Some(publication) = publication.take() {
+                                            client.complete_dispatch_publication(
+                                                publication,
+                                                infos.iter(),
+                                                false,
+                                            );
+                                        }
                                         if let Some(tx) = ack_tx.take() {
                                             let _ = tx.send(Some(true));
                                         }
                                         return;
                                     }
                                     wacore::types::events::SectionDrain::Dropped => {
+                                        // The guard drops uncompleted, so
+                                        // redelivery may publish again.
                                         if let Some(tx) = ack_tx.take() {
                                             let _ = tx.send(Some(false));
                                         }
@@ -2772,6 +2787,36 @@ impl Client {
                 } else {
                     (outcome, ack_tx)
                 }
+            }
+        }
+    }
+
+    /// Acknowledge every entry of a committed batch, deduplicating the
+    /// receipt stanzas a multipart batch would otherwise repeat. The
+    /// single-entry batch skips the dedup set entirely.
+    #[inline(never)]
+    fn acknowledge_pending_batch(self: &Arc<Self>, pending: &[PendingDelivery], acknowledge: bool) {
+        match pending {
+            [] => {}
+            [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
+            entries => {
+                let mut sent = Some(std::collections::HashSet::with_capacity(entries.len()));
+                for item in entries {
+                    self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
+                }
+            }
+        }
+    }
+
+    /// Fail the receipt scopes of a batch whose publication was not
+    /// accepted, so no receipt is marshaled for an unseen message.
+    #[inline(never)]
+    fn fail_pending_receipt_scopes(pending: &[PendingDelivery]) {
+        for item in pending {
+            if item.receipt_pending
+                && let Some(scope) = &item.receipt
+            {
+                scope.delivery_dropped();
             }
         }
     }
@@ -4488,6 +4533,82 @@ mod tests {
                 .iter()
                 .all(|payload| payload.producer.is_none())
         );
+    }
+
+    #[tokio::test]
+    async fn late_mailbox_acceptance_without_a_journal_completes_the_dispatch_claim() {
+        use wacore::types::events::EventInterest;
+
+        let client = create_test_client_with_failing_http("no_journal_late_accept").await;
+        assert!(!client.inbound_journal_enabled());
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let first = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(item("FIRST"))].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(first.delivered, "first batch fills the mailbox");
+        // The mailbox stays full past the bounded publication wait, so
+        // this commit returns undelivered and the detached drain owns
+        // the acceptance.
+        let late_item = item("LATE");
+        let info = Arc::clone(&late_item.info);
+        let message = Arc::clone(&late_item.message);
+        let late = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(late_item)].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(!late.delivered, "publication timed out on the full mailbox");
+        let event = receiver.recv().await.expect("first event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["FIRST"]
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("detached drain delivers after space frees")
+            .expect("late event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["LATE"]
+        );
+        // Late acceptance completes the claim, so a redelivery whose
+        // receipt was lost is suppressed instead of duplicating.
+        let mut completed = false;
+        for _ in 0..10_000 {
+            completed = client
+                .dispatched_messages
+                .get(&Client::dispatch_key(&info))
+                .is_some_and(|claim| {
+                    claim
+                        .payloads
+                        .iter()
+                        .all(|payload| payload.publication.state() == PUBLICATION_COMPLETE)
+                });
+            if completed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(completed, "late acceptance completes the dispatch claim");
+        assert!(matches!(
+            client.probe_message_dispatch(&info, &message, None).await,
+            ProbeOutcome::Suppress { .. }
+        ));
     }
 
     #[tokio::test]

@@ -9137,10 +9137,14 @@ impl Client {
     /// guaranteed section that drains before the next mutation proceeds. A
     /// slow consumer backpressures the sync instead of losing mutations
     /// behind an advanced cursor. `false` is shutdown, capture overflow or
-    /// cancellation abandoning a drain; the undispatched tail is retained
-    /// on the client and replayed before the next batch, and the caller
-    /// must not report the collection synced. Retention is in-memory: a
-    /// process exit before the next sync still loses the tail.
+    /// cancellation abandoning a drain before this batch was accepted; the
+    /// undispatched tail is retained on the client and replayed before the
+    /// next batch, and the caller must not report the collection synced.
+    /// A retained batch from another caller failing after this batch was
+    /// accepted does not fail this caller: that batch's owner already
+    /// reported deferred, and its tail replays before the next batch.
+    /// Retention is in-memory: a process exit before the next sync still
+    /// loses the tail.
     #[inline(never)]
     async fn dispatch_collection_mutations(
         &self,
@@ -9262,7 +9266,12 @@ impl Client {
         }
         // Batches retained while this dispatch held the serializer
         // (contended callers above, cancellations) dispatch now, in
-        // commit order, instead of waiting for another sync.
+        // commit order, instead of waiting for another sync. A failure
+        // here is that batch's, not this caller's: this batch was
+        // already accepted, and the retained tail replays before the
+        // next batch, so failing this caller would only mark an
+        // accepted page for retry and skip its remaining pages.
+        let mut drained_queue = false;
         loop {
             let (pending, released) = {
                 let mut guard = self
@@ -9273,12 +9282,6 @@ impl Client {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let queue = guard.get_or_insert_with(Default::default);
                 if queue.batches.is_empty() {
-                    // Release under the same lock that saw the
-                    // queue empty: a contender retaining after
-                    // this point becomes the next holder instead
-                    // of stranding its batch. The queue box goes
-                    // back with it: retained tails are the exception,
-                    // so an idle client keeps no queue storage.
                     queue.holder = false;
                     (None, release_dispatch_queue_if_idle(&mut guard))
                 } else {
@@ -9287,15 +9290,18 @@ impl Client {
             };
             drop(released);
             let Some(pending) = pending else {
+                drained_queue = true;
                 break;
             };
             if !Box::pin(self.dispatch_mutation_batch(pending)).await {
-                return false;
+                break;
             }
         }
         // Ownership was released with the empty-queue check; the guard
-        // must not clear a successor's holder flag on drop.
-        holder.armed = false;
+        // must not clear a successor's holder flag on drop. After a
+        // retained batch failed, the guard stays armed so its drop
+        // releases the serializer the loop still owns.
+        holder.armed = !drained_queue;
         true
     }
 
@@ -9308,7 +9314,7 @@ impl Client {
         };
         loop {
             let (
-                mut mutation,
+                mutation,
                 collection,
                 version,
                 event_full_sync,
@@ -9333,16 +9339,17 @@ impl Client {
                     std::mem::take(&mut batch.head_replayed),
                 )
             };
-            // Dispatch consumes payload fields via take(); keep an
-            // intact copy so a failed drain replays the real update,
-            // not a hollowed-out mutation.
-            let replay_copy = mutation.clone();
+            // Dispatch borrows the mutation and clones only the one
+            // sub-action it claims, so the mutation stays intact for
+            // replay if the drain below fails. Cloning the whole
+            // SyncActionValue up front would pull its entire clone
+            // tree into the binary for a copy the warm path drops.
             // Owed before the await: cancellation mid-drain must leave
             // the acceptance requirement behind for the next sync.
             let owed_before = self.app_state_syncing.dispatch.swap_acceptance_owed(true);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
-                &mut mutation,
+                &mutation,
                 event_full_sync,
                 log_full_sync,
                 Some((collection, version, position, total)),
@@ -9362,7 +9369,7 @@ impl Client {
                 if let Some(batch) = guard.batch.as_mut() {
                     batch.dispatched = batch.dispatched.saturating_sub(1);
                     batch.head_replayed = true;
-                    batch.mutations.push_front(replay_copy);
+                    batch.mutations.push_front(mutation);
                 }
                 return false;
             }
@@ -9477,7 +9484,7 @@ impl Client {
     #[cfg(test)]
     pub(crate) async fn dispatch_app_state_mutation(
         &self,
-        m: &mut crate::appstate_sync::Mutation,
+        m: &crate::appstate_sync::Mutation,
         full_sync: bool,
         ctx: (WAPatchName, u64, usize, usize),
     ) -> AppStateDispatchOutcome {
@@ -9500,7 +9507,7 @@ impl Client {
     #[inline(never)]
     fn dispatch_app_state_mutation_inner<'a>(
         &'a self,
-        m: &'a mut crate::appstate_sync::Mutation,
+        m: &'a crate::appstate_sync::Mutation,
         event_full_sync: bool,
         log_full_sync: bool,
         ctx: Option<(WAPatchName, u64, usize, usize)>,
@@ -9717,8 +9724,8 @@ impl Client {
                         .and_then(wacore::time::Timestamp::from_millis);
                     let action = m
                         .action_value
-                        .as_mut()
-                        .and_then(|v| v.status_privacy.take())
+                        .as_ref()
+                        .and_then(|v| v.status_privacy.as_option().cloned())
                         .expect("validated status privacy action");
                     self.core.event_bus.dispatch(Event::StatusPrivacyUpdate(
                         wacore::types::events::StatusPrivacyUpdate::builder()
@@ -26655,10 +26662,14 @@ mod critical_bootstrap_tests {
             .queue
             .lock()
             .unwrap()
-            .batches
-            .iter()
-            .map(|batch| batch.mutations.len())
-            .sum();
+            .as_ref()
+            .map_or(0, |queue| {
+                queue
+                    .batches
+                    .iter()
+                    .map(|batch| batch.mutations.len())
+                    .sum()
+            });
         assert_eq!(retained, 1, "undispatched tail retained after cancellation");
 
         let consumer = tokio::spawn(async move {
@@ -26684,10 +26695,99 @@ mod critical_bootstrap_tests {
                 .queue
                 .lock()
                 .unwrap()
-                .batches
-                .is_empty(),
+                .as_ref()
+                .is_none_or(|queue| queue.batches.is_empty()),
             "nothing retained after replay"
         );
+    }
+
+    #[tokio::test]
+    async fn accepted_batch_is_not_failed_by_a_retained_batch_behind_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wacore::types::events::{Event, EventHandler, EventInterest};
+
+        // Accepts this caller's event, refuses the retained batch's.
+        struct AcceptFirst(AtomicUsize);
+        impl EventHandler for AcceptFirst {
+            fn handle_event(&self, _event: Arc<Event>) {}
+            fn try_handle_event(&self, _event: Arc<Event>) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst) == 0
+            }
+            fn interest(&self) -> EventInterest {
+                EventInterest::ALL
+            }
+        }
+
+        let client = crate::test_utils::create_test_client().await;
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(AcceptFirst(AtomicUsize::new(0))) as _);
+        let mutation = |i: usize| {
+            let mut value = wa::SyncActionValue::default().with_timestamp(0);
+            value
+                .label_sublist_action
+                .get_or_insert_default()
+                .sub_list_id = Some(2);
+            crate::appstate_sync::Mutation {
+                index: vec![
+                    "label_sublist".into(),
+                    i.to_string(),
+                    "12025550111@s.whatsapp.net".into(),
+                ],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(value),
+            }
+        };
+        // A RegularLow batch retained behind this caller, as a contended
+        // caller leaves it: its owner already reported deferred.
+        {
+            let mut guard = client.app_state_syncing.dispatch.queue.lock().unwrap();
+            guard
+                .get_or_insert_with(Default::default)
+                .batches
+                .push(PendingAppStateDispatch {
+                    seq: u64::MAX / 2,
+                    mutations: vec![mutation(2)].into(),
+                    collection: WAPatchName::RegularLow,
+                    version: 7,
+                    event_full_sync: false,
+                    log_full_sync: false,
+                    dispatched: 0,
+                    total: 1,
+                    head_replayed: false,
+                });
+        }
+        // End the retained batch's drain once its event is captured,
+        // instead of waiting out the bounded drain.
+        let shutdown = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                crate::test_utils::poll_until("retained event captured", || {
+                    client.core.event_bus.captured_pending() > 0
+                })
+                .await;
+                client.signal_shutdown_sync();
+            })
+        };
+        assert!(
+            client
+                .dispatch_collection_mutations(
+                    vec![mutation(1)],
+                    WAPatchName::Regular,
+                    7,
+                    false,
+                    false,
+                )
+                .await,
+            "the accepted Regular page is not failed by the retained RegularLow batch"
+        );
+        shutdown.await.unwrap();
+        let guard = client.app_state_syncing.dispatch.queue.lock().unwrap();
+        let queue = guard.as_ref().expect("retained tail keeps the queue");
+        assert!(!queue.holder, "serializer released after the failure");
+        assert_eq!(queue.batches.len(), 1, "retained tail stays for replay");
+        assert_eq!(queue.batches[0].mutations.len(), 1);
     }
 
     /// `note_edit` must be claimed by the client dispatcher, not fall through

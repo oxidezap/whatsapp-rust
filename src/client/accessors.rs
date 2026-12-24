@@ -180,6 +180,43 @@ impl Client {
             == wacore::types::events::SectionDrain::Accepted
     }
 
+    /// Drain variant for a producer whose own stop condition is wider
+    /// than terminal shutdown — session-scoped work that a pause or
+    /// reconnect retires, where the plain drain would hold its
+    /// processing permits through the next connection waiting for
+    /// mailbox space. Abandoning the drain reports `false` and leaves
+    /// the retained events queued, exactly as terminal shutdown does;
+    /// a section that already completed still reports its outcome.
+    /// Every transition that can flip `stopped` fires
+    /// `session_state_notifier`, which is the wake this waits on.
+    pub(crate) async fn drain_guaranteed_section_until(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        stopped: impl Fn() -> bool,
+    ) -> bool {
+        use wacore::types::events::SectionDrain;
+        loop {
+            if let Some(outcome) = section.completed_outcome() {
+                return outcome == SectionDrain::Accepted;
+            }
+            // Registered before the re-check, so a stop landing in the
+            // gap is not missed and parked on for good.
+            let changed = self.session_state_notifier.listen();
+            if stopped() {
+                return false;
+            }
+            let drain = self
+                .drain_guaranteed_section_outcome(&mut section, None, false)
+                .fuse();
+            let changed = changed.fuse();
+            futures::pin_mut!(drain, changed);
+            futures::select_biased! {
+                outcome = drain => return outcome == SectionDrain::Accepted,
+                _ = changed => {}
+            }
+        }
+    }
+
     /// Outcome variant: `Waiting` is shutdown, reconnect or timeout
     /// abandoning the drain with events still retained, as opposed to
     /// `Dropped`, where capture overflow actually lost an event.

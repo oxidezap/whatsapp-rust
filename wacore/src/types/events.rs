@@ -1013,18 +1013,17 @@ impl CoreEventBus {
         // guaranteed event first: within one producer the retained entry is
         // already queued when the next dispatch runs, so queue behind it
         // instead of trying the mailbox.
-        let blocked: Vec<usize> =
-            if guaranteed && self.inner.captured_len.load(Ordering::Acquire) > 0 {
-                let capture = self.inner.lock_capture();
-                capture
-                    .iter()
-                    .flat_map(|capture| capture.queue.iter())
-                    .flat_map(|entry| entry.pending.iter())
-                    .map(|handler| Arc::as_ptr(handler) as *const () as usize)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let mut blocked: Vec<usize> = Vec::new();
+        if guaranteed && self.inner.captured_len.load(Ordering::Acquire) > 0 {
+            let capture = self.inner.lock_capture();
+            if let Some(capture) = capture.as_deref() {
+                for entry in &capture.queue {
+                    for handler in &entry.pending {
+                        blocked.push(Arc::as_ptr(handler) as *const () as usize);
+                    }
+                }
+            }
+        }
         // Allocated only when a bounded handler actually refuses; the warm
         // path stays one refcount bump per interested handler.
         let mut refused: Option<Vec<Arc<dyn EventHandler>>> = None;
@@ -1114,35 +1113,31 @@ impl CoreEventBus {
     /// next event, a sync it is gating): the mailbox only frees when
     /// callbacks return, so that shape deadlocks until shutdown.
     pub fn begin_guaranteed_section(&self) -> GuaranteedSection {
-        let start_seq = {
-            let mut guard = self.inner.lock_capture();
-            let start_seq = self.inner.next_seq.load(Ordering::Acquire);
-            let capture = CoreEventBusInner::capture_state(&mut guard);
-            capture.active_starts.push(start_seq);
-            capture.prune_overflow();
-            start_seq
-        };
-        GuaranteedSection {
-            bus: self.clone(),
-            start_seq,
-            target: None,
-            closed: false,
-            final_outcome: None,
-            drain_through_overflow: false,
-        }
+        self.begin_section(false)
     }
 
     /// A section covering everything currently retained, for a producer
     /// that owes acceptance of an earlier abandoned drain (an empty
     /// app-state batch after a cancelled one) rather than its own events.
     pub fn begin_retained_drain_section(&self) -> GuaranteedSection {
+        self.begin_section(true)
+    }
+
+    #[inline(never)]
+    fn begin_section(&self, drain_through_overflow: bool) -> GuaranteedSection {
         let start_seq = {
             let mut guard = self.inner.lock_capture();
             let next_seq = self.inner.next_seq.load(Ordering::Acquire);
             let capture = CoreEventBusInner::capture_state(&mut guard);
-            // Overflow before the first retained event was already
-            // reported to its producer; it must not block this drain.
-            let start_seq = capture.queue.front().map_or(next_seq, |entry| entry.seq);
+            // A retained-drain section starts at the oldest retained
+            // event: overflow before it was already reported to its
+            // producer and must not block this drain. An ordinary
+            // section starts at the next sequence, owing only its own.
+            let start_seq = if drain_through_overflow {
+                capture.queue.front().map_or(next_seq, |entry| entry.seq)
+            } else {
+                next_seq
+            };
             capture.active_starts.push(start_seq);
             capture.prune_overflow();
             start_seq
@@ -1153,7 +1148,7 @@ impl CoreEventBus {
             target: None,
             closed: false,
             final_outcome: None,
-            drain_through_overflow: true,
+            drain_through_overflow,
         }
     }
 
@@ -1294,14 +1289,15 @@ impl GuaranteedSection {
         if self.final_outcome.is_none() {
             self.final_outcome = Some(outcome);
             let mut guard = self.bus.inner.lock_capture();
-            if let Some(capture) = guard.as_deref_mut() {
-                if let Some(position) = capture
+            if let Some(capture) = guard.as_deref_mut()
+                && let Some(position) = capture
                     .active_starts
                     .iter()
                     .position(|&start| start == self.start_seq)
-                {
-                    capture.active_starts.swap_remove(position);
-                }
+            {
+                capture.active_starts.swap_remove(position);
+            }
+            if let Some(capture) = guard.as_deref_mut() {
                 capture.prune_overflow();
             }
             CoreEventBusInner::release_capture_if_idle(&mut guard);
