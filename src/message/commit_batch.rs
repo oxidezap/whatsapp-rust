@@ -338,10 +338,22 @@ impl InboundCommitBatcher {
         let failed = state.failed.get_or_insert_default();
         // Whole batches only: evicting part of a multipart stanza would
         // replay a prefix as if it were the message.
-        if failed.len() + entries.len() > 2048 {
+        let fresh: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                !failed.iter().any(|kept| {
+                    Arc::ptr_eq(&kept.info, &entry.info)
+                        || (kept.info.id == entry.info.id
+                            && kept.info.source.chat == entry.info.source.chat
+                            && kept.info.source.sender == entry.info.source.sender)
+                })
+            })
+            .cloned()
+            .collect();
+        if failed.len() + fresh.len() > 2048 {
             return;
         }
-        failed.extend(entries.iter().cloned());
+        failed.extend(fresh);
     }
 
     pub(super) fn take_failed_publication(&self, info: &MessageInfo) -> Vec<PendingDelivery> {
@@ -452,6 +464,7 @@ impl InboundCommitBatcher {
     /// while flushes hold only 1 of its permits.
     pub(crate) fn force_live_dropping_entries(&self) {
         let dropped = self.take().mark_dropped();
+        self.retain_failed_publication(&dropped);
         if !dropped.is_empty() {
             log::warn!(
                 "Dropping {} uncommitted inbound messages on forced drain exit; the server will redeliver them",
@@ -472,6 +485,7 @@ impl InboundCommitBatcher {
             .release_requested
             .store(false, Ordering::Release);
         let dropped = self.take().mark_dropped();
+        self.retain_failed_publication(&dropped);
         if !dropped.is_empty() {
             log::debug!(
                 "Dropping {} uncommitted inbound messages; the server will redeliver them",
