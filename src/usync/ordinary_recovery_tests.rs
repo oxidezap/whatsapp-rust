@@ -4758,6 +4758,11 @@ enum Outcome {
 struct PermitWaitRuntime(async_channel::Sender<()>);
 
 impl wacore::runtime::Runtime for PermitWaitRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: wacore::runtime::BoxFuture<'static, ()>,
@@ -4790,6 +4795,11 @@ struct BootstrapWorkerRuntime {
 }
 
 impl wacore::runtime::Runtime for BootstrapWorkerRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         mut future: wacore::runtime::BoxFuture<'static, ()>,

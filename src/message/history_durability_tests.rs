@@ -1503,6 +1503,11 @@ async fn durable_history_cancelled_download_keeps_cpu_and_replay_leases() {
 
 #[async_trait::async_trait]
 impl wacore::runtime::Runtime for ParkedEncodingRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: wacore::runtime::BoxFuture<'static, ()>,

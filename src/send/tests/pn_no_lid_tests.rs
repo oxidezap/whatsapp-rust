@@ -1058,6 +1058,11 @@ type GateBlockingJob = Box<dyn FnOnce() + Send + 'static>;
 type GateBlockingJob = Box<dyn FnOnce() + 'static>;
 
 impl wacore::runtime::Runtime for SpawnCountingRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn crypto_provider(
         &self,
     ) -> Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>> {

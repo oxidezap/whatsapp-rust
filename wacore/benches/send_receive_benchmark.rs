@@ -105,6 +105,11 @@ struct BenchRuntime;
 
 #[async_trait]
 impl Runtime for BenchRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         mut future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,

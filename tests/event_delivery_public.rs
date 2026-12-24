@@ -314,6 +314,11 @@ impl Drop for TaskLease {
     }
 }
 impl Runtime for TrackingRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
         let lease = TaskLease {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),

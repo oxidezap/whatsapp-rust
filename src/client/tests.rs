@@ -4700,6 +4700,11 @@ struct DropSpawnRuntime;
 
 #[async_trait::async_trait]
 impl Runtime for DropSpawnRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
