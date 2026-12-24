@@ -2081,10 +2081,6 @@ mod tests {
         );
     }
 
-    /// Silence completes only a drain with nothing admitted, nothing
-    /// unbooked and no failed pull. A recorded failed pull is claimed for
-    /// resend by the silent window instead, once per window, even when
-    /// everything announced is already booked.
     #[tokio::test]
     async fn silence_resends_a_failed_pull_and_completes_only_when_nothing_is_owed() {
         let client = armed_client(7, 200).await;

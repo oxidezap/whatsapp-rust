@@ -8796,7 +8796,6 @@ pub(crate) struct AppStateDispatchState {
 pub(crate) struct DispatchQueueState {
     pub(crate) batches: std::collections::VecDeque<PendingAppStateDispatch>,
     holder: bool,
-    dispatched_versions: [u64; 6],
 }
 
 /// Releases the serializer on drop, including cancellation.
@@ -8899,11 +8898,6 @@ fn retain_pending_dispatch(
 }
 
 fn insert_pending_dispatch(queue: &mut DispatchQueueState, batch: PendingAppStateDispatch) {
-    // A newer version of this collection already dispatched: replaying
-    // this batch would restore stale state.
-    if batch.version < queue.dispatched_versions[batch.collection.reservation_rank() as usize] {
-        return;
-    }
     let batches = &mut queue.batches;
     // Commit order, not enqueue order: a newer batch retained while an
     // older caller was still waiting must not replay ahead of it.
@@ -9108,16 +9102,6 @@ impl Client {
 
     #[inline(never)]
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
-        if batch.version
-            < self
-                .app_state_dispatch
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .dispatched_versions[batch.collection.reservation_rank() as usize]
-        {
-            return true;
-        }
         wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
         let mut guard = PendingDispatchGuard {
             state: Arc::clone(&self.app_state_dispatch),
@@ -9203,15 +9187,6 @@ impl Client {
             }
         }
         let batch = guard.batch.take().expect("batch present until complete");
-        {
-            let mut queue = self
-                .app_state_dispatch
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let slot = &mut queue.dispatched_versions[batch.collection.reservation_rank() as usize];
-            *slot = (*slot).max(batch.version);
-        }
         if batch.collection == WAPatchName::Regular {
             // The batch has dispatched in full, whatever its tail
             // held. Release its committed alias resolutions before

@@ -1071,11 +1071,6 @@ impl Client {
         // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
-        // Receipt, notification and call stanzas are handled inline here and
-        // acked below; once acked the server never redelivers them, so their
-        // events dispatch inside a guaranteed section and the ack waits for
-        // every consumer mailbox to accept. Message and status stanzas take
-        // the chat lane, whose commit path carries its own section.
         let mut section = (should_ack
             && matches!(
                 tag,

@@ -1179,11 +1179,6 @@ impl Client {
                 let identity = self.persistence_manager.get_device_snapshot();
                 let identity_known = identity.pn.is_some() || identity.lid.is_some();
 
-                // The chunk is acked (and its journal carrier retired) on the
-                // strength of this outcome, so its events dispatch inside a
-                // guaranteed section: a full consumer mailbox backpressures
-                // the history task instead of dropping a chunk the server
-                // will not redeliver.
                 let section = self.core.event_bus.begin_guaranteed_section();
                 // No interest pre-check: dispatch() evaluates handler interest
                 // against a single bus snapshot (and skips materializing the
