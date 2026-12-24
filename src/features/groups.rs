@@ -2454,22 +2454,20 @@ pub(crate) struct RetrySnapshot {
 
 pub(crate) struct SendRouting {
     pub(crate) info: Arc<GroupRoutingInfo>,
-    fresh: Option<Box<publication::Checkpoint>>,
-}
-
-impl From<Arc<GroupRoutingInfo>> for SendRouting {
-    fn from(info: Arc<GroupRoutingInfo>) -> Self {
-        Self { info, fresh: None }
-    }
+    checkpoint: publication::Checkpoint,
 }
 
 impl SendRouting {
+    fn new(info: Arc<GroupRoutingInfo>, checkpoint: publication::Checkpoint) -> Self {
+        Self { info, checkpoint }
+    }
+
+    // A queued send must not distribute to a member removed while it
+    // waited: any later publication on either store invalidates the
+    // roster this routing was read from, shared cache included.
     #[inline(never)]
     pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
-        match &self.fresh {
-            Some(checkpoint) => checkpoint.unchanged(),
-            None => client.groups().can_distribute(jid, &self.info),
-        }
+        self.checkpoint.matches(&self.info) && client.groups().can_distribute(jid, &self.info)
     }
 }
 
@@ -2862,26 +2860,31 @@ impl GroupMetadataGuard<'_> {
         // one exception is the addressing-only fallback after a full
         // reply exactly confirmed that saved roster.
         let needs_confirmation = recovery_state::needs_confirmation(self.client, self.jid);
-        if let Some(info) = self.current().await {
-            if needs_confirmation {
-                return Err(RetryPrepareError::GroupRoutingUnavailable);
-            }
-            return Ok(Some(info));
-        }
-        // PN fallback requires confirmed absence. An unreadable or quarantined
-        // copy might still describe a LID group.
+        // Deny before reading the cache: a stalled custom store must not
+        // hold the lane when rejection is already certain. The saved
+        // confirmation is shared per backend and only releases the exact
+        // Persisted blob it confirmed, never a reader with no rejection.
         let expected = match recovery_state::rejection(self.client, self.jid) {
             None => None,
             Some(recovery_state::Rejection::Persisted(id)) if addressing_only => Some(id),
-            Some(_) => return Err(RetryPrepareError::GroupRoutingUnavailable),
+            Some(_) if needs_confirmation => {
+                return Err(RetryPrepareError::GroupRoutingUnavailable);
+            }
+            Some(_) => None,
         };
-        // The saved-roster confirmation is shared per backend; it only
-        // releases the exact Persisted blob it confirmed, never a reader
-        // with no rejection of its own.
         if needs_confirmation
             && !(expected.is_some()
                 && recovery_state::saved_roster_confirmed(self.client, self.jid))
         {
+            return Err(RetryPrepareError::GroupRoutingUnavailable);
+        }
+        if !needs_confirmation && let Some(info) = self.current().await {
+            return Ok(Some(info));
+        }
+        // PN fallback requires confirmed absence. An unreadable or quarantined
+        // copy might still describe a LID group. A rejection that is not
+        // the exact Persisted blob also denies the fallback.
+        if expected.is_none() && recovery_state::rejection(self.client, self.jid).is_some() {
             return Err(RetryPrepareError::GroupRoutingUnavailable);
         }
         if recovery_state::blob_contains(self.client, self.jid)
@@ -4966,10 +4969,23 @@ impl<'a> Groups<'a> {
             && peer_agrees(None)
     }
 
+    pub(crate) fn retry_needs_confirmation(&self, jid: &Jid) -> bool {
+        recovery_state::needs_confirmation(self.client, jid)
+    }
+
     pub(crate) async fn retry_roster(&self, jid: &Jid) -> Option<RetrySnapshot> {
+        // A warm entry that survived a failed removal read is unconfirmed:
+        // it must not supply retry addressing or membership. The caller
+        // falls through to the verified refresh paths instead.
+        if self.retry_needs_confirmation(jid) {
+            return None;
+        }
         let mut checkpoint = publication::Checkpoint::capture(self.client, jid);
         let info = self.routing_snapshot(jid).await?;
         checkpoint.finish_read();
+        if self.retry_needs_confirmation(jid) {
+            return None;
+        }
         Some(RetrySnapshot { info, checkpoint })
     }
 
@@ -5359,8 +5375,10 @@ impl<'a> Groups<'a> {
         freshness: crate::cache::Freshness,
         bound_metadata_lock: bool,
     ) -> Result<SendRouting, GroupError> {
+        let mut checkpoint = publication::Checkpoint::capture(self.client, jid);
         let cache = self.client.get_group_cache();
         let mut cached = cache.get(jid).await;
+        checkpoint.finish_read();
         // A warm entry that survived a failed eviction of a rejected roster
         // must not be served, and its phash must not feed a refresh either:
         // fall through as a cold miss so the persisted blob stays
@@ -5373,7 +5391,7 @@ impl<'a> Groups<'a> {
             && let Some(cached) = cached.take()
             && (!bound_metadata_lock || self.can_distribute(jid, &cached))
         {
-            return Ok(cached.into());
+            return Ok(SendRouting::new(cached, checkpoint));
         }
 
         // Cache hits must not reserve the network/storage state machine in
@@ -5519,7 +5537,7 @@ impl<'a> Groups<'a> {
                             metadata
                                 .cache(Arc::clone(&info), CacheSource::Promotion(persisted))
                                 .await;
-                            return Ok(info.into());
+                            return Ok(SendRouting::new(info, metadata._guard.checkpoint()));
                         }
 
                         // Participant mutations use the same per-group lane, so the
@@ -5564,10 +5582,13 @@ impl<'a> Groups<'a> {
                                     enriched.refresh_publication_token();
                                     let enriched = Arc::new(enriched);
                                     metadata.publish(Arc::clone(&enriched)).await;
-                                    return Ok(enriched.into());
+                                    return Ok(SendRouting::new(
+                                        enriched,
+                                        metadata._guard.checkpoint(),
+                                    ));
                                 }
                             }
-                            return Ok(current.into());
+                            return Ok(SendRouting::new(current, metadata._guard.checkpoint()));
                         }
 
                         // The warm snapshot used for the conditional request was
@@ -5605,10 +5626,11 @@ impl<'a> Groups<'a> {
                         let current = current.flatten();
                         let unchanged = same_routing_snapshot(cached.as_ref(), current.as_ref());
                         if !unchanged {
+                            let checkpoint = metadata._guard.checkpoint();
                             drop(metadata);
                             prepared?;
                             if let Some(current) = current {
-                                return Ok(current.into());
+                                return Ok(SendRouting::new(current, checkpoint));
                             }
                             cached = None;
                             continue;
@@ -5645,10 +5667,7 @@ impl<'a> Groups<'a> {
                     // when persistence failed. Keep the retry veto and reject
                     // the reply if either store changes before distribution.
                     if written.is_none() {
-                        return Ok(SendRouting {
-                            info,
-                            fresh: Some(Box::new(metadata._guard.checkpoint())),
-                        });
+                        return Ok(SendRouting::new(info, metadata._guard.checkpoint()));
                     }
                     recovery_state::confirm_roster(self.client, jid, &info);
                     if let Some(wire) = supplied {
@@ -5706,7 +5725,7 @@ impl<'a> Groups<'a> {
                         Arc::downgrade(&info),
                     );
                 }
-                return Ok(info.into());
+                return Ok(SendRouting::new(info, metadata._guard.checkpoint()));
             }
         })
     }

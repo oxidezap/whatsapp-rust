@@ -4165,7 +4165,7 @@ impl Client {
             }
             let own_request = own_device_verified(&requesters, own.pn.as_ref(), own.lid.as_ref());
             let mut verified_member = None;
-            let snapshot = match roster {
+            let mut snapshot = match roster {
                 Some(RetryRoster::Receipt {
                     info,
                     generation,
@@ -4197,6 +4197,11 @@ impl Client {
                 }
                 _ => self.groups().retry_roster(&chat).await,
             };
+            // A removal this backend could not apply may have landed
+            // after the snapshot was read; its addressing is unconfirmed.
+            if own_request && snapshot.is_some() && self.groups().retry_needs_confirmation(&chat) {
+                snapshot = None;
+            }
             group_info = snapshot.as_ref().map(|s| Arc::clone(&s.info));
             if !own_request {
                 admission_snapshot =
