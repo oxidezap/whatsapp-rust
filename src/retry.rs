@@ -375,7 +375,10 @@ async fn envelope_authorizes_accepts_verified_alias_participant() {
     let own_lid: Jid = "100000000000001@lid".parse().unwrap();
     let admitted: Jid = "200000000000010:2@lid".parse().unwrap();
     let roster_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
-    let participants = [roster_pn.clone()];
+    let participants = wacore::client::context::GroupRoutingInfo::new(
+        vec![roster_pn.clone()],
+        wacore::types::message::AddressingMode::Pn,
+    );
     let message = {
         let mut proto = wa::Message::default();
         proto.conversation = Some("alias resend".into());
@@ -930,8 +933,8 @@ async fn envelope_authorizes(
     encryption_jid: &Jid,
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
-    participants: Option<&[Jid]>,
-    check_stored: Option<(&Jid, &wacore::client::context::GroupRoutingInfo)>,
+    roster: Option<&wacore::client::context::GroupRoutingInfo>,
+    check_stored: Option<&Jid>,
     scheduled_tuple: Option<(u8, i64)>,
     message: &wa::Message,
     pre_encoded: Option<&[u8]>,
@@ -951,7 +954,8 @@ async fn envelope_authorizes(
     let Some(forms) = verified_history_retry_addresses(client, &requesters).await else {
         return Err(RetryPrepareError::GroupRecipientUnauthorized);
     };
-    let participants = participants.ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
+    let roster = roster.ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
+    let participants = &roster.participants;
     let direct = participants
         .iter()
         .position(|p| same_participant_jid(p, wire_requester));
@@ -980,10 +984,10 @@ async fn envelope_authorizes(
     ) {
         return Err(RetryPrepareError::GroupRecipientUnauthorized);
     }
-    if let Some((chat, warm)) = check_stored
+    if let Some(chat) = check_stored
         && !client
             .groups()
-            .retry_membership_agrees(chat, warm, member)
+            .retry_membership_agrees(chat, roster, member)
             .await
     {
         return Err(RetryPrepareError::GroupRecipientUnauthorized);
@@ -997,6 +1001,16 @@ async fn envelope_authorizes(
     } else {
         (alias, wire)
     };
+    if check_stored.is_some_and(|chat| !client.groups().retry_alias_allowed(chat, roster, &pn.user))
+        || roster
+            .phone_jid_for_lid_user(&lid.user)
+            .is_some_and(|owner| !same_participant_jid(owner, &pn))
+        || roster
+            .lid_user_for_phone_user(&pn.user)
+            .is_some_and(|owner| owner != lid.user)
+    {
+        return Err(RetryPrepareError::GroupRecipientUnauthorized);
+    }
     Ok(RetryAudience::Member {
         index,
         alias: Some(RetryAlias {
@@ -3572,11 +3586,9 @@ impl Client {
                 device_snapshot.pn.as_ref(),
                 device_snapshot.lid.as_ref(),
                 cached_group_info
-                    .as_deref()
-                    .map(|info| info.participants.as_slice()),
-                cached_group_info
                     .as_ref()
-                    .map(|roster| (&info.chat, roster.info.as_ref())),
+                    .map(|roster| roster.info.as_ref()),
+                Some(&info.chat),
                 scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
                 &original_msg,
                 None,
@@ -4160,13 +4172,8 @@ impl Client {
                 &encryption_jid,
                 own.pn.as_ref(),
                 own.lid.as_ref(),
-                group_info
-                    .as_deref()
-                    .map(|info| info.participants.as_slice()),
-                group_info
-                    .as_ref()
-                    .filter(|_| check_stored)
-                    .map(|roster| (&chat, roster.as_ref())),
+                group_info.as_deref(),
+                check_stored.then_some(&chat),
                 scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
                 &message,
                 pre_encoded.as_deref().map(|v| &**v),
@@ -4434,6 +4441,13 @@ impl Client {
                 .metadata_guard(&chat, true)
                 .await
                 .map_err(|_| RetryPrepareError::GroupRecipientUnauthorized)?;
+            if let Some(alias) = &alias_check
+                && !self
+                    .groups()
+                    .retry_alias_allowed(&chat, expected, &alias.pn)
+            {
+                return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
+            }
             let shutdown = self.connection_shutdown_signal();
             let scope = crate::client::NotificationScope::new(retry_generation, &shutdown);
             if !scope.is_current(self) {
@@ -7675,6 +7689,11 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_retry_refresh_rejects_conflicting_phone_pairs_before_learning() {
+        check_conflicting_pairs(true).await;
+        check_conflicting_pairs(false).await;
+    }
+
+    async fn check_conflicting_pairs(require_phone: bool) {
         let f = OwnDeviceRetryFixture::new("retry_conflicting_alias").await;
         let transport = install_capturing_roster_socket(&f);
         let group: Jid = "120363021033254949@g.us".parse().unwrap();
@@ -7703,7 +7722,7 @@ mod tests {
                 assert!(groups.retry_roster(&group).await.is_some());
             }
             let (result, ()) = tokio::join!(
-                groups.refresh_retry_routing(&group, Some(&f.peer_pn)),
+                groups.refresh_retry_routing(&group, require_phone.then_some(&f.peer_pn)),
                 answer_group_roster_query(&f.client, &transport, index, |id| {
                     let participant = |lid: &Jid, pn: &Jid| {
                         NodeBuilder::new("participant")
@@ -7914,6 +7933,285 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_alias_refresh_cannot_fall_back_to_an_old_durable_pair() {
+        check_cancelled_alias_refresh(false, false).await;
+        check_cancelled_alias_refresh(true, false).await;
+        check_cancelled_alias_refresh(true, true).await;
+    }
+
+    async fn check_cancelled_alias_refresh(warm: bool, roster_knows_owner: bool) {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (entered, reading) = async_channel::bounded(1);
+        let (_release, paused) = async_channel::bounded(1);
+        probe.gate_method = "get_lid_mapping";
+        probe.gate_once = true;
+        probe.entered = Some(entered);
+        probe.gate = Some(paused);
+        let sender = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&sender).await;
+        let f = OwnDeviceRetryFixture::with_sender("cold_remap", sender).await;
+        let socket = install_capturing_roster_socket(&f);
+        let group: Jid = "120363000000000293@g.us".parse().unwrap();
+        let other = Jid::lid("200000000000044");
+        let unrelated = Jid::lid("200000000000045");
+        if warm {
+            f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+        }
+        f.client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+                lid: f.peer_lid.user.to_string(),
+                phone_number: f.peer_pn.user.to_string(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        let mut roster = wacore::client::context::GroupRoutingInfo::new(
+            vec![other.clone(), f.peer_lid.clone(), unrelated.clone()],
+            wacore::types::message::AddressingMode::Lid,
+        );
+        if roster_knows_owner {
+            roster.set_lid_to_pn_map(std::collections::HashMap::from([(
+                other.user.clone(),
+                f.peer_pn.clone(),
+            )]));
+        }
+        assert!(
+            f.client
+                .lock_group_metadata(&group)
+                .await
+                .publish(Arc::new(roster))
+                .await
+        );
+        let query = tokio::spawn({
+            let client = f.client.clone();
+            let group = group.clone();
+            async move { client.groups().refresh_retry_routing(&group, None).await }
+        });
+        answer_group_roster_query(&f.client, &socket, 0, |id| {
+            NodeBuilder::new("iq")
+                .attr("id", id)
+                .attr("type", "result")
+                .attr("from", &group)
+                .children([NodeBuilder::new("group")
+                    .attr("id", group.to_string())
+                    .attr("subject", "Synthetic group")
+                    .attr("addressing_mode", "lid")
+                    .children([
+                        NodeBuilder::new("participant")
+                            .attr("jid", &other)
+                            .attr("phone_number", &f.peer_pn)
+                            .build(),
+                        NodeBuilder::new("participant")
+                            .attr("jid", &f.peer_lid)
+                            .build(),
+                        NodeBuilder::new("participant")
+                            .attr("jid", &unrelated)
+                            .build(),
+                    ])
+                    .build()])
+                .build()
+        })
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), reading.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        assert!(
+            f.client
+                .get_lid_pn_entry_by_user(&f.peer_lid.user, true)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            f.client.resolve_encryption_jid(&f.peer_pn).await,
+            f.peer_lid
+        );
+        crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+        let id = "COLD-ALIAS";
+        bind_peer(&f, &group, id, &hello()).await;
+        let result = f
+            .client
+            .retransmit_message(peer_request(&f, &group, hello(), id))
+            .await;
+        assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+        assert_eq!(socket.sent_count(), 1);
+        let groups = f.client.groups();
+        let (result, ()) = tokio::join!(
+            groups.refresh_retry_routing(&group, None),
+            answer_group_roster_query(&f.client, &socket, 1, |id| {
+                let mut reply = crate::test_utils::routing_full_result(
+                    id,
+                    &group,
+                    &[other.clone(), f.peer_lid.clone(), unrelated.clone()],
+                );
+                let Some(NodeContent::Nodes(children)) = &mut reply.content else {
+                    unreachable!()
+                };
+                children[0].attrs.insert("addressing_mode", "lid");
+                reply
+            })
+        );
+        result.unwrap();
+        let next = "COLD-ALIAS-OMITTED";
+        bind_peer(&f, &group, next, &hello()).await;
+        let result = f
+            .client
+            .retransmit_message(peer_request(&f, &group, hello(), next))
+            .await;
+        assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+        assert_eq!(socket.sent_count(), 2);
+        let (confirmed, ()) = tokio::join!(
+            groups.refresh_retry_routing(&group, None),
+            answer_group_roster_query(&f.client, &socket, 2, |id| {
+                NodeBuilder::new("iq")
+                    .attr("id", id)
+                    .attr("type", "result")
+                    .attr("from", &group)
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Synthetic group")
+                        .attr("addressing_mode", "lid")
+                        .children([
+                            NodeBuilder::new("participant").attr("jid", &other).build(),
+                            NodeBuilder::new("participant")
+                                .attr("jid", &f.peer_lid)
+                                .attr("phone_number", &f.peer_pn)
+                                .build(),
+                            NodeBuilder::new("participant")
+                                .attr("jid", &unrelated)
+                                .build(),
+                        ])
+                        .build()])
+                    .build()
+            })
+        );
+        confirmed.unwrap();
+        let next = "ALIAS-CONFIRMED";
+        bind_peer(&f, &group, next, &hello()).await;
+        f.client
+            .retransmit_message(peer_request(&f, &group, hello(), next))
+            .await
+            .unwrap();
+        assert_eq!(socket.sent_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn retry_alias_must_agree_with_a_peer_even_if_members_are_unchanged() {
+        for persist in [true, false] {
+            let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+            probe.noop_group_metadata_put = !persist;
+            let backend = Arc::new(probe);
+            let sender = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+            let f = OwnDeviceRetryFixture::with_sender("peer_alias", sender).await;
+            let transport = install_capturing_roster_socket(&f);
+            let group: Jid = "120363000000000292@g.us".parse().unwrap();
+            let other = Jid::lid("200000000000044");
+            f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+            crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+            let old = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+                vec![other.clone(), f.peer_lid.clone()],
+                wacore::types::message::AddressingMode::Lid,
+                std::collections::HashMap::from([(f.peer_lid.user.clone(), f.peer_pn.clone())]),
+            );
+            assert!(
+                f.client
+                    .lock_group_metadata(&group)
+                    .await
+                    .publish(Arc::new(old))
+                    .await
+            );
+            let (peer, socket) =
+                crate::test_utils::create_iq_test_client_with_backend(backend).await;
+            let groups = peer.groups();
+            let (result, ()) = tokio::join!(
+                groups.refresh_retry_routing(&group, None),
+                answer_group_roster_query(&peer, &socket, 0, |id| {
+                    NodeBuilder::new("iq")
+                        .attr("id", id)
+                        .attr("type", "result")
+                        .attr("from", &group)
+                        .children([NodeBuilder::new("group")
+                            .attr("id", group.to_string())
+                            .attr("subject", "Synthetic group")
+                            .attr("addressing_mode", "lid")
+                            .children([
+                                NodeBuilder::new("participant")
+                                    .attr("jid", &other)
+                                    .attr("phone_number", &f.peer_pn)
+                                    .build(),
+                                NodeBuilder::new("participant")
+                                    .attr("jid", &f.peer_lid)
+                                    .build(),
+                            ])
+                            .build()])
+                        .build()
+                })
+            );
+            assert_eq!(
+                result.unwrap().lid_user_for_phone_user(&f.peer_pn.user),
+                Some(&other.user)
+            );
+            let id = "PEER-ALIAS";
+            bind_peer(&f, &group, id, &hello()).await;
+            let result = f
+                .client
+                .retransmit_message(peer_request(&f, &group, hello(), id))
+                .await;
+            assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+            assert_eq!(transport.sent_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn group_retry_rejects_alias_contradicted_by_the_roster() {
+        let f = OwnDeviceRetryFixture::new("conflicting_roster_alias").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group: Jid = "120363000000000290@g.us".parse().unwrap();
+        let other = Jid::lid("200000000000044");
+        f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+        crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+        let roster = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+            vec![other.clone(), f.peer_lid.clone()],
+            wacore::types::message::AddressingMode::Lid,
+            std::collections::HashMap::from([(other.user, f.peer_pn.clone())]),
+        );
+        assert!(
+            f.client
+                .lock_group_metadata(&group)
+                .await
+                .publish(Arc::new(roster))
+                .await
+        );
+        for automatic in [false, true] {
+            let id = if automatic {
+                "REMAPPED-AUTO"
+            } else {
+                "REMAPPED-PUBLIC"
+            };
+            bind_peer(&f, &group, id, &hello()).await;
+            if automatic {
+                drive_retry(&f.client, &group, Some(&f.peer_pn), id, "1", false, [])
+                    .await
+                    .unwrap();
+            } else {
+                let result = f
+                    .client
+                    .retransmit_message(peer_request(&f, &group, hello(), id))
+                    .await;
+                assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+            }
+            assert_eq!(transport.sent_count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn group_retry_rejects_a_rebound_alias_after_session_wait() {
         let f = OwnDeviceRetryFixture::new("retry_rebound").await;
         let transport = install_capturing_roster_socket(&f);
@@ -7997,8 +8295,8 @@ mod tests {
             &f.peer_lid,
             own.pn.as_ref(),
             own.lid.as_ref(),
-            Some(&snapshot.participants),
-            Some((&group, snapshot.info.as_ref())),
+            Some(&snapshot.info),
+            Some(&group),
             None,
             &request.message,
             None,
