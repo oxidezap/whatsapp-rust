@@ -2752,7 +2752,7 @@ impl GroupMetadataGuard<'_> {
             Ok(true)
         );
         if confirmed {
-            recovery_state::observe_caches(self.client, self.jid, recovery_state::Event::Verified);
+            recovery_state::confirm_roster(self.client, self.jid, info);
             recovery_state::blob_forget(self.client, self.jid);
             recovery_state::warm_rejected_forget(self.client, self.jid);
         }
@@ -3869,7 +3869,7 @@ mod recovery_state {
     struct Reader {
         backend: BackendWeak,
         cache: WarmKey,
-        groups: Vec<Jid>,
+        groups: Vec<(Jid, Option<BlobId>)>,
         allowlist: bool,
     }
 
@@ -3921,38 +3921,74 @@ mod recovery_state {
         }
     }
 
-    pub(super) enum Event {
+    pub(super) enum Event<'a> {
         Change,
-        Verified,
+        Verified(Option<BlobId>),
         Check,
+        Retry(&'a super::GroupRoutingInfo),
+    }
+
+    fn members(info: &super::GroupRoutingInfo) -> Option<BlobId> {
+        Some(BlobId::new(
+            &serde_json::to_vec(&info.participants).ok()?,
+            info.addressing_mode,
+        ))
+    }
+
+    pub(super) fn has_peer(client: &Client) -> bool {
+        let cache = WarmKey::new(client.get_group_cache());
+        readers(client)
+            .iter()
+            .any(|r| r.belongs_to(client) && !r.cache.matches(&cache))
+    }
+
+    pub(super) fn confirm_roster(client: &Client, jid: &Jid, info: &super::GroupRoutingInfo) {
+        // Only clients sharing a backend across distinct caches need a digest.
+        // Compute it outside the registry lock, including on the retry read.
+        let proof = if has_peer(client) {
+            members(info)
+        } else {
+            None
+        };
+        observe_caches(client, jid, Event::Verified(proof));
     }
 
     #[inline(never)]
-    pub(super) fn observe_caches(client: &Client, jid: &Jid, event: Event) -> bool {
+    pub(super) fn observe_caches(client: &Client, jid: &Jid, event: Event<'_>) -> bool {
         let cache = WarmKey::new(client.get_group_cache());
-        for reader in readers(client).iter_mut() {
+        let mut registered = readers(client);
+        for reader in registered.iter_mut() {
             if !reader.belongs_to(client) {
                 continue;
             }
             let same_cache = reader.cache.matches(&cache);
             match event {
                 Event::Change if same_cache => continue,
-                Event::Check | Event::Verified if !same_cache => continue,
+                Event::Check | Event::Retry(_) if !same_cache => continue,
                 _ => {}
             }
             let index = reader
                 .groups
                 .iter()
-                .position(|g| super::same_exact_jid(g, jid));
-            if matches!(event, Event::Check) {
+                .position(|(g, _)| super::same_exact_jid(g, jid));
+            if matches!(event, Event::Check | Event::Retry(_)) {
+                if let Some(expected) = index.and_then(|i| reader.groups[i].1) {
+                    drop(registered);
+                    return matches!(event, Event::Retry(warm) if members(warm) == Some(expected));
+                }
                 return reader.allowlist == index.is_some();
             }
-            let allow = matches!(event, Event::Verified);
-            if allow != reader.allowlist {
+            let proof = match event {
+                Event::Verified(proof) if !same_cache => proof,
+                _ => None,
+            };
+            if proof.is_none() && same_cache != reader.allowlist {
                 if let Some(i) = index {
                     reader.groups.swap_remove(i);
                 }
-            } else if index.is_none() {
+            } else if let Some(i) = index {
+                reader.groups[i].1 = proof;
+            } else {
                 // Dropping an old veto would revive stale membership. On
                 // overflow require proof instead and evict only positive entries.
                 if reader.groups.len() == super::MAX_GROUP_SERVER_REFRESH_PROOFS {
@@ -3963,7 +3999,7 @@ mod recovery_state {
                     }
                     reader.groups.swap_remove(0);
                 }
-                reader.groups.push(jid.clone());
+                reader.groups.push((jid.clone(), proof));
             }
         }
         false
@@ -4385,7 +4421,7 @@ impl<'a> Groups<'a> {
             }
             // Cache-only backends implement the optional read as Ok(None).
             Ok(Ok(None)) => {
-                recovery_state::observe_caches(self.client, jid, recovery_state::Event::Check)
+                recovery_state::observe_caches(self.client, jid, recovery_state::Event::Retry(warm))
             }
             _ => false,
         }
@@ -4858,7 +4894,7 @@ impl<'a> Groups<'a> {
                     GroupMetadataOutcome::Full(group) => *group,
                 };
 
-                if recover && !same_exact_jid(&group.id, jid) {
+                if !same_exact_jid(&group.id, jid) {
                     return Err(GroupError::InvalidRequest(
                         "unexpected group in routing response".into(),
                     ));
@@ -4893,8 +4929,8 @@ impl<'a> Groups<'a> {
                 // Finish an admitted write even on shutdown. Only the optional
                 // readback is cancellable, using the connection from before the IQ.
                 let written = metadata.publish_with_written_blob(Arc::clone(&info)).await;
-                if recover
-                    && written.is_some()
+                if written.is_some()
+                    && (recover || recovery_state::has_peer(self.client))
                     && let Ok(current) = wacore::runtime::timeout(
                         &*self.client.runtime,
                         crate::send::OWNED_MARKING_WAIT,
@@ -4903,11 +4939,7 @@ impl<'a> Groups<'a> {
                     .await
                     && same_routing_snapshot(Some(&info), current.as_ref())
                 {
-                    recovery_state::observe_caches(
-                        self.client,
-                        jid,
-                        recovery_state::Event::Verified,
-                    );
+                    recovery_state::confirm_roster(self.client, jid, &info);
                 }
                 if let Some(blob) = written
                     && let Some((generation, shutdown)) = attempt_scope
@@ -5385,7 +5417,7 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         };
         if same_routing_snapshot(Some(info), cached.as_ref()) {
-            recovery_state::observe_caches(self.client, jid, recovery_state::Event::Verified);
+            recovery_state::confirm_roster(self.client, jid, info);
             return Ok(());
         }
         let cache_absent_unconfirmed = cached.is_none();
@@ -13749,6 +13781,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_only_retry_accepts_unchanged_peer_refresh_until_a_removal() {
+        let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+        backend.noop_group_metadata_put = true;
+        let backend = Arc::new(backend);
+        let config = crate::cache_config::CacheConfig::default()
+            .with_group_cache(crate::cache_config::CacheEntryConfig::new(None, 4));
+        let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            backend.clone(),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        let (peer, socket) = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        let group: Jid = "120363000000000285@g.us".parse().unwrap();
+        let owner = Jid::pn("1555000597");
+        let member = Jid::pn("1555000598");
+        let old = vec![owner.clone(), member.clone()];
+        let warm = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
+        assert!(
+            client
+                .lock_group_metadata(&group)
+                .await
+                .publish(warm.clone())
+                .await
+        );
+        let groups = client.groups();
+        let check = || groups.retry_membership_agrees(&group, &warm, &member);
+        assert!(check().await);
+        let writer = peer.groups();
+        for (index, members) in [old.clone(), old, vec![owner]].into_iter().enumerate() {
+            let (result, ()) = tokio::join!(
+                async {
+                    if index == 1 {
+                        writer
+                            .refresh_retry_routing(&group, None)
+                            .await
+                            .unwrap()
+                            .info
+                    } else {
+                        writer
+                            .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+                            .await
+                            .unwrap()
+                    }
+                },
+                async {
+                    let id = pending_group_query(&socket, index).await;
+                    crate::test_utils::answer_iq(
+                        &peer,
+                        &id,
+                        &routing_full_result(&id, &group, &members),
+                    )
+                    .await;
+                }
+            );
+            assert_eq!(result.participants, members);
+            drop(result);
+            assert_eq!(check().await, index < 2);
+        }
+        drop(peer);
+        assert!(!check().await);
+    }
+
+    #[tokio::test]
     async fn cache_only_retry_never_forgets_a_peer_removal_on_overflow() {
         use recovery_state::{Event, observe_caches};
         let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
@@ -13768,7 +13864,7 @@ mod tests {
             drop(b.lock_group_membership_change(&jid, None, true).await);
             assert!(!check().await);
         }
-        observe_caches(&a, &first, Event::Verified);
+        observe_caches(&a, &first, Event::Verified(None));
         assert!(check().await);
         assert!(
             !groups
