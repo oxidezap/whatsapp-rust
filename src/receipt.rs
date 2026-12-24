@@ -534,6 +534,22 @@ impl OfflineReceiptBuffer {
         (self.epoch, taken)
     }
 
+    fn take_matching_message(&mut self, info: &MessageInfo) -> (u64, Vec<Arc<MessageInfo>>) {
+        let mut taken = Vec::new();
+        self.entries.retain(|entry| {
+            if entry.id == info.id
+                && entry.source.chat == info.source.chat
+                && entry.source.sender == info.source.sender
+            {
+                taken.push(Arc::clone(entry));
+                false
+            } else {
+                true
+            }
+        });
+        (self.epoch, taken)
+    }
+
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.entries = Vec::new();
@@ -1193,6 +1209,15 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take_matching(infos);
+        self.flush_offline_receipt_batch(epoch, infos);
+    }
+
+    pub(crate) fn flush_offline_receipts_for_message(&self, info: &MessageInfo) {
+        let (epoch, infos) = self
+            .offline_receipt_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_matching_message(info);
         self.flush_offline_receipt_batch(epoch, infos);
     }
 

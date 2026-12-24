@@ -175,8 +175,11 @@ impl Client {
                     .filter_map(|entry| entry.receipt.clone())
                     .collect();
                 let delivered = self.replay_pending_batch(retained.into(), true).await;
-                if delivered && scopes.iter().any(|scope| scope.is_failed()) {
-                    self.ack_received_message(info);
+                if delivered {
+                    self.flush_offline_receipts_for_message(info);
+                    if scopes.iter().any(|scope| scope.is_failed()) {
+                        self.ack_received_message(info);
+                    }
                 }
                 return delivered;
             }

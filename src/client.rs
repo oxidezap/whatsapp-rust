@@ -360,7 +360,7 @@ impl NodeFilter {
                     node.get_attr(k.as_str())
                         .is_some_and(|attr| attr == value.as_str())
                         || (k == "id"
-                            && node.tag == "receipt"
+                            && node.tag == StanzaTag::Receipt.as_str()
                             && node.get_optional_child("list").is_some_and(|list| {
                                 list.get_children_by_tag("item").any(|item| {
                                     item.get_attr("id")
