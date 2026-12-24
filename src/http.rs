@@ -132,6 +132,17 @@ impl AnyHttpClient {
         }))
     }
 
+    /// The erased Arc inside this client, for the accessor that predates the
+    /// typed arms. Only compiled without `ureq-client`, where no direct arm
+    /// exists and Client stores no separate erased handle.
+    #[cfg(not(feature = "ureq-client"))]
+    pub(crate) fn erased_arc(&self) -> &Arc<dyn HttpClient> {
+        match self {
+            Self::Erased(client) => client,
+            Self::Profiled(profiled) => profiled.inner.erased_arc(),
+        }
+    }
+
     /// Executes a given HTTP request and returns the response, non-2xx included.
     pub async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         match self {

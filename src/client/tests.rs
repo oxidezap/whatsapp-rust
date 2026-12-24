@@ -4026,8 +4026,12 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The HTTP slot grew from Arc<dyn HttpClient> to the closed AnyHttpClient
     // dispatch (24 B) plus its erased accessor handle (16 B), against the
     // 16 B slot in the base: charge the representation delta, which is the
-    // AnyHttpClient size, rather than raising the base.
-    expected += size_of::<crate::http::AnyHttpClient>();
+    // AnyHttpClient size, rather than raising the base. Without the
+    // ureq-client feature there is no direct arm and no erased handle field,
+    // and the enum occupies the old slot exactly.
+    if cfg!(feature = "ureq-client") {
+        expected += size_of::<crate::http::AnyHttpClient>();
+    }
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()

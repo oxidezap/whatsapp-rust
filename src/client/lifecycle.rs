@@ -916,6 +916,7 @@ impl Client {
             // The erased arm hands back the caller's own Arc, so accessor
             // identity and single-box dispatch match the pre-typed layout;
             // only the direct arms need the forwarding wrapper.
+            #[cfg(feature = "ureq-client")]
             http_client_erased: match &http_client {
                 crate::http::AnyHttpClient::Erased(inner) => inner.clone(),
                 _ => Arc::new(http_client.clone()),

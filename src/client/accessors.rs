@@ -43,7 +43,10 @@ impl Client {
     /// trait-object dispatch. Use [`Self::typed_http_client`] to keep a
     /// bundled adapter on its direct dispatch arm.
     pub fn http_client(&self) -> &Arc<dyn crate::http::HttpClient> {
-        &self.http_client_erased
+        #[cfg(feature = "ureq-client")]
+        return &self.http_client_erased;
+        #[cfg(not(feature = "ureq-client"))]
+        return self.http_client.erased_arc();
     }
 
     /// The injected HTTP service on its closed-dispatch arm, for example for
