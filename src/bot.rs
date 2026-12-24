@@ -1048,9 +1048,8 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     }
 
     /// [`BotBuilder::with_http_client`] for an already-closed-dispatch
-    /// [`AnyHttpClient`](crate::http::AnyHttpClient), so a bundled ureq client
-    /// keeps its direct dispatch arm instead of being erased. This is the
-    /// setter the per-bot default uses.
+    /// [`AnyHttpClient`](crate::http::AnyHttpClient). This is the setter the
+    /// per-bot default uses.
     pub fn with_typed_http_client(
         mut self,
         client: crate::http::AnyHttpClient,

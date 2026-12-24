@@ -1168,8 +1168,7 @@ impl MediaDownloader {
     /// Erase a consumer-supplied client into the closed dispatch. Prefer
     /// [`Self::new_typed`] when the caller already holds an
     /// [`AnyHttpClient`], for example cloned from
-    /// [`Client::typed_http_client`](crate::Client::typed_http_client), so a
-    /// bundled adapter keeps its direct dispatch arm.
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         runtime: Arc<dyn Runtime>,

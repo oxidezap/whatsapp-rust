@@ -39,9 +39,8 @@ impl Client {
     /// Reuse the injected HTTP service, for example with an independent
     /// [`crate::download::MediaDownloader`]. Cloning this Arc retains the
     /// original host allocation, not the Client; it cannot replace the
-    /// client's service. The handle is erased: exchanges through it pay the
-    /// trait-object dispatch. Use [`Self::typed_http_client`] to keep a
-    /// bundled adapter on its direct dispatch arm.
+    /// client's service. This handle is erased;
+    /// [`Self::typed_http_client`] returns the closed-dispatch arm.
     pub fn http_client(&self) -> &Arc<dyn crate::http::HttpClient> {
         #[cfg(feature = "ureq-client")]
         return &self.http_client_erased;

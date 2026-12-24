@@ -72,8 +72,8 @@ impl std::fmt::Debug for ProfiledHttpClient {
 /// which keeps paying the vtable and the `async_trait` future box by design.
 /// The ureq adapter this crate ships by default gets a typed variant instead,
 /// dispatched by match with no vtable hop and no boxed future, and the mobile
-/// media profile wraps either arm behind one erased wrapper (see the
-/// [`AnyHttpClient::Profiled`] variant). Internal callers use the
+/// media profile wraps either other arm behind one erased wrapper stored
+/// in the erased arm. Internal callers use the
 /// inherent methods, which mirror the trait one for one; the trait impl below
 /// forwards to them, so an `AnyHttpClient` can still cross an erased boundary
 /// (for example `Arc<dyn HttpClient>`) at the cost of that one box.
@@ -94,11 +94,6 @@ pub enum AnyHttpClient {
     Ureq(Arc<UreqHttpClient>),
     /// A consumer-supplied client behind the [`HttpClient`] trait object.
     Erased(Arc<dyn HttpClient>),
-    /// Any arm with a mobile media profile applied to every request. Holds
-    /// the [`ProfiledHttpClient`] wrapper erased, so the legacy accessor can
-    /// hand this arm out as-is in every feature configuration; dispatch on
-    /// mobile-profiled paths pays the trait hop, unprofiled paths never do.
-    Profiled(Arc<dyn HttpClient>),
 }
 
 impl std::fmt::Debug for AnyHttpClient {
@@ -107,7 +102,6 @@ impl std::fmt::Debug for AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(_) => f.write_str("AnyHttpClient::Ureq"),
             Self::Erased(_) => f.write_str("AnyHttpClient::Erased"),
-            Self::Profiled(_) => f.write_str("AnyHttpClient::Profiled"),
         }
     }
 }
@@ -130,7 +124,10 @@ impl AnyHttpClient {
     /// Wrapping an already profiled client stacks profiles, innermost last,
     /// matching the decorator this replaces.
     pub fn profiled(self, profile: MobileMediaHttpProfile) -> Self {
-        Self::Profiled(Arc::new(ProfiledHttpClient {
+        // Stored in the erased arm: the wrapper is the erased view the
+        // legacy accessor hands out, so no second fat-pointer arm is spent
+        // on a distinction dispatch cannot observe.
+        Self::Erased(Arc::new(ProfiledHttpClient {
             inner: self,
             profile,
         }))
@@ -143,7 +140,6 @@ impl AnyHttpClient {
     pub(crate) fn erased_arc(&self) -> &Arc<dyn HttpClient> {
         match self {
             Self::Erased(client) => client,
-            Self::Profiled(client) => client,
         }
     }
 
@@ -153,10 +149,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_typed(request).await,
             Self::Erased(client) => client.execute(request).await,
-            // The wrapper applies the profile itself; this arm is the one
-            // place internal dispatch pays a trait hop, on mobile-profiled
-            // paths only.
-            Self::Profiled(client) => client.execute(request).await,
         }
     }
 
@@ -166,7 +158,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.supports_streaming(),
             Self::Erased(client) => client.supports_streaming(),
-            Self::Profiled(client) => client.supports_streaming(),
         }
     }
 
@@ -178,7 +169,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.streaming_admission(),
             Self::Erased(client) => client.streaming_admission(),
-            Self::Profiled(client) => client.streaming_admission(),
         }
     }
 
@@ -191,7 +181,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_streaming(request),
             Self::Erased(client) => client.execute_streaming(request),
-            Self::Profiled(client) => client.execute_streaming(request),
         }
     }
 
@@ -201,7 +190,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.supports_async_streaming(),
             Self::Erased(client) => client.supports_async_streaming(),
-            Self::Profiled(client) => client.supports_async_streaming(),
         }
     }
 
@@ -214,7 +202,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_async_streaming(request),
             Self::Erased(client) => client.execute_async_streaming(request),
-            Self::Profiled(client) => client.execute_async_streaming(request),
         }
     }
 
@@ -224,7 +211,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.supports_upload_streaming(),
             Self::Erased(client) => client.supports_upload_streaming(),
-            Self::Profiled(client) => client.supports_upload_streaming(),
         }
     }
 
@@ -239,7 +225,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_upload(request, body, content_length),
             Self::Erased(client) => client.execute_upload(request, body, content_length),
-            Self::Profiled(client) => client.execute_upload(request, body, content_length),
         }
     }
 
@@ -249,7 +234,6 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.resource_report(),
             Self::Erased(client) => client.resource_report(),
-            Self::Profiled(client) => client.resource_report(),
         }
     }
 }
@@ -483,10 +467,10 @@ mod tests {
             "AnyHttpClient layout changed"
         );
         #[cfg(not(feature = "ureq-client"))]
-        assert!(
-            size_of::<AnyHttpClient>() <= 24,
-            "AnyHttpClient layout changed: {} bytes",
-            size_of::<AnyHttpClient>()
+        assert_eq!(
+            size_of::<AnyHttpClient>(),
+            16,
+            "AnyHttpClient layout changed"
         );
     }
 

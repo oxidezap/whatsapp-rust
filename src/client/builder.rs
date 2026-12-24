@@ -424,8 +424,7 @@ impl ClientBuilder {
     /// Install an already-closed-dispatch HTTP client, for example an
     /// `AnyHttpClient::ureq` over the bundled adapter when the `ureq-client`
     /// feature is enabled, or a handle cloned from
-    /// [`Client::typed_http_client`](crate::Client::typed_http_client). The held arm is
-    /// preserved, so the bundled adapter keeps its vtable-free dispatch.
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
     pub fn with_typed_http_client(mut self, http_client: crate::http::AnyHttpClient) -> Self {
         self.http_client = Some(http_client);
         self
