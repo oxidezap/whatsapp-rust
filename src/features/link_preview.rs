@@ -1097,12 +1097,6 @@ impl Client {
     fn spawn_link_preview_settings_backfill(
         &self,
         guard: SettingsBackfillGuard,
-        // Async callers are already inside the executor, so they take
-        // the guaranteed spawn: a runtime that never overrode the
-        // best-effort path must still settle on first async use.
-        // Synchronous getters may run on any thread and stay
-        // best-effort.
-        guaranteed: bool,
     ) -> Option<event_listener::EventListener> {
         let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
             guard.release_without_cooldown();
@@ -1112,16 +1106,10 @@ impl Client {
         // listener created after that notify would wait forever.
         let done = self.link_preview_state().settings_backfill.done.listen();
         let claim = guard.claim_id();
-        let task = Box::pin(async move {
+        let spawned = self.runtime.try_spawn_detached(Box::pin(async move {
             let settled = client.run_link_preview_settings_backfill().await;
             guard.settle(settled);
-        });
-        let spawned = if guaranteed {
-            self.runtime.spawn_detached(task);
-            true
-        } else {
-            self.runtime.try_spawn_detached(task)
-        };
+        }));
         if spawned {
             Some(done)
         } else {
@@ -1152,15 +1140,26 @@ impl Client {
         if self.link_preview_settings_bootstrapped() || !self.can_reach_server() {
             return;
         }
+        // Detached first, so dropping this caller cannot interrupt
+        // the replay. A runtime that cannot spawn from here — never
+        // overrode the best-effort path, or this future is polled
+        // outside its executor — falls back to running the replay
+        // inline instead of leaving the settings stale or panicking
+        // in a guaranteed spawn.
+        let mut inline = false;
         loop {
             match self
                 .link_preview_state()
                 .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
             {
+                SettingsBackfillClaim::Run(guard) if inline => {
+                    let settled = self.run_link_preview_settings_backfill().await;
+                    guard.settle(settled);
+                }
                 SettingsBackfillClaim::Run(guard) => {
-                    match self.spawn_link_preview_settings_backfill(guard, true) {
+                    match self.spawn_link_preview_settings_backfill(guard) {
                         Some(done) => done.await,
-                        None => return,
+                        None => inline = true,
                     }
                 }
                 SettingsBackfillClaim::Wait(done) => done.await,
@@ -1189,7 +1188,7 @@ impl Client {
         else {
             return;
         };
-        let _ = self.spawn_link_preview_settings_backfill(guard, false);
+        let _ = self.spawn_link_preview_settings_backfill(guard);
     }
 
     async fn wait_for_pending(
