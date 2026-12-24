@@ -6416,6 +6416,7 @@ impl Client {
                             log_full_sync: full_sync,
                             dispatched: 0,
                             total,
+                            head_replayed: false,
                         })
                     })
                     .collect(),
@@ -8988,6 +8989,11 @@ pub(crate) struct PendingAppStateDispatch {
     log_full_sync: bool,
     dispatched: usize,
     total: usize,
+    /// The head mutation already dispatched once and its drain failed, so
+    /// this pass is a replay: stateful dispatchers that suppress an
+    /// unchanged value (push name) must publish again, because the first
+    /// publication may be the event capture overflow dropped.
+    head_replayed: bool,
 }
 
 /// Retains a batch's undispatched tail on drop unless the batch completed.
@@ -9077,6 +9083,7 @@ impl Client {
             log_full_sync,
             dispatched: 0,
             total,
+            head_replayed: false,
         }))
         .await
     }
@@ -9232,6 +9239,7 @@ impl Client {
                 log_full_sync,
                 position,
                 total,
+                replay,
             ) = {
                 let batch = guard.batch.as_mut().expect("batch present until complete");
                 let Some(mutation) = batch.mutations.pop_front() else {
@@ -9246,6 +9254,7 @@ impl Client {
                     batch.log_full_sync,
                     batch.dispatched,
                     batch.total,
+                    std::mem::take(&mut batch.head_replayed),
                 )
             };
             // Dispatch consumes payload fields via take(); keep an
@@ -9264,6 +9273,7 @@ impl Client {
                 event_full_sync,
                 log_full_sync,
                 Some((collection, version, position, total)),
+                replay,
             )
             .await;
             // On failure the current mutation goes back to the head
@@ -9280,6 +9290,7 @@ impl Client {
                     .store(true, Ordering::Release);
                 if let Some(batch) = guard.batch.as_mut() {
                     batch.dispatched = batch.dispatched.saturating_sub(1);
+                    batch.head_replayed = true;
                     batch.mutations.push_front(replay_copy);
                 }
                 return false;
@@ -9401,7 +9412,7 @@ impl Client {
         full_sync: bool,
         ctx: (WAPatchName, u64, usize, usize),
     ) -> AppStateDispatchOutcome {
-        self.dispatch_app_state_mutation_inner(m, full_sync, full_sync, Some(ctx))
+        self.dispatch_app_state_mutation_inner(m, full_sync, full_sync, Some(ctx), false)
             .await
     }
 
@@ -9424,6 +9435,7 @@ impl Client {
         event_full_sync: bool,
         log_full_sync: bool,
         ctx: Option<(WAPatchName, u64, usize, usize)>,
+        replay: bool,
     ) -> impl Future<Output = AppStateDispatchOutcome> + 'a {
         #[inline(never)]
         async move {
@@ -9744,13 +9756,21 @@ impl Client {
 
                     let snapshot = self.persistence_manager.get_device_snapshot();
                     let old = snapshot.push_name.clone();
-                    let outcome = if old != new_name {
-                        debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
-                        Box::pin(
-                            self.persistence_manager
-                                .process_command(DeviceCommand::SetPushName(new_name.clone())),
-                        )
-                        .await;
+                    // On replay the first pass already persisted the name,
+                    // so unchanged no longer means nothing was published:
+                    // that publication is exactly what a failed drain may
+                    // have dropped, and suppressing it here would report
+                    // delivery of an event no subscriber accepted. Publish
+                    // again (old == new on that path) instead.
+                    let outcome = if old != new_name || replay {
+                        if old != new_name {
+                            debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
+                            Box::pin(
+                                self.persistence_manager
+                                    .process_command(DeviceCommand::SetPushName(new_name.clone())),
+                            )
+                            .await;
+                        }
                         bus.dispatch(Event::SelfPushNameUpdated(
                             crate::types::events::SelfPushNameUpdated::builder()
                                 .from_server(true)
@@ -26442,7 +26462,7 @@ mod critical_bootstrap_tests {
             // Recovery may log a snapshot at TRACE without claiming full-sync
             // event provenance. The label handler must use event_full_sync.
             let outcome = client
-                .dispatch_app_state_mutation_inner(&mut mutation, false, true, None)
+                .dispatch_app_state_mutation_inner(&mut mutation, false, true, None, false)
                 .await;
             assert_eq!(
                 outcome,
@@ -26856,6 +26876,7 @@ mod critical_bootstrap_tests {
                 false, // event provenance: a conflict absorb is not a full sync
                 true,  // logging mode: snapshot replays stay at TRACE
                 Some((WAPatchName::RegularLow, 42, 1, 1)),
+                false,
             )
             .await;
         assert_eq!(outcome, AppStateDispatchOutcome::Event("ArchiveUpdate"));
