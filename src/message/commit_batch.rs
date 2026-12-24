@@ -97,6 +97,10 @@ where
 #[derive(Default)]
 struct BatchState {
     entries: Vec<PendingDelivery>,
+    /// No-journal publications the mailbox dropped or timed out on,
+    /// retained so a duplicate redelivery replays the plaintext instead
+    /// of acking a message no consumer saw.
+    failed: std::collections::VecDeque<PendingDelivery>,
     /// A dropped request must not outlive the reconnect that discarded it.
     commit_ticket: Option<InboundCommitTicket>,
     /// Carrier bytes plus encoded projection estimates, for the flush cap.
@@ -326,6 +330,45 @@ impl InboundCommitBatcher {
     /// into an unrecoverable duplicate.
     pub(crate) fn has_entries(&self) -> bool {
         !self.lock().entries.is_empty()
+    }
+
+    pub(super) fn retain_failed_publication(&self, entries: &[PendingDelivery]) {
+        let mut state = self.lock();
+        for entry in entries {
+            if state.failed.len() >= 2048 {
+                state.failed.pop_front();
+            }
+            state.failed.push_back(entry.clone());
+        }
+    }
+
+    pub(super) fn take_failed_publication(&self, info: &MessageInfo) -> Vec<PendingDelivery> {
+        let mut state = self.lock();
+        let mut taken = Vec::new();
+        state.failed.retain(|entry| {
+            if entry.info.id == info.id
+                && entry.info.source.chat == info.source.chat
+                && entry.info.source.sender == info.source.sender
+            {
+                taken.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
+
+    pub(super) fn clear_failed_publication(&self, entries: &[PendingDelivery]) {
+        let mut state = self.lock();
+        state.failed.retain(|entry| {
+            !entries.iter().any(|done| {
+                Arc::ptr_eq(&entry.info, &done.info)
+                    || (entry.info.id == done.info.id
+                        && entry.info.source.chat == done.info.source.chat
+                        && entry.info.source.sender == done.info.source.sender)
+            })
+        });
     }
 
     /// Entries waiting for commit and their encoded bytes, for
@@ -2276,6 +2319,9 @@ impl Client {
                     }
                     return;
                 }
+                client
+                    .inbound_commit_batch
+                    .clear_failed_publication(&pending);
                 let _children = client.outbound_flush.allow_children();
                 match &*pending {
                     [] => {}
@@ -2297,6 +2343,7 @@ impl Client {
                 }
             });
         }
+        let had_cleanup = cleanup.is_some();
         if let Some(rows) = cleanup {
             // The hook has committed the complete batch. Publish and finalize
             // its dedup claims before the first destructive await: cleanup may
@@ -2397,6 +2444,10 @@ impl Client {
                 pending.iter().map(|item| &item.info),
                 false,
             );
+        } else if !had_cleanup {
+            self.inbound_commit_batch
+                .retain_failed_publication(&pending);
+            drop(publication);
         } else {
             // Abandon the publication claims: the event was dropped, the
             // ACK withheld, and a redelivery must be able to publish

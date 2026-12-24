@@ -233,6 +233,10 @@ impl Client {
                 ),
             }
         } else {
+            let failed = self.inbound_commit_batch.take_failed_publication(info);
+            if !failed.is_empty() {
+                return self.replay_pending_batch(failed.into(), true).await;
+            }
             self.ack_received_message(info);
         }
         false
