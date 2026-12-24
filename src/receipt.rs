@@ -538,8 +538,8 @@ impl OfflineReceiptBuffer {
         let mut taken = Vec::new();
         self.entries.retain(|entry| {
             if entry.id == info.id
-                && entry.source.chat == info.source.chat
-                && entry.source.sender == info.source.sender
+                && entry.source.chat.to_non_ad() == info.source.chat.to_non_ad()
+                && entry.source.sender.to_non_ad() == info.source.sender.to_non_ad()
             {
                 taken.push(Arc::clone(entry));
                 false
