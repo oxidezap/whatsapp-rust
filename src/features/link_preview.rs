@@ -207,9 +207,10 @@ fn first_link_url(text: &str) -> Option<String> {
         // URL nested in its query instead of the next standalone one. The
         // token ends at the same delimiters as a standalone candidate, at
         // the next excluded span (`bound`), or at a closing bracket that
-        // closes a group enclosing the token, as in
-        // `(shttp://a)(https://b)`: the next group is a separate link,
-        // not part of this token's query. A closing bracket with no
+        // closes a group enclosing the token or immediately precedes
+        // another bracketed group, as in `(shttp://a)(https://b)` and
+        // `shttp://a](https://b)`: the next group is a separate link, not
+        // part of this token's query. Any other closing bracket with no
         // enclosing opener is literal query text and does not end it.
         if start > 0 {
             let prev = bytes[start - 1];
@@ -252,7 +253,10 @@ fn first_link_url(text: &str) -> Option<String> {
                                 _ => 2,
                             };
                             if depths[kind] == 0 {
-                                if bracket_depths[kind] > 0 {
+                                let next_opens_group = bytes
+                                    .get(start + i + 1)
+                                    .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'));
+                                if bracket_depths[kind] > 0 || next_opens_group {
                                     token_len = i;
                                     break;
                                 }
@@ -270,6 +274,9 @@ fn first_link_url(text: &str) -> Option<String> {
                         _ => {}
                     }
                 }
+                // Brackets inside the rejected token are address text,
+                // not grouping around later candidates.
+                bracket_cursor = start + token_len;
                 search_from = start + token_len;
                 continue;
             }
@@ -2634,6 +2641,21 @@ mod tests {
         assert_eq!(
             first_link_url("(see shttp://example.com/a)(https://example.org/b)").as_deref(),
             Some("https://example.org/b")
+        );
+        // A stray closing bracket right before a bracketed group still
+        // separates that group from the rejected token.
+        assert_eq!(
+            first_link_url("shttp://example.com/a](https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
+        );
+        // A bracket inside an earlier rejected address does not enclose
+        // the next rejected token.
+        assert_eq!(
+            first_link_url(
+                "clone git+https://a?q=( then use shttp://b?q=:)&docs=https://c/guide and https://d/news"
+            )
+            .as_deref(),
+            Some("https://d/news")
         );
     }
 
