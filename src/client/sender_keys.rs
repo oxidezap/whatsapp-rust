@@ -994,15 +994,15 @@ impl Client {
         }
     }
 
-    /// Write the one retry record for an ordinary group send whose
-    /// ack agreed with our phash: the already serialized payload
-    /// bytes plus the exact admitted device list, in a single unit.
-    /// Called only from that ack path. For a scheduled publish the
-    /// caller passes the exact stored scheduled bytes captured
-    /// before publication, wrapped whole so classification and
-    /// bytes are reused as stored. A store failure propagates as
-    /// `false` and leaves no new record, so the gate fails closed
-    /// instead of presuming admission.
+    /// Write the one retry record for a group send whose ack was
+    /// accepted: the already serialized payload bytes plus the
+    /// exact admitted device list, in a single unit. Called only
+    /// from that ack path. For a scheduled publish the caller
+    /// passes the exact stored scheduled bytes captured before
+    /// publication, wrapped whole so classification and bytes are
+    /// reused as stored. A store failure propagates as `false`
+    /// and leaves no new record, so the gate fails closed instead
+    /// of presuming admission.
     pub(crate) async fn store_group_audience_record(
         &self,
         chat: &Jid,
@@ -1010,12 +1010,35 @@ impl Client {
         payload: &[u8],
         devices: &[Jid],
     ) -> bool {
+        // A same-id resend of the same payload addresses devices
+        // the first stanza missed, so its bind unions into the
+        // bound list instead of reporting success over it. A
+        // different payload under the same id is not this send's
+        // record to rewrite.
+        let mut devices = devices.to_vec();
         if let Some(existing) = self.recent_message_bytes(chat, id).await
-            && crate::retry::strip_group_audience(&existing).is_some()
+            && let Some(inner) = crate::retry::strip_group_audience(&existing)
         {
-            return true;
+            if inner != payload {
+                return true;
+            }
+            let Some(bound) = crate::retry::group_audience_devices(&existing) else {
+                return false;
+            };
+            if devices.iter().all(|device| bound.contains(device)) {
+                return true;
+            }
+            // Bound order is the order devices were first
+            // admitted; only genuinely new devices append.
+            let mut union = bound;
+            for device in devices {
+                if !union.contains(&device) {
+                    union.push(device);
+                }
+            }
+            devices = union;
         }
-        let Some(encoded) = crate::retry::wrap_group_audience(payload, devices) else {
+        let Some(encoded) = crate::retry::wrap_group_audience(payload, &devices) else {
             log::warn!("Audience evidence exceeds encoding limits");
             return false;
         };
