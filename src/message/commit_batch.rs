@@ -333,6 +333,7 @@ impl InboundCommitBatcher {
             + size_of::<Option<Box<BatchStorage>>>()
             + size_of::<live_retention::LiveRetention>()) as isize
             - size_of::<async_lock::Mutex<Vec<u8>>>() as isize
+            - size_of::<Vec<PendingDelivery>>() as isize
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BatchState> {
