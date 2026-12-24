@@ -1232,42 +1232,78 @@ impl Client {
             .msg_secret_buffer
             .lookup(&chat_str, &author_str, target_id)
             .map(|(secret, _)| secret);
-        // A store failure is not a miss. Keep the first one: if every
-        // fallback also misses, the caller gets that store error instead of
-        // a MissingMaterial refusal that claims no secret was stored.
-        let mut store_failure: Option<crate::store::error::StoreError> = None;
-        let secret = match buffered {
+        // A store failure is not a miss, but a recovered one is not a
+        // failure either. Each stage keeps its own failure slot, and a
+        // later successful read of the same datum clears that stage: a
+        // mapping read that fails for the alternate lookup but succeeds
+        // for the resolver must not mask the real outcome, which is that
+        // no secret is stored anywhere. Only a failure no later good read
+        // covered is reported, as Store, instead of MissingMaterial.
+        let mut primary_failure: Option<crate::store::error::StoreError> = None;
+        let mut alternate_failure: Option<crate::store::error::StoreError> = None;
+        let mut mapping_failure: Option<crate::store::error::StoreError> = None;
+        let primary = match buffered {
             Some(s) => Some(s),
             None => match backend
                 .get_msg_secret(&chat_str, &author_str, target_id)
                 .await
             {
-                Ok(Some(s)) => Some(s),
-                Ok(None) => match self
-                    .alternate_msg_secret_lookup(&backend, &chat_str, &author, target_id)
-                    .await
-                {
-                    Ok(found) => found,
-                    Err(e) => {
-                        store_failure = Some(e);
-                        None
-                    }
-                },
+                Ok(found) => found,
                 Err(e) => {
                     log::warn!("backend error reading message_secret for addon send: {e:?}");
-                    store_failure = Some(e);
+                    primary_failure = Some(e);
                     None
                 }
             },
+        };
+        let secret = match primary {
+            Some(s) => Some(s),
+            None => {
+                let alternate_jid = match self.alternate_msg_secret_jid(&author).await {
+                    Ok(jid) => {
+                        mapping_failure = None;
+                        jid
+                    }
+                    Err(e) => {
+                        mapping_failure = Some(e);
+                        None
+                    }
+                };
+                match alternate_jid {
+                    Some(alternate) => {
+                        let alternate_str = alternate.to_non_ad_string();
+                        match self
+                            .msg_secret_buffer
+                            .lookup(&chat_str, &alternate_str, target_id)
+                            .map(|(secret, _)| secret)
+                        {
+                            Some(s) => Some(s),
+                            None => match backend
+                                .get_msg_secret(&chat_str, &alternate_str, target_id)
+                                .await
+                            {
+                                Ok(found) => found,
+                                Err(e) => {
+                                    alternate_failure = Some(e);
+                                    None
+                                }
+                            },
+                        }
+                    }
+                    None => None,
+                }
+            }
         };
         let secret = match secret {
             Some(s) => s,
             None => {
                 let alternate = match self.alternate_msg_secret_jid(&author).await {
-                    Ok(Some(jid)) => Some(jid.to_non_ad_string()),
-                    Ok(None) => None,
+                    Ok(jid) => {
+                        mapping_failure = None;
+                        jid.map(|jid| jid.to_non_ad_string())
+                    }
                     Err(e) => {
-                        store_failure.get_or_insert(e);
+                        mapping_failure.get_or_insert(e);
                         None
                     }
                 };
@@ -1283,16 +1319,20 @@ impl Client {
                 {
                     Some(s) => s,
                     None => {
-                        return Err(match store_failure {
-                            Some(e) => SendError::Store(wacore::error::BoxedErrorSource::new(e)),
-                            None => SendError::InvalidRequest(
-                                crate::error::InvalidSendRequest::MissingMaterial(
-                                    crate::error::MissingMaterial::StoredMessageSecret {
-                                        target_id: target_id.to_owned(),
-                                    },
+                        return Err(
+                            match primary_failure.or(alternate_failure).or(mapping_failure) {
+                                Some(e) => {
+                                    SendError::Store(wacore::error::BoxedErrorSource::new(e))
+                                }
+                                None => SendError::InvalidRequest(
+                                    crate::error::InvalidSendRequest::MissingMaterial(
+                                        crate::error::MissingMaterial::StoredMessageSecret {
+                                            target_id: target_id.to_owned(),
+                                        },
+                                    ),
                                 ),
-                            ),
-                        });
+                            },
+                        );
                     }
                 }
             }
@@ -1707,6 +1747,53 @@ mod wasa_live_root_tests {
         assert!(
             matches!(error, crate::SendError::Store(_)),
             "a failing secret store must surface as Store, got {error:?}"
+        );
+    }
+    #[tokio::test]
+    async fn recovered_mapping_failure_is_reported_as_a_missing_secret() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        let (mut probe, _) = ProbeBackend::new();
+        probe.fail_before_method = Some(("get_pn_mapping", Arc::clone(&failing)));
+        probe.gate_method = "get_pn_mapping";
+        probe.gate_skip = 1;
+        probe.gate_once = true;
+        probe.gate_enabled = Some(Arc::clone(&gate_enabled));
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        failing.store(true, Ordering::SeqCst);
+        gate_enabled.store(true, Ordering::SeqCst);
+        let chat: Jid = "12020700001@g.us".parse().unwrap();
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            let mut key = wa::MessageKey::default();
+            key.id = Some("RECOVERED-MAPPING".into());
+            key.participant = Some("15550000001@s.whatsapp.net".into());
+            task_client.resolve_outgoing_addon_parent(&chat, &key).await
+        });
+        // The first mapping read fails (gate skipped), the second parks.
+        // Recovering the flag before unparking makes the retry succeed, so
+        // the mapping failure must not mask the real outcome: no secret.
+        tokio::time::timeout(std::time::Duration::from_secs(10), entry.recv())
+            .await
+            .expect("second mapping read must park")
+            .expect("entered signal");
+        failing.store(false, Ordering::SeqCst);
+        unpark.send(()).await.unwrap();
+        let error = task.await.expect("resolve task").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::MissingMaterial(
+                        crate::error::MissingMaterial::StoredMessageSecret { .. }
+                    )
+                )
+            ),
+            "a recovered mapping failure must not mask the miss, got {error:?}"
         );
     }
 }

@@ -239,7 +239,9 @@ impl std::fmt::Display for MissingMaterial {
     }
 }
 
-/// An argument value the send path refused before doing any work.
+/// An argument value the send path refused. Most refusals are upfront;
+/// `MessageIdAlreadyPendingAck` is the exception, so this enum as a whole
+/// makes no before-work promise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidArgument {
     MessageSecretLength {
