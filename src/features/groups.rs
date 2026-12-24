@@ -2817,7 +2817,7 @@ impl GroupMetadataGuard<'_> {
             return Ok(None);
         };
         Groups::new(self.client)
-            .fill_group_info_pns(&mut info)
+            .fill_routing_pns(self.jid, &mut info, None)
             .await;
         let info = Arc::new(info);
         // Only a patch derived from the confirmed disk copy may advance the
@@ -3862,8 +3862,23 @@ mod recovery_state {
     pub(super) const ROTATION_OWED: u8 = 2;
     type BackendWeak = Weak<dyn wacore::store::traits::Backend>;
     pub(super) type WirePhones = std::collections::HashMap<wacore_binary::CompactString, Jid>;
-    pub(super) type PendingPhones = std::collections::HashSet<wacore_binary::CompactString>;
-    type Entries = Vec<(BackendWeak, Jid, u8, PendingPhones)>;
+    #[derive(Default)]
+    pub(super) struct PendingAliases {
+        pub(super) phones: std::collections::HashSet<wacore_binary::CompactString>,
+        pub(super) lids: std::collections::HashSet<wacore_binary::CompactString>,
+    }
+
+    impl PendingAliases {
+        fn is_empty(&self) -> bool {
+            self.phones.is_empty() && self.lids.is_empty()
+        }
+
+        fn blocks(&self, lid: &str, phone: &str) -> bool {
+            self.lids.contains(lid) || self.phones.contains(phone)
+        }
+    }
+
+    type Entries = Vec<(BackendWeak, Jid, u8, PendingAliases)>;
 
     /// Warm rejection is scoped to the storage behind a group cache, not
     /// to the backend and not merely to the wrapper instance: clients
@@ -3933,9 +3948,10 @@ mod recovery_state {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     pub(super) struct PeerProof {
         members: BlobId,
+        roster: Weak<super::GroupRoutingInfo>,
         routing: BlobId,
         announcement: Option<bool>,
     }
@@ -3945,7 +3961,11 @@ mod recovery_state {
         Verified(Option<PeerProof>),
         Check,
         Matches(&'a super::GroupRoutingInfo),
-        Aliases(&'a super::GroupRoutingInfo),
+        Alias {
+            warm: &'a super::GroupRoutingInfo,
+            pair: &'a crate::retry::RetryAlias,
+            durable: bool,
+        },
         Routing(
             Option<&'a super::GroupRoutingInfo>,
             Option<&'a super::GroupRoutingInfo>,
@@ -3977,12 +3997,13 @@ mod recovery_state {
             .any(|r| r.belongs_to(client) && !r.cache.matches(&cache))
     }
 
-    pub(super) fn confirm_roster(client: &Client, jid: &Jid, info: &super::GroupRoutingInfo) {
+    pub(super) fn confirm_roster(client: &Client, jid: &Jid, info: &Arc<super::GroupRoutingInfo>) {
         // Only clients sharing a backend across distinct caches need a digest.
         // Compute it outside the registry lock, including on the retry read.
         let proof = if has_peer(client) {
             members(info).and_then(|members| {
                 Some(PeerProof {
+                    roster: Arc::downgrade(info),
                     members,
                     routing: if info.addressing_mode == super::AddressingMode::Lid {
                         routing(info)?
@@ -3997,7 +4018,6 @@ mod recovery_state {
         };
         observe_caches(client, jid, Event::Verified(proof));
     }
-
     #[inline(never)]
     pub(super) fn observe_caches(client: &Client, jid: &Jid, event: Event<'_>) -> bool {
         let cache = WarmKey::new(client.get_group_cache());
@@ -4009,7 +4029,7 @@ mod recovery_state {
             let same_cache = reader.cache.matches(&cache);
             match event {
                 Event::Change if same_cache => continue,
-                Event::Check | Event::Matches(_) | Event::Aliases(_) | Event::Routing(..)
+                Event::Check | Event::Matches(_) | Event::Alias { .. } | Event::Routing(..)
                     if !same_cache =>
                 {
                     continue;
@@ -4022,13 +4042,22 @@ mod recovery_state {
                 .position(|(g, _)| super::same_exact_jid(g, jid));
             let checking = matches!(
                 event,
-                Event::Check | Event::Matches(_) | Event::Aliases(_) | Event::Routing(..)
+                Event::Check | Event::Matches(_) | Event::Alias { .. } | Event::Routing(..)
             );
-            if checking && let Some(expected) = index.and_then(|i| reader.groups[i].1) {
+            if checking && let Some(expected) = index.and_then(|i| reader.groups[i].1.clone()) {
                 drop(registered);
                 return match event {
                     Event::Matches(warm) => members(warm) == Some(expected.members),
-                    Event::Aliases(warm) => routing(warm) == Some(expected.routing),
+                    Event::Alias { warm, pair, .. } => {
+                        // A live peer can corroborate just this pair. Once evicted,
+                        // only an exact routing match can stand in for that read.
+                        match expected.roster.upgrade() {
+                            Some(peer) => pair.confirmed_by(&peer),
+                            None => {
+                                pair.confirmed_by(warm) && routing(warm) == Some(expected.routing)
+                            }
+                        }
+                    }
                     Event::Routing(Some(prior), reply) => {
                         let next = reply.unwrap_or(prior);
                         next.is_community_announce
@@ -4040,10 +4069,11 @@ mod recovery_state {
                 };
             }
             if checking {
-                return reader.allowlist == index.is_some();
+                return reader.allowlist == index.is_some()
+                    || matches!(event, Event::Alias { durable: true, .. });
             }
-            let proof = match event {
-                Event::Verified(proof) if !same_cache => proof,
+            let proof = match &event {
+                Event::Verified(proof) if !same_cache => proof.clone(),
                 _ => None,
             };
             if proof.is_none() && same_cache != reader.allowlist {
@@ -4262,7 +4292,8 @@ mod recovery_state {
         Arc::downgrade(&client.persistence_manager.backend())
     }
 
-    fn with<R>(f: impl FnOnce(&mut Option<Entries>) -> R) -> R {
+    #[inline(never)]
+    fn lock_state() -> std::sync::MutexGuard<'static, Option<Entries>> {
         let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entries) = guard.as_mut() {
             // Strong counts only: no temporary strong reference is created
@@ -4272,7 +4303,11 @@ mod recovery_state {
                 *guard = None;
             }
         }
-        f(&mut guard)
+        guard
+    }
+
+    fn with<R>(f: impl FnOnce(&mut Option<Entries>) -> R) -> R {
+        f(&mut lock_state())
     }
 
     #[derive(Clone, Copy)]
@@ -4281,7 +4316,7 @@ mod recovery_state {
         Clear(u8),
         Has(u8),
         Confirm(&'a WirePhones),
-        Pending(Option<&'a str>),
+        Pending(Option<&'a crate::retry::RetryAlias>),
     }
 
     fn entry(entries: &Entries, client: &Client, jid: &Jid) -> Option<usize> {
@@ -4302,7 +4337,7 @@ mod recovery_state {
                         backend(client),
                         jid.clone(),
                         flag,
-                        PendingPhones::new(),
+                        PendingAliases::default(),
                     ));
                 }
                 return false;
@@ -4313,12 +4348,15 @@ mod recovery_state {
                 RecoveryOp::Has(flag) => return *flags & flag != 0,
                 RecoveryOp::Set(flag) => *flags |= flag,
                 RecoveryOp::Clear(flag) => *flags &= !flag,
-                RecoveryOp::Pending(phone) => {
-                    return phone.map_or(!pending.is_empty(), |p| pending.contains(p));
+                RecoveryOp::Pending(pair) => {
+                    return pair.map_or(!pending.is_empty(), |pair| {
+                        pending.blocks(&pair.lid, &pair.pn)
+                    });
                 }
                 RecoveryOp::Confirm(wire) => {
-                    for pn in wire.values() {
-                        pending.remove(&pn.user);
+                    for (lid, pn) in wire {
+                        pending.phones.remove(&pn.user);
+                        pending.lids.remove(lid);
                     }
                 }
             }
@@ -4348,14 +4386,15 @@ mod recovery_state {
         recovery_op(client, jid, RecoveryOp::Has(BLOB_SURVIVED))
     }
 
-    pub(super) fn defer_aliases(client: &Client, jid: &Jid, pending: PendingPhones) {
+    pub(super) fn defer_aliases(client: &Client, jid: &Jid, pending: PendingAliases) {
         if pending.is_empty() {
             return;
         }
         with(|state| {
             let entries = state.get_or_insert_default();
             if let Some(i) = entry(entries, client, jid) {
-                entries[i].3.extend(pending);
+                entries[i].3.phones.extend(pending.phones);
+                entries[i].3.lids.extend(pending.lids);
             } else {
                 entries.push((backend(client), jid.clone(), 0, pending));
             }
@@ -4366,8 +4405,26 @@ mod recovery_state {
         recovery_op(client, jid, RecoveryOp::Confirm(wire));
     }
 
-    pub(super) fn aliases_pending(client: &Client, jid: &Jid, phone: Option<&str>) -> bool {
-        recovery_op(client, jid, RecoveryOp::Pending(phone))
+    pub(super) fn aliases_pending(
+        client: &Client,
+        jid: &Jid,
+        pair: Option<&crate::retry::RetryAlias>,
+    ) -> bool {
+        recovery_op(client, jid, RecoveryOp::Pending(pair))
+    }
+
+    pub(super) fn filter_pending(
+        client: &Client,
+        jid: &Jid,
+        pairs: &mut Vec<(wacore_binary::CompactString, Jid)>,
+    ) {
+        with(|state| {
+            if let Some(entries) = state
+                && let Some(i) = entry(entries, client, jid)
+            {
+                pairs.retain(|(lid, pn)| !entries[i].3.blocks(lid, &pn.user));
+            }
+        });
     }
 
     enum WarmOp {
@@ -4464,6 +4521,13 @@ enum ParticipantRemovalScope {
     LinkedGroups,
 }
 
+#[derive(Clone, Copy)]
+enum PhoneSource<'a> {
+    Routing(&'a GroupRoutingInfo, Option<&'a Jid>),
+    Metadata(&'a GroupMetadata),
+    History(&'a GroupMetadata),
+}
+
 impl<'a> Groups<'a> {
     pub(crate) fn new(client: &'a Client) -> Self {
         Self { client }
@@ -4513,42 +4577,81 @@ impl<'a> Groups<'a> {
         .await
     }
 
-    // A peer can commit a removal before the retry starts observing revisions.
-    // A saved roster may veto a warm hit, but can never authorize a cache miss.
+    #[cfg(test)]
     pub(crate) async fn retry_membership_agrees(
         &self,
         jid: &Jid,
         warm: &GroupRoutingInfo,
         member: &Jid,
     ) -> bool {
-        if recovery_state::blob_contains(self.client, jid) {
+        self.retry_recipient_agrees(jid, warm, member, None).await
+    }
+
+    // The warm roster is mandatory. A durable peer patch can corroborate
+    // this recipient even if other participants differ between the copies.
+    pub(crate) async fn retry_recipient_agrees(
+        &self,
+        jid: &Jid,
+        warm: &GroupRoutingInfo,
+        member: &Jid,
+        alias: Option<&crate::retry::RetryAlias>,
+    ) -> bool {
+        if recovery_state::blob_contains(self.client, jid)
+            || alias.is_some_and(|pair| self.retry_alias_pending(jid, pair))
+        {
             return false;
         }
+        let peer_agrees = |durable| {
+            alias.is_none_or(|pair| {
+                recovery_state::observe_caches(
+                    self.client,
+                    jid,
+                    recovery_state::Event::Alias {
+                        warm,
+                        pair,
+                        durable,
+                    },
+                )
+            })
+        };
         match self.read_group_blob_bounded(jid).await {
             Ok(Ok(Some(bytes))) => {
                 serde_json::from_slice::<GroupRoutingInfo>(&bytes).is_ok_and(|stored| {
-                    stored.addressing_mode == warm.addressing_mode
-                        && (stored
-                            .participants
-                            .iter()
-                            .any(|jid| same_participant_jid(jid, member))
-                            || (self.client.get_group_cache().is_custom()
-                                && BlobId::of(warm).is_some_and(|current| {
-                                    recovery_state::replaced_by_peer(
-                                        self.client,
-                                        jid,
-                                        BlobId::new(&bytes, stored.addressing_mode),
-                                        current,
-                                    )
-                                })))
+                    if stored.addressing_mode != warm.addressing_mode {
+                        return false;
+                    }
+                    if stored
+                        .participants
+                        .iter()
+                        .any(|jid| same_participant_jid(jid, member))
+                    {
+                        return alias.is_none_or(|pair| {
+                            pair.agrees_with(&stored)
+                                && peer_agrees(
+                                    pair.confirmed_by(&stored) && pair.confirmed_by(warm),
+                                )
+                        });
+                    }
+                    self.client.get_group_cache().is_custom()
+                        && BlobId::of(warm).is_some_and(|current| {
+                            recovery_state::replaced_by_peer(
+                                self.client,
+                                jid,
+                                BlobId::new(&bytes, stored.addressing_mode),
+                                current,
+                            )
+                        })
+                        && peer_agrees(false)
                 })
             }
             // Cache-only backends implement the optional read as Ok(None).
-            Ok(Ok(None)) => recovery_state::observe_caches(
-                self.client,
-                jid,
-                recovery_state::Event::Matches(warm),
-            ),
+            Ok(Ok(None)) => {
+                recovery_state::observe_caches(
+                    self.client,
+                    jid,
+                    recovery_state::Event::Matches(warm),
+                ) && peer_agrees(false)
+            }
             _ => false,
         }
     }
@@ -4560,18 +4663,8 @@ impl<'a> Groups<'a> {
         Some(RetrySnapshot { info, checkpoint })
     }
 
-    pub(crate) fn retry_alias_allowed(
-        &self,
-        jid: &Jid,
-        info: &GroupRoutingInfo,
-        phone: &str,
-    ) -> bool {
-        !recovery_state::aliases_pending(self.client, jid, Some(phone))
-            && recovery_state::observe_caches(
-                self.client,
-                jid,
-                recovery_state::Event::Aliases(info),
-            )
+    pub(crate) fn retry_alias_pending(&self, jid: &Jid, pair: &crate::retry::RetryAlias) -> bool {
+        recovery_state::aliases_pending(self.client, jid, Some(pair))
     }
 
     pub(crate) async fn retry_routing_for_own_device(
@@ -4668,9 +4761,9 @@ impl<'a> Groups<'a> {
         &self,
         cached: Option<&GroupRoutingInfo>,
         pairs: &recovery_state::WirePhones,
-    ) -> (bool, recovery_state::PendingPhones) {
+    ) -> (bool, recovery_state::PendingAliases) {
         use futures::FutureExt as _;
-        let mut pending = recovery_state::PendingPhones::new();
+        let mut pending = recovery_state::PendingAliases::default();
         if pairs.is_empty() {
             return (true, pending);
         }
@@ -4680,6 +4773,22 @@ impl<'a> Groups<'a> {
         for (lid, pn) in pairs {
             let old_pn = cached.and_then(|old| old.phone_jid_for_lid_user(lid));
             let old_lid = cached.and_then(|old| old.lid_user_for_phone_user(&pn.user));
+            let live_pn = if guard.is_some() && aliases.is_unbounded_local() {
+                aliases.get_phone_number_compact(lid).now_or_never()
+            } else {
+                None
+            };
+            // Replacing a phone invalidates both ends of the old assignment.
+            // A later reply can omit this LID's phone and expose a historical row.
+            for prior in old_pn
+                .map(|previous| &previous.user)
+                .into_iter()
+                .chain(live_pn.as_ref().and_then(Option::as_ref))
+            {
+                if prior != pn.user {
+                    pending.phones.insert(prior.clone());
+                }
+            }
             let agrees = guard.is_some()
                 && aliases.is_unbounded_local()
                 && old_pn.is_none_or(|prior| same_participant_jid(prior, pn))
@@ -4688,13 +4797,11 @@ impl<'a> Groups<'a> {
                     .get_current_lid(&pn.user)
                     .now_or_never()
                     .is_some_and(|live| live.as_ref().is_none_or(|known| known == lid))
-                && aliases
-                    .get_phone_number_compact(lid)
-                    .now_or_never()
-                    .is_some_and(|live| live.as_ref().is_none_or(|known| known == pn.user));
+                && live_pn.is_some_and(|live| live.is_none_or(|known| known == pn.user));
             compatible &= agrees;
             if !agrees || old_pn.is_none() || old_lid.is_none() {
-                pending.insert(pn.user.clone());
+                pending.phones.insert(pn.user.clone());
+                pending.lids.insert(lid.clone());
             }
         }
         (compatible, pending)
@@ -4795,7 +4902,7 @@ impl<'a> Groups<'a> {
             }
             let checkpoint = metadata._guard.checkpoint();
             drop(metadata);
-            self.fill_routing_pns(&mut info, required_pn).await;
+            self.fill_routing_pns(jid, &mut info, required_pn).await;
             metadata = self.client.lock_group_metadata(jid).await;
             if !checkpoint.unchanged() {
                 return Err(GroupError::InvalidRequest(
@@ -5037,7 +5144,7 @@ impl<'a> Groups<'a> {
                                         .into(),
                                 )
                             })?;
-                            self.fill_group_info_pns(&mut info).await;
+                            self.fill_routing_pns(jid, &mut info, None).await;
                             // Promotion publishes the decoded blob as a
                             // new cache entry, so it mints its own token
                             // instead of keeping the blob writer's.
@@ -5067,7 +5174,7 @@ impl<'a> Groups<'a> {
                                 });
                             if missing {
                                 let mut enriched = (*current).clone();
-                                self.fill_group_info_pns(&mut enriched).await;
+                                self.fill_routing_pns(jid, &mut enriched, None).await;
                                 let learned = enriched.participants.iter().any(|participant| {
                                     participant.is_lid()
                                         && current
@@ -5107,8 +5214,8 @@ impl<'a> Groups<'a> {
                         "unexpected group in routing response".into(),
                     ));
                 }
-                let (info, supplied) = self
-                    .routing_info_from_response(group, pending_aliases)
+                let prepared = self
+                    .routing_info_from_response(jid, group, pending_aliases)
                     .await;
 
                 // Compare and publish while holding the same lane as participant
@@ -5118,11 +5225,15 @@ impl<'a> Groups<'a> {
                     Some(metadata) => metadata,
                     None => {
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        metadata.check_warm_reply(cached.as_deref(), Some(&info))?;
+                        metadata.check_warm_reply(
+                            cached.as_deref(),
+                            prepared.as_ref().ok().map(|(info, _)| info.as_ref()),
+                        )?;
                         let current = metadata.current().await;
                         let unchanged = same_routing_snapshot(cached.as_ref(), current.as_ref());
                         if !unchanged {
                             drop(metadata);
+                            prepared?;
                             if let Some(current) = current {
                                 return Ok(current);
                             }
@@ -5133,6 +5244,11 @@ impl<'a> Groups<'a> {
                     }
                 };
 
+                let (info, supplied) = prepared.inspect_err(|_| {
+                    if scope.is_current(self.client) {
+                        metadata.begin_retry_publication();
+                    }
+                })?;
                 // Finish an admitted write even on shutdown. Only the optional
                 // readback is cancellable, using the connection from before the IQ.
                 let written = metadata.publish_with_written_blob(Arc::clone(&info)).await;
@@ -5181,17 +5297,19 @@ impl<'a> Groups<'a> {
     /// Runs no lane guard; callers compare and publish under the lane.
     async fn routing_info_from_response(
         &self,
+        jid: &Jid,
         group: GroupMetadataResponse,
         pending_aliases: bool,
-    ) -> (Arc<GroupRoutingInfo>, Option<recovery_state::WirePhones>) {
+    ) -> Result<(Arc<GroupRoutingInfo>, Option<recovery_state::WirePhones>), GroupError> {
+        Self::validate_retry_phones(&group)?;
         let (mut info, wire_map) = Self::build_routing_info(group);
         self.learn_wire_mappings(&wire_map).await;
         let supplied = pending_aliases.then(|| wire_map.clone());
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map);
         }
-        self.fill_group_info_pns(&mut info).await;
-        (Arc::new(info), supplied)
+        self.fill_routing_pns(jid, &mut info, None).await;
+        Ok((Arc::new(info), supplied))
     }
 
     /// Local half of the conversion: roster and wire LID map, no writes.
@@ -5247,65 +5365,25 @@ impl<'a> Groups<'a> {
             .await;
     }
 
-    async fn fill_group_info_pns(&self, info: &mut GroupRoutingInfo) {
-        self.fill_routing_pns(info, None).await;
-    }
-
-    async fn fill_routing_pns(&self, info: &mut GroupRoutingInfo, wire_only: Option<&Jid>) {
+    async fn fill_routing_pns(
+        &self,
+        jid: &Jid,
+        info: &mut GroupRoutingInfo,
+        wire_only: Option<&Jid>,
+    ) {
         if info.addressing_mode != AddressingMode::Lid {
             return;
         }
-        let pending: Vec<wacore_binary::CompactString> = info
-            .participants
-            .iter()
-            .filter(|jid| jid.is_lid() && info.phone_jid_for_lid_user(&jid.user).is_none())
-            .map(|jid| jid.user.clone())
+        let mut resolved = self
+            .resolve_missing_phones(PhoneSource::Routing(info, wire_only))
+            .await
+            .into_iter()
+            .map(|(i, pn)| (info.participants[i].user.clone(), pn))
             .collect();
-        if pending.is_empty() {
-            return;
-        }
-
-        use futures::StreamExt;
-        let roster = &*info;
-        let resolved = futures::stream::iter(pending)
-            .map(|lid| async move {
-                // A historical reverse row must not repopulate the live alias
-                // cache before the wire owner has been checked.
-                let phone = match self
-                    .client
-                    .lid_pn_cache
-                    .get_phone_number_compact(&lid)
-                    .await
-                {
-                    Some(phone) => phone,
-                    None => self
-                        .client
-                        .persistence_manager
-                        .backend_ref()
-                        .get_lid_mapping(&lid)
-                        .await
-                        .ok()??
-                        .phone_number
-                        .into(),
-                };
-                (wire_only.is_none_or(|pn| pn.user != phone)
-                    && roster.lid_user_for_phone_user(&phone).is_none())
-                .then(|| (lid, Jid::pn(phone)))
-            })
-            .buffer_unordered(16)
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
-
+        recovery_state::filter_pending(self.client, jid, &mut resolved);
         info.fill_missing_lid_to_pn_mappings(resolved);
     }
 
-    /// Backfills each LID participant's `phone_number` from the client's LID-PN
-    /// cache (`get_lid_pn_entry`, same warm-cache + backend path `create_group`
-    /// uses). The server often omits the attribute on `<participant>` nodes of
-    /// LID-addressed groups, so consumers keying data by PN would treat current
-    /// members as absent. No-op outside LID-addressed groups or when the PN is
-    /// already present; unknown mappings leave the participant untouched.
     pub(super) async fn fill_participant_pns(&self, meta: &mut GroupMetadata) {
         self.fill_participant_pns_with_freshness(meta, false).await;
     }
@@ -5318,44 +5396,96 @@ impl<'a> Groups<'a> {
         if meta.addressing_mode != AddressingMode::Lid {
             return;
         }
-        // Participants the server left PN-less, kept with their index.
-        let pending: Vec<(usize, Jid)> = meta
-            .participants
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.phone_number.is_none() && p.jid.is_lid())
-            .map(|(i, p)| (i, p.jid.clone()))
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
-
-        // Cache hits are in-memory, but a cold cache falls back to the DB and a
-        // large group would otherwise serialize those lookups — bounded fan-out.
-        use futures::StreamExt;
-        const LID_PN_RESOLVE_CONCURRENCY: usize = 16;
-        let resolved: Vec<(usize, Jid)> = futures::stream::iter(pending)
-            .map(|(i, jid)| async move {
-                let pn = if current_only {
-                    self.client.known_history_recipient_alias(&jid).await
-                } else {
-                    self.client
-                        .get_lid_pn_entry(&jid)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|e| Jid::pn(&*e.phone_number))
-                };
-                (i, pn)
-            })
-            .buffer_unordered(LID_PN_RESOLVE_CONCURRENCY)
-            .filter_map(|(i, pn)| async move { pn.map(|pn| (i, pn)) })
-            .collect()
-            .await;
-
-        for (i, pn) in resolved {
+        let source = if current_only {
+            PhoneSource::History(meta)
+        } else {
+            PhoneSource::Metadata(meta)
+        };
+        for (i, pn) in self.resolve_missing_phones(source).await {
             meta.participants[i].phone_number = Some(pn);
         }
+    }
+
+    // Keep one bounded lookup pipeline for all three policies. Borrowing
+    // participants by index avoids copying every missing JID before the reads.
+    #[inline(never)]
+    async fn resolve_missing_phones(&self, source: PhoneSource<'_>) -> Vec<(usize, Jid)> {
+        use futures::StreamExt;
+        let count = match source {
+            PhoneSource::Routing(info, _) => info.participants.len(),
+            PhoneSource::Metadata(meta) | PhoneSource::History(meta) => meta.participants.len(),
+        };
+        let mut pending = (0..count)
+            .filter(|&i| {
+                let jid = match source {
+                    PhoneSource::Routing(info, _) => {
+                        let jid = &info.participants[i];
+                        if info.phone_jid_for_lid_user(&jid.user).is_some() {
+                            return false;
+                        }
+                        jid
+                    }
+                    PhoneSource::Metadata(meta) | PhoneSource::History(meta) => {
+                        let participant = &meta.participants[i];
+                        if participant.phone_number.is_some() {
+                            return false;
+                        }
+                        &participant.jid
+                    }
+                };
+                jid.is_lid()
+            })
+            .peekable();
+        if pending.peek().is_none() {
+            return Vec::new();
+        }
+        futures::stream::iter(pending)
+            .map(|i| async move {
+                let pn = match source {
+                    PhoneSource::History(meta) => {
+                        let jid = &meta.participants[i].jid;
+                        self.client.known_history_recipient_alias(jid).await?
+                    }
+                    PhoneSource::Metadata(meta) => {
+                        let jid = &meta.participants[i].jid;
+                        let entry = self.client.get_lid_pn_entry(jid).await.ok()??;
+                        Jid::pn(&*entry.phone_number)
+                    }
+                    PhoneSource::Routing(roster, wire_only) => {
+                        let jid = &roster.participants[i];
+                        // A historical row must not warm the alias cache or take
+                        // a phone number assigned to another LID by this reply.
+                        let phone = match self
+                            .client
+                            .lid_pn_cache
+                            .get_phone_number_compact(&jid.user)
+                            .await
+                        {
+                            Some(phone) => phone,
+                            None => self
+                                .client
+                                .persistence_manager
+                                .backend_ref()
+                                .get_lid_mapping(&jid.user)
+                                .await
+                                .ok()??
+                                .phone_number
+                                .into(),
+                        };
+                        if wire_only.is_some_and(|pn| pn.user == phone)
+                            || roster.lid_user_for_phone_user(&phone).is_some()
+                        {
+                            return None;
+                        }
+                        Jid::pn(phone)
+                    }
+                };
+                Some((i, pn))
+            })
+            .buffer_unordered(16)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
     }
 
     /// List every group the account participates in as slim overviews.
@@ -5525,6 +5655,17 @@ impl<'a> Groups<'a> {
         if !self.refresh_admits(scope, nscope) {
             return Err(GroupRefreshError::StaleScope);
         }
+        if Self::validate_retry_phones(&group).is_err() {
+            let guard = nscope
+                .run(self.client, self.client.lock_group_metadata(&jid))
+                .await
+                .ok_or(GroupRefreshError::StaleScope)?;
+            self.check_publishable(&jid, checkpoint, scope, nscope)?;
+            guard.begin_retry_publication();
+            return Err(GroupRefreshError::Incomplete(
+                "ambiguous group phone mapping",
+            ));
+        }
         let (mut info, wire_map) = Self::build_routing_info(group);
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map.clone());
@@ -5534,7 +5675,7 @@ impl<'a> Groups<'a> {
         // releases the bulk gate) instead of holding the refresh open.
         // Owned side effects (learning, publishing) stay outside this race.
         let Some(()) = nscope
-            .run(self.client, self.fill_group_info_pns(&mut info))
+            .run(self.client, self.fill_routing_pns(&jid, &mut info, None))
             .await
         else {
             return Err(GroupRefreshError::StaleScope);
@@ -8689,7 +8830,7 @@ mod tests {
         let groups = client.groups();
         let mut info =
             GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Lid);
-        assert_send(groups.fill_group_info_pns(&mut info));
+        assert_send(groups.fill_routing_pns(&description_test_group(), &mut info, None));
     }
 
     #[tokio::test]
@@ -14038,6 +14179,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evicting_a_peer_roster_cannot_confirm_an_omitted_phone() {
+        let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+        backend.noop_group_metadata_put = true;
+        let backend = Arc::new(backend);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let peer = crate::test_utils::create_test_client_with_backend(backend).await;
+        let group: Jid = "120363000000000298@g.us".parse().unwrap();
+        let member = Jid::lid("100000000000101");
+        let pair = crate::retry::RetryAlias {
+            lid: member.user.clone(),
+            pn: "1555000111".into(),
+        };
+        let warm = GroupRoutingInfo::new(vec![member.clone()], AddressingMode::Lid);
+        let groups = client.groups();
+        let check = || groups.retry_recipient_agrees(&group, &warm, &member, Some(&pair));
+        client.get_group_cache();
+        let published = Arc::new(warm.clone());
+        let weak = Arc::downgrade(&published);
+        recovery_state::confirm_roster(&peer, &group, &published);
+        assert!(!check().await);
+        drop(published);
+        assert!(weak.upgrade().is_none());
+        assert!(!check().await);
+    }
+
+    #[tokio::test]
     async fn cache_only_retry_accepts_unchanged_peer_refresh_until_a_removal() {
         let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
         backend.noop_group_metadata_put = true;
@@ -14296,7 +14463,10 @@ mod tests {
         let b = crate::test_utils::create_test_client_with_backend(backend).await;
         let group = |i: usize| format!("12036300000012{i:04}@g.us").parse::<Jid>().unwrap();
         let member = Jid::pn("1555000597");
-        let warm = GroupRoutingInfo::new(vec![member.clone()], AddressingMode::Pn);
+        let warm = Arc::new(GroupRoutingInfo::new(
+            vec![member.clone()],
+            AddressingMode::Pn,
+        ));
         let first = group(0);
         let groups = a.groups();
         let check = || groups.retry_membership_agrees(&first, &warm, &member);
