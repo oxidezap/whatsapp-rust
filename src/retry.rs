@@ -376,12 +376,22 @@ async fn audience_rebind_unions_devices_for_the_same_payload_only() {
 
     assert!(
         client
-            .store_group_audience_record(&group, "REBIND001", &payload, &[first.clone()])
+            .store_group_audience_record(
+                &group,
+                "REBIND001",
+                &payload,
+                std::slice::from_ref(&first)
+            )
             .await
     );
     assert!(
         client
-            .store_group_audience_record(&group, "REBIND001", &payload, &[added.clone()])
+            .store_group_audience_record(
+                &group,
+                "REBIND001",
+                &payload,
+                std::slice::from_ref(&added)
+            )
             .await
     );
     let bytes = client
@@ -400,7 +410,12 @@ async fn audience_rebind_unions_devices_for_the_same_payload_only() {
     let different = waproto::codec::message_to_vec(&wa::Message::text("different"));
     assert!(
         client
-            .store_group_audience_record(&group, "REBIND001", &different, &[other.clone()])
+            .store_group_audience_record(
+                &group,
+                "REBIND001",
+                &different,
+                std::slice::from_ref(&other)
+            )
             .await
     );
     let bytes = client

@@ -1026,7 +1026,15 @@ impl Client {
             if devices.iter().all(|device| bound.contains(device)) {
                 return true;
             }
-            devices.extend(bound);
+            // Bound order is the order devices were first
+            // admitted; only genuinely new devices append.
+            let mut union = bound;
+            for device in devices {
+                if !union.contains(&device) {
+                    union.push(device);
+                }
+            }
+            devices = union;
         }
         let Some(encoded) = crate::retry::wrap_group_audience(payload, &devices) else {
             log::warn!("Audience evidence exceeds encoding limits");
