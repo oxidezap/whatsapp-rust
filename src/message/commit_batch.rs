@@ -2351,6 +2351,7 @@ impl Client {
 
     /// Publish one committed batch inside a guaranteed section and wait for
     /// every interested mailbox to accept it.
+    #[inline(never)]
     async fn publish_pending_messages_guaranteed(
         self: &Arc<Self>,
         items: Arc<[InboundMessage]>,

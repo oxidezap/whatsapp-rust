@@ -121,6 +121,7 @@ impl Client {
     /// Outcome variant: `Waiting` is shutdown, reconnect or timeout
     /// abandoning the drain with events still retained, as opposed to
     /// `Dropped`, where capture overflow actually lost an event.
+    #[inline(never)]
     pub(crate) async fn drain_guaranteed_section_outcome(
         &self,
         mut section: wacore::types::events::GuaranteedSection,
@@ -213,6 +214,7 @@ impl Client {
             == wacore::types::events::SectionDrain::Accepted
     }
 
+    #[inline(never)]
     pub(crate) async fn drain_guaranteed_section_bounded_outcome(
         &self,
         section: wacore::types::events::GuaranteedSection,

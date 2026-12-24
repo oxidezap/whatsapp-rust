@@ -9059,6 +9059,7 @@ impl Client {
         true
     }
 
+    #[inline(never)]
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
         wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
         // The guard retains the undispatched tail on every exit that does
