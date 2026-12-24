@@ -1461,6 +1461,11 @@ impl GuaranteedSection {
                     // append, so the head is still the entry just accepted.
                     debug_assert_eq!(capture.queue.front().map(|entry| entry.seq), Some(seq));
                     capture.queue.pop_front();
+                    if capture.queue.is_empty() {
+                        capture.queue.shrink_to_fit();
+                        capture.overflow.shrink_to_fit();
+                        capture.active_starts.shrink_to_fit();
+                    }
                     capture.drained_seq = Some(seq);
                     inner
                         .captured_len

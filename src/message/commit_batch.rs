@@ -2466,25 +2466,67 @@ impl Client {
             // its dedup claims before the first destructive await: cleanup may
             // partially apply, return an error, or outlive a cancelled caller.
             // ACK remains gated by every conditional deletion succeeding.
-            let publish_outcome = match unpublished.take() {
+            let (cleanup_tx, cleanup_rx) = futures::channel::oneshot::channel::<Option<bool>>();
+            let (publish_outcome, returned_tx) = match unpublished.take() {
                 Some(items) => {
-                    // No late acknowledgement past a timeout here:
-                    // journal cleanup must gate the ACK, and a detached
-                    // signal would skip its conflict check. The rows
-                    // replay instead.
-                    self.publish_pending_messages_guaranteed(items, origin, hook_committed, None)
-                        .await
-                        .0
+                    self.publish_pending_messages_guaranteed(
+                        items,
+                        origin,
+                        hook_committed,
+                        Some(cleanup_tx),
+                    )
+                    .await
                 }
-                None => wacore::types::events::SectionDrain::Accepted,
+                None => (
+                    wacore::types::events::SectionDrain::Accepted,
+                    Some(cleanup_tx),
+                ),
             };
-            if publish_outcome == wacore::types::events::SectionDrain::Dropped
-                || (publish_outcome == wacore::types::events::SectionDrain::Waiting
-                    && !self.shutdown_signal().is_fired())
+            if publish_outcome == wacore::types::events::SectionDrain::Waiting
+                && returned_tx.is_none()
             {
-                // Overflow, or a timeout outside shutdown: the journal
-                // rows stay for replay and nothing is acked, so
-                // redelivery is at-least-once, never lost.
+                // The detached drain owns the acceptance signal; cleanup
+                // and the gated ACK follow it instead of failing the
+                // receipt scope on the publication timeout.
+                let client = Arc::downgrade(self);
+                let pending_share = pending.share();
+                let publication = std::mem::take(&mut publication);
+                let ack_tx = ack_tx.take();
+                self.runtime.spawn_detached(Box::pin(async move {
+                    let accepted = cleanup_rx.await.unwrap_or(Some(false));
+                    let Some(client) = client.upgrade() else {
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Some(false));
+                        }
+                        return;
+                    };
+                    if accepted != Some(true) {
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Some(false));
+                        }
+                        return;
+                    }
+                    client.complete_dispatch_publication(
+                        publication,
+                        pending_share.iter().map(|item| &item.info),
+                        false,
+                    );
+                    client
+                        .inbound_commit_batch
+                        .live_retention
+                        .published(&pending_share);
+                    let ok = client
+                        .cleanup_pending_group(rows, pending_share.clone())
+                        .await
+                        .is_ok();
+                    if let Some(tx) = ack_tx {
+                        let _ = tx.send(Some(ok));
+                    }
+                }));
+                return PendingCommitOutcome::BUFFERED;
+            }
+            drop(cleanup_rx);
+            if publish_outcome == wacore::types::events::SectionDrain::Dropped {
                 if let Some(tx) = ack_tx.take() {
                     let _ = tx.send(Some(false));
                 }
