@@ -481,10 +481,7 @@ pub(crate) enum SilentDrain {
     /// is taken in the same transition that decides it, so one failed pull
     /// is resent once per window, never by two windows at once.
     RetryPull,
-    /// The drain is still owed work — stanzas in a lane, or announced
-    /// backlog no request has booked yet: wait instead of completing.
-    /// Completing here would suppress the continuation that backlog is
-    /// waiting for and strand it until a reconnect.
+    /// The drain is still owed work: wait instead of completing.
     Waiting,
     /// Nothing is in a lane and nothing is left unbooked: the server
     /// stopped, and the resume completes.
