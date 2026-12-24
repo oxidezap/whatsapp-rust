@@ -361,9 +361,6 @@ fn closed_absorbs(kind: EventKind) -> bool {
             | EventKind::TemporaryBan
             | EventKind::ConnectFailure
             | EventKind::StreamError
-            | EventKind::PairPasskeyRequest
-            | EventKind::PairPasskeyConfirmation
-            | EventKind::PairPasskeyError
             | EventKind::PairingQrCodesExhausted
             | EventKind::PairingCodeError
             | EventKind::ClientExpirationChanged
