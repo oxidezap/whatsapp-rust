@@ -99,7 +99,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_note_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome = dispatch_note_mutation_outcome(&bus, &m.clone(), false);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -200,7 +200,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        dispatch_note_mutation_outcome(&bus, &mut m.clone(), true);
+        dispatch_note_mutation_outcome(&bus, &m.clone(), true);
         match &*rec.events.lock().unwrap()[0] {
             Event::NoteEditUpdate(u) => assert!(u.from_full_sync),
             other => panic!("expected NoteEditUpdate, got {other:?}"),
@@ -249,7 +249,7 @@ mod tests {
             let bus = CoreEventBus::new();
             let rec = Arc::new(Recorder::default());
             bus.subscribe_handler(rec.clone()).detach();
-            let outcome = dispatch_note_mutation_outcome_with_clock(|| now, &bus, &mut m, false);
+            let outcome = dispatch_note_mutation_outcome_with_clock(|| now, &bus, &m, false);
             assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
             match &*rec.events.lock().unwrap()[0] {
                 Event::NoteEditUpdate(u) => {

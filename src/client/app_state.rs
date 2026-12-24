@@ -26030,11 +26030,7 @@ mod critical_bootstrap_tests {
             let mut mutation = pn_for_lid_mutation(lid, pn);
             assert_eq!(
                 client
-                    .dispatch_app_state_mutation(
-                        &mut mutation,
-                        false,
-                        (WAPatchName::Regular, 8, 1, 1)
-                    )
+                    .dispatch_app_state_mutation(&mutation, false, (WAPatchName::Regular, 8, 1, 1))
                     .await,
                 AppStateDispatchOutcome::Malformed("LidPnMappingStored")
             );
@@ -26044,7 +26040,7 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut missing_action,
+                    &missing_action,
                     false,
                     (WAPatchName::Regular, 8, 1, 1)
                 )
@@ -26056,7 +26052,7 @@ mod critical_bootstrap_tests {
         mutation.operation = wa::syncd_mutation::SyncdOperation::Remove;
         assert_eq!(
             client
-                .dispatch_app_state_mutation(&mut mutation, false, (WAPatchName::Regular, 8, 1, 1))
+                .dispatch_app_state_mutation(&mutation, false, (WAPatchName::Regular, 8, 1, 1))
                 .await,
             AppStateDispatchOutcome::Unclaimed
         );
@@ -26151,7 +26147,7 @@ mod critical_bootstrap_tests {
             assert_eq!(
                 client
                     .dispatch_app_state_mutation(
-                        &mut mutation,
+                        &mutation,
                         full_sync,
                         (WAPatchName::Regular, 8, 1, 1)
                     )
@@ -26415,7 +26411,7 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut active_mut,
+                    &active_mut,
                     false,
                     (WAPatchName::RegularHigh, 1, 1, 1)
                 )
@@ -26655,7 +26651,7 @@ mod critical_bootstrap_tests {
             // Recovery may log a snapshot at TRACE without claiming full-sync
             // event provenance. The label handler must use event_full_sync.
             let outcome = client
-                .dispatch_app_state_mutation_inner(&mut mutation, false, true, None, false)
+                .dispatch_app_state_mutation_inner(&mutation, false, true, None, false)
                 .await;
             assert_eq!(
                 outcome,
@@ -26946,7 +26942,7 @@ mod critical_bootstrap_tests {
             }),
         };
         let outcome = client
-            .dispatch_app_state_mutation(&mut mutation, true, (WAPatchName::RegularLow, 7, 1, 1))
+            .dispatch_app_state_mutation(&mutation, true, (WAPatchName::RegularLow, 7, 1, 1))
             .await;
         assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
         let events = recorder.0.lock().expect("recorder mutex");
@@ -27025,7 +27021,7 @@ mod critical_bootstrap_tests {
             .await
             .unwrap();
         let outcome = client
-            .dispatch_app_state_mutation(&mut mutation, true, (WAPatchName::RegularHigh, 7, 1, 1))
+            .dispatch_app_state_mutation(&mutation, true, (WAPatchName::RegularHigh, 7, 1, 1))
             .await;
         assert_eq!(
             outcome,
@@ -27065,7 +27061,7 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut unknown_mode,
+                    &unknown_mode,
                     false,
                     (WAPatchName::RegularHigh, 8, 1, 1)
                 )
@@ -27099,7 +27095,7 @@ mod critical_bootstrap_tests {
         assert_eq!(
             client
                 .dispatch_app_state_mutation(
-                    &mut missing_mode,
+                    &missing_mode,
                     false,
                     (WAPatchName::RegularHigh, 9, 1, 1)
                 )
@@ -27158,7 +27154,7 @@ mod critical_bootstrap_tests {
         };
         let outcome = client
             .dispatch_app_state_mutation_inner(
-                &mut m,
+                &m,
                 false, // event provenance: a conflict absorb is not a full sync
                 true,  // logging mode: snapshot replays stay at TRACE
                 Some((WAPatchName::RegularLow, 42, 1, 1)),

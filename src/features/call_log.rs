@@ -206,7 +206,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         bus.subscribe_handler(recorder.clone()).detach();
         let outcome =
-            dispatch_call_log_mutation_outcome(&bus, &mut mutation.clone(), full_sync, is_own_jid);
+            dispatch_call_log_mutation_outcome(&bus, &mutation.clone(), full_sync, is_own_jid);
         let events = recorder.events.lock().unwrap().clone();
         (outcome, events)
     }

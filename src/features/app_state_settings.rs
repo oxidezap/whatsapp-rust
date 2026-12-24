@@ -286,12 +286,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_app_state_setting_mutation_outcome(
-            current_disabled,
-            &bus,
-            &mut m.clone(),
-            false,
-        );
+        let outcome =
+            dispatch_app_state_setting_mutation_outcome(current_disabled, &bus, &m.clone(), false);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

@@ -2186,7 +2186,7 @@ mod registry_tests {
         let seen: Arc<Mutex<Vec<Arc<Event>>>> = Arc::new(Mutex::new(Vec::new()));
         bus.subscribe_handler(Arc::new(Recorder(seen.clone())))
             .detach();
-        let outcome = dispatch_chat_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome = dispatch_chat_mutation_outcome(&bus, &m.clone(), false);
         let events = seen.lock().unwrap().clone();
         (outcome, events)
     }
@@ -2268,7 +2268,7 @@ mod registry_tests {
         let seen: Arc<Mutex<Vec<Arc<Event>>>> = Arc::new(Mutex::new(Vec::new()));
         bus.subscribe_handler(Arc::new(Recorder(seen.clone())))
             .detach();
-        let outcome = dispatch_chat_mutation_outcome(&bus, &mut m.clone(), full_sync);
+        let outcome = dispatch_chat_mutation_outcome(&bus, &m.clone(), full_sync);
         let events = seen.lock().unwrap().clone();
         (outcome, events)
     }
