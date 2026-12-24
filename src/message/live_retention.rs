@@ -315,6 +315,10 @@ impl ReceiptScope {
         !Self::claim_send(&mut state)
     }
 
+    pub fn is_failed(&self) -> bool {
+        lock(&self.state).failed
+    }
+
     pub fn delivery_started(&self) {
         lock(&self.state).pending += 1;
     }

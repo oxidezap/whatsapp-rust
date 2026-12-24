@@ -170,7 +170,12 @@ impl Client {
                         return false;
                     }
                 };
-                let scoped = retained.iter().any(|entry| entry.receipt.is_some());
+                let scoped = retained.iter().any(|entry| {
+                    entry
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|scope| scope.is_failed())
+                });
                 let delivered = self.replay_pending_batch(retained.into(), true).await;
                 if delivered && scoped {
                     self.ack_received_message(info);

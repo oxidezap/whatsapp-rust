@@ -3239,7 +3239,6 @@ mod tests {
         assert_eq!(receipts[0].r#type, ReceiptType::ReadSelf);
         assert_eq!(receipts[0].source.chat, jid("5511999990000@s.whatsapp.net"));
         assert!(receipts[0].source.is_from_me);
-        // The device stays on `sender`: it names which of our devices read.
         assert_eq!(
             receipts[0].source.sender,
             jid("5511000000001:3@s.whatsapp.net")
@@ -3434,7 +3433,6 @@ mod tests {
         }
         assert_eq!(receipts[0].message_ids, vec!["AGG-GROUP-MESSAGE"]);
         assert_eq!(receipts[4].message_ids, vec!["AGG-GROUP-KEY"]);
-        // The device stays on `sender`: it names which of our devices read.
         assert_eq!(receipts[0].source.sender, jid("100000000000001:2@lid"));
     }
 
