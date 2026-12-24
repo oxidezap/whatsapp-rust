@@ -2741,7 +2741,7 @@ impl Client {
         self: &Arc<Self>,
         item: &PendingDelivery,
         acknowledge: bool,
-        sent: &mut Option<std::collections::HashSet<*const MessageInfo>>,
+        sent: &mut Option<std::collections::HashSet<DispatchKey>>,
     ) {
         // The scope belongs to this arrival, including after cancellation.
         // Never redirect a late commit into another attempt's scope.
@@ -2752,7 +2752,7 @@ impl Client {
                 if acknowledge
                     && sent
                         .as_mut()
-                        .is_none_or(|sent| sent.insert(Arc::as_ptr(&item.info)))
+                        .is_none_or(|sent| sent.insert(Self::dispatch_key(&item.info)))
                 {
                     self.ack_received_message(&item.info);
                 }
@@ -2762,7 +2762,7 @@ impl Client {
         if send
             && sent
                 .as_mut()
-                .is_none_or(|sent| sent.insert(Arc::as_ptr(&item.info)))
+                .is_none_or(|sent| sent.insert(Self::dispatch_key(&item.info)))
         {
             self.ack_received_message_unscoped(&item.info);
         }
