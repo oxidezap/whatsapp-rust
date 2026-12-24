@@ -699,10 +699,10 @@ struct CoreEventBusInner {
     interest_low: AtomicU64,
     interest_high: AtomicU64,
     capture: std::sync::Mutex<Option<Box<CaptureState>>>,
-    active_sections: AtomicU64,
     /// Mirror of the capture queue length so dispatch only takes the capture
-    /// lock when a retained event could be overtaken.
-    captured_len: AtomicU64,
+    /// lock when a retained event could be overtaken. Bounded by
+    /// `MAX_CAPTURED_EVENTS`, so a word is plenty.
+    captured_len: std::sync::atomic::AtomicU32,
     /// Next capture sequence a refused guaranteed event will take. Read and
     /// advanced only under the capture lock, so a section's close target and
     /// the overflow record for that sequence cannot interleave.
@@ -717,8 +717,7 @@ impl Default for CoreEventBusInner {
             interest_low: AtomicU64::new(0),
             interest_high: AtomicU64::new(0),
             capture: std::sync::Mutex::new(None),
-            active_sections: AtomicU64::new(0),
-            captured_len: AtomicU64::new(0),
+            captured_len: std::sync::atomic::AtomicU32::new(0),
             next_seq: AtomicU64::new(0),
         }
     }
@@ -1046,33 +1045,37 @@ impl CoreEventBus {
         // retained event, whose ordering this event now shares — is
         // retained for the drain instead of dropped. The section owner
         // opened the section before dispatching, so its own events always
-        // observe the counter; a concurrent producer's guaranteed event may
-        // be retained too, which only ever upgrades it to the same
-        // guarantee.
-        if guaranteed
-            && (self.inner.active_sections.load(Ordering::Acquire) > 0
-                || self.inner.captured_len.load(Ordering::Acquire) > 0)
-        {
+        // observe its start under the capture lock; a concurrent
+        // producer's guaranteed event may be retained too, which only
+        // ever upgrades it to the same guarantee. Refusals are the cold
+        // path, so this takes the lock instead of mirroring the section
+        // count in an atomic the idle bus would retain.
+        if guaranteed {
             let mut guard = self.inner.lock_capture();
-            let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
-            let capture = CoreEventBusInner::capture_state(&mut guard);
-            if capture.queue.len() < MAX_CAPTURED_EVENTS {
-                capture.queue.push_back(CapturedEvent {
-                    seq,
-                    event,
-                    pending,
-                });
-                self.inner
-                    .captured_len
-                    .store(capture.queue.len() as u64, Ordering::Release);
+            let in_section = guard.as_ref().is_some_and(|capture| {
+                !capture.active_starts.is_empty() || !capture.queue.is_empty()
+            });
+            if in_section {
+                let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
+                let capture = CoreEventBusInner::capture_state(&mut guard);
+                if capture.queue.len() < MAX_CAPTURED_EVENTS {
+                    capture.queue.push_back(CapturedEvent {
+                        seq,
+                        event,
+                        pending,
+                    });
+                    self.inner
+                        .captured_len
+                        .store(capture.queue.len() as u32, Ordering::Release);
+                    return Some(seq);
+                }
+                capture.record_overflow(seq);
+                drop(guard);
+                for handler in pending {
+                    handler.on_event_dropped();
+                }
                 return Some(seq);
             }
-            capture.record_overflow(seq);
-            drop(guard);
-            for handler in pending {
-                handler.on_event_dropped();
-            }
-            return Some(seq);
         }
         for handler in pending {
             handler.on_event_dropped();
@@ -1119,7 +1122,6 @@ impl CoreEventBus {
             capture.prune_overflow();
             start_seq
         };
-        self.inner.active_sections.fetch_add(1, Ordering::AcqRel);
         GuaranteedSection {
             bus: self.clone(),
             start_seq,
@@ -1145,7 +1147,6 @@ impl CoreEventBus {
             capture.prune_overflow();
             start_seq
         };
-        self.inner.active_sections.fetch_add(1, Ordering::AcqRel);
         GuaranteedSection {
             bus: self.clone(),
             start_seq,
@@ -1266,10 +1267,6 @@ impl GuaranteedSection {
     fn close(&mut self) -> Option<u64> {
         if !self.closed {
             self.closed = true;
-            self.bus
-                .inner
-                .active_sections
-                .fetch_sub(1, Ordering::AcqRel);
             // Under the capture lock, which also serializes sequence
             // assignment: a refusal either records its overflow before
             // this target is fixed, or takes a sequence past it.
@@ -1528,7 +1525,7 @@ impl GuaranteedSection {
                         capture.drained_seq = Some(seq);
                         inner
                             .captured_len
-                            .store(capture.queue.len() as u64, Ordering::Release);
+                            .store(capture.queue.len() as u32, Ordering::Release);
                     }
                     drop(guard);
                     inner.notify_capture_progress();

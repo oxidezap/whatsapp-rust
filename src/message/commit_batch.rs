@@ -5135,7 +5135,7 @@ mod tests {
         );
         assert!(client.inbound_commit_batch.live_transition_pending());
         assert!(client.inbound_commit_batch.is_active());
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 1);
+        assert_eq!(client.offline_receipt_buffer_len(), 1);
         client
             .inbound_commit_batch
             .fail_flushes
@@ -5147,7 +5147,7 @@ mod tests {
         );
         assert!(!client.inbound_commit_batch.live_transition_pending());
         assert!(!client.inbound_commit_batch.is_active());
-        assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
+        assert!(client.offline_receipt_buffer_len() == 0);
     }
 
     // WA Web createSnapshot flushes aggregate offline receipts per snapshot;
@@ -5161,7 +5161,7 @@ mod tests {
         // Batcher active → the receipt buffers instead of going 1:1.
         let buffered = item("R1").info;
         assert!(client.try_buffer_offline_receipt(&buffered));
-        assert_eq!(client.offline_receipt_buffer.lock().expect("buf").len(), 1);
+        assert_eq!(client.offline_receipt_buffer_len(), 1);
 
         client.commit_or_batch_inbound(item("D1"), false).await;
         assert!(

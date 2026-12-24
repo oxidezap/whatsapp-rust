@@ -1712,6 +1712,11 @@ pub(crate) struct SyncInFlight {
     /// Notified whenever a reservation is released, so [`SyncInFlight::begin`]
     /// can wait for one instead of spinning.
     pub(crate) released: event_listener::Event,
+    /// Committed-batch dispatch ordering state. It rides this allocation
+    /// instead of its own: both are per-client app-state coordination
+    /// state with the same lifetime, and an idle client should not pay a
+    /// second allocation header for the dispatch queue.
+    pub(crate) dispatch: AppStateDispatchState,
 }
 
 /// The locked half of the registry. Marks live behind a pointer that stays
@@ -1765,6 +1770,7 @@ impl SyncInFlight {
                 server_sync_marks: None,
             }),
             released: event_listener::Event::new(),
+            dispatch: AppStateDispatchState::new(),
         })
     }
 
@@ -6397,7 +6403,7 @@ impl Client {
             }
             let mut baseline_error: Option<AppStateSyncFailure> = None;
             let mut committed = CommittedDispatchGuard {
-                state: Arc::clone(&self.app_state_dispatch),
+                state: Arc::clone(&self.app_state_syncing),
                 batches: results
                     .iter_mut()
                     .map(|(mutations, new_state, list)| {
@@ -6408,7 +6414,7 @@ impl Client {
                         let total = mutations.len();
                         let full_sync = replaying_snapshot.contains(list.name);
                         Some(PendingAppStateDispatch {
-                            seq: self.app_state_dispatch.seq.fetch_add(1, Ordering::AcqRel),
+                            seq: self.app_state_syncing.dispatch.next_seq(),
                             mutations: mutations.into(),
                             collection: list.name,
                             version: new_state.version,
@@ -8891,16 +8897,21 @@ fn log_mutation_dispatched(
     }
 }
 
-/// Dispatch ordering state, allocated once so `Client` pays one pointer
-/// for the queue, the serializer and the sequence together.
+/// Dispatch ordering state: the retained-batch queue, its serializer and
+/// the commit sequence, in the [`SyncInFlight`] allocation.
 pub(crate) struct AppStateDispatchState {
     pub(crate) queue: std::sync::Mutex<DispatchQueueState>,
-    pub(crate) seq: AtomicU64,
-    /// A mutation drain failed with its event possibly retained in the
-    /// bus; the next dispatch owes that acceptance before reporting
-    /// complete. Unrelated retained events do not set this.
-    pub(crate) acceptance_owed: AtomicBool,
+    /// Commit sequence in the low bits; the top bit is the
+    /// acceptance-owed flag: a mutation drain failed with its event
+    /// possibly retained in the bus, so the next dispatch owes that
+    /// acceptance before reporting complete. Unrelated retained events
+    /// do not set it. Sequences only order retained batches against each
+    /// other, so masking the flag out of every issued sequence keeps the
+    /// comparison exact for any reachable batch count.
+    seq: AtomicU64,
 }
+
+const ACCEPTANCE_OWED: u64 = 1 << 63;
 
 /// Retained batches plus the serializer holder flag, under one lock so
 /// a contended caller retaining its batch and the holder's final queue
@@ -8917,7 +8928,7 @@ pub(crate) struct DispatchQueueState {
 
 /// Releases the serializer on drop, including cancellation.
 struct DispatchHolderGuard {
-    state: Arc<AppStateDispatchState>,
+    state: Arc<SyncInFlight>,
     armed: bool,
     batch: Option<PendingAppStateDispatch>,
 }
@@ -8929,6 +8940,7 @@ impl Drop for DispatchHolderGuard {
         }
         let mut queue = self
             .state
+            .dispatch
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8947,7 +8959,7 @@ impl Drop for DispatchHolderGuard {
 /// reached yet, so cancelling mid-loop cannot strand later collections
 /// behind their advanced cursors.
 struct CommittedDispatchGuard {
-    state: Arc<AppStateDispatchState>,
+    state: Arc<SyncInFlight>,
     batches: Vec<Option<PendingAppStateDispatch>>,
 }
 
@@ -8955,6 +8967,7 @@ impl Drop for CommittedDispatchGuard {
     fn drop(&mut self) {
         let mut queue = self
             .state
+            .dispatch
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8971,8 +8984,32 @@ impl AppStateDispatchState {
         Self {
             queue: std::sync::Mutex::new(DispatchQueueState::default()),
             seq: AtomicU64::new(0),
-            acceptance_owed: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::AcqRel) & !ACCEPTANCE_OWED
+    }
+
+    pub(crate) fn acceptance_owed(&self) -> bool {
+        self.seq.load(Ordering::Acquire) & ACCEPTANCE_OWED != 0
+    }
+
+    pub(crate) fn set_acceptance_owed(&self, owed: bool) {
+        if owed {
+            self.seq.fetch_or(ACCEPTANCE_OWED, Ordering::AcqRel);
+        } else {
+            self.seq.fetch_and(!ACCEPTANCE_OWED, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn swap_acceptance_owed(&self, owed: bool) -> bool {
+        let previous = if owed {
+            self.seq.fetch_or(ACCEPTANCE_OWED, Ordering::AcqRel)
+        } else {
+            self.seq.fetch_and(!ACCEPTANCE_OWED, Ordering::AcqRel)
+        };
+        previous & ACCEPTANCE_OWED != 0
     }
 }
 
@@ -8998,14 +9035,14 @@ pub(crate) struct PendingAppStateDispatch {
 
 /// Retains a batch's undispatched tail on drop unless the batch completed.
 struct PendingDispatchGuard {
-    state: Arc<AppStateDispatchState>,
+    state: Arc<SyncInFlight>,
     batch: Option<PendingAppStateDispatch>,
 }
 
 /// Retains an incoming batch behind older pending work on drop, for the
 /// window where its dispatch has not started yet.
 struct IncomingDispatchGuard {
-    state: Arc<AppStateDispatchState>,
+    state: Arc<SyncInFlight>,
     batch: Option<PendingAppStateDispatch>,
 }
 
@@ -9035,7 +9072,7 @@ impl Drop for IncomingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            retain_pending_dispatch(&self.state.queue, batch);
+            retain_pending_dispatch(&self.state.dispatch.queue, batch);
         }
     }
 }
@@ -9045,7 +9082,7 @@ impl Drop for PendingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            retain_pending_dispatch(&self.state.queue, batch);
+            retain_pending_dispatch(&self.state.dispatch.queue, batch);
         }
     }
 }
@@ -9075,7 +9112,7 @@ impl Client {
     ) -> bool {
         let total = mutations.len();
         Box::pin(self.dispatch_pending_collection(PendingAppStateDispatch {
-            seq: self.app_state_dispatch.seq.fetch_add(1, Ordering::AcqRel),
+            seq: self.app_state_syncing.dispatch.next_seq(),
             mutations: mutations.into(),
             collection,
             version,
@@ -9090,7 +9127,7 @@ impl Client {
 
     async fn dispatch_pending_collection(&self, batch: PendingAppStateDispatch) -> bool {
         let mut incoming = IncomingDispatchGuard {
-            state: Arc::clone(&self.app_state_dispatch),
+            state: Arc::clone(&self.app_state_syncing),
             batch: Some(batch),
         };
         // Serialize dispatch so a retained tail replay cannot be
@@ -9103,7 +9140,8 @@ impl Client {
         // order once the consumer moves.
         let mut holder = {
             let mut queue = self
-                .app_state_dispatch
+                .app_state_syncing
+                .dispatch
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9119,7 +9157,7 @@ impl Client {
             }
             queue.holder = true;
             DispatchHolderGuard {
-                state: Arc::clone(&self.app_state_dispatch),
+                state: Arc::clone(&self.app_state_syncing),
                 armed: true,
                 batch: incoming.batch.take(),
             }
@@ -9134,7 +9172,8 @@ impl Client {
         loop {
             let pending = {
                 let mut queue = self
-                    .app_state_dispatch
+                    .app_state_syncing
+                    .dispatch
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9165,14 +9204,9 @@ impl Client {
         // whose mutations dispatched no event opens no section that
         // would cover it.
         if self.core.event_bus.captured_pending() == 0 {
-            self.app_state_dispatch
-                .acceptance_owed
-                .store(false, Ordering::Release);
+            self.app_state_syncing.dispatch.set_acceptance_owed(false);
         }
-        if self
-            .app_state_dispatch
-            .acceptance_owed
-            .load(Ordering::Acquire)
+        if self.app_state_syncing.dispatch.acceptance_owed()
             && self.core.event_bus.captured_pending() > 0
         {
             let section = self.core.event_bus.begin_retained_drain_section();
@@ -9182,9 +9216,7 @@ impl Client {
             {
                 return false;
             }
-            self.app_state_dispatch
-                .acceptance_owed
-                .store(false, Ordering::Release);
+            self.app_state_syncing.dispatch.set_acceptance_owed(false);
         }
         // Batches retained while this dispatch held the serializer
         // (contended callers above, cancellations) dispatch now, in
@@ -9192,7 +9224,8 @@ impl Client {
         loop {
             let pending = {
                 let mut queue = self
-                    .app_state_dispatch
+                    .app_state_syncing
+                    .dispatch
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9227,7 +9260,7 @@ impl Client {
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
         wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
         let mut guard = PendingDispatchGuard {
-            state: Arc::clone(&self.app_state_dispatch),
+            state: Arc::clone(&self.app_state_syncing),
             batch: Some(batch),
         };
         loop {
@@ -9263,10 +9296,7 @@ impl Client {
             let replay_copy = mutation.clone();
             // Owed before the await: cancellation mid-drain must leave
             // the acceptance requirement behind for the next sync.
-            let owed_before = self
-                .app_state_dispatch
-                .acceptance_owed
-                .swap(true, Ordering::AcqRel);
+            let owed_before = self.app_state_syncing.dispatch.swap_acceptance_owed(true);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
@@ -9285,9 +9315,7 @@ impl Client {
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
             {
-                self.app_state_dispatch
-                    .acceptance_owed
-                    .store(true, Ordering::Release);
+                self.app_state_syncing.dispatch.set_acceptance_owed(true);
                 if let Some(batch) = guard.batch.as_mut() {
                     batch.dispatched = batch.dispatched.saturating_sub(1);
                     batch.head_replayed = true;
@@ -9308,9 +9336,7 @@ impl Client {
                     .oldest_captured_seq()
                     .is_none_or(|seq| seq > target)
             {
-                self.app_state_dispatch
-                    .acceptance_owed
-                    .store(false, Ordering::Release);
+                self.app_state_syncing.dispatch.set_acceptance_owed(false);
             }
         }
         let batch = guard.batch.take().expect("batch present until complete");
@@ -26581,7 +26607,8 @@ mod critical_bootstrap_tests {
         dispatching.abort();
         let _ = dispatching.await;
         let retained: usize = client
-            .app_state_dispatch
+            .app_state_syncing
+            .dispatch
             .queue
             .lock()
             .unwrap()
@@ -26609,7 +26636,8 @@ mod critical_bootstrap_tests {
         assert_eq!(channel.stats().dropped_full, 0);
         assert!(
             client
-                .app_state_dispatch
+                .app_state_syncing
+                .dispatch
                 .queue
                 .lock()
                 .unwrap()

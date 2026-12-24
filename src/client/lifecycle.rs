@@ -808,7 +808,6 @@ impl Client {
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),
             app_state_syncing: SyncInFlight::new(),
-            app_state_dispatch: Arc::new(app_state::AppStateDispatchState::new()),
             app_state_send_lock: Mutex::new(()),
             #[cfg(test)]
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
@@ -823,6 +822,7 @@ impl Client {
             offline_sync_finish_started: AtomicU64::new(0),
             offline_terminal_reported: AtomicU64::new(0),
             offline_receipt_buffer: Default::default(),
+            offline_receipt_epoch: AtomicU64::new(0),
             inbound_commit_batch: Default::default(),
             history_sync_activity: Arc::new(crate::sync_task::HistorySyncActivity::new()),
             outbound_flush: Arc::new(crate::flush_scope::FlushScope::new()),

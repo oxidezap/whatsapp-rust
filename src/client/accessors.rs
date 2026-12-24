@@ -668,7 +668,8 @@ impl Client {
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
         let app_state_pending_dispatch = self
-            .app_state_dispatch
+            .app_state_syncing
+            .dispatch
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -720,12 +721,19 @@ impl Client {
             // The `Arc`s are the drain's only remaining hold on these
             // `MessageInfo`s by the time they are buffered, so each is charged
             // in full: its allocation, its struct, and what it points at.
-            let bytes = buffer.capacity() * size_of::<Arc<crate::types::message::MessageInfo>>()
-                + buffer
-                    .iter()
-                    .map(|info| size_of::<crate::types::message::MessageInfo>() + info.heap_bytes())
-                    .sum::<usize>();
-            CollectionStats::new(buffer.len() as u64, bytes as u64)
+            let (len, bytes) = buffer.as_ref().map_or((0, 0), |buffer| {
+                (
+                    buffer.len(),
+                    buffer.capacity() * size_of::<Arc<crate::types::message::MessageInfo>>()
+                        + buffer
+                            .iter()
+                            .map(|info| {
+                                size_of::<crate::types::message::MessageInfo>() + info.heap_bytes()
+                            })
+                            .sum::<usize>(),
+                )
+            });
+            CollectionStats::new(len as u64, bytes as u64)
         };
         let (commit_batch_entries, commit_batch_bytes) = self.inbound_commit_batch.pending_stats();
         let inbound_commit_batch =

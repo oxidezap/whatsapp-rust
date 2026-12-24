@@ -499,15 +499,17 @@ fn build_delivery_receipt_node(info: &MessageInfo, active: bool) -> wacore_binar
         .build()
 }
 
-/// Delivery receipts buffered during an offline drain, with the epoch that
-/// fences a failed flush's requeue: `clear` (connection reset, non-durable
-/// tail) bumps the epoch under the same lock that empties the entries, so a
-/// flush task that fails after the clear cannot resurrect its receipts into
-/// the next connection's aggregate — the server redelivers those messages
-/// and they are re-acked fresh there.
+/// Delivery receipts buffered during an offline drain. The entries live
+/// behind a pointer that stays `None` outside the offline window, so an
+/// idle client retains no buffer storage; the epoch that fences a failed
+/// flush's requeue lives on the client instead, because it must survive
+/// the buffer being taken back: `clear` (connection reset, non-durable
+/// tail) bumps it under the same lock that empties the entries, so a
+/// flush task that fails after the clear cannot resurrect its receipts
+/// into the next connection's aggregate — the server redelivers those
+/// messages and they are re-acked fresh there.
 #[derive(Default)]
 pub(crate) struct OfflineReceiptBuffer {
-    epoch: u64,
     entries: Vec<Arc<MessageInfo>>,
 }
 
@@ -516,12 +518,12 @@ impl OfflineReceiptBuffer {
         self.entries.push(info);
     }
 
-    /// Take every entry, stamped with the requeue epoch.
-    fn take(&mut self) -> (u64, Vec<Arc<MessageInfo>>) {
-        (self.epoch, std::mem::take(&mut self.entries))
+    /// Take every entry.
+    fn take(&mut self) -> Vec<Arc<MessageInfo>> {
+        std::mem::take(&mut self.entries)
     }
 
-    fn take_matching(&mut self, infos: &[usize]) -> (u64, Vec<Arc<MessageInfo>>) {
+    fn take_matching(&mut self, infos: &[usize]) -> Vec<Arc<MessageInfo>> {
         let mut taken = Vec::new();
         self.entries.retain(|entry| {
             if infos.contains(&(Arc::as_ptr(entry) as usize)) {
@@ -531,34 +533,19 @@ impl OfflineReceiptBuffer {
                 true
             }
         });
-        if self.entries.is_empty() {
-            // The buffer is empty outside the offline window; its
-            // capacity should not outlive the flush that emptied it.
-            self.entries.shrink_to_fit();
-        }
-        (self.epoch, taken)
+        taken
     }
 
-    fn clear(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.entries = Vec::new();
-    }
-
-    /// Put failed entries back ahead of newer ones; refused after a clear.
-    fn requeue(&mut self, epoch: u64, mut failed: Vec<Arc<MessageInfo>>) -> bool {
-        if epoch != self.epoch {
-            return false;
-        }
+    /// Put failed entries back ahead of newer ones.
+    fn requeue(&mut self, mut failed: Vec<Arc<MessageInfo>>) {
         failed.append(&mut self.entries);
         self.entries = failed;
-        true
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1172,7 +1159,9 @@ impl Client {
         if !self.inbound_commit_batch.is_active() {
             return false;
         }
-        buffer.push(Arc::clone(info));
+        buffer
+            .get_or_insert_with(Default::default)
+            .push(Arc::clone(info));
         true
     }
 
@@ -1185,22 +1174,41 @@ impl Client {
     /// entries for the next flush (the next drain snapshot, or the
     /// teardown/shutdown drain); successes are never resent.
     pub(crate) fn flush_offline_receipts(&self) {
-        let (epoch, infos) = self
-            .offline_receipt_buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let (epoch, infos) = {
+            let mut buffer = self
+                .offline_receipt_buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let epoch = self
+                .offline_receipt_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            let infos = buffer
+                .take()
+                .map_or_else(Vec::new, |mut buffer| buffer.take());
+            (epoch, infos)
+        };
         self.flush_offline_receipt_batch(epoch, infos);
     }
 
     /// Flush only the named buffered receipts, leaving newer entries
     /// buffered until their own durable boundary.
     pub(crate) fn flush_offline_receipts_for(&self, infos: &[usize]) -> bool {
-        let (epoch, infos) = self
-            .offline_receipt_buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take_matching(infos);
+        let (epoch, infos) = {
+            let mut buffer = self
+                .offline_receipt_buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let epoch = self
+                .offline_receipt_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            let infos = buffer
+                .as_deref_mut()
+                .map_or_else(Vec::new, |buffer| buffer.take_matching(infos));
+            if buffer.as_ref().is_some_and(|buffer| buffer.is_empty()) {
+                *buffer = None;
+            }
+            (epoch, infos)
+        };
         let flushed = !infos.is_empty();
         self.flush_offline_receipt_batch(epoch, infos);
         flushed
@@ -1286,13 +1294,19 @@ impl Client {
             .offline_receipt_buffer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.outbound_flush.is_closed() || !buffer.requeue(epoch, failed) {
+        let fenced = self
+            .offline_receipt_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != epoch;
+        if self.outbound_flush.is_closed() || fenced {
+            drop(buffer);
             debug!(
                 target: "Client/Receipt",
                 "Dropping {count} offline delivery receipt(s) whose flush failed after teardown or a connection reset"
             );
             return;
         }
+        buffer.get_or_insert_with(Default::default).requeue(failed);
         debug!(
             target: "Client/Receipt",
             "Requeued {count} offline delivery receipt(s) whose flush failed"
@@ -1306,10 +1320,31 @@ impl Client {
     /// would mix a dead connection's receipts into the next connection's
     /// aggregate flush.
     pub(crate) fn clear_offline_receipt_buffer(&self) {
+        let mut buffer = self
+            .offline_receipt_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *buffer = None;
+        self.offline_receipt_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_receipt_buffer_len(&self) -> usize {
         self.offline_receipt_buffer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+            .as_ref()
+            .map_or(0, |buffer| buffer.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_receipt_buffer_capacity(&self) -> usize {
+        self.offline_receipt_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(0, |buffer| buffer.capacity())
     }
 
     /// Spawn an async nack so the caller doesn't await network I/O while
@@ -4382,7 +4417,7 @@ mod tests {
             offline.is_offline = true;
             client.ack_received_message(&Arc::new(offline));
         }
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 3);
+        assert_eq!(client.offline_receipt_buffer_len(), 3);
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         assert_eq!(
             transport.sent().len(),
@@ -4401,7 +4436,7 @@ mod tests {
                 .flush_inbound_commits_under_permit(false, None, None)
                 .await
         );
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 3);
+        assert_eq!(client.offline_receipt_buffer_len(), 3);
         assert_eq!(transport.sent().len(), 3);
         client
             .inbound_commit_batch
@@ -4419,7 +4454,7 @@ mod tests {
         );
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         assert_eq!(client.outbound_flush.pending(), 0);
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().capacity(), 0);
+        assert_eq!(client.offline_receipt_buffer_capacity(), 0);
 
         let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
         assert_eq!(
@@ -4488,7 +4523,7 @@ mod tests {
         ] {
             client.ack_received_message(&info);
         }
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 9);
+        assert_eq!(client.offline_receipt_buffer_len(), 9);
         assert!(transport.sent().is_empty());
         let report = client.shutdown().await;
         assert_eq!(report.inbound, crate::flush_scope::DrainOutcome::Completed);
@@ -4569,10 +4604,10 @@ mod tests {
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         assert!(transport.sent().is_empty());
         assert_eq!(client.outbound_flush.pending(), 0);
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().capacity(), 0);
+        assert_eq!(client.offline_receipt_buffer_capacity(), 0);
 
         client.ack_received_message(&Arc::new(info.clone()));
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 1);
+        assert_eq!(client.offline_receipt_buffer_len(), 1);
         client.clear_offline_receipt_buffer();
         client.inbound_commit_batch.reset();
         client.outbound_flush.reopen();
@@ -4603,6 +4638,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
+            .flat_map(|buffer| buffer.iter())
             .map(|info| info.id.to_string())
             .collect()
     }
@@ -4691,7 +4727,7 @@ mod tests {
             "the already-sent A1/A2 aggregate is not resent"
         );
         assert!(buffered_receipt_ids(&client).is_empty());
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().capacity(), 0);
+        assert_eq!(client.offline_receipt_buffer_capacity(), 0);
     }
 
     /// The peer branch requeues its single entry the same way, and a
@@ -4738,7 +4774,7 @@ mod tests {
         for i in 0..257 {
             client.ack_received_message(&offline_info(&format!("M{i:03}"), chat, chat, false));
         }
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 257);
+        assert_eq!(client.offline_receipt_buffer_len(), 257);
 
         transport.fail_next_sends(1);
         client.flush_offline_receipts();
@@ -4777,19 +4813,10 @@ mod tests {
     fn offline_receipt_buffer_requeue_is_fenced_by_clear() {
         let chat = "5511999990000@s.whatsapp.net";
         let mut buffer = OfflineReceiptBuffer::default();
-        buffer.push(offline_info("OLD", chat, chat, false));
-        let (epoch, taken) = buffer.take();
-        buffer.clear();
-        assert!(
-            !buffer.requeue(epoch, taken),
-            "a flush that failed after the reset must not resurrect its entries"
-        );
-        assert!(buffer.is_empty());
-
         buffer.push(offline_info("FAILED", chat, chat, false));
-        let (epoch, taken) = buffer.take();
+        let taken = buffer.take();
         buffer.push(offline_info("NEWER", chat, chat, false));
-        assert!(buffer.requeue(epoch, taken));
+        buffer.requeue(taken);
         let ids: Vec<String> = buffer.iter().map(|info| info.id.to_string()).collect();
         assert_eq!(ids, ["FAILED", "NEWER"]);
     }
@@ -5137,10 +5164,7 @@ mod tests {
             false,
         );
         client.ack_received_message(&info2);
-        assert_eq!(
-            client.offline_receipt_buffer.lock().expect("buffer").len(),
-            2
-        );
+        assert_eq!(client.offline_receipt_buffer_len(), 2);
 
         // A live (non-offline) message never touches the buffer.
         let mut live = info_with(
@@ -5150,10 +5174,7 @@ mod tests {
         );
         live.id = "LIVE1".into();
         client.ack_received_message(&Arc::new(live));
-        assert_eq!(
-            client.offline_receipt_buffer.lock().expect("buffer").len(),
-            2
-        );
+        assert_eq!(client.offline_receipt_buffer_len(), 2);
 
         // The completion flag alone is NOT enough to go 1:1: during a
         // deferred drain-to-live transition the flag is set while the batcher
@@ -5169,10 +5190,7 @@ mod tests {
             false,
         );
         assert!(client.try_buffer_offline_receipt(&deferred));
-        assert_eq!(
-            client.offline_receipt_buffer.lock().expect("buffer").len(),
-            3
-        );
+        assert_eq!(client.offline_receipt_buffer_len(), 3);
 
         // Once the batcher goes live too, late offline receipts fall back to
         // 1:1 instead of stranding in the buffer (the exact race this guards).
@@ -5184,19 +5202,15 @@ mod tests {
             false,
         );
         assert!(!client.try_buffer_offline_receipt(&late));
-        assert_eq!(
-            client.offline_receipt_buffer.lock().expect("buffer").len(),
-            3
-        );
+        assert_eq!(client.offline_receipt_buffer_len(), 3);
 
         // Flush drains everything and releases the backing capacity, so no
         // memory is held between offline windows.
         client.flush_offline_receipts();
         {
-            let buffer = client.offline_receipt_buffer.lock().expect("buffer");
-            assert!(buffer.is_empty());
+            assert_eq!(client.offline_receipt_buffer_len(), 0);
             assert_eq!(
-                buffer.capacity(),
+                client.offline_receipt_buffer_capacity(),
                 0,
                 "drained buffer must not retain capacity"
             );

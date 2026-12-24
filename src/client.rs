@@ -2588,10 +2588,6 @@ pub struct Client {
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.
     pub(crate) app_state_syncing: Arc<SyncInFlight>,
-    /// Committed app-state batches whose dispatch was abandoned (shutdown,
-    /// overflow, cancellation) before every mutation dispatched. Replayed
-    /// before the next batch; empty outside that failure window.
-    pub(crate) app_state_dispatch: Arc<app_state::AppStateDispatchState>,
     /// Serializes outgoing app-state patch sends.
     ///
     /// `w:sync:app:state` is optimistic-concurrency: a patch names the base
@@ -2653,9 +2649,13 @@ pub struct Client {
     pub(crate) offline_terminal_reported: AtomicU64,
     /// Delivery receipts buffered during offline sync, flushed as aggregate
     /// `<receipt>` stanzas at completion (WA Web `sendAggregateOfflineReceipts`).
-    /// Empty (zero capacity) outside the offline window, apart from entries
-    /// a failed flush requeued for the next one.
-    pub(crate) offline_receipt_buffer: std::sync::Mutex<crate::receipt::OfflineReceiptBuffer>,
+    /// Behind a pointer that stays `None` outside the offline window, apart
+    /// from entries a failed flush requeued for the next one.
+    pub(crate) offline_receipt_buffer:
+        std::sync::Mutex<Option<Box<crate::receipt::OfflineReceiptBuffer>>>,
+    /// Fence for a failed offline-receipt flush's requeue; see
+    /// `OfflineReceiptBuffer`. Read and bumped only under the buffer lock.
+    pub(crate) offline_receipt_epoch: AtomicU64,
     /// Task count, retained payload storage, peaks, and idle notification for
     /// history sync work.
     pub(crate) history_sync_activity: Arc<crate::sync_task::HistorySyncActivity>,
