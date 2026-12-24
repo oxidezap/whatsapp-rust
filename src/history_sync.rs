@@ -1241,7 +1241,7 @@ impl Client {
                             .maybe_chunk_order(notification.chunk_order)
                             .build(),
                     ));
-                    if (index + 1) % 256 == 0 {
+                    if (index + 1).is_multiple_of(256) {
                         if !self.drain_guaranteed_section(section).await {
                             drain_failed = true;
                         }

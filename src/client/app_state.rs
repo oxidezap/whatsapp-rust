@@ -9040,9 +9040,7 @@ impl Client {
         // event retained in the bus, tail already empty) is drained
         // explicitly before this sync may report complete; a batch
         // whose mutations dispatched no event opens no section that
-        // would cover it. Bounded like message publication: this may
-        // run inside a consumer callback that must return before the
-        // mailbox can move.
+        // would cover it.
         if self.core.event_bus.captured_pending() == 0 {
             self.app_state_dispatch
                 .acceptance_owed

@@ -442,6 +442,34 @@ impl InboundCommitBatcher {
         }
     }
 
+    pub(super) fn take_failed_siblings(&self, entries: &[PendingDelivery]) -> Vec<PendingDelivery> {
+        let mut state = self.lock();
+        let Some(failed) = state.failed.as_mut() else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < failed.len() {
+            let sibling = entries.iter().any(|done| {
+                failed[index].origin.is_some()
+                    && done.origin.is_some()
+                    && failed[index].origin.map(|origin| origin.stanza)
+                        == done.origin.map(|origin| origin.stanza)
+                    && failed[index].origin.map(|origin| origin.position)
+                        != done.origin.map(|origin| origin.position)
+            });
+            if sibling {
+                taken.push(failed.remove(index).expect("index in range"));
+            } else {
+                index += 1;
+            }
+        }
+        if failed.is_empty() {
+            state.failed = None;
+        }
+        taken
+    }
+
     /// Entries waiting for commit and their encoded bytes, for
     /// `memory_report()`.
     ///
@@ -2529,6 +2557,10 @@ impl Client {
         }
         if accepted {
             self.inbound_commit_batch.clear_failed_delivered(&pending);
+            let siblings = self.inbound_commit_batch.take_failed_siblings(&pending);
+            if !siblings.is_empty() {
+                Box::pin(self.replay_pending_batch(Arc::from(siblings), true)).await;
+            }
             self.complete_dispatch_publication(
                 publication,
                 pending.iter().map(|item| &item.info),
