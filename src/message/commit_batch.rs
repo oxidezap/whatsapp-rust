@@ -2245,6 +2245,7 @@ impl Client {
         let mut ack_tx = Some(ack_tx);
         {
             let client = Arc::downgrade(self);
+            let connection = self.connection_shutdown_signal();
             let pending = pending.share();
             self.outbound_flush.spawn(&*self.runtime, async move {
                 let accepted = ack_rx.await.unwrap_or(Some(false));
@@ -2265,6 +2266,16 @@ impl Client {
                 let Some(client) = client.upgrade() else {
                     return;
                 };
+                if connection.is_fired() && !client.shutdown_signal().is_fired() {
+                    for item in pending.iter() {
+                        if item.receipt_pending
+                            && let Some(scope) = &item.receipt
+                        {
+                            scope.delivery_dropped();
+                        }
+                    }
+                    return;
+                }
                 let _children = client.outbound_flush.allow_children();
                 match &*pending {
                     [] => {}
@@ -2364,11 +2375,6 @@ impl Client {
             }
             None => true,
         };
-        // A sender already taken by the detached drain signals on
-        // eventual acceptance instead. Otherwise acknowledge here, so
-        // teardown closing the outbound scope cannot strand the receipt
-        // in the scheduled task; a Dropped outcome fails the receipt
-        // scopes so a protocol-only sibling cannot kill the redelivery.
         if let Some(tx) = ack_tx.take() {
             if accepted {
                 match &*pending {

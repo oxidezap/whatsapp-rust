@@ -149,12 +149,13 @@ impl OfflineBatchCoordinator {
 
     /// Record one preview against its generation announcement. The first
     /// preview creates pacing unbooked and unarmed. A repeat of the same
-    /// generation always adds its count, however late it lands: the server
-    /// announcing more backlog is the only signal that backlog exists, and
-    /// dropping it would strand those stanzas until a reconnect. A repeat
-    /// that revives an exhausted drain marks one continuation pending, and
-    /// one that finds a recorded failed pull claims its resend. Either
-    /// repeat shifts the inactivity window. Older generations are stale.
+    /// generation adds its count, however late it lands, unless completion
+    /// has already been claimed: the server announcing more backlog is the
+    /// only signal that backlog exists, and dropping it would strand those
+    /// stanzas until a reconnect. A repeat that revives an exhausted drain
+    /// marks one continuation pending, and one that finds a recorded
+    /// failed pull claims its resend. Either repeat shifts the inactivity
+    /// window. Older generations and completing drains are stale.
     pub(crate) fn note_preview(&self, generation: u64, total: usize) -> PreviewNote {
         let mut slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pacing) = slot.as_ref() {
