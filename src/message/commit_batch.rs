@@ -100,6 +100,7 @@ struct BatchState {
     /// No-journal publications the mailbox dropped or timed out on,
     /// retained so a duplicate redelivery replays the plaintext instead
     /// of acking a message no consumer saw.
+    #[allow(clippy::box_collection)]
     failed: Option<Box<std::collections::VecDeque<PendingDelivery>>>,
     /// A dropped request must not outlive the reconnect that discarded it.
     commit_ticket: Option<InboundCommitTicket>,
@@ -2638,12 +2639,7 @@ impl Client {
                 pending.iter().map(|item| &item.info),
                 false,
             );
-        } else if !had_cleanup {
-            drop(publication);
         } else {
-            // Abandon the publication claims: the event was dropped, the
-            // ACK withheld, and a redelivery must be able to publish
-            // again instead of being suppressed as already dispatched.
             drop(publication);
         }
         if accepted {

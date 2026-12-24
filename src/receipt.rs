@@ -535,18 +535,16 @@ impl OfflineReceiptBuffer {
     }
 
     fn take_matching_message(&mut self, info: &MessageInfo) -> (u64, Vec<Arc<MessageInfo>>) {
-        let mut taken = Vec::new();
-        self.entries.retain(|entry| {
-            if entry.id == info.id
-                && entry.source.chat.to_non_ad() == info.source.chat.to_non_ad()
-                && entry.source.sender.to_non_ad() == info.source.sender.to_non_ad()
-            {
-                taken.push(Arc::clone(entry));
-                false
-            } else {
-                true
-            }
-        });
+        let taken = self
+            .entries
+            .iter()
+            .position(|entry| {
+                entry.id == info.id
+                    && entry.source.chat.to_non_ad() == info.source.chat.to_non_ad()
+                    && entry.source.sender.to_non_ad() == info.source.sender.to_non_ad()
+            })
+            .map(|index| vec![self.entries.remove(index)])
+            .unwrap_or_default();
         (self.epoch, taken)
     }
 
