@@ -1180,6 +1180,7 @@ impl Client {
                 let identity_known = identity.pn.is_some() || identity.lid.is_some();
 
                 let mut section = self.core.event_bus.begin_guaranteed_section();
+                let mut drain_failed = false;
                 // No interest pre-check: dispatch() evaluates handler interest
                 // against a single bus snapshot (and skips materializing the
                 // Arc when nobody listens), so deferring to it removes the
@@ -1242,12 +1243,12 @@ impl Client {
                     ));
                     if (index + 1) % 256 == 0 {
                         if !self.drain_guaranteed_section(section).await {
-                            return HistoryTaskOutcome::Failed;
+                            drain_failed = true;
                         }
                         section = self.core.event_bus.begin_guaranteed_section();
                     }
                 }
-                if !self.drain_guaranteed_section(section).await {
+                if !self.drain_guaranteed_section(section).await || drain_failed {
                     return HistoryTaskOutcome::Failed;
                 }
             }

@@ -416,7 +416,12 @@ impl InboundCommitBatcher {
                     })
                     .map(|(index, _)| index)
                     .collect();
-                if matches.len() == 1 {
+                if matches.len() == 1
+                    && (failed[matches[0]].origin.map(|origin| origin.stanza)
+                        != done.origin.map(|origin| origin.stanza)
+                        || failed[matches[0]].origin.map(|origin| origin.position)
+                            == done.origin.map(|origin| origin.position))
+                {
                     failed.remove(matches[0]);
                 } else {
                     let remove: Vec<usize> = matches
