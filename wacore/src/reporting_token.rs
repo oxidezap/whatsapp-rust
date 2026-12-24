@@ -272,6 +272,69 @@ pub const REPORTING_TOKEN_KEY_SIZE: usize = 32;
 /// Size of the final reporting token in bytes
 pub const REPORTING_TOKEN_SIZE: usize = 16;
 
+/// HKDF output derived from a message secret. HMAC key for the reporting
+/// token only. Never sent on the wire and distinct from the message secret
+/// it was derived from, which has the same width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ReportingTokenKey([u8; REPORTING_TOKEN_KEY_SIZE]);
+
+impl ReportingTokenKey {
+    pub const fn from_bytes(bytes: [u8; REPORTING_TOKEN_KEY_SIZE]) -> Self {
+        Self(bytes)
+    }
+
+    /// Explicit access to key material. Never log the returned bytes.
+    pub const fn as_bytes(&self) -> &[u8; REPORTING_TOKEN_KEY_SIZE] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; REPORTING_TOKEN_KEY_SIZE] {
+        self.0
+    }
+}
+
+impl From<[u8; REPORTING_TOKEN_KEY_SIZE]> for ReportingTokenKey {
+    fn from(bytes: [u8; REPORTING_TOKEN_KEY_SIZE]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for ReportingTokenKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ReportingTokenKey([redacted])")
+    }
+}
+
+/// The final 16-byte reporting token. HMAC output over the whitelisted
+/// message content, sent in the `<reporting_token>` node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ReportingToken([u8; REPORTING_TOKEN_SIZE]);
+
+impl ReportingToken {
+    pub const fn from_bytes(bytes: [u8; REPORTING_TOKEN_SIZE]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; REPORTING_TOKEN_SIZE] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; REPORTING_TOKEN_SIZE] {
+        self.0
+    }
+}
+
+impl From<[u8; REPORTING_TOKEN_SIZE]> for ReportingToken {
+    fn from(bytes: [u8; REPORTING_TOKEN_SIZE]) -> Self {
+        Self(bytes)
+    }
+}
+
+const _: () = assert!(size_of::<ReportingTokenKey>() == REPORTING_TOKEN_KEY_SIZE);
+const _: () = assert!(size_of::<ReportingToken>() == REPORTING_TOKEN_SIZE);
+
 /// UseCaseSecretModificationType for report token derivation.
 /// This string is appended to the HKDF info as per WhatsApp Web implementation.
 const USE_CASE_REPORT_TOKEN: &str = "Report Token";
@@ -417,7 +480,7 @@ fn validate_message_secret(message_secret: &[u8]) -> Result<(), ReportingTokenEr
 fn derive_reporting_token_key_from_info(
     message_secret: &[u8],
     info: &[u8],
-) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE], ReportingTokenError> {
+) -> Result<ReportingTokenKey, ReportingTokenError> {
     // No-salt extract via the cached zero-keyed HMAC; output is byte-identical to
     // `Hkdf::new(None, message_secret)` but skips the constant ipad/opad schedule.
     let mut extract = REPORTING_TOKEN_EXTRACT_HMAC.clone();
@@ -429,7 +492,7 @@ fn derive_reporting_token_key_from_info(
         .expand(info, &mut key)
         .map_err(ReportingTokenError::Hkdf)?;
 
-    Ok(key)
+    Ok(ReportingTokenKey::from_bytes(key))
 }
 
 /// Derive the reporting token key from the message secret using HKDF.
@@ -447,7 +510,7 @@ pub fn derive_reporting_token_key(
     stanza_id: &str,
     sender_jid: &str,
     remote_jid: &str,
-) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE], ReportingTokenError> {
+) -> Result<ReportingTokenKey, ReportingTokenError> {
     validate_message_secret(message_secret)?;
     let info = build_hkdf_info(stanza_id, sender_jid, remote_jid)?;
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
@@ -459,7 +522,7 @@ pub fn derive_reporting_token_key_for_jids(
     stanza_id: &str,
     sender_jid: &Jid,
     remote_jid: &Jid,
-) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE], ReportingTokenError> {
+) -> Result<ReportingTokenKey, ReportingTokenError> {
     validate_message_secret(message_secret)?;
     let info = build_hkdf_info_for_jids(stanza_id, sender_jid, remote_jid)?;
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
@@ -774,10 +837,10 @@ pub fn generate_reporting_token_content(message: &wa::Message) -> Option<Vec<u8>
 ///
 /// Token = HMAC-SHA256(key, content)[0..16]
 pub fn calculate_reporting_token(
-    reporting_token_key: &[u8; REPORTING_TOKEN_KEY_SIZE],
+    reporting_token_key: &ReportingTokenKey,
     content: &[u8],
-) -> Result<[u8; REPORTING_TOKEN_SIZE], ReportingTokenError> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(reporting_token_key)
+) -> Result<ReportingToken, ReportingTokenError> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(reporting_token_key.as_bytes())
         .map_err(|_| ReportingTokenError::Hmac)?;
     mac.update(content);
 
@@ -785,7 +848,7 @@ pub fn calculate_reporting_token(
     let mut token = [0u8; REPORTING_TOKEN_SIZE];
     token.copy_from_slice(&result[..REPORTING_TOKEN_SIZE]);
 
-    Ok(token)
+    Ok(ReportingToken::from_bytes(token))
 }
 
 /// Same token as [`calculate_reporting_token`] over the concatenated content,
@@ -800,10 +863,10 @@ pub fn calculate_reporting_token(
 /// and parse the message twice, which costs more than the concatenation this
 /// avoids.
 fn calculate_reporting_token_over_pieces(
-    reporting_token_key: &[u8; REPORTING_TOKEN_KEY_SIZE],
+    reporting_token_key: &ReportingTokenKey,
     data: &[u8],
     pieces: &[(u32, Piece)],
-) -> Option<[u8; REPORTING_TOKEN_SIZE]> {
+) -> Option<ReportingToken> {
     // Both callers reach here through `collect_reporting_token_pieces`, which
     // already returns `None` for a message with nothing whitelisted. Repeated
     // here because the alternative is minting a perfectly valid token over no
@@ -812,7 +875,7 @@ fn calculate_reporting_token_over_pieces(
         return None;
     }
 
-    let mut mac = Hmac::<Sha256>::new_from_slice(reporting_token_key).ok()?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(reporting_token_key.as_bytes()).ok()?;
     for (_, piece) in pieces {
         match piece {
             Piece::Borrowed(range) => mac.update(&data[range.clone()]),
@@ -823,7 +886,7 @@ fn calculate_reporting_token_over_pieces(
     let result = mac.finalize().into_bytes();
     let mut token = [0u8; REPORTING_TOKEN_SIZE];
     token.copy_from_slice(&result[..REPORTING_TOKEN_SIZE]);
-    Some(token)
+    Some(ReportingToken::from_bytes(token))
 }
 
 /// Result of generating a reporting token for a message
@@ -832,7 +895,7 @@ pub struct ReportingTokenResult {
     /// The message secret (to be stored in MessageContextInfo)
     pub message_secret: [u8; MESSAGE_SECRET_SIZE],
     /// The reporting token (16 bytes binary)
-    pub reporting_token: [u8; REPORTING_TOKEN_SIZE],
+    pub reporting_token: ReportingToken,
     /// The reporting token version
     pub version: i32,
 }
@@ -924,7 +987,7 @@ pub fn build_reporting_node(result: &ReportingTokenResult) -> Node {
     // `to_vec()` on a slice first went through a runtime-length reserve.
     let token_node = NodeBuilder::new("reporting_token")
         .attr("v", result.version)
-        .bytes(result.reporting_token)
+        .bytes(result.reporting_token.into_bytes())
         .build();
 
     NodeBuilder::new("reporting").children([token_node]).build()
@@ -1014,7 +1077,7 @@ mod tests {
     /// rejects.
     #[test]
     fn streaming_and_concatenating_produce_the_same_token() {
-        let key = [0x5au8; REPORTING_TOKEN_KEY_SIZE];
+        let key = ReportingTokenKey::from_bytes([0x5au8; REPORTING_TOKEN_KEY_SIZE]);
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("flat text field", {
                 let m = {
@@ -1080,7 +1143,7 @@ mod tests {
     /// perfectly valid token for no content.
     #[test]
     fn a_message_with_nothing_to_report_produces_no_token() {
-        let key = [0x5au8; REPORTING_TOKEN_KEY_SIZE];
+        let key = ReportingTokenKey::from_bytes([0x5au8; REPORTING_TOKEN_KEY_SIZE]);
         let encoded = waproto::codec::message_to_vec(&wa::Message::default());
 
         assert!(extract_reporting_token_content(&encoded, REPORTING_FIELDS).is_none());
@@ -1147,7 +1210,7 @@ mod tests {
         let key = derive_reporting_token_key(&secret, stanza_id, sender_jid, remote_jid)
             .expect("valid secret should derive key successfully");
 
-        assert_eq!(key.len(), REPORTING_TOKEN_KEY_SIZE);
+        assert_eq!(key.as_bytes().len(), REPORTING_TOKEN_KEY_SIZE);
 
         // Verify determinism
         let key2 = derive_reporting_token_key(&secret, stanza_id, sender_jid, remote_jid)
@@ -1248,7 +1311,7 @@ mod tests {
             let got = derive_reporting_token_key(&secret, stanza_id, sender_jid, remote_jid)
                 .expect("valid secret should derive key successfully");
 
-            assert_eq!(got, expected, "mismatch for seed {seed}");
+            assert_eq!(got.as_bytes(), &expected, "mismatch for seed {seed}");
         }
     }
 
@@ -1576,12 +1639,12 @@ mod tests {
 
     #[test]
     fn test_calculate_reporting_token() {
-        let key = [0x55u8; REPORTING_TOKEN_KEY_SIZE];
+        let key = ReportingTokenKey::from_bytes([0x55u8; REPORTING_TOKEN_KEY_SIZE]);
         let content = b"test content";
 
         let token = calculate_reporting_token(&key, content)
             .expect("valid key and content should calculate token");
-        assert_eq!(token.len(), REPORTING_TOKEN_SIZE);
+        assert_eq!(token.as_bytes().len(), REPORTING_TOKEN_SIZE);
 
         // Verify determinism
         let token2 = calculate_reporting_token(&key, content)
@@ -1608,7 +1671,10 @@ mod tests {
         let result = generate_reporting_token(&message, "test_stanza_id", &sender, &remote, None)
             .expect("valid message should generate reporting token");
         assert_eq!(result.message_secret.len(), MESSAGE_SECRET_SIZE);
-        assert_eq!(result.reporting_token.len(), REPORTING_TOKEN_SIZE);
+        assert_eq!(
+            result.reporting_token.as_bytes().len(),
+            REPORTING_TOKEN_SIZE
+        );
         assert_eq!(result.version, REPORTING_TOKEN_VERSION);
     }
 
@@ -1703,7 +1769,7 @@ mod tests {
 
         let result = ReportingTokenResult {
             message_secret: [0u8; MESSAGE_SECRET_SIZE],
-            reporting_token: expected_token,
+            reporting_token: ReportingToken::from_bytes(expected_token),
             version: 2,
         };
 
@@ -1833,16 +1899,18 @@ mod tests {
             0x52, 0xa5, 0xe0, 0x8c,
         ];
         assert_eq!(
-            key, expected_key,
+            key.as_bytes(),
+            &expected_key,
             "HKDF key derivation changed! Expected: {:02x?}, Got: {:02x?}",
-            expected_key, key
+            expected_key,
+            key.as_bytes()
         );
     }
 
     #[test]
     fn test_golden_hmac_token_calculation() {
         // Golden test: fixed key and content must produce the same token
-        let key = [0x55u8; REPORTING_TOKEN_KEY_SIZE];
+        let key = ReportingTokenKey::from_bytes([0x55u8; REPORTING_TOKEN_KEY_SIZE]);
         let content = b"Hello, World!";
 
         let token = calculate_reporting_token(&key, content)
@@ -1854,9 +1922,11 @@ mod tests {
             0xb5, 0xf8,
         ];
         assert_eq!(
-            token, expected_token,
+            token.as_bytes(),
+            &expected_token,
             "HMAC token calculation changed! Expected: {:02x?}, Got: {:02x?}",
-            expected_token, token
+            expected_token,
+            token.as_bytes()
         );
     }
 
