@@ -54,17 +54,20 @@ pub trait Runtime: MaybeSendSync + 'static {
     /// of panicking when no executor is reachable from this thread, and
     /// the future is dropped unspawned.
     ///
-    /// The default never spawns: an adapter delegating `spawn` to an
-    /// executor-bound runtime would otherwise inherit a panic on
-    /// exactly the threads this exists for. Runtimes that can tell
-    /// whether spawning is safe here override it; callers treat
-    /// `false` as "retry from a later call", so an unoverridden
-    /// runtime only loses the opportunistic spawn, never correctness.
+    /// The default attempts the spawn and reports a panic from it as
+    /// `false`: an adapter delegating `spawn` to an executor-bound
+    /// runtime keeps working inside its executor, and a synchronous
+    /// caller outside it gets a refusal instead of the panic.
+    /// Runtimes that can tell whether spawning is safe here override
+    /// it to refuse without panicking at all.
     fn try_spawn_detached(
         &self,
-        _future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> bool {
-        false
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.spawn_detached(future);
+        }))
+        .is_ok()
     }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn spawn_blocking(

@@ -470,7 +470,6 @@ struct SettingsBackfillGateInner {
     running: Option<u64>,
     next_claim: u64,
     retry_after: Option<wacore::time::Instant>,
-    last_unsettled_claim: Option<u64>,
 }
 
 enum SettingsBackfillClaim {
@@ -523,7 +522,6 @@ impl Drop for SettingsBackfillGuard {
                 inner.retry_after = if self.settled || self.cancelled_without_cooldown {
                     None
                 } else {
-                    inner.last_unsettled_claim = Some(self.claim);
                     Some(self.runtime.monotonic_time() + SETTINGS_BACKFILL_RETRY_COOLDOWN)
                 };
             }
@@ -1152,9 +1150,8 @@ impl Client {
                         Ok(done) => done.await,
                         // Detached first, so dropping this caller
                         // cannot interrupt the replay. A runtime that
-                        // cannot spawn from here — never overrode the
-                        // best-effort path, or this future is polled
-                        // outside its executor — runs the replay
+                        // cannot spawn from here — this future is
+                        // polled outside its executor — runs the replay
                         // inline under the same claim instead of
                         // leaving the settings stale or panicking in
                         // a guaranteed spawn. A panic from an
