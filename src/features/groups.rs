@@ -5640,12 +5640,12 @@ impl<'a> Groups<'a> {
                 // Record the narrow saved-roster confirmation instead of
                 // clearing the write-failure flag group-wide, which would
                 // also release an older send holding the pre-removal
-                // roster. A peer
-                // on another lane could have failed a removal meanwhile, so
-                // this stays single-reader only.
+                // roster. A peer that could set this backend's
+                // write-failure flag shares the backend lane held here, and
+                // a peer sharing only the cache would have replaced the
+                // Persisted rejection checked below.
                 if written.is_none()
                     && !pending_aliases
-                    && !recovery_state::has_peer(self.client)
                     && !recovery_state::blob_contains(self.client, jid)
                     && scope.is_current(self.client)
                     && let Some(recovery_state::Rejection::Persisted(expected)) =
