@@ -176,7 +176,7 @@ impl Client {
                     .collect();
                 let delivered = self.replay_pending_batch(retained.into(), true).await;
                 if delivered {
-                    self.flush_offline_receipts_for_message(info);
+                    self.flush_offline_receipts_for_message(info, scopes.len().max(1));
                     if scopes.iter().any(|scope| scope.is_failed()) {
                         self.ack_received_message(info);
                     }

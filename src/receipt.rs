@@ -534,17 +534,22 @@ impl OfflineReceiptBuffer {
         (self.epoch, taken)
     }
 
-    fn take_matching_message(&mut self, info: &MessageInfo) -> (u64, Vec<Arc<MessageInfo>>) {
-        let taken = self
-            .entries
-            .iter()
-            .position(|entry| {
+    fn take_matching_message(
+        &mut self,
+        info: &MessageInfo,
+        limit: usize,
+    ) -> (u64, Vec<Arc<MessageInfo>>) {
+        let mut taken = Vec::new();
+        while taken.len() < limit {
+            let Some(index) = self.entries.iter().position(|entry| {
                 entry.id == info.id
                     && entry.source.chat.to_non_ad() == info.source.chat.to_non_ad()
                     && entry.source.sender.to_non_ad() == info.source.sender.to_non_ad()
-            })
-            .map(|index| vec![self.entries.remove(index)])
-            .unwrap_or_default();
+            }) else {
+                break;
+            };
+            taken.push(self.entries.remove(index));
+        }
         (self.epoch, taken)
     }
 
@@ -1210,12 +1215,12 @@ impl Client {
         self.flush_offline_receipt_batch(epoch, infos);
     }
 
-    pub(crate) fn flush_offline_receipts_for_message(&self, info: &MessageInfo) {
+    pub(crate) fn flush_offline_receipts_for_message(&self, info: &MessageInfo, limit: usize) {
         let (epoch, infos) = self
             .offline_receipt_buffer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take_matching_message(info);
+            .take_matching_message(info, limit);
         self.flush_offline_receipt_batch(epoch, infos);
     }
 
@@ -3344,9 +3349,6 @@ mod tests {
         assert_eq!(receipts[0].source.recipient, None);
     }
 
-    /// A DM-shaped aggregate stays untouched: each `<user>` names a different
-    /// peer, so no single stanza-level `recipient` could re-address them the
-    /// way the simple DM shape moves to the peer thread.
     #[tokio::test]
     async fn an_aggregated_dm_receipt_is_never_classified_as_ours() {
         let (client, collector) = setup_client_with_identities().await;
@@ -3384,10 +3386,6 @@ mod tests {
         }
     }
 
-    /// In a group aggregate each `<user>` is an actor exactly like the simple
-    /// shape's `participant`, so our own account's read/play is a self
-    /// receipt there too — while its delivery stays unclassified, as on the
-    /// simple shape, and a peer's read stays a peer read.
     #[tokio::test]
     async fn an_aggregated_group_receipt_classifies_our_own_user_like_the_simple_shape() {
         let (client, collector) = setup_client_with_identities().await;
