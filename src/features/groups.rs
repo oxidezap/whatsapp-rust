@@ -2452,6 +2452,27 @@ pub(crate) struct RetrySnapshot {
     checkpoint: publication::Checkpoint,
 }
 
+pub(crate) struct SendRouting {
+    pub(crate) info: Arc<GroupRoutingInfo>,
+    fresh: Option<Box<publication::Checkpoint>>,
+}
+
+impl From<Arc<GroupRoutingInfo>> for SendRouting {
+    fn from(info: Arc<GroupRoutingInfo>) -> Self {
+        Self { info, fresh: None }
+    }
+}
+
+impl SendRouting {
+    #[inline(never)]
+    pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
+        match &self.fresh {
+            Some(checkpoint) => checkpoint.unchanged(),
+            None => client.groups().can_distribute(jid, &self.info),
+        }
+    }
+}
+
 impl std::ops::Deref for RetrySnapshot {
     type Target = Arc<GroupRoutingInfo>;
     fn deref(&self) -> &Self::Target {
@@ -5192,7 +5213,7 @@ impl<'a> Groups<'a> {
         jid: &Jid,
         freshness: crate::cache::Freshness,
     ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
-        self.routing_info_inner(jid, freshness, false).await
+        Ok(self.routing_info_inner(jid, freshness, false).await?.info)
     }
 
     /// Send-path routing: the per-group lane acquisitions inside the slow
@@ -5206,13 +5227,21 @@ impl<'a> Groups<'a> {
         jid: &Jid,
         freshness: crate::cache::Freshness,
     ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
-        self.routing_info_inner(jid, freshness, true).await
+        Ok(self.routing_info_inner(jid, freshness, true).await?.info)
+    }
+
+    pub(crate) fn routing_for_send(
+        &self,
+        jid: &Jid,
+        freshness: crate::cache::Freshness,
+    ) -> impl Future<Output = Result<SendRouting, GroupError>> {
+        self.routing_info_inner(jid, freshness, true)
     }
 
     // A peer can retire the sender key without replacing our private roster.
     // Recheck the original roster before distributing a new key to its devices.
     #[inline(never)]
-    pub(crate) fn can_distribute(&self, jid: &Jid, info: &GroupRoutingInfo) -> bool {
+    fn can_distribute(&self, jid: &Jid, info: &GroupRoutingInfo) -> bool {
         !recovery_state::needs_confirmation(self.client, jid)
             && recovery_state::observe_caches(
                 self.client,
@@ -5227,7 +5256,7 @@ impl<'a> Groups<'a> {
         jid: &Jid,
         freshness: crate::cache::Freshness,
         bound_metadata_lock: bool,
-    ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
+    ) -> Result<SendRouting, GroupError> {
         let cache = self.client.get_group_cache();
         let mut cached = cache.get(jid).await;
         // A warm entry that survived a failed eviction of a rejected roster
@@ -5242,7 +5271,7 @@ impl<'a> Groups<'a> {
             && let Some(cached) = cached.take()
             && (!bound_metadata_lock || self.can_distribute(jid, &cached))
         {
-            return Ok(cached);
+            return Ok(cached.into());
         }
 
         // Cache hits must not reserve the network/storage state machine in
@@ -5284,7 +5313,7 @@ impl<'a> Groups<'a> {
         jid: &'b Jid,
         mut cached: Option<Arc<GroupRoutingInfo>>,
         bound_metadata_lock: bool,
-    ) -> wacore::runtime::BoxFuture<'b, Result<Arc<GroupRoutingInfo>, GroupError>> {
+    ) -> wacore::runtime::BoxFuture<'b, Result<SendRouting, GroupError>> {
         // Keep the large, network-bound state machine shared between refresh
         // and cache-miss callers. The cache-hit fast path stays in
         // `routing_info_with_freshness`, while this boundary prevents LTO from
@@ -5380,7 +5409,7 @@ impl<'a> Groups<'a> {
                             metadata
                                 .cache(Arc::clone(&info), CacheSource::Promotion(persisted))
                                 .await;
-                            return Ok(info);
+                            return Ok(info.into());
                         }
 
                         // Participant mutations use the same per-group lane, so the
@@ -5420,10 +5449,10 @@ impl<'a> Groups<'a> {
                                     enriched.refresh_publication_token();
                                     let enriched = Arc::new(enriched);
                                     metadata.publish(Arc::clone(&enriched)).await;
-                                    return Ok(enriched);
+                                    return Ok(enriched.into());
                                 }
                             }
-                            return Ok(current);
+                            return Ok(current.into());
                         }
 
                         // The warm snapshot used for the conditional request was
@@ -5462,7 +5491,7 @@ impl<'a> Groups<'a> {
                             drop(metadata);
                             prepared?;
                             if let Some(current) = current {
-                                return Ok(current);
+                                return Ok(current.into());
                             }
                             cached = None;
                             continue;
@@ -5479,8 +5508,9 @@ impl<'a> Groups<'a> {
                 // Finish an admitted write even on shutdown. Only the optional
                 // readback is cancellable, using the connection from before the IQ.
                 let written = metadata.publish_with_written_blob(Arc::clone(&info)).await;
-                if written.is_some()
-                    && (recover || recovery_state::has_peer(self.client))
+                if (recover
+                    || recovery_state::has_peer(self.client)
+                    || (bound_metadata_lock && written.is_none()))
                     && let Some(Ok(current)) = scope
                         .run(
                             self.client,
@@ -5494,6 +5524,15 @@ impl<'a> Groups<'a> {
                     && scope.is_current(self.client)
                     && same_routing_snapshot(Some(&info), current.as_ref())
                 {
+                    // A full reply retained in cache can serve this send even
+                    // when persistence failed. Keep the retry veto and reject
+                    // the reply if either store changes before distribution.
+                    if written.is_none() {
+                        return Ok(SendRouting {
+                            info,
+                            fresh: Some(Box::new(metadata._guard.checkpoint())),
+                        });
+                    }
                     recovery_state::confirm_roster(self.client, jid, &info);
                     if let Some(wire) = supplied {
                         recovery_state::confirm_aliases(self.client, jid, &wire);
@@ -5514,7 +5553,7 @@ impl<'a> Groups<'a> {
                         Arc::downgrade(&info),
                     );
                 }
-                return Ok(info);
+                return Ok(info.into());
             }
         })
     }

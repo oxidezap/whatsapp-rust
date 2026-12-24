@@ -173,6 +173,11 @@ pub(crate) fn is_own_account_jid(jid: &Jid, own_pn: Option<&Jid>, own_lid: Optio
         || own_lid.is_some_and(|lid| jid.is_same_user_as(lid))
 }
 
+#[inline(never)]
+pub(crate) fn same_user_device(left: &Jid, right: &Jid) -> bool {
+    left.device == right.device && left.is_same_user_as(right)
+}
+
 #[cfg(test)]
 #[test]
 fn group_history_retry_audience_requires_opt_in() {
@@ -2132,16 +2137,11 @@ fn validate_retry_key_bundle_shape(
     Ok(())
 }
 
-// No retry_count in the key: concurrent receipts for the same participant must
-// serialize, otherwise two session-repair calls race on session state.
 fn is_own_account(device: &wacore::store::Device, jid: &Jid) -> bool {
-    device.pn.as_ref().is_some_and(|pn| jid.is_same_user_as(pn))
-        || device
-            .lid
-            .as_ref()
-            .is_some_and(|lid| jid.is_same_user_as(lid))
+    is_own_account_jid(jid, device.pn.as_ref(), device.lid.as_ref())
 }
 
+// Counts share the same key so concurrent receipts serialize session repair.
 fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Jid) -> String {
     let mut key = String::with_capacity(message_id.len() + 64);
     chat.push_to(&mut key);
@@ -4618,9 +4618,8 @@ impl Client {
             .lid
             .as_ref()
             .ok_or(RetryPrepareError::StatusMissingDeviceLid)?;
-        let is_sending_device = (requester.is_same_user_as(own_pn)
-            && requester.device == own_pn.device)
-            || (requester.is_same_user_as(own_lid) && requester.device == own_lid.device);
+        let is_sending_device =
+            same_user_device(&requester, own_pn) || same_user_device(&requester, own_lid);
         if is_sending_device {
             return Err(RetryPrepareError::StatusTargetIsSelf.into());
         }
