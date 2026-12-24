@@ -3694,6 +3694,9 @@ impl Client {
                     // the denied receipt. Unknown tracking skips
                     // rotation; the resend is already denied.
                     let check = async {
+                        // Tracking and intent share the read budget so the
+                        // optional roster can still establish a departure.
+                        let deadline = self.runtime.sleep(crate::send::OWNED_MARKING_WAIT * 5 / 6);
                         let devices = self.skdm_device_map(&group_jid).await;
                         let tracked_lid = resolved_jid.is_lid()
                             && devices
@@ -3704,7 +3707,11 @@ impl Client {
                                 .device_has_key(&info.requester.user, info.requester.device())
                                 .is_some();
                         let groups = self.groups();
-                        if tracked && self.finish_pending_retry_retirement(&info.chat).await {
+                        if tracked
+                            && self
+                                .finish_pending_retry_retirement(&info.chat, deadline)
+                                .await
+                        {
                             return true;
                         }
                         match groups.retry_membership_hint(&info.chat).await {
@@ -9585,6 +9592,66 @@ pub(crate) mod tests {
             );
         }
         assert!(raw.group_retirement_intent(&key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_tracking_and_stalled_intent_leave_time_for_departure_evidence() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let (unlock, blocked) = async_channel::bounded(1);
+        let (entered, started) = async_channel::bounded(1);
+        let (_hold, stalled) = async_channel::bounded(1);
+        let (reading, seen) = async_channel::bounded(1);
+        probe.gate_method = "get_sender_key_devices";
+        probe.gate_once = true;
+        probe.gate = Some(blocked);
+        probe.entered = Some(entered);
+        probe.second_gate_method = "group_retirement_intent";
+        probe.second_gate = Some(stalled);
+        probe.second_entered = Some(reading);
+        probe.fail_before_method = Some(("put_group_metadata", Arc::new(AtomicBool::new(true))));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group = Jid::group("120363000000000332");
+        let key = group.to_string();
+        let participant = "1555000597@s.whatsapp.net";
+        let roster = wacore::client::context::GroupRoutingInfo::new(
+            vec![Jid::pn("1555000598")],
+            wacore::types::message::AddressingMode::Pn,
+        );
+        assert!(
+            !client
+                .lock_group_metadata(&group)
+                .await
+                .publish(Arc::new(roster))
+                .await
+        );
+        client
+            .add_recent_message(&group, "DELAY", &hello(), None)
+            .await;
+        raw.set_sender_key_status(&key, &[(participant, true)])
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::timeout(
+            crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
+            async {
+                tokio::join!(
+                    drive_group_retry(&client, &group, participant, "DELAY", false),
+                    async {
+                        started.recv().await.unwrap();
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        unlock.send(()).await.unwrap();
+                    }
+                );
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::resume();
+        seen.try_recv().unwrap();
+        assert!(raw.get_sender_key_devices(&key).await.unwrap().is_empty());
     }
 
     #[tokio::test]

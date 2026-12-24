@@ -135,16 +135,18 @@ fn checked_bulk_rows(
     let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
     let mut phones: Vec<(Jid, Box<recovery_state::PendingAliases>)> = Vec::new();
     for row in &rows {
-        if let RawBatchResult::Full(info) = row
-            && let Err(pending) = Groups::validate_retry_phones(info)
-        {
-            let first = *first_index.entry(info.id.clone()).or_insert(phones.len());
-            if let Some((_, existing)) = phones.get_mut(first) {
-                existing.lids.extend(pending.lids);
-                existing.phones.extend(pending.phones);
-            } else {
-                phones.push((info.id.clone(), pending));
-            }
+        let RawBatchResult::Full(info) = row else {
+            continue;
+        };
+        let Err(pending) = Groups::validate_retry_phones(info) else {
+            continue;
+        };
+        let first = *first_index.entry(info.id.clone()).or_insert(phones.len());
+        if let Some((_, existing)) = phones.get_mut(first) {
+            existing.lids.extend(pending.lids);
+            existing.phones.extend(pending.phones);
+        } else {
+            phones.push((info.id.clone(), pending));
         }
     }
     if !phones.is_empty() {
@@ -8740,19 +8742,19 @@ impl Client {
 
     /// A recorded duty takes precedence over optional membership evidence.
     /// At capacity it stays pending for the next receipt or removal.
-    pub(crate) async fn finish_pending_retry_retirement(self: &Arc<Self>, jid: &Jid) -> bool {
+    pub(crate) async fn finish_pending_retry_retirement(
+        self: &Arc<Self>,
+        jid: &Jid,
+        deadline: impl Future<Output = ()> + Unpin,
+    ) -> bool {
+        use futures::future::{Either, select};
         // Bound only the read. Once a write starts, a late completion must
         // not fall through to a second rotation against new tracking.
         let guard = self.lock_group_metadata(jid).await;
         if !recovery_state::rotation_contains(self, jid)
             && !matches!(
-                wacore::runtime::timeout(
-                    &*self.runtime,
-                    crate::send::OWNED_MARKING_WAIT * 5 / 6,
-                    guard.retirement_intent_pending(),
-                )
-                .await,
-                Ok(Some(true))
+                select(std::pin::pin!(guard.retirement_intent_pending()), deadline).await,
+                Either::Left((Some(true), _))
             )
         {
             return false;
