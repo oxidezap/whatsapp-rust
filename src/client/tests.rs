@@ -4023,6 +4023,13 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Retry admission carries its semaphore and saturation counter inline;
     // derive their cost from the representations rather than raising the base.
     expected += size_of::<Arc<async_lock::Semaphore>>() + size_of::<AtomicUsize>();
+    // With ureq-client the typed slot keeps the old 16 B size and the erased
+    // accessor handle adds another 16 B; charge that handle rather than
+    // raising the base. Without the feature there is no direct arm and no
+    // erased handle field, and the enum occupies the old slot exactly.
+    if cfg!(feature = "ureq-client") {
+        expected += size_of::<crate::http::AnyHttpClient>();
+    }
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()

@@ -607,7 +607,7 @@ impl<'a> Business<'a> {
             .with_body(body.to_string());
         let response = self
             .client
-            .http_client()
+            .typed_http_client()
             .execute(request)
             .await
             .map_err(|_| BusinessError::CatalogTransport)?;

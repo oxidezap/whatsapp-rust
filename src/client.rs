@@ -2838,7 +2838,17 @@ pub struct Client {
     pub(crate) synchronous_ack: bool,
 
     /// HTTP client for making HTTP requests (media upload/download, version fetching)
-    pub(crate) http_client: Arc<dyn crate::http::HttpClient>,
+    pub(crate) http_client: crate::http::AnyHttpClient,
+
+    /// Erased view of [`Self::http_client`] handed out by
+    /// [`Self::http_client`] accessor. Kept beside the typed field so the
+    /// accessor's `Arc<dyn HttpClient>` signature survives the frozen 0.9.0
+    /// compatibility baseline; internal paths dispatch on the typed field.
+    /// Gated on `ureq-client`: without the bundled adapter the typed field
+    /// cannot hold a direct arm, the accessor reaches the erased Arc through
+    /// it, and the extra slot would grow Client in retention builds.
+    #[cfg(feature = "ureq-client")]
+    pub(crate) http_client_erased: Arc<dyn crate::http::HttpClient>,
 
     /// Version override for testing or manual specification
     pub(crate) override_version: Option<(u32, u32, u32)>,

@@ -225,7 +225,7 @@ pub struct ClientBuilder {
     runtime: Option<Arc<dyn Runtime>>,
     persistence_manager: Option<Arc<PersistenceManager>>,
     transport_factory: Option<Arc<dyn TransportFactory>>,
-    http_client: Option<Arc<dyn HttpClient>>,
+    http_client: Option<crate::http::AnyHttpClient>,
     options: ClientOptions,
     // Keep unused extension configuration to one null pointer. The typed
     // assembly payload is allocated only when an extension is registered.
@@ -403,16 +403,29 @@ impl ClientBuilder {
     }
 
     /// Move a concrete HTTP client into this builder, without requiring Clone.
+    /// The client is erased into
+    /// [`AnyHttpClient::Erased`](crate::http::AnyHttpClient::Erased); pass
+    /// [`Self::with_typed_http_client`] to keep a bundled adapter on its
+    /// direct dispatch arm.
     pub fn with_http_client<H>(mut self, http_client: H) -> Self
     where
         H: HttpClient + 'static,
     {
-        self.http_client = Some(Arc::new(http_client));
+        self.http_client = Some(crate::http::AnyHttpClient::erased(Arc::new(http_client)));
         self
     }
 
     /// Reuse an already-shared HTTP client and its pool across sessions.
     pub fn with_http_client_arc(mut self, http_client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = Some(crate::http::AnyHttpClient::erased(http_client));
+        self
+    }
+
+    /// Install an already-closed-dispatch HTTP client, for example an
+    /// `AnyHttpClient::ureq` over the bundled adapter when the `ureq-client`
+    /// feature is enabled, or a handle cloned from
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
+    pub fn with_typed_http_client(mut self, http_client: crate::http::AnyHttpClient) -> Self {
         self.http_client = Some(http_client);
         self
     }
@@ -896,7 +909,7 @@ impl ClientBuilder {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn TransportFactory>,
-        http_client: Arc<dyn HttpClient>,
+        http_client: crate::http::AnyHttpClient,
     ) -> Result<ClientBuild, ClientBuilderError> {
         let options = self.options;
         #[cfg(feature = "plugins")]
@@ -2057,7 +2070,7 @@ mod tests {
                 runtime,
                 persistence_manager.clone(),
                 Arc::new(MockTransportFactory::new()),
-                Arc::new(MockHttpClient),
+                crate::http::AnyHttpClient::erased(Arc::new(MockHttpClient)),
                 None,
                 CacheConfig::default(),
                 extensions,

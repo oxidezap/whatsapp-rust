@@ -1,7 +1,7 @@
 use crate::client::Client;
 use crate::http::{
-    HTTP_STATUS_GONE, HTTP_STATUS_NOT_FOUND, HTTP_STATUS_OK, HTTP_STATUS_REDIRECTION_START,
-    HTTP_STATUS_UNAUTHORIZED, HttpClient, HttpStatusError,
+    AnyHttpClient, HTTP_STATUS_GONE, HTTP_STATUS_NOT_FOUND, HTTP_STATUS_OK,
+    HTTP_STATUS_REDIRECTION_START, HTTP_STATUS_UNAUTHORIZED, HttpClient, HttpStatusError,
 };
 use crate::mediaconn::{
     MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, MediaConn, is_media_auth_error, is_media_throttle_status,
@@ -1026,7 +1026,7 @@ where
 /// Fetch one prepared request into memory, decrypting as it goes when the HTTP
 /// client can stream and reusing the buffered response allocation when it can't.
 async fn execute_request_into_memory(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -1093,7 +1093,7 @@ struct CancelDownloadOnDrop(Option<DownloadBudget>);
 
 impl CancelDownloadOnDrop {
     fn for_memory(
-        http: &dyn HttpClient,
+        http: &AnyHttpClient,
         downloadable: &dyn Downloadable,
         limits: DownloadLimits,
     ) -> Result<Self, DownloadPolicyError> {
@@ -1132,7 +1132,7 @@ impl Drop for CancelDownloadOnDrop {
 /// keeps asking the server for its hosts; this is the path for callers that have
 /// no session to ask with.
 pub struct MediaDownloader {
-    http_client: Arc<dyn HttpClient>,
+    http_client: AnyHttpClient,
     runtime: Arc<dyn Runtime>,
     route: MediaRoute,
 }
@@ -1153,8 +1153,31 @@ fn client_refresh_budget(downloadable: &dyn Downloadable) -> usize {
 }
 
 impl MediaDownloader {
+    /// Erase a consumer-supplied client into the closed dispatch. Prefer
+    /// [`Self::new_typed`] when the caller already holds an
+    /// [`AnyHttpClient`], for example cloned from
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
     pub fn new(
         http_client: Arc<dyn HttpClient>,
+        runtime: Arc<dyn Runtime>,
+        route: MediaRoute,
+    ) -> Self {
+        Self::new_typed(AnyHttpClient::erased(http_client), runtime, route)
+    }
+
+    /// [`Self::new`] over [`MediaRoute::default_hosts`].
+    pub fn with_default_hosts(http_client: Arc<dyn HttpClient>, runtime: Arc<dyn Runtime>) -> Self {
+        Self::new(http_client, runtime, MediaRoute::default_hosts())
+    }
+
+    /// [`Self::new_typed`] over [`MediaRoute::default_hosts`].
+    pub fn with_default_hosts_typed(http_client: AnyHttpClient, runtime: Arc<dyn Runtime>) -> Self {
+        Self::new_typed(http_client, runtime, MediaRoute::default_hosts())
+    }
+
+    /// Build over an already-closed-dispatch client, preserving its arm.
+    pub fn new_typed(
+        http_client: AnyHttpClient,
         runtime: Arc<dyn Runtime>,
         route: MediaRoute,
     ) -> Self {
@@ -1165,18 +1188,12 @@ impl MediaDownloader {
         }
     }
 
-    /// [`Self::new`] over [`MediaRoute::default_hosts`].
-    pub fn with_default_hosts(http_client: Arc<dyn HttpClient>, runtime: Arc<dyn Runtime>) -> Self {
-        Self::new(http_client, runtime, MediaRoute::default_hosts())
-    }
-
     /// Apply an explicit mobile profile for session-independent CDN downloads.
     pub fn with_mobile_http_profile(
         mut self,
         profile: wacore::download::MobileMediaHttpProfile,
     ) -> Self {
-        self.http_client =
-            crate::upload::profile_media_http_client(self.http_client, Some(profile));
+        self.http_client = self.http_client.clone().profiled(profile);
         self
     }
 
@@ -1200,7 +1217,7 @@ impl MediaDownloader {
         downloadable: &dyn Downloadable,
         limits: DownloadLimits,
     ) -> Result<Vec<u8>, MediaDownloadError> {
-        let download = &CancelDownloadOnDrop::for_memory(&*self.http_client, downloadable, limits)?;
+        let download = &CancelDownloadOnDrop::for_memory(&self.http_client, downloadable, limits)?;
 
         let capacity = limits.plaintext_capacity(download_capacity(downloadable) as u64) as usize;
         download_media_with_retry(
@@ -1316,7 +1333,7 @@ impl Client {
             ClientDownloadError::Preparation(BoxedErrorSource::new(error.into()))
         })?;
         let media_http = &media_http;
-        let download = &CancelDownloadOnDrop::for_memory(&*self.http_client, downloadable, limits)?;
+        let download = &CancelDownloadOnDrop::for_memory(&self.http_client, downloadable, limits)?;
 
         // Each attempt owns a fresh buffer, so failed hosts cannot leave a stale
         // tail behind a shorter retry. Streaming clients decrypt directly into a
@@ -1632,7 +1649,7 @@ async fn discard_failed_write<W: DownloadWriter + MaybeSend + 'static>(
 /// Download + decrypt to a writer. Uses streaming when available,
 /// falls back to buffered otherwise. Returns writer for retry.
 async fn streaming_download_and_decrypt<W: DownloadWriter + MaybeSend + 'static>(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -1651,7 +1668,7 @@ async fn streaming_download_and_decrypt<W: DownloadWriter + MaybeSend + 'static>
 }
 
 async fn streaming_download_and_decrypt_mapped<W, T, Finish, StoreBody>(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -1861,7 +1878,7 @@ where
 
 fn streamed_download_job<W, T, Finish>(
     admission: Option<wacore::net::StreamingRequestPermit>,
-    http_client: Arc<dyn HttpClient>,
+    http_client: AnyHttpClient,
     url: String,
     decryption: MediaDecryption,
     hashes: ExpectedMediaHashes,
@@ -1952,7 +1969,7 @@ where
 
 /// Buffered fallback when streaming is not available.
 async fn buffered_download_and_decrypt<W, T, Finish, StoreBody>(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -2032,7 +2049,7 @@ fn log_download_retry(request: &wacore::download::DownloadRequest, error: &Downl
 }
 
 async fn buffered_download_body(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     request: &wacore::download::DownloadRequest,
 ) -> Result<Vec<u8>, DownloadRequestError> {
     let http_request = crate::http::HttpRequest::get(request.url.clone());
@@ -2048,7 +2065,7 @@ async fn buffered_download_body(
 /// for the final plaintext. This is especially important on WASM, where the
 /// JS `Uint8Array` must already be copied into linear memory at the FFI edge.
 async fn buffered_download_to_vec(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -3624,8 +3641,9 @@ mod tests {
             if overflow {
                 body.push(0);
             }
-            let http: Arc<dyn HttpClient> =
-                Arc::new(AsyncBodyHttp::new(Box::pin(futures::io::Cursor::new(body))));
+            let http = AnyHttpClient::erased(Arc::new(AsyncBodyHttp::new(Box::pin(
+                futures::io::Cursor::new(body),
+            ))));
             let result = streaming_download_and_decrypt_mapped::<_, _, _, AdoptBufferedBody>(
                 &http,
                 &runtime,
@@ -3682,8 +3700,9 @@ mod tests {
         }
 
         let released = Arc::new(AtomicBool::new(false));
-        let http: Arc<dyn HttpClient> =
-            Arc::new(AsyncBodyHttp::new(Box::pin(WaitingBody(released.clone()))));
+        let http = AnyHttpClient::erased(Arc::new(AsyncBodyHttp::new(Box::pin(WaitingBody(
+            released.clone(),
+        )))));
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let (params, _) = encrypted_params(b"synthetic media");
         let request =
@@ -3826,7 +3845,7 @@ mod tests {
                 .remove(0);
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let reading = Arc::new(tokio::sync::Notify::new());
-        let http: Arc<dyn HttpClient> = Arc::new(LoopbackHttp(address, reading.clone()));
+        let http = AnyHttpClient::erased(Arc::new(LoopbackHttp(address, reading.clone())));
         let mut attempt = Box::pin(streaming_download_and_decrypt_mapped::<
             _,
             _,
@@ -4168,7 +4187,7 @@ mod tests {
         let (params, encrypted) = encrypted_params(b"cancelled");
         let http = RoutedHttpClient::new(Vec::new(), (200, encrypted));
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
-        let adapter: Arc<dyn HttpClient> = http.clone();
+        let adapter = AnyHttpClient::erased(http.clone());
         let budget = DownloadBudget::cancellable(DownloadLimits::default());
         budget.cancel();
         let request = plaintext_request("https://cdn.example/cancelled".into());
@@ -4207,7 +4226,7 @@ mod tests {
             }
         }
         let budget = DownloadBudget::cancellable(DownloadLimits::default());
-        let adapter: Arc<dyn HttpClient> = Arc::new(CancelResponse(budget.clone()));
+        let adapter = AnyHttpClient::erased(Arc::new(CancelResponse(budget.clone())));
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let request = plaintext_request("https://cdn.example/cancelled".into());
         let (writer, result) = streaming_download_and_decrypt(
@@ -4525,11 +4544,11 @@ mod tests {
                     DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
                         .unwrap()
                         .remove(0);
-                let http: Arc<dyn HttpClient> = if streaming {
+                let http = AnyHttpClient::erased(if streaming {
                     RoutedHttpClient::streaming(Vec::new(), (200, body))
                 } else {
                     RoutedHttpClient::new(Vec::new(), (200, body))
-                };
+                });
                 let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
                 let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let observed = finished.clone();
@@ -4608,11 +4627,11 @@ mod tests {
                 DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
                     .unwrap()
                     .remove(0);
-            let http: Arc<dyn HttpClient> = if streaming {
+            let http = AnyHttpClient::erased(if streaming {
                 RoutedHttpClient::streaming(Vec::new(), (200, body))
             } else {
                 RoutedHttpClient::new(Vec::new(), (200, body))
-            };
+            });
             let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
             let attempt = streaming_download_and_decrypt_mapped::<_, _, _, WriteBufferedBody>(
                 &http,
@@ -4679,7 +4698,7 @@ mod tests {
                     .unwrap()
                     .remove(0);
             let http = RoutedHttpClient::streaming(Vec::new(), (200, encrypted));
-            let http_client: Arc<dyn HttpClient> = http.clone();
+            let http_client = AnyHttpClient::erased(http.clone());
             let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
             let budget = DownloadBudget::new(DownloadLimits::new(100, 100));
             let writer = CancelOnWrite {
@@ -4727,7 +4746,7 @@ mod tests {
                 .unwrap()
                 .remove(0);
         let http = RoutedHttpClient::streaming(Vec::new(), (200, encrypted));
-        let http_client: Arc<dyn HttpClient> = http.clone();
+        let http_client = AnyHttpClient::erased(http.clone());
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let budget = DownloadBudget::new(DownloadLimits::new(100, 100));
         budget.cancel();
@@ -5895,7 +5914,7 @@ mod tests {
                     prepare,
                     invalidate,
                     |request, writer| {
-                        let http: Arc<dyn HttpClient> = http.clone();
+                        let http = AnyHttpClient::erased(http.clone());
                         let runtime = runtime.clone();
                         async move {
                             streaming_download_and_decrypt(
@@ -5917,7 +5936,7 @@ mod tests {
                     prepare,
                     invalidate,
                     |request| {
-                        let http: Arc<dyn HttpClient> = http.clone();
+                        let http = AnyHttpClient::erased(http.clone());
                         let runtime = runtime.clone();
                         async move {
                             execute_request_into_memory(
@@ -5978,7 +5997,7 @@ mod tests {
                         prepare,
                         || async {},
                         |request, writer| {
-                            let http: Arc<dyn HttpClient> = http.clone();
+                            let http = AnyHttpClient::erased(http.clone());
                             let runtime = runtime.clone();
                             async move {
                                 streaming_download_and_decrypt(
@@ -6001,7 +6020,7 @@ mod tests {
                         prepare,
                         || async {},
                         |request| {
-                            let http: Arc<dyn HttpClient> = http.clone();
+                            let http = AnyHttpClient::erased(http.clone());
                             let runtime = runtime.clone();
                             async move {
                                 execute_request_into_memory(
@@ -6445,11 +6464,11 @@ mod tests {
         ) {
             let key = [0x79; 32];
             let body = forged_body(&vec![0x11; 32 * 1024], &key);
-            let http: Arc<dyn HttpClient> = if streaming {
+            let http = AnyHttpClient::erased(if streaming {
                 RoutedHttpClient::streaming(Vec::new(), (200, body))
             } else {
                 RoutedHttpClient::new(Vec::new(), (200, body))
-            };
+            });
             let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
             let request = wacore::download::DownloadRequest {
                 url: "https://cdn.example.com/forged".into(),
