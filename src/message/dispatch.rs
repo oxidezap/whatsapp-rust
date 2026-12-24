@@ -424,6 +424,9 @@ impl Client {
             return InboundCommitState::Durable;
         };
         if info.source.chat.is_newsletter() {
+            let generation = self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.core.event_bus.dispatch(Event::Messages(
                 wacore::types::events::MessageBatch::builder()
@@ -431,7 +434,13 @@ impl Client {
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
-            if !self.drain_guaranteed_section(section).await {
+            // Retiring this connection releases the worker instead of
+            // leaving it parked on a full mailbox past a reconnect; the
+            // ack stays withheld, so the stanza is redelivered.
+            if !self
+                .drain_guaranteed_section_in_generation(section, Some(generation))
+                .await
+            {
                 return InboundCommitState::Failed;
             }
             return InboundCommitState::Durable;

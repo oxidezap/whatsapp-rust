@@ -2506,13 +2506,17 @@ impl Client {
                 let Some(client) = client.upgrade() else {
                     return;
                 };
+                // Acceptance already happened: clear the retry copy
+                // even when the original connection retired before the
+                // receipt could leave, or redelivery of the unacked
+                // ciphertext would republish an accepted message.
+                client
+                    .inbound_commit_batch
+                    .clear_failed_publication(&pending);
                 if connection.is_fired() && !client.shutdown_signal().is_fired() {
                     Self::fail_pending_receipt_scopes(&pending);
                     return;
                 }
-                client
-                    .inbound_commit_batch
-                    .clear_failed_publication(&pending);
                 let _children = client.outbound_flush.allow_children();
                 client.acknowledge_pending_batch(&pending, acknowledge);
                 if is_drain {
