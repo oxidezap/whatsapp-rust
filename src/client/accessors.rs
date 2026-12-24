@@ -71,17 +71,22 @@ impl Client {
             .and_then(|caches| caches.group_cache.get())
     }
 
+    #[inline(never)]
     pub(crate) fn get_group_cache(&self) -> &Arc<GroupCache> {
         self.lazy_caches
             .get_or_init(|| Box::new(LazyClientCaches::default()))
             .group_cache
             .get_or_init(|| {
                 debug!("Initializing Group Cache for the first time.");
-                Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
+                let cache = Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
                     self.cache_config.group_cache_store.clone(),
                     "group",
                     &self.runtime,
-                ))
+                ));
+                if !cache.is_custom() {
+                    self.register_local_group_cache(&cache);
+                }
+                cache
             })
     }
 

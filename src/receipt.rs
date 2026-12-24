@@ -1036,10 +1036,13 @@ impl Client {
             .build();
 
         if receipt.r#type == ReceiptType::Retry {
-            self.spawn_admitted_retry_task(move || {
+            self.spawn_admitted_retry_task(move |permit| {
                 let client_clone = Arc::clone(self);
                 async move {
-                    if let Err(e) = client_clone.handle_retry_receipt(&receipt, &node).await {
+                    if let Err(e) = client_clone
+                        .handle_admitted_retry_receipt(&receipt, &node, &permit)
+                        .await
+                    {
                         log::warn!(
                             "Failed to handle retry receipt for {}: {:?}",
                             receipt.message_ids[0],

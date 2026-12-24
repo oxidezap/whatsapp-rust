@@ -88,11 +88,9 @@ impl Client {
         // The full metadata response/state is needed only when the routing
         // flag is absent. Keep that cold phase out of warm/DM reaction frames.
         Box::pin(async {
-            Ok(self
-                .groups()
-                .fetch_metadata(chat)
-                .await?
-                .is_default_sub_group)
+            self.groups()
+                .fetch_metadata_with(chat, |metadata| metadata.is_default_sub_group)
+                .await
         })
         .await
     }
