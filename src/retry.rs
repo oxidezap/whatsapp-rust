@@ -7682,10 +7682,26 @@ mod tests {
         for (index, (lid, pn)) in [
             (f.peer_lid.clone(), Jid::pn("1555000999")),
             (Jid::lid("200000000000044"), f.peer_pn.clone()),
+            (f.peer_lid.clone(), Jid::pn("1555000999")),
         ]
         .into_iter()
         .enumerate()
         {
+            let departed = Jid::pn("1555000777");
+            if index == 2 {
+                let old = Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![departed.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                ));
+                assert!(
+                    f.client
+                        .lock_group_metadata(&group)
+                        .await
+                        .publish(old)
+                        .await
+                );
+                assert!(groups.retry_roster(&group).await.is_some());
+            }
             let (result, ()) = tokio::join!(
                 groups.refresh_retry_routing(&group, Some(&f.peer_pn)),
                 answer_group_roster_query(&f.client, &transport, index, |id| {
@@ -7714,7 +7730,61 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(f.client.resolve_encryption_jid(&f.peer_pn).await, f.peer_pn);
             assert!(groups.routing_snapshot(&group).await.is_none());
+            assert!(groups.retry_roster(&group).await.is_none());
+            if index == 2 {
+                let stale = wacore::client::context::GroupRoutingInfo::new(
+                    vec![departed.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                );
+                assert!(
+                    !groups
+                        .retry_membership_agrees(&group, &stale, &departed)
+                        .await
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn retry_refresh_enriches_other_members_without_filling_the_requester() {
+        let f = OwnDeviceRetryFixture::new("retry_other_mapping").await;
+        let socket = install_capturing_roster_socket(&f);
+        let group: Jid = "120363000000000284@g.us".parse().unwrap();
+        let other = Jid::lid("200000000000044");
+        let phone = Jid::pn("1555000999");
+        f.add_lid_pn_mapping(&other, &phone).await;
+        f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+        let groups = f.client.groups();
+        let (result, ()) = tokio::join!(
+            groups.refresh_retry_routing(&group, Some(&f.peer_pn)),
+            answer_group_roster_query(&f.client, &socket, 0, |id| {
+                let mut reply = crate::test_utils::routing_full_result(
+                    id,
+                    &group,
+                    &[other.clone(), f.peer_lid.clone()],
+                );
+                let Some(NodeContent::Nodes(children)) = &mut reply.content else {
+                    unreachable!()
+                };
+                children[0].attrs.insert("addressing_mode", "lid");
+                reply
+            })
+        );
+        assert!(result.is_err());
+        let info = groups.routing_snapshot(&group).await.unwrap();
+        assert_eq!(info.phone_jid_for_lid_user(&other.user), Some(&phone));
+        assert_eq!(info.phone_jid_for_lid_user(&f.peer_lid.user), None);
+        let bytes = f
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved: wacore::client::context::GroupRoutingInfo =
+            serde_json::from_slice(&bytes).unwrap();
+        assert!(info.same_roster(&saved));
     }
 
     #[tokio::test]
@@ -7926,6 +7996,11 @@ mod tests {
 
     #[tokio::test]
     async fn retry_uses_verified_shared_refresh_over_an_older_private_roster() {
+        check_shared_refresh_over_private_roster(1).await;
+        check_shared_refresh_over_private_roster(2).await;
+    }
+
+    async fn check_shared_refresh_over_private_roster(refreshes: usize) {
         let mut config = crate::cache_config::CacheConfig::default();
         config.recent_messages.capacity = 1_000;
         config.cache_stores.group_cache =
@@ -7957,19 +8032,21 @@ mod tests {
                 .await
         );
         let groups = peer.groups();
-        let (result, ()) = tokio::join!(
-            groups.refresh_retry_routing(&group, None),
-            answer_group_roster_query(&peer, &socket, 0, |iq_id| {
-                crate::test_utils::routing_full_result(
-                    iq_id,
-                    &group,
-                    &[f.own_phone.clone(), f.peer_pn.to_non_ad()],
-                )
-            })
-        );
-        let fresh = result.unwrap();
-        assert!(fresh.participants.contains(&f.peer_pn.to_non_ad()));
-        drop(fresh);
+        for index in 0..refreshes {
+            let (result, ()) = tokio::join!(
+                groups.refresh_retry_routing(&group, None),
+                answer_group_roster_query(&peer, &socket, index, |iq_id| {
+                    crate::test_utils::routing_full_result(
+                        iq_id,
+                        &group,
+                        &[f.own_phone.clone(), f.peer_pn.to_non_ad()],
+                    )
+                })
+            );
+            let fresh = result.unwrap();
+            assert!(fresh.participants.contains(&f.peer_pn.to_non_ad()));
+            drop(fresh);
+        }
         for automatic in [false, true] {
             let id = if automatic {
                 "JOINED-AUTO"

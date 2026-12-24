@@ -2668,6 +2668,15 @@ impl GroupMetadataGuard<'_> {
         ))
     }
 
+    fn begin_retry_publication(&self) {
+        // Even an unusable full reply can disprove the previous roster.
+        self.note_membership_mutation(None);
+        self.client
+            .group_metadata_inflight
+            .drop_group_server_refresh(self.jid);
+        self.reject_marks();
+    }
+
     async fn publish_retry_snapshot(
         &self,
         info: &Arc<GroupRoutingInfo>,
@@ -4039,6 +4048,31 @@ mod recovery_state {
         }
     }
 
+    pub(super) fn predecessor(
+        client: &Client,
+        jid: &Jid,
+        cached: &super::GroupRoutingInfo,
+        next: &super::GroupRoutingInfo,
+    ) -> Option<BlobId> {
+        client.cache_config.group_cache_store.as_ref()?;
+        let current = BlobId::of(cached)?;
+        // The same writer reconfirming an unchanged roster replaces the
+        // publication token without changing which private copy it superseded.
+        if cached.same_roster(next) {
+            let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = replacement(&mut entries, client, jid)
+                && entry.current == current
+                && std::ptr::addr_eq(
+                    entry.writer.as_ptr(),
+                    client.persistence_manager.backend_ref(),
+                )
+            {
+                return Some(entry.previous);
+            }
+        }
+        Some(current)
+    }
+
     pub(super) fn record_replacement(
         client: &Client,
         jid: &Jid,
@@ -4495,17 +4529,14 @@ impl<'a> Groups<'a> {
                 "unexpected group in retry response".into(),
             ));
         }
-        let mapping_valid = match required_pn {
-            Some(pn) => Self::retry_phone_pair(&group, pn)?,
-            None => true,
-        };
+        let mapping = required_pn.map_or(Ok(true), |pn| Self::retry_phone_pair(&group, pn));
         let (mut info, wire_map) = Self::build_routing_info(*group);
         let mode = info.addressing_mode;
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map.clone());
         }
-        if required_pn.is_none() {
-            self.fill_group_info_pns(&mut info).await;
+        if mapping.is_ok() {
+            self.fill_routing_pns(&mut info, required_pn).await;
         }
         let (metadata, previous) = match start {
             Start::Cold(guard) => (guard, None),
@@ -4516,11 +4547,7 @@ impl<'a> Groups<'a> {
                         "group changed during retry".into(),
                     ));
                 }
-                let previous = if self.client.get_group_cache().is_custom() {
-                    BlobId::of(&cached.info)
-                } else {
-                    None
-                };
+                let previous = recovery_state::predecessor(self.client, jid, &cached.info, &info);
                 (guard, previous)
             }
         };
@@ -4531,6 +4558,7 @@ impl<'a> Groups<'a> {
         {
             return Err(IqError::NotConnected.into());
         }
+        let mapping_valid = mapping.inspect_err(|_| metadata.begin_retry_publication())?;
         self.learn_wire_mappings(&wire_map).await;
         let preservation = metadata.retirement_preservation(info.addressing_mode).await;
         if client
@@ -4542,11 +4570,7 @@ impl<'a> Groups<'a> {
         }
         // Invalidate earlier bulk replies even when persistence fails before
         // the cache install can record the new publication.
-        metadata.note_membership_mutation(None);
-        client
-            .group_metadata_inflight
-            .drop_group_server_refresh(jid);
-        metadata.reject_marks();
+        metadata.begin_retry_publication();
         let guard = metadata._guard;
         let jid = jid.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -4978,6 +5002,10 @@ impl<'a> Groups<'a> {
     }
 
     async fn fill_group_info_pns(&self, info: &mut GroupRoutingInfo) {
+        self.fill_routing_pns(info, None).await;
+    }
+
+    async fn fill_routing_pns(&self, info: &mut GroupRoutingInfo, wire_only: Option<&Jid>) {
         if info.addressing_mode != AddressingMode::Lid {
             return;
         }
@@ -4999,6 +5027,9 @@ impl<'a> Groups<'a> {
                     .await
                     .ok()
                     .flatten()
+                    .filter(|entry| {
+                        wire_only.is_none_or(|pn| pn.user.as_str() != entry.phone_number.as_ref())
+                    })
                     .map(|entry| (lid, Jid::pn(&*entry.phone_number)))
             })
             .buffer_unordered(16)
