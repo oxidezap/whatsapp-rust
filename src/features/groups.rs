@@ -2658,8 +2658,22 @@ impl GroupMetadataGuard<'_> {
         true
     }
 
-    fn check_warm_reply(&self) -> Result<(), GroupError> {
-        if recovery_state::observe_caches(self.client, self.jid, recovery_state::Event::Check) {
+    fn check_warm_reply(
+        &self,
+        cached: Option<&GroupRoutingInfo>,
+        reply: Option<&GroupRoutingInfo>,
+    ) -> Result<(), GroupError> {
+        use recovery_state::{Event, observe_caches};
+        // A peer confirmation can corroborate an overlapping IQ only when
+        // both the request's roster and the response still name those members.
+        if observe_caches(self.client, self.jid, Event::Check)
+            || cached.is_some_and(|prior| {
+                reply.is_none_or(|next| {
+                    next.addressing_mode == prior.addressing_mode
+                        && next.participants == prior.participants
+                }) && observe_caches(self.client, self.jid, Event::Matches(prior))
+            })
+        {
             return Ok(());
         }
         recovery_state::warm_rejected_remember(self.client, self.jid);
@@ -3925,7 +3939,7 @@ mod recovery_state {
         Change,
         Verified(Option<BlobId>),
         Check,
-        Retry(&'a super::GroupRoutingInfo),
+        Matches(&'a super::GroupRoutingInfo),
     }
 
     fn members(info: &super::GroupRoutingInfo) -> Option<BlobId> {
@@ -3964,17 +3978,17 @@ mod recovery_state {
             let same_cache = reader.cache.matches(&cache);
             match event {
                 Event::Change if same_cache => continue,
-                Event::Check | Event::Retry(_) if !same_cache => continue,
+                Event::Check | Event::Matches(_) if !same_cache => continue,
                 _ => {}
             }
             let index = reader
                 .groups
                 .iter()
                 .position(|(g, _)| super::same_exact_jid(g, jid));
-            if matches!(event, Event::Check | Event::Retry(_)) {
+            if matches!(event, Event::Check | Event::Matches(_)) {
                 if let Some(expected) = index.and_then(|i| reader.groups[i].1) {
                     drop(registered);
-                    return matches!(event, Event::Retry(warm) if members(warm) == Some(expected));
+                    return matches!(event, Event::Matches(warm) if members(warm) == Some(expected));
                 }
                 return reader.allowlist == index.is_some();
             }
@@ -3997,7 +4011,16 @@ mod recovery_state {
                         reader.allowlist = true;
                         continue;
                     }
-                    reader.groups.swap_remove(0);
+                    // An unsolicited peer proof must not displace a local confirmation.
+                    if proof.is_some() {
+                        continue;
+                    }
+                    let victim = reader
+                        .groups
+                        .iter()
+                        .position(|(_, proof)| proof.is_some())
+                        .unwrap_or(0);
+                    reader.groups.swap_remove(victim);
                 }
                 reader.groups.push((jid.clone(), proof));
             }
@@ -4431,9 +4454,11 @@ impl<'a> Groups<'a> {
                 })
             }
             // Cache-only backends implement the optional read as Ok(None).
-            Ok(Ok(None)) => {
-                recovery_state::observe_caches(self.client, jid, recovery_state::Event::Retry(warm))
-            }
+            Ok(Ok(None)) => recovery_state::observe_caches(
+                self.client,
+                jid,
+                recovery_state::Event::Matches(warm),
+            ),
             _ => false,
         }
     }
@@ -4810,18 +4835,17 @@ impl<'a> Groups<'a> {
                 // during the persisted read is included, one landing
                 // while the IQ is in flight is not.
                 let query_notice_seq = self.client.groups_dirty_notice_seq();
-                // The sequence is process-wide. Only a pending notice on this
-                // client needs a connection snapshot for the later readback.
                 let registry = &self.client.group_metadata_inflight;
-                let attempt_scope =
-                    (query_notice_seq != 0 && registry.has_outstanding_groups_dirty()).then(|| {
-                        (
-                            self.client
-                                .connection_generation
-                                .load(std::sync::atomic::Ordering::Acquire),
-                            self.client.connection_shutdown_signal(),
-                        )
-                    });
+                let verify_cache = recover || recovery_state::has_peer(self.client);
+                let verify_dirty = query_notice_seq != 0 && registry.has_outstanding_groups_dirty();
+                let attempt_scope = (verify_cache || verify_dirty).then(|| {
+                    (
+                        self.client
+                            .connection_generation
+                            .load(std::sync::atomic::Ordering::Acquire),
+                        self.client.connection_shutdown_signal(),
+                    )
+                });
 
                 let group = match self
                     .client
@@ -4852,7 +4876,7 @@ impl<'a> Groups<'a> {
                         // snapshot and its persisted blob cannot change between this
                         // check and the decision below.
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        metadata.check_warm_reply()?;
+                        metadata.check_warm_reply(cached.as_deref(), None)?;
                         if let Some(current) = metadata.current().await {
                             // A warm snapshot can predate mappings learned since
                             // it was published; enrich a copy rather than serve
@@ -4915,7 +4939,7 @@ impl<'a> Groups<'a> {
                     Some(metadata) => metadata,
                     None => {
                         let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
-                        metadata.check_warm_reply()?;
+                        metadata.check_warm_reply(cached.as_deref(), Some(&info))?;
                         let current = metadata.current().await;
                         let unchanged = matches!(
                             (cached.as_ref(), current.as_ref()),
@@ -4936,35 +4960,42 @@ impl<'a> Groups<'a> {
                 // Finish an admitted write even on shutdown. Only the optional
                 // readback is cancellable, using the connection from before the IQ.
                 let written = metadata.publish_with_written_blob(Arc::clone(&info)).await;
+                let scope = attempt_scope.as_ref().map(|(generation, shutdown)| {
+                    crate::client::NotificationScope::new(*generation, shutdown)
+                });
                 if written.is_some()
-                    && (recover || recovery_state::has_peer(self.client))
-                    && let Ok(current) = wacore::runtime::timeout(
-                        &*self.client.runtime,
-                        crate::send::OWNED_MARKING_WAIT,
-                        metadata.current(),
-                    )
-                    .await
+                    && verify_cache
+                    && let Some(scope) = scope
+                    && let Some(Ok(current)) = scope
+                        .run(
+                            self.client,
+                            wacore::runtime::timeout(
+                                &*self.client.runtime,
+                                crate::send::OWNED_MARKING_WAIT,
+                                metadata.current(),
+                            ),
+                        )
+                        .await
+                    && scope.is_current(self.client)
                     && same_routing_snapshot(Some(&info), current.as_ref())
                 {
                     recovery_state::confirm_roster(self.client, jid, &info);
                 }
                 if let Some(blob) = written
-                    && let Some((generation, shutdown)) = attempt_scope
+                    && verify_dirty
+                    && let Some(scope) = scope
                     && registry.has_outstanding_groups_dirty()
-                {
-                    let scope = crate::client::NotificationScope::new(generation, &shutdown);
-                    if scope
+                    && scope
                         .run(self.client, metadata.written_blob_matches(&blob))
                         .await
                         == Some(true)
-                        && scope.is_current(self.client)
-                    {
-                        registry.record_group_server_refresh(
-                            jid,
-                            query_notice_seq,
-                            Arc::downgrade(&info),
-                        );
-                    }
+                    && scope.is_current(self.client)
+                {
+                    registry.record_group_server_refresh(
+                        jid,
+                        query_notice_seq,
+                        Arc::downgrade(&info),
+                    );
                 }
                 return Ok(info);
             }
@@ -13705,6 +13736,15 @@ mod tests {
 
     #[tokio::test]
     async fn peer_recovery_does_not_wait_indefinitely_for_custom_readback() {
+        check_stalled_peer_readback(false).await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_optional_peer_readback() {
+        check_stalled_peer_readback(true).await;
+    }
+
+    async fn check_stalled_peer_readback(disconnect: bool) {
         let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
         probe.noop_group_metadata_put = true;
         let backend = Arc::new(probe);
@@ -13720,7 +13760,11 @@ mod tests {
         let peer = crate::test_utils::create_test_client_with_backend(backend).await;
         let group: Jid = "120363000000000283@g.us".parse().unwrap();
         let member = Jid::pn("1555000597");
-        drop(peer.lock_group_membership_change(&group, None, true).await);
+        if disconnect {
+            peer.get_group_cache();
+        } else {
+            drop(peer.lock_group_membership_change(&group, None, true).await);
+        }
         let query = tokio::spawn({
             let client = client.clone();
             let group = group.clone();
@@ -13738,14 +13782,29 @@ mod tests {
         )
         .await;
         reading.recv().await.unwrap();
-        tokio::time::advance(crate::send::OWNED_MARKING_WAIT + std::time::Duration::from_secs(1))
+        if disconnect {
+            client.notify_connection_shutdown();
+        } else {
+            tokio::time::advance(
+                crate::send::OWNED_MARKING_WAIT + std::time::Duration::from_secs(1),
+            )
             .await;
+        }
         let fresh = tokio::time::timeout(std::time::Duration::from_secs(1), query)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert!(client.try_group_distribution_lock(&group).await.is_some());
+        if disconnect {
+            assert!(
+                !peer
+                    .groups()
+                    .retry_membership_agrees(&group, &fresh, &member)
+                    .await
+            );
+            return;
+        }
         assert!(
             !client
                 .groups()
@@ -13856,6 +13915,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_routing_accepts_an_identical_peer_confirmation() {
+        for full in [true, false] {
+            let backend = crate::test_utils::create_test_backend().await;
+            let (client, socket) =
+                crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await;
+            let (peer, transport) =
+                crate::test_utils::create_iq_test_client_with_backend(backend).await;
+            let group: Jid = "120363000000000288@g.us".parse().unwrap();
+            let members = vec![Jid::pn("1555000597")];
+            let warm = Arc::new(GroupRoutingInfo::new(members.clone(), AddressingMode::Pn));
+            assert!(client.lock_group_metadata(&group).await.publish(warm).await);
+            let groups = client.groups();
+            let (result, ()) = tokio::join!(
+                groups.routing_info_with_freshness(&group, crate::cache::Freshness::Refresh),
+                async {
+                    let id = pending_group_query(&socket, 0).await;
+                    let writer = peer.groups();
+                    let (reply, ()) =
+                        tokio::join!(writer.refresh_retry_routing(&group, None), async {
+                            let other = pending_group_query(&transport, 0).await;
+                            crate::test_utils::answer_iq(
+                                &peer,
+                                &other,
+                                &routing_full_result(&other, &group, &members),
+                            )
+                            .await;
+                        });
+                    assert_eq!(reply.unwrap().participants, members);
+                    let answer = if full {
+                        routing_full_result(&id, &group, &members)
+                    } else {
+                        iq_result(&id, &group)
+                    };
+                    crate::test_utils::answer_iq(&client, &id, &answer).await;
+                }
+            );
+            assert_eq!(result.unwrap().participants, members);
+            assert_eq!(
+                groups.routing_snapshot(&group).await.unwrap().participants,
+                members
+            );
+            assert_eq!(socket.sent_count(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn cache_only_retry_never_forgets_a_peer_removal_on_overflow() {
         use recovery_state::{Event, observe_caches};
         let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
@@ -13877,6 +13982,11 @@ mod tests {
         }
         observe_caches(&a, &first, Event::Verified(None));
         assert!(check().await);
+        for i in 1..=MAX_GROUP_SERVER_REFRESH_PROOFS {
+            recovery_state::confirm_roster(&b, &group(i), &warm);
+        }
+        assert!(check().await);
+        drop(b.lock_group_membership_change(&group(1), None, true).await);
         assert!(
             !groups
                 .retry_membership_agrees(&group(1), &warm, &member)
