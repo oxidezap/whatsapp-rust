@@ -68,7 +68,10 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 ///   Numeric fields can also be `Option<u64>` / `Option<u32>` for optional attributes.
 ///   A required numeric field with `default = "0"` reads the default when the
 ///   attribute is missing or does not parse, matching the `unwrap_or(0)` reads
-///   this crate already had in hand-written parsers.
+///   this crate already had in hand-written parsers. For a `u32` field a value
+///   that parses as `u64` but exceeds `u32::MAX` is still an overflow error,
+///   not the default. The default only covers a missing attribute or a value
+///   that does not parse as `u64` at all.
 /// - `#[protocol(tag = "...", error = "ParseError")]` - Use a custom error type.
 ///   It must implement `ProtocolNodeErrorFactory`, plus `From` for each child
 ///   error type.
