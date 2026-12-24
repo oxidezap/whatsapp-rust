@@ -5529,18 +5529,20 @@ impl Client {
                     .into());
                 }
                 drop(view);
-                let result = Box::pin(self.sync_collections_batched_inner(
-                    vec![name],
-                    scope,
-                    BatchedSyncRequest {
-                        rebuild: true,
-                        ..Default::default()
-                    }
-                    .into(),
-                    &mut outcome,
-                    Some(&guard.scope),
-                    false,
-                ))
+                let result = Box::pin(
+                    self.sync_collections_batched_inner(
+                        vec![name],
+                        scope,
+                        BatchedSyncRequest {
+                            rebuild: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                        &mut outcome,
+                        Some(&guard.scope),
+                        false,
+                    ),
+                )
                 .await;
                 guard.ensure_current()?;
                 result?;
