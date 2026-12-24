@@ -2241,14 +2241,18 @@ impl Client {
         // acceptance: the tracked task below only acks once this commit
         // (or the detached drain after a publication timeout) reports
         // acceptance, and fails the receipt scopes otherwise.
-        let (ack_tx, ack_rx) = futures::channel::oneshot::channel::<bool>();
+        let (ack_tx, ack_rx) = futures::channel::oneshot::channel::<Option<bool>>();
         let mut ack_tx = Some(ack_tx);
         {
             let client = Arc::downgrade(self);
             let pending = pending.share();
             self.outbound_flush.spawn(&*self.runtime, async move {
-                let accepted = ack_rx.await.unwrap_or(false);
-                if !accepted {
+                let accepted = ack_rx.await.unwrap_or(Some(false));
+                if accepted.is_none() {
+                    // The commit acknowledged synchronously.
+                    return;
+                }
+                if accepted == Some(false) {
                     for item in pending.iter() {
                         if item.receipt_pending
                             && let Some(scope) = &item.receipt
@@ -2308,7 +2312,7 @@ impl Client {
                 // rows stay for replay and nothing is acked, so
                 // redelivery is at-least-once, never lost.
                 if let Some(tx) = ack_tx.take() {
-                    let _ = tx.send(false);
+                    let _ = tx.send(Some(false));
                 }
                 return PendingCommitOutcome::BUFFERED;
             }
@@ -2324,7 +2328,7 @@ impl Client {
                 if let Err(error) = self.cleanup_pending_group(rows, pending.share()).await {
                     log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
                     if let Some(tx) = ack_tx.take() {
-                        let _ = tx.send(false);
+                        let _ = tx.send(Some(false));
                     }
                     return PendingCommitOutcome::BUFFERED;
                 }
@@ -2359,12 +2363,35 @@ impl Client {
             }
             None => true,
         };
-        // Release the gated acknowledgement. A sender already taken by
-        // the detached drain signals on eventual acceptance instead; a
-        // Dropped outcome still held here fails the receipt scopes so a
-        // protocol-only sibling cannot kill the redelivery.
+        // A sender already taken by the detached drain signals on
+        // eventual acceptance instead. Otherwise acknowledge here, so
+        // teardown closing the outbound scope cannot strand the receipt
+        // in the scheduled task; a Dropped outcome fails the receipt
+        // scopes so a protocol-only sibling cannot kill the redelivery.
         if let Some(tx) = ack_tx.take() {
-            let _ = tx.send(accepted);
+            if accepted {
+                match &*pending {
+                    [] => {}
+                    [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
+                    entries => {
+                        let mut sent =
+                            Some(std::collections::HashSet::with_capacity(entries.len()));
+                        for item in entries {
+                            self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
+                        }
+                    }
+                }
+                if is_drain {
+                    let infos: Vec<usize> = pending
+                        .iter()
+                        .map(|item| Arc::as_ptr(&item.info) as usize)
+                        .collect();
+                    self.flush_offline_receipts_for(&infos);
+                }
+                let _ = tx.send(None);
+            } else {
+                let _ = tx.send(Some(false));
+            }
         }
         if accepted {
             self.complete_dispatch_publication(
@@ -2393,10 +2420,10 @@ impl Client {
         items: Arc<[InboundMessage]>,
         origin: BatchOrigin,
         hook_committed: bool,
-        ack_tx: Option<futures::channel::oneshot::Sender<bool>>,
+        ack_tx: Option<futures::channel::oneshot::Sender<Option<bool>>>,
     ) -> (
         wacore::types::events::SectionDrain,
-        Option<futures::channel::oneshot::Sender<bool>>,
+        Option<futures::channel::oneshot::Sender<Option<bool>>>,
     ) {
         if items.is_empty() {
             return (wacore::types::events::SectionDrain::Accepted, ack_tx);
@@ -2432,7 +2459,7 @@ impl Client {
                                 };
                                 if client.shutdown_signal().is_fired() {
                                     if let Some(tx) = ack_tx.take() {
-                                        let _ = tx.send(true);
+                                        let _ = tx.send(Some(true));
                                     }
                                     return;
                                 }
@@ -2446,13 +2473,13 @@ impl Client {
                                 {
                                     wacore::types::events::SectionDrain::Accepted => {
                                         if let Some(tx) = ack_tx.take() {
-                                            let _ = tx.send(true);
+                                            let _ = tx.send(Some(true));
                                         }
                                         return;
                                     }
                                     wacore::types::events::SectionDrain::Dropped => {
                                         if let Some(tx) = ack_tx.take() {
-                                            let _ = tx.send(false);
+                                            let _ = tx.send(Some(false));
                                         }
                                         return;
                                     }
