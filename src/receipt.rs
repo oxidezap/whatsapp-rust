@@ -4807,10 +4807,9 @@ mod tests {
         assert!(buffered_receipt_ids(&client).is_empty());
     }
 
-    /// The epoch fence itself: a requeue stamped before a `clear` is
-    /// refused, and one stamped after prepends ahead of newer entries.
+    /// Requeue prepends ahead of newer entries, keeping arrival order.
     #[test]
-    fn offline_receipt_buffer_requeue_is_fenced_by_clear() {
+    fn offline_receipt_buffer_requeue_prepends() {
         let chat = "5511999990000@s.whatsapp.net";
         let mut buffer = OfflineReceiptBuffer::default();
         buffer.push(offline_info("FAILED", chat, chat, false));
@@ -4819,6 +4818,39 @@ mod tests {
         buffer.requeue(taken);
         let ids: Vec<String> = buffer.iter().map(|info| info.id.to_string()).collect();
         assert_eq!(ids, ["FAILED", "NEWER"]);
+    }
+
+    /// The epoch fence at the client boundary, where the epoch lives:
+    /// a requeue stamped before a clear is refused even after a newer
+    /// receipt buffers, so a dead connection's receipts never leak
+    /// into the next window's aggregate.
+    #[tokio::test]
+    async fn stale_epoch_requeue_is_refused_after_clear() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        client.inbound_commit_batch.reset();
+        let chat = "5511999990000@s.whatsapp.net";
+        let stale_epoch = client
+            .offline_receipt_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        client.clear_offline_receipt_buffer();
+        client.ack_received_message(&offline_info("NEWER", chat, chat, false));
+        assert_eq!(buffered_receipt_ids(&client), ["NEWER"]);
+
+        client.requeue_failed_offline_receipts(
+            stale_epoch,
+            vec![offline_info("FAILED", chat, chat, false)],
+        );
+        assert_eq!(buffered_receipt_ids(&client), ["NEWER"]);
+
+        // The current epoch still requeues, ahead of the newer entry.
+        let epoch = client
+            .offline_receipt_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        client.requeue_failed_offline_receipts(
+            epoch,
+            vec![offline_info("FAILED", chat, chat, false)],
+        );
+        assert_eq!(buffered_receipt_ids(&client), ["FAILED", "NEWER"]);
     }
 
     #[test]
