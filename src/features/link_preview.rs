@@ -143,41 +143,31 @@ fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
     before.is_whitespace() || matches!(before, '(' | '[' | '{' | '<' | '"' | '\'')
 }
 
-/// Whether the bracketed group opening at byte `opener` contains a
-/// standalone http(s) scheme before its matching closer, searching no
-/// further than byte `limit`. A group like `(x)` inside a rejected
-/// token's query is query text, not a separate link group.
-fn bracket_group_contains_link(bytes: &[u8], opener: usize, limit: usize) -> bool {
-    let (open, close) = match bytes[opener] {
-        b'(' => (b'(', b')'),
-        b'[' => (b'[', b']'),
-        _ => (b'{', b'}'),
-    };
-    let mut depth = 0usize;
-    let mut i = opener;
+/// Whether the bracketed group opening at byte `opener` starts with an
+/// address, accepted or glued (`(https://b)`, `(shttp://b)`), searching
+/// no further than byte `limit`. A group like `(x)` inside a rejected
+/// token's query is query text, not a separate link group. Only the
+/// address prefix at the start of the group is scanned, so repeated
+/// `](` pairs cannot make the lookahead quadratic: each lookahead covers
+/// a segment the token scan then traverses once.
+fn bracket_group_starts_with_address(bytes: &[u8], opener: usize, limit: usize) -> bool {
+    let mut i = opener + 1;
+    while i < limit && matches!(bytes[i], b'(' | b'[' | b'{' | b'*' | b'_' | b'~') {
+        i += 1;
+    }
     while i < limit {
-        match bytes[i] {
-            b if b == open => depth += 1,
-            b if b == close => {
-                depth -= 1;
-                if depth == 0 {
-                    return false;
-                }
-            }
-            b'h' | b'H' => {
-                let prev = bytes[i - 1];
-                let rest = &bytes[i..limit];
-                let scheme = rest
-                    .get(.."https://".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
-                    || rest
-                        .get(.."http://".len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
-                if scheme && !prev.is_ascii_alphanumeric() && prev != b'+' {
-                    return true;
-                }
-            }
-            _ => {}
+        let rest = &bytes[i..limit];
+        if rest
+            .get(.."https://".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+            || rest
+                .get(.."http://".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        {
+            return true;
+        }
+        if !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.')) {
+            return false;
         }
         i += 1;
     }
@@ -297,7 +287,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 let next_group_has_link = bytes
                                     .get(start + i + 1)
                                     .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
-                                    && bracket_group_contains_link(
+                                    && bracket_group_starts_with_address(
                                         bytes,
                                         start + i + 1,
                                         start + bound,
@@ -2706,6 +2696,12 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.net/news")
+        );
+        // A bracketed group holding a rejected address still separates
+        // the group after it.
+        assert_eq!(
+            first_link_url("shttp://a](shttp://b)(https://example.org/c)").as_deref(),
+            Some("https://example.org/c")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
