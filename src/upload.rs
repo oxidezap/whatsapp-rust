@@ -12,7 +12,6 @@ use crate::mediaconn::{
 
 /// Failure to encrypt or upload media.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientUploadError {
     #[error("{0}")]
     Profile(#[from] MediaProfileError),
@@ -26,12 +25,8 @@ pub enum ClientUploadError {
     SourceIo(#[from] std::io::Error),
     #[error("{0}")]
     Response(#[from] serde_json::Error),
-    #[error("{context}")]
-    Status {
-        context: String,
-        #[source]
-        status: HttpStatusError,
-    },
+    #[error("upload failed with status {}", .0.status)]
+    Status(#[source] HttpStatusError),
     #[error("No media hosts")]
     NoHosts,
     #[error("Failed to upload to all available media hosts")]
@@ -131,19 +126,12 @@ fn build_resume_check_request(
 
 fn upload_error_from_response(response: HttpResponse) -> ClientUploadError {
     let status = response.status_code;
-    let context = match String::from_utf8(response.body) {
-        Ok(body) => format!("Upload failed {status} body={body}"),
-        Err(body_err) => {
-            format!("Upload failed {status} and failed to read response body: {body_err}")
-        }
-    };
-    // The status also goes in as a typed node, not only into the message: the
-    // host-rotation loop below reads it via `is_media_auth_error`, and the
-    // caller that ends up with `last_error` needs the same answer.
-    ClientUploadError::Status {
-        context,
-        status: HttpStatusError { status },
-    }
+    // The status goes in as a typed node: the host-rotation loop below reads
+    // it via `is_media_auth_error`, and the caller that ends up with
+    // `last_error` needs the same answer by type, not by parsing text. The
+    // response body is not retained: it is CDN-controlled text, and the
+    // status is the fact a caller acts on.
+    ClientUploadError::Status(HttpStatusError { status })
 }
 
 /// A typed throttle failure anywhere in the chain: the `Status` node from a
@@ -922,11 +910,7 @@ mod tests {
         let error = upload_error_from_response(HttpResponse::new(507, vec![0xff]));
         let cause: &(dyn std::error::Error + 'static) = &error;
         assert_eq!(cause.http_status(), Some(507));
-        assert!(
-            error
-                .to_string()
-                .starts_with("Upload failed 507 and failed to read response body: invalid utf-8")
-        );
+        assert_eq!(error.to_string(), "upload failed with status 507");
     }
 
     /// An adapter that surfaces a received status as a typed error instead

@@ -224,16 +224,11 @@ impl ExpectedMediaHashes {
 
 /// A specific cause retained across media host retries.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum DownloadCause {
     #[error("{0}")]
     Policy(#[from] DownloadPolicyError),
-    #[error("{context}")]
-    Status {
-        context: String,
-        #[source]
-        status: HttpStatusError,
-    },
+    #[error("download failed with status {}", .0.status)]
+    Status(#[source] HttpStatusError),
     #[error("{0}")]
     Http(#[from] crate::http::HttpError),
     #[error("{0}")]
@@ -263,7 +258,6 @@ impl std::fmt::Debug for DownloadCause {
 
 /// Failure to retrieve or decode a sticker pack from the CDN.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum FetchStickerPackError {
     #[error("{0}")]
     Profile(#[from] crate::upload::MediaProfileError),
@@ -290,7 +284,6 @@ impl std::fmt::Debug for FetchStickerPackError {
 /// `Display` and `Debug` omit opaque cause text, which may contain signed URLs.
 /// Inspect [`std::error::Error::source`] explicitly to recover the original cause.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum MediaDownloadError {
     /// The application byte policy cannot be satisfied. No host retry is attempted.
     #[error("{0}")]
@@ -310,10 +303,14 @@ pub enum MediaDownloadError {
     /// The route named no hosts, so nothing was ever contacted.
     #[error("the media route names no hosts")]
     NoHosts,
-    /// No host was contacted and none could be: the reference is too incomplete
-    /// to build a URL from, so the fix is the metadata, not the network.
-    #[error("{:?}", MediaErrorDiagnostic(.0.as_ref()))]
-    Other(#[from] BoxedErrorSource<DownloadCause>),
+    /// No host was contacted: the reference could not be turned into a
+    /// request, or a media session was needed to obtain one. The fix is the
+    /// metadata or the session, not the network.
+    #[error("could not prepare the media reference: {:?}", MediaErrorDiagnostic(.0.as_ref()))]
+    Preparation(#[source] BoxedErrorSource<DownloadCause>),
+    /// A forced refresh after rejection yielded no hosts.
+    #[error("the refreshed media route names no hosts after CDN rejection: {:?}", MediaErrorDiagnostic(.0.as_ref()))]
+    NoHostsAfterRefresh(#[source] BoxedErrorSource<DownloadCause>),
     /// Cleanup failed; `failure` preserves the original classification and source
     /// chain, while `cleanup` explains why the sink may retain unverified bytes.
     #[error("{failure}; failed to clear the writer: {:?}", .cleanup.kind())]
@@ -331,7 +328,6 @@ pub enum MediaDownloadError {
 /// Like [`MediaDownloadError`], both diagnostic formats redact opaque causes;
 /// the original errors remain accessible through the standard source chain.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientDownloadError {
     /// The application byte policy cannot be satisfied. No host retry is attempted.
     #[error("{0}")]
@@ -437,8 +433,12 @@ impl std::fmt::Debug for MediaDownloadError {
                 .debug_tuple("WriterIo")
                 .field(&MediaErrorDiagnostic(e.as_ref()))
                 .finish(),
-            Self::Other(e) => f
-                .debug_tuple("Other")
+            Self::Preparation(e) => f
+                .debug_tuple("Preparation")
+                .field(&MediaErrorDiagnostic(e.as_ref()))
+                .finish(),
+            Self::NoHostsAfterRefresh(e) => f
+                .debug_tuple("NoHostsAfterRefresh")
                 .field(&MediaErrorDiagnostic(e.as_ref()))
                 .finish(),
             Self::NoHosts => f.write_str("NoHosts"),
@@ -500,7 +500,7 @@ impl From<DownloadRequestError> for ClientDownloadError {
             DownloadRequestError::Auth(e) | DownloadRequestError::NotFound(e) => {
                 Self::ReferenceRejected(e.into())
             }
-            DownloadRequestError::Other(e) => Self::HostsUnreachable(e.into()),
+            DownloadRequestError::HostsUnreachable(e) => Self::HostsUnreachable(e.into()),
             DownloadRequestError::WriterIo(e) => Self::WriterIo(e.into()),
             DownloadRequestError::Prepare(e) => Self::Preparation(e.into()),
             DownloadRequestError::NoHosts => Self::NoHosts,
@@ -527,14 +527,14 @@ impl From<DownloadRequestError> for MediaDownloadError {
             DownloadRequestError::Auth(e) | DownloadRequestError::NotFound(e) => {
                 Self::ReferenceRejected(e.into())
             }
-            DownloadRequestError::Other(e) => Self::HostsUnreachable(e.into()),
+            DownloadRequestError::HostsUnreachable(e) => Self::HostsUnreachable(e.into()),
             DownloadRequestError::WriterIo(e) => Self::WriterIo(e.into()),
-            DownloadRequestError::Prepare(e) => Self::Other(e.into()),
+            DownloadRequestError::Prepare(e) => Self::Preparation(e.into()),
             DownloadRequestError::NoHosts => Self::NoHosts,
             DownloadRequestError::Session { source, .. } => {
-                Self::Other(BoxedErrorSource::new(DownloadCause::Session(source)))
+                Self::Preparation(BoxedErrorSource::new(DownloadCause::Session(source)))
             }
-            DownloadRequestError::NoHostsAfterRefresh(e) => Self::Other(e.into()),
+            DownloadRequestError::NoHostsAfterRefresh(e) => Self::NoHostsAfterRefresh(e.into()),
             DownloadRequestError::Cleanup { failure, cleanup } => Self::WriterCleanup {
                 failure: BoxedErrorSource::new((*failure).into()),
                 cleanup,
@@ -549,7 +549,7 @@ enum DownloadRequestError {
     Auth(Box<DownloadCause>),
     /// 404/410: the media reference expired or was not found.
     NotFound(Box<DownloadCause>),
-    Other(Box<DownloadCause>),
+    HostsUnreachable(Box<DownloadCause>),
     WriterIo(Box<DownloadCause>),
     /// The request list could not be built, so no host was ever contacted and
     /// no host ever could be: the reference itself is incomplete.
@@ -569,48 +569,36 @@ enum DownloadRequestError {
 
 impl DownloadRequestError {
     fn auth(status_code: u16) -> Self {
-        Self::Auth(Self::refused(
-            status_code,
-            format!("Download failed with status: {status_code}"),
-        ))
+        Self::Auth(Self::refused(status_code))
     }
 
     fn not_found(status_code: u16) -> Self {
-        Self::NotFound(Self::refused(
-            status_code,
-            format!("Download media not found/expired with status: {status_code}"),
-        ))
+        Self::NotFound(Self::refused(status_code))
     }
 
     /// A status with no dedicated arm here. Still carries the status: the
     /// caller decides what to do next, and the retry loop stops at once for
     /// a throttle status (429, 507) instead of asking the next host.
     fn refused_status(status_code: u16) -> Self {
-        Self::Other(Self::refused(
-            status_code,
-            format!("Download failed with status: {status_code}"),
-        ))
+        Self::HostsUnreachable(Self::refused(status_code))
     }
 
-    /// The message stays what it was; the status also becomes a typed node in
-    /// the chain so [`ErrorChainExt::http_status`] can recover it instead of a
-    /// consumer parsing this text.
+    /// The status becomes a typed node in the chain so
+    /// [`ErrorChainExt::http_status`] can recover it instead of a consumer
+    /// parsing message text.
     ///
     /// [`ErrorChainExt::http_status`]: crate::error::ErrorChainExt::http_status
-    fn refused(status_code: u16, context: String) -> Box<DownloadCause> {
-        Box::new(DownloadCause::Status {
-            context,
-            status: HttpStatusError {
-                status: status_code,
-            },
-        })
+    fn refused(status_code: u16) -> Box<DownloadCause> {
+        Box::new(DownloadCause::Status(HttpStatusError {
+            status: status_code,
+        }))
     }
 
     /// For failures with no HTTP status at all — a socket that never connected,
     /// a body that would not decrypt. `http_status()` reports `None` for these,
     /// which is how a caller tells our bug from the CDN's.
-    fn other(err: impl Into<DownloadCause>) -> Self {
-        Self::Other(Box::new(err.into()))
+    fn hosts_unreachable(err: impl Into<DownloadCause>) -> Self {
+        Self::HostsUnreachable(Box::new(err.into()))
     }
 
     fn prepare(err: impl Into<DownloadCause>) -> Self {
@@ -624,7 +612,7 @@ impl DownloadRequestError {
     fn streamed(error: MediaDecryptionError) -> Self {
         match error {
             MediaDecryptionError::Io(error) => Self::streamed_io(error),
-            error => Self::other(error),
+            error => Self::hosts_unreachable(error),
         }
     }
 
@@ -656,7 +644,7 @@ impl DownloadRequestError {
             }) {
                 return Self::ResourcePolicy(policy.0);
             }
-            return Self::other(error);
+            return Self::hosts_unreachable(error);
         }
         // Strip the private origin tag: direct downcasts must expose the same
         // original OS code and message as buffered writer failures.
@@ -681,12 +669,12 @@ impl DownloadRequestError {
         matches!(self, Self::NotFound(_))
     }
 
-    /// Throttle statuses arrive as `Other` from `validate_download_status`,
+    /// Throttle statuses arrive as `HostsUnreachable` from `validate_download_status`,
     /// the only constructor that wraps a status without a dedicated arm.
     /// They are terminal for the retry loops: the next host would only
     /// repeat the same refusal.
     fn is_throttle(&self) -> bool {
-        matches!(self, Self::Other(err)
+        matches!(self, Self::HostsUnreachable(err)
             if crate::error::ErrorChainExt::http_status(err.as_ref())
                 .is_some_and(is_media_throttle_status))
     }
@@ -711,7 +699,7 @@ impl DownloadRequestError {
             Self::ResourcePolicy(e) => Box::new(DownloadCause::Policy(e)),
             Self::Auth(err)
             | Self::NotFound(err)
-            | Self::Other(err)
+            | Self::HostsUnreachable(err)
             | Self::WriterIo(err)
             | Self::Prepare(err) => err,
             Self::NoHosts => Box::new(DownloadCause::NoHosts),
@@ -779,10 +767,10 @@ fn decrypt_or_validate_buffered_body_with_provider(
                 hashes.plaintext(),
             )
         }
-        .map_err(DownloadRequestError::other),
+        .map_err(DownloadRequestError::hosts_unreachable),
         MediaDecryption::Plaintext { file_sha256 } => {
             DownloadUtils::validate_plaintext_sha256(body, file_sha256)
-                .map_err(DownloadRequestError::other)
+                .map_err(DownloadRequestError::hosts_unreachable)
         }
     }
 }
@@ -863,7 +851,7 @@ where
     }
 
     match last_err {
-        Some(err) => Err(DownloadRequestError::Other(err)),
+        Some(err) => Err(DownloadRequestError::HostsUnreachable(err)),
         None => Err(DownloadRequestError::NoHosts),
     }
 }
@@ -996,7 +984,7 @@ where
                 },
                 // The writer went into the failed executor and did not come back,
                 // so there is nothing left here to clean up.
-                Err(err) => return Err(DownloadRequestError::Other(err)),
+                Err(err) => return Err(DownloadRequestError::HostsUnreachable(err)),
             };
             writer = next_writer;
 
@@ -1029,7 +1017,7 @@ where
     }
 
     let failure = match last_err {
-        Some(err) => DownloadRequestError::Other(err),
+        Some(err) => DownloadRequestError::HostsUnreachable(err),
         None => DownloadRequestError::NoHosts,
     };
     Err(discard_failed_write(runtime, writer, failure).await)
@@ -1069,7 +1057,7 @@ async fn execute_request_into_memory(
         {
             Ok(WriterAttempt::Verified(data)) => Ok(data),
             Ok(WriterAttempt::Failed(_, error)) => Err(error),
-            Err(error) => Err(DownloadRequestError::Other(error)),
+            Err(error) => Err(DownloadRequestError::HostsUnreachable(error)),
         };
     }
     if http_client.supports_streaming() {
@@ -1077,7 +1065,7 @@ async fn execute_request_into_memory(
         match streaming_download_and_decrypt(http_client, runtime, request, hashes, writer).await {
             Ok((writer, Ok(()))) => Ok(writer.into_parts().0),
             Ok((_, Err(e))) => Err(e),
-            Err(e) => Err(DownloadRequestError::Other(e)),
+            Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
         }
     } else if hashes
         .budget
@@ -1698,7 +1686,7 @@ where
                 Err(error) => {
                     return Ok(WriterAttempt::Failed(
                         writer,
-                        DownloadRequestError::other(error),
+                        DownloadRequestError::hosts_unreachable(error),
                     ));
                 }
             }
@@ -1793,7 +1781,9 @@ where
             .map_err(DownloadRequestError::ResourcePolicy)?;
         clear_writer(current_writer.as_mut().expect("media writer"))
             .map_err(DownloadRequestError::writer_io)?;
-        let response = response.await.map_err(DownloadRequestError::other)?;
+        let response = response
+            .await
+            .map_err(DownloadRequestError::hosts_unreachable)?;
         validate_download_status(response.status_code)?;
         use futures::io::AsyncReadExt;
 
@@ -1912,7 +1902,7 @@ where
             let http_request = crate::http::HttpRequest::get(url);
             let resp = http_client
                 .execute_streaming(http_request)
-                .map_err(DownloadRequestError::other)?;
+                .map_err(DownloadRequestError::hosts_unreachable)?;
 
             validate_download_status(resp.status_code)?;
 
@@ -2049,7 +2039,7 @@ async fn buffered_download_body(
     let response = http_client
         .execute(http_request)
         .await
-        .map_err(DownloadRequestError::other)?;
+        .map_err(DownloadRequestError::hosts_unreachable)?;
     validate_download_status(response.status_code)?;
     Ok(response.body)
 }
@@ -2362,7 +2352,7 @@ mod tests {
                 Box::new(MediaDownloadError::ReferenceRejected(cause().into())),
                 Box::new(MediaDownloadError::HostsUnreachable(cause().into())),
                 Box::new(MediaDownloadError::WriterIo(cause().into())),
-                Box::new(MediaDownloadError::Other(cause().into())),
+                Box::new(MediaDownloadError::Preparation(cause().into())),
                 Box::new(MediaDownloadError::WriterCleanup {
                     failure: BoxedErrorSource::new(MediaDownloadError::HostsUnreachable(
                         cause().into(),
@@ -2678,7 +2668,7 @@ mod tests {
                     {
                         Ok((writer, Ok(()))) => Ok(writer.into_inner()),
                         Ok((_, Err(e))) => Err(e),
-                        Err(e) => Err(DownloadRequestError::Other(e)),
+                        Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
                     }
                 }
             },
@@ -2747,7 +2737,7 @@ mod tests {
                         {
                             Ok((writer, Ok(()))) => Ok(writer.into_inner()),
                             Ok((_, Err(e))) => Err(e),
-                            Err(e) => Err(DownloadRequestError::Other(e)),
+                            Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
                         }
                     }
                 },
@@ -2802,7 +2792,7 @@ mod tests {
                     {
                         Ok((writer, Ok(()))) => Ok(writer.into_inner()),
                         Ok((_, Err(e))) => Err(e),
-                        Err(e) => Err(DownloadRequestError::Other(e)),
+                        Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
                     }
                 }
             },
@@ -2874,7 +2864,7 @@ mod tests {
         ));
         assert!(matches!(
             validate_download_status(HTTP_STATUS_REDIRECTION_START),
-            Err(DownloadRequestError::Other(_))
+            Err(DownloadRequestError::HostsUnreachable(_))
         ));
         for status in [429, 507] {
             let error = validate_download_status(status).unwrap_err();
@@ -3056,9 +3046,9 @@ mod tests {
                     async move {
                         seen_urls.lock().await.push(url.clone());
                         if url.contains("bad-host") {
-                            Err(DownloadRequestError::other(std::io::Error::other(
-                                "connection reset",
-                            )))
+                            Err(DownloadRequestError::hosts_unreachable(
+                                std::io::Error::other("connection reset"),
+                            ))
                         } else {
                             Ok(body)
                         }
@@ -3124,9 +3114,9 @@ mod tests {
                     let url = request.url.clone();
                     async move {
                         seen_urls.lock().await.push(url.clone());
-                        Err::<Vec<u8>, _>(DownloadRequestError::other(std::io::Error::other(
-                            format!("host {url} down"),
-                        )))
+                        Err::<Vec<u8>, _>(DownloadRequestError::hosts_unreachable(
+                            std::io::Error::other(format!("host {url} down")),
+                        ))
                     }
                 }
             },
@@ -5031,7 +5021,7 @@ mod tests {
                         .expect_err("valid HMAC must not excuse a declared hash mismatch")
                 };
                 if malformed_length {
-                    assert!(matches!(error, MediaDownloadError::Other(_)));
+                    assert!(matches!(error, MediaDownloadError::Preparation(_)));
                     assert!(http.urls().is_empty());
                 } else {
                     assert!(matches!(error, MediaDownloadError::HostsUnreachable(_)));
@@ -5486,7 +5476,7 @@ mod tests {
             .expect_err("an incomplete reference cannot succeed");
 
         assert!(
-            matches!(err, MediaDownloadError::Other(_)),
+            matches!(err, MediaDownloadError::Preparation(_)),
             "a reference that cannot build a URL is not a host failure, got {err:?}"
         );
         assert!(
@@ -5594,7 +5584,7 @@ mod tests {
                     result.unwrap();
                     assert_eq!(body, plaintext);
                 } else {
-                    let DownloadRequestError::Other(error) = result.unwrap_err() else {
+                    let DownloadRequestError::HostsUnreachable(error) = result.unwrap_err() else {
                         panic!("malformed integrity metadata must fail validation");
                     };
                     assert!(matches!(
@@ -6478,7 +6468,7 @@ mod tests {
             .await
             .unwrap();
             let error = result.unwrap_err();
-            let DownloadRequestError::Other(cause) = &error else {
+            let DownloadRequestError::HostsUnreachable(cause) = &error else {
                 panic!("unexpected executor failure {error:?}")
             };
             assert_mac_cause(cause);
@@ -6494,7 +6484,7 @@ mod tests {
                 assert!(sink.contents().is_empty());
                 error
             };
-            let DownloadRequestError::Other(cause) = failure else {
+            let DownloadRequestError::HostsUnreachable(cause) = failure else {
                 panic!("cleanup changed the integrity classification: {failure:?}");
             };
             assert_mac_cause(&cause);
