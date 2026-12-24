@@ -983,6 +983,16 @@ impl Client {
             .is_some_and(|settings| settings.link_preview_snapshot_pending())
     }
 
+    /// `regular` reached its head. If a snapshot page was applied
+    /// earlier with pages owed, that settles the settings now; a
+    /// resume sync that finished the tail must not leave the pending
+    /// bit for first use to sync again.
+    pub(crate) async fn note_regular_sync_completed(&self) {
+        if self.link_preview_snapshot_pending() {
+            self.note_regular_snapshot_applied().await;
+        }
+    }
+
     /// A whole `regular` replay applied its snapshot but later pages
     /// are still owed. Recorded so settling at first use only syncs
     /// incrementally to the head instead of replaying the snapshot

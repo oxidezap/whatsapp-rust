@@ -6476,6 +6476,9 @@ impl Client {
                     // cursor proves no such replay and does not mark.
                     self.note_regular_snapshot_applied().await;
                 }
+                if name == WAPatchName::Regular && !list.has_more_patches {
+                    self.note_regular_sync_completed().await;
+                }
                 if list.has_more_patches {
                     needs_refetch.push(name);
                 } else if name == WAPatchName::Regular
@@ -7074,6 +7077,9 @@ impl Client {
         // path removed its own copy of this write for exactly that reason.
         if name == WAPatchName::Regular && full_sync && baseline_established && !has_more {
             self.note_regular_snapshot_applied().await;
+        }
+        if name == WAPatchName::Regular && !has_more {
+            self.note_regular_sync_completed().await;
         }
         debug!(target: "Client/AppState", "Finished app state sync for {name:?} as {outcome:?} (final version={})", state.version);
         Ok(outcome)
