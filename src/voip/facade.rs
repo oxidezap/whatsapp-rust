@@ -500,7 +500,7 @@ pub struct AcceptCall<'a> {
 ///
 /// ```compile_fail,E0599
 /// # fn twice<'a>(builder: whatsapp_rust::voip::ReadyAcceptCall<'a>) {
-/// let (source, _keep_tx) = whatsapp_rust::async_channel::unbounded::<Vec<i16>>();
+/// let (_keep_tx, source) = whatsapp_rust::async_channel::unbounded::<Vec<i16>>();
 /// let (sink, _keep_rx) = whatsapp_rust::async_channel::unbounded::<Vec<i16>>();
 /// let _ready = builder.audio(source, sink);
 /// # }
@@ -6262,6 +6262,14 @@ mod tests {
                 let (sink_tx, _sink_rx) = async_channel::unbounded::<VideoFrame>();
                 ready.video(video_rx, sink_tx)
             };
+            assert!(
+                ready.video.is_some(),
+                "ready builder at cycle {i} must keep the video endpoints in both setter orders"
+            );
+            assert!(
+                matches!(ready.audio, AudioEndpoints::Pcm { .. }),
+                "ready builder at cycle {i} must keep the PCM audio endpoints"
+            );
             assert!(
                 size_of_val(&ready) >= new_size,
                 "ready builder at cycle {i} must not shrink below the pre-audio builder"
