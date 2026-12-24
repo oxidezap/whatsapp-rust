@@ -3688,35 +3688,43 @@ impl Client {
                 _ if is_peer => true,
                 Some(g) => g.participants.iter().any(|p| p.user == info.requester.user),
                 None if !authorized => {
-                    let devices = self.skdm_device_map(&group_jid).await;
-                    let tracked_lid = resolved_jid.is_lid()
-                        && devices
-                            .device_has_key(&resolved_jid.user, resolved_jid.device())
-                            .is_some();
-                    let tracked = tracked_lid
-                        || devices
-                            .device_has_key(&info.requester.user, info.requester.device())
-                            .is_some();
-                    let groups = self.groups();
-                    let member = match groups.retry_membership_hint(&info.chat).await {
-                        None => tracked,
-                        Some(hint) => {
-                            hint.participants
-                                .iter()
-                                .any(|p| same_participant_jid(p, &info.requester))
-                                || (tracked_lid
-                                    && groups.tracked_lid_in_hint(
-                                        &info.chat,
-                                        &hint,
-                                        &info.requester,
-                                        &resolved_jid,
-                                    ))
+                    // Bounded: a stalled tracking read must not hold
+                    // the denied receipt. Unknown tracking skips
+                    // rotation; the resend is already denied.
+                    let check = async {
+                        let devices = self.skdm_device_map(&group_jid).await;
+                        let tracked_lid = resolved_jid.is_lid()
+                            && devices
+                                .device_has_key(&resolved_jid.user, resolved_jid.device())
+                                .is_some();
+                        let tracked = tracked_lid
+                            || devices
+                                .device_has_key(&info.requester.user, info.requester.device())
+                                .is_some();
+                        let groups = self.groups();
+                        let member = match groups.retry_membership_hint(&info.chat).await {
+                            None => tracked,
+                            Some(hint) => {
+                                hint.participants
+                                    .iter()
+                                    .any(|p| same_participant_jid(p, &info.requester))
+                                    || (tracked_lid
+                                        && groups.tracked_lid_in_hint(
+                                            &info.chat,
+                                            &hint,
+                                            &info.requester,
+                                            &resolved_jid,
+                                        ))
+                            }
+                        };
+                        if member && tracked {
+                            groups.finish_pending_retry_retirement(&info.chat).await;
                         }
+                        member
                     };
-                    if member && tracked {
-                        groups.finish_pending_retry_retirement(&info.chat).await;
-                    }
-                    member
+                    wacore::runtime::timeout(&*self.runtime, crate::send::OWNED_MARKING_WAIT, check)
+                        .await
+                        .unwrap_or(true)
                 }
                 None => true,
             };

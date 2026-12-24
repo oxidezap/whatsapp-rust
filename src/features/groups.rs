@@ -3478,6 +3478,17 @@ impl GroupMetadataGuard<'_> {
         }
     }
 
+    async fn retirement_intent_confirmed(&self) -> bool {
+        matches!(
+            self.client
+                .persistence_manager
+                .backend_ref()
+                .group_retirement_intent(&self.jid.to_string())
+                .await,
+            Ok(Some(_))
+        )
+    }
+
     /// Record the retirement intent under a fresh token. Returns the
     /// token when the store confirmed the record and `None` when the
     /// store reports unsupported. Real errors propagate to the caller.
@@ -5056,25 +5067,38 @@ impl<'a> Groups<'a> {
     }
 
     pub(crate) async fn finish_pending_retry_retirement(&self, jid: &Jid) {
-        let pending = async {
+        // Bounded end to end: a stalled store must not hold the denied
+        // receipt's permit. Cancellation is safe because the duty and
+        // durable intent are recorded before any key state changes.
+        // Only a confirmed intent retires here; an unreadable intent
+        // read must not delete a current member's key.
+        let finish = async {
             let guard = self.client.lock_group_metadata(jid).await;
-            (recovery_state::rotation_contains(self.client, jid)
-                || guard.retirement_intent_pending().await)
-                .then_some(guard)
+            if recovery_state::rotation_contains(self.client, jid)
+                || guard.retirement_intent_confirmed().await
+            {
+                guard.force_retire_sender_key_on_remove().await
+            } else {
+                Ok(())
+            }
         };
-        if let Ok(Some(guard)) = wacore::runtime::timeout(
+        match wacore::runtime::timeout(
             &*self.client.runtime,
             crate::send::OWNED_MARKING_WAIT,
-            pending,
+            finish,
         )
         .await
-            && let Err(error) = guard.force_retire_sender_key_on_remove().await
         {
-            log::warn!(
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
                 "Pending sender-key retirement failed for {}: {}",
                 jid.observe(),
                 sender_key_failure_reason(&error)
-            );
+            ),
+            Err(_) => log::warn!(
+                "Pending sender-key retirement timed out for {}",
+                jid.observe()
+            ),
         }
     }
 
