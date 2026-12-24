@@ -94,20 +94,52 @@ where
     .await
 }
 
+/// Batch entries plus the failed-publication queue, behind one pointer
+/// that stays `None` while both are empty: an idle batcher retains no
+/// collection headers for work it is not holding.
 #[derive(Default)]
-struct BatchState {
+struct BatchStorage {
     entries: Vec<PendingDelivery>,
     /// No-journal publications the mailbox dropped or timed out on,
     /// retained so a duplicate redelivery replays the plaintext instead
     /// of acking a message no consumer saw.
-    #[allow(clippy::box_collection)]
-    failed: Option<Box<std::collections::VecDeque<PendingDelivery>>>,
+    failed: std::collections::VecDeque<PendingDelivery>,
+}
+
+#[derive(Default)]
+struct BatchState {
+    storage: Option<Box<BatchStorage>>,
     /// A dropped request must not outlive the reconnect that discarded it.
     commit_ticket: Option<InboundCommitTicket>,
     /// Carrier bytes plus encoded projection estimates, for the flush cap.
     /// This is not an allocator measurement of decoded protobuf graphs.
     bytes: usize,
     timer_armed: bool,
+}
+
+impl BatchState {
+    fn storage_mut(&mut self) -> &mut BatchStorage {
+        self.storage.get_or_insert_with(Default::default)
+    }
+
+    fn entries_len(&self) -> usize {
+        self.storage
+            .as_ref()
+            .map_or(0, |storage| storage.entries.len())
+    }
+
+    /// Hand the storage box back once nothing is retained in either
+    /// queue. It drops under the state lock, as the failed queue already
+    /// did when it emptied.
+    fn release_storage_if_idle(&mut self) {
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.entries.is_empty() && storage.failed.is_empty())
+        {
+            self.storage = None;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -298,9 +330,10 @@ impl InboundCommitBatcher {
     pub(crate) fn storage_layout_delta() -> isize {
         (size_of::<Arc<async_lock::Mutex<PendingStorage>>>()
             + size_of::<Arc<PendingEncodeArena>>()
-            + size_of::<Option<Box<std::collections::VecDeque<PendingDelivery>>>>()
+            + size_of::<Option<Box<BatchStorage>>>()
             + size_of::<live_retention::LiveRetention>()) as isize
             - size_of::<async_lock::Mutex<Vec<u8>>>() as isize
+            - size_of::<Vec<PendingDelivery>>() as isize
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BatchState> {
@@ -316,8 +349,14 @@ impl InboundCommitBatcher {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         state.bytes = 0;
         state.timer_armed = false;
+        let entries = state
+            .storage
+            .as_mut()
+            .map(|storage| std::mem::take(&mut storage.entries))
+            .unwrap_or_default();
+        state.release_storage_if_idle();
         PendingInboundBatch {
-            entries: std::mem::take(&mut state.entries),
+            entries,
             commit_ticket: state.commit_ticket.take(),
         }
     }
@@ -331,35 +370,40 @@ impl InboundCommitBatcher {
     /// advances for entries about to be dropped would turn their redelivery
     /// into an unrecoverable duplicate.
     pub(crate) fn has_entries(&self) -> bool {
-        !self.lock().entries.is_empty()
+        self.lock().entries_len() > 0
     }
 
     pub(super) fn retain_failed_publication(&self, entries: &[PendingDelivery]) {
-        let mut state = self.lock();
-        let failed = state.failed.get_or_insert_default();
-        // Whole batches only: evicting part of a multipart stanza would
-        // replay a prefix as if it were the message.
-        let fresh: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                !failed.iter().any(|kept| {
-                    (kept.origin.is_some() && kept.origin == entry.origin)
-                        || (Arc::ptr_eq(&kept.info, &entry.info)
-                            && Arc::ptr_eq(&kept.message, &entry.message))
-                })
-            })
-            .cloned()
-            .collect();
-        if failed.len() + fresh.len() > 2048 {
+        if entries.is_empty() {
             return;
         }
-        failed.extend(fresh);
+        let mut state = self.lock();
+        {
+            let failed = &mut state.storage_mut().failed;
+            // Whole batches only: evicting part of a multipart stanza would
+            // replay a prefix as if it were the message.
+            let fresh: Vec<_> = entries
+                .iter()
+                .filter(|entry| {
+                    !failed.iter().any(|kept| {
+                        (kept.origin.is_some() && kept.origin == entry.origin)
+                            || (Arc::ptr_eq(&kept.info, &entry.info)
+                                && Arc::ptr_eq(&kept.message, &entry.message))
+                    })
+                })
+                .cloned()
+                .collect();
+            if failed.len() + fresh.len() <= 2048 {
+                failed.extend(fresh);
+            }
+        }
+        state.release_storage_if_idle();
     }
 
     pub(super) fn take_failed_publication(&self, info: &MessageInfo) -> Vec<PendingDelivery> {
         let mut state = self.lock();
         let mut taken = Vec::new();
-        if let Some(failed) = state.failed.as_mut() {
+        if let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) {
             failed.retain(|entry| {
                 if entry.info.id == info.id
                     && entry.info.source.chat == info.source.chat
@@ -371,16 +415,14 @@ impl InboundCommitBatcher {
                     true
                 }
             });
-            if failed.is_empty() {
-                state.failed = None;
-            }
         }
+        state.release_storage_if_idle();
         taken
     }
 
     pub(super) fn clear_failed_publication(&self, entries: &[PendingDelivery]) {
         let mut state = self.lock();
-        if let Some(failed) = state.failed.as_mut() {
+        if let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) {
             failed.retain(|entry| {
                 !entries.iter().any(|done| {
                     (entry.origin.is_some() && entry.origin == done.origin)
@@ -388,15 +430,13 @@ impl InboundCommitBatcher {
                             && Arc::ptr_eq(&entry.message, &done.message))
                 })
             });
-            if failed.is_empty() {
-                state.failed = None;
-            }
         }
+        state.release_storage_if_idle();
     }
 
     pub(super) fn clear_failed_delivered(&self, entries: &[PendingDelivery]) {
         let mut state = self.lock();
-        if let Some(failed) = state.failed.as_mut() {
+        if let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) {
             // Encodings are cached per entry: a batch retained before
             // publication is compared against its own copy here, and
             // re-encoding both payloads per pair is quadratic work
@@ -460,15 +500,13 @@ impl InboundCommitBatcher {
                     }
                 }
             }
-            if failed.is_empty() {
-                state.failed = None;
-            }
         }
+        state.release_storage_if_idle();
     }
 
     pub(super) fn take_failed_siblings(&self, entries: &[PendingDelivery]) -> Vec<PendingDelivery> {
         let mut state = self.lock();
-        let Some(failed) = state.failed.as_mut() else {
+        let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) else {
             return Vec::new();
         };
         let mut taken = Vec::new();
@@ -488,9 +526,7 @@ impl InboundCommitBatcher {
                 index += 1;
             }
         }
-        if failed.is_empty() {
-            state.failed = None;
-        }
+        state.release_storage_if_idle();
         taken
     }
 
@@ -518,9 +554,9 @@ impl InboundCommitBatcher {
     ///   from the owned bytes and leases held by backend workers.
     pub(crate) fn pending_stats(&self) -> (usize, usize) {
         let state = self.lock();
-        let failed = state.failed.as_ref();
+        let failed = state.storage.as_ref().map(|storage| &storage.failed);
         (
-            state.entries.len() + failed.map_or(0, |failed| failed.len()),
+            state.entries_len() + failed.map_or(0, |failed| failed.len()),
             state.bytes
                 + failed.map_or(0, |failed| {
                     failed.capacity() * size_of::<PendingDelivery>()
@@ -673,7 +709,9 @@ impl Drop for ReinsertGuard<'_> {
         let mut restored: Vec<PendingDelivery> = items.iter().cloned().collect();
         // Nothing newer can normally exist (the permit serializes drain
         // flushes), but keep arrival order if it ever does.
-        restored.append(&mut state.entries);
+        if let Some(storage) = state.storage.as_mut() {
+            restored.append(&mut storage.entries);
+        }
         state.bytes = restored
             .iter()
             .map(PendingDelivery::retained_wire_bytes)
@@ -682,7 +720,8 @@ impl Drop for ReinsertGuard<'_> {
         // the next enqueue arms a fresh one, and the drain-end/teardown
         // flushes cover the gap regardless.
         state.timer_armed = false;
-        state.entries = restored;
+        let restored_len = restored.len();
+        state.storage_mut().entries = restored;
         if let Some(ticket) = self.commit_ticket.take() {
             if state.commit_ticket.is_some() {
                 ticket.mark_dropped();
@@ -692,7 +731,7 @@ impl Drop for ReinsertGuard<'_> {
         }
         log::warn!(
             "Restored {} uncommitted inbound messages to the batch after a failed or cancelled commit",
-            state.entries.len()
+            restored_len
         );
     }
 }
@@ -1260,12 +1299,14 @@ impl Client {
     ) -> (Option<u64>, Option<InboundCommitTicket>) {
         let batcher = &self.inbound_commit_batch;
         let mut state = batcher.lock();
-        if let Some(existing) = state.entries.iter_mut().find(|existing| {
-            item.origin.is_some()
-                && existing.origin == item.origin
-                && Arc::ptr_eq(&existing.info, &item.info)
-                && Arc::ptr_eq(&existing.message, &item.message)
-                && existing.carrier == item.carrier
+        if let Some(existing) = state.storage.as_mut().and_then(|storage| {
+            storage.entries.iter_mut().find(|existing| {
+                item.origin.is_some()
+                    && existing.origin == item.origin
+                    && Arc::ptr_eq(&existing.info, &item.info)
+                    && Arc::ptr_eq(&existing.message, &item.message)
+                    && existing.carrier == item.carrier
+            })
         }) {
             existing.consumer_claimed |= item.consumer_claimed;
             if item.receipt_pending
@@ -1282,7 +1323,7 @@ impl Client {
             return (None, ticket);
         }
         state.bytes += retained_wire_bytes.unwrap_or_else(|| item.retained_wire_bytes());
-        state.entries.push(item);
+        state.storage_mut().entries.push(item);
         let ticket = track_commit.then(|| {
             state
                 .commit_ticket
@@ -1567,7 +1608,7 @@ impl Client {
     /// only when the flush is actually needed.
     pub(crate) fn inbound_commits_over_capacity(&self) -> bool {
         let state = self.inbound_commit_batch.lock();
-        state.entries.len() >= MAX_BATCH_MESSAGES || state.bytes >= MAX_BATCH_BYTES
+        state.entries_len() >= MAX_BATCH_MESSAGES || state.bytes >= MAX_BATCH_BYTES
     }
 
     /// Commit the accumulated drain batch under a freshly acquired quiescence,
@@ -2492,7 +2533,6 @@ impl Client {
                         origin,
                         hook_committed,
                         Some(cleanup_tx),
-                        false,
                         None,
                     )
                     .await
@@ -2513,7 +2553,7 @@ impl Client {
                 let publication = std::mem::take(&mut publication);
                 let ack_tx = ack_tx.take();
                 let connection = self.connection_shutdown_signal();
-                self.runtime.spawn_detached(Box::pin(async move {
+                self.outbound_flush.spawn(&*self.runtime, async move {
                     let accepted = {
                         use futures::FutureExt as _;
                         let cleanup = cleanup_rx.fuse();
@@ -2552,7 +2592,7 @@ impl Client {
                     if let Some(tx) = ack_tx {
                         let _ = tx.send(Some(ok));
                     }
-                }));
+                });
                 return PendingCommitOutcome::BUFFERED;
             }
             drop(cleanup_rx);
@@ -2591,29 +2631,22 @@ impl Client {
         }
         let accepted = match unpublished {
             Some(items) => {
-                // A graceful shutdown flush must still marshal the
-                // receipt: the event stays retained for the consumer,
-                // and withholding here only loses the receipt against
-                // the closing socket. The detached drain signals the
-                // gated acknowledgement on shutdown or acceptance.
+                // Shutdown is not mailbox acceptance: a retained event
+                // the consumer never took must keep its receipt
+                // withheld so the server redelivers it, instead of the
+                // acknowledgement clearing the failed-publication
+                // plaintext for an event dropped with the client.
                 let (outcome, tx) = self
                     .publish_pending_messages_guaranteed(
                         items,
                         origin,
                         hook_committed,
                         ack_tx.take(),
-                        true,
                         Some((&mut publication, &pending)),
                     )
                     .await;
                 ack_tx = tx;
-                match outcome {
-                    wacore::types::events::SectionDrain::Accepted => true,
-                    wacore::types::events::SectionDrain::Waiting => {
-                        self.shutdown_signal().is_fired()
-                    }
-                    wacore::types::events::SectionDrain::Dropped => false,
-                }
+                outcome == wacore::types::events::SectionDrain::Accepted
             }
             None => true,
         };
@@ -2682,7 +2715,6 @@ impl Client {
         origin: BatchOrigin,
         hook_committed: bool,
         ack_tx: Option<futures::channel::oneshot::Sender<Option<bool>>>,
-        shutdown_accepts: bool,
         publication: Option<(&mut PublicationGuard, &[PendingDelivery])>,
     ) -> (
         wacore::types::events::SectionDrain,
@@ -2716,19 +2748,67 @@ impl Client {
                         ),
                         None => (None, Vec::new()),
                     };
-                    self.runtime
-                        .spawn(Box::pin(async move {
-                            let mut ack_tx = ack_tx;
-                            let mut section = section;
-                            let mut publication = publication;
-                            loop {
-                                let Some(client) = client.upgrade() else {
-                                    return;
-                                };
-                                if client.shutdown_signal().is_fired() {
-                                    if shutdown_accepts
-                                        && let Some(publication) = publication.take()
-                                    {
+                    // Tracked by the outbound flush scope: shutdown
+                    // must wait this drain (and the acknowledgement it
+                    // gates) before closing the socket, instead of
+                    // reporting the drain complete while the receipt
+                    // is still gated on a detached task.
+                    self.outbound_flush.spawn(&*self.runtime, async move {
+                        let mut ack_tx = ack_tx;
+                        let mut section = section;
+                        let mut publication = publication;
+                        loop {
+                            let Some(client) = client.upgrade() else {
+                                return;
+                            };
+                            if client.shutdown_signal().is_fired() {
+                                // One final bounded attempt inside
+                                // the shutdown flush window: a
+                                // consumer draining during shutdown
+                                // still accepts, and only a mailbox
+                                // that stays full withholds the
+                                // receipt for redelivery. Shutdown
+                                // itself is not acceptance, so the
+                                // claim completes only on Accepted;
+                                // otherwise the guard drops
+                                // uncompleted and redelivery may
+                                // publish again.
+                                let outcome = client
+                                    .drain_guaranteed_section_bounded_outcome(
+                                        &mut section,
+                                        std::time::Duration::from_secs(1),
+                                        true,
+                                    )
+                                    .await;
+                                if outcome == wacore::types::events::SectionDrain::Accepted
+                                    && let Some(publication) = publication.take()
+                                {
+                                    client.complete_dispatch_publication(
+                                        publication,
+                                        infos.iter(),
+                                        false,
+                                    );
+                                }
+                                if let Some(tx) = ack_tx.take() {
+                                    let _ = tx.send(Some(
+                                        outcome == wacore::types::events::SectionDrain::Accepted,
+                                    ));
+                                }
+                                return;
+                            }
+                            match client
+                                .drain_guaranteed_section_bounded_outcome(
+                                    &mut section,
+                                    std::time::Duration::from_secs(5),
+                                    false,
+                                )
+                                .await
+                            {
+                                wacore::types::events::SectionDrain::Accepted => {
+                                    // Complete before signalling: the
+                                    // receipt and any redelivery race
+                                    // the claim, not the mailbox.
+                                    if let Some(publication) = publication.take() {
                                         client.complete_dispatch_publication(
                                             publication,
                                             infos.iter(),
@@ -2736,53 +2816,28 @@ impl Client {
                                         );
                                     }
                                     if let Some(tx) = ack_tx.take() {
-                                        let _ = tx.send(Some(shutdown_accepts));
+                                        let _ = tx.send(Some(true));
                                     }
                                     return;
                                 }
-                                match client
-                                    .drain_guaranteed_section_bounded_outcome(
-                                        &mut section,
-                                        std::time::Duration::from_secs(5),
-                                        false,
-                                    )
-                                    .await
-                                {
-                                    wacore::types::events::SectionDrain::Accepted => {
-                                        // Complete before signalling: the
-                                        // receipt and any redelivery race
-                                        // the claim, not the mailbox.
-                                        if let Some(publication) = publication.take() {
-                                            client.complete_dispatch_publication(
-                                                publication,
-                                                infos.iter(),
-                                                false,
-                                            );
-                                        }
-                                        if let Some(tx) = ack_tx.take() {
-                                            let _ = tx.send(Some(true));
-                                        }
-                                        return;
+                                wacore::types::events::SectionDrain::Dropped => {
+                                    // The guard drops uncompleted, so
+                                    // redelivery may publish again.
+                                    if let Some(tx) = ack_tx.take() {
+                                        let _ = tx.send(Some(false));
                                     }
-                                    wacore::types::events::SectionDrain::Dropped => {
-                                        // The guard drops uncompleted, so
-                                        // redelivery may publish again.
-                                        if let Some(tx) = ack_tx.take() {
-                                            let _ = tx.send(Some(false));
-                                        }
-                                        return;
-                                    }
-                                    wacore::types::events::SectionDrain::Waiting => {}
+                                    return;
                                 }
-                                // Yield between retries: a shutdown
-                                // drain returns immediately, and this
-                                // loop must never spin a worker.
-                                let runtime = client.runtime.clone();
-                                drop(client);
-                                runtime.sleep(std::time::Duration::from_millis(50)).await;
+                                wacore::types::events::SectionDrain::Waiting => {}
                             }
-                        }))
-                        .detach();
+                            // Yield between retries: a shutdown
+                            // drain returns immediately, and this
+                            // loop must never spin a worker.
+                            let runtime = client.runtime.clone();
+                            drop(client);
+                            runtime.sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    });
                     (outcome, None)
                 } else {
                     (outcome, ack_tx)

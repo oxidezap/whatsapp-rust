@@ -704,20 +704,7 @@ impl Client {
             .len();
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
-        let app_state_pending_dispatch = self
-            .app_state_syncing
-            .dispatch
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map_or(0, |queue| {
-                queue
-                    .batches
-                    .iter()
-                    .map(|batch| batch.mutations.len())
-                    .sum()
-            });
+        let app_state_pending_dispatch = self.app_state_syncing.pending_dispatch_mutations();
         // `get()`, not the builder: a report must not be what constructs the
         // processor, so an un-synced client still reports zero.
         let (app_state_key_cache, app_state_recovery_requests) =

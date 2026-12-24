@@ -693,19 +693,25 @@ impl CaptureState {
     }
 }
 
+const CAPTURE_NONEMPTY: u64 = 1 << 63;
+const CAPTURE_SEQ_MASK: u64 = !CAPTURE_NONEMPTY;
+
+/// Subscription ids only have to differ within one bus, because that is
+/// the snapshot they are compared against. One process-wide counter keeps
+/// every bus free of a counter field while staying unique per subscribe.
+static NEXT_HANDLER_ID: AtomicU64 = AtomicU64::new(1);
+
 struct CoreEventBusInner {
     handlers: RwLock<Arc<HandlerSnapshot>>,
-    next_id: AtomicU64,
     interest_low: AtomicU64,
     interest_high: AtomicU64,
     capture: std::sync::Mutex<Option<Box<CaptureState>>>,
-    /// Mirror of the capture queue length so dispatch only takes the capture
-    /// lock when a retained event could be overtaken. Bounded by
-    /// `MAX_CAPTURED_EVENTS`, so a word is plenty.
-    captured_len: std::sync::atomic::AtomicU32,
-    /// Next capture sequence a refused guaranteed event will take. Read and
-    /// advanced only under the capture lock, so a section's close target and
-    /// the overflow record for that sequence cannot interleave.
+    /// Next capture sequence in the low bits; the top bit mirrors a
+    /// nonempty capture queue so dispatch only takes the capture lock when
+    /// a retained event could be overtaken. Advanced only under the
+    /// capture lock, so a section's close target and the overflow record
+    /// for that sequence cannot interleave; the mirror bit and the next
+    /// sequence are also read lock-free.
     next_seq: AtomicU64,
 }
 
@@ -713,11 +719,9 @@ impl Default for CoreEventBusInner {
     fn default() -> Self {
         Self {
             handlers: RwLock::new(Arc::new(HandlerSnapshot::default())),
-            next_id: AtomicU64::new(1),
             interest_low: AtomicU64::new(0),
             interest_high: AtomicU64::new(0),
             capture: std::sync::Mutex::new(None),
-            captured_len: std::sync::atomic::AtomicU32::new(0),
             next_seq: AtomicU64::new(0),
         }
     }
@@ -930,7 +934,7 @@ impl CoreEventBus {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let current = &**guard;
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLER_ID.fetch_add(1, Ordering::Relaxed);
         let mut handlers = Vec::with_capacity(current.handlers.len() + 1);
         handlers.extend(current.handlers.iter().cloned());
         handlers.push(HandlerEntry {
@@ -1014,7 +1018,7 @@ impl CoreEventBus {
         // already queued when the next dispatch runs, so queue behind it
         // instead of trying the mailbox.
         let mut blocked: Vec<usize> = Vec::new();
-        if guaranteed && self.inner.captured_len.load(Ordering::Acquire) > 0 {
+        if guaranteed && self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_NONEMPTY != 0 {
             let capture = self.inner.lock_capture();
             if let Some(capture) = capture.as_deref() {
                 for entry in &capture.queue {
@@ -1055,7 +1059,7 @@ impl CoreEventBus {
                 !capture.active_starts.is_empty() || !capture.queue.is_empty()
             });
             if in_section {
-                let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
+                let seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
                 let capture = CoreEventBusInner::capture_state(&mut guard);
                 if capture.queue.len() < MAX_CAPTURED_EVENTS {
                     capture.queue.push_back(CapturedEvent {
@@ -1064,10 +1068,14 @@ impl CoreEventBus {
                         pending,
                     });
                     self.inner
-                        .captured_len
-                        .store(capture.queue.len() as u32, Ordering::Release);
+                        .next_seq
+                        .store((seq + 1) | CAPTURE_NONEMPTY, Ordering::Release);
                     return Some(seq);
                 }
+                self.inner.next_seq.store(
+                    (seq + 1) | (self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_NONEMPTY),
+                    Ordering::Release,
+                );
                 capture.record_overflow(seq);
                 drop(guard);
                 for handler in pending {
@@ -1127,7 +1135,7 @@ impl CoreEventBus {
     fn begin_section(&self, drain_through_overflow: bool) -> GuaranteedSection {
         let start_seq = {
             let mut guard = self.inner.lock_capture();
-            let next_seq = self.inner.next_seq.load(Ordering::Acquire);
+            let next_seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
             let capture = CoreEventBusInner::capture_state(&mut guard);
             // A retained-drain section starts at the oldest retained
             // event: overflow before it was already reported to its
@@ -1162,7 +1170,7 @@ impl CoreEventBus {
 
     /// Next capture sequence a refused guaranteed event will take.
     pub fn captured_next_seq(&self) -> u64 {
-        self.inner.next_seq.load(Ordering::Acquire)
+        self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK
     }
 
     /// Events currently retained for guaranteed sections. Zero on the warm
@@ -1266,12 +1274,8 @@ impl GuaranteedSection {
             // assignment: a refusal either records its overflow before
             // this target is fixed, or takes a sequence past it.
             let _capture = self.bus.inner.lock_capture();
-            self.target = self
-                .bus
-                .inner
-                .next_seq
-                .load(Ordering::Acquire)
-                .checked_sub(1);
+            self.target =
+                (self.bus.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK).checked_sub(1);
         }
         self.target
     }
@@ -1451,8 +1455,9 @@ impl GuaranteedSection {
                     if beyond {
                         // Fixed tail snapshot: later arrivals belong to
                         // a separate drain, so this poll stays bounded.
-                        let limit = *opportunistic_limit
-                            .get_or_insert_with(|| inner.next_seq.load(Ordering::Acquire));
+                        let limit = *opportunistic_limit.get_or_insert_with(|| {
+                            inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK
+                        });
                         if capture
                             .queue
                             .front()
@@ -1529,9 +1534,12 @@ impl GuaranteedSection {
                                 capture.active_starts.shrink_to_fit();
                             }
                             capture.drained_seq = Some(seq);
-                            inner
-                                .captured_len
-                                .store(capture.queue.len() as u32, Ordering::Release);
+                            if capture.queue.is_empty() {
+                                inner.next_seq.store(
+                                    inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK,
+                                    Ordering::Release,
+                                );
+                            }
                         }
                         popped
                     };
@@ -5359,7 +5367,6 @@ mod tests {
             let mut section = bus.begin_guaranteed_section();
             bus.dispatch(Event::Connected(Connected::builder().build()));
             while futures::executor::block_on(section.drain()) == SectionDrain::Waiting {
-                // No space signal from a host-owned receiver: timer retry.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
@@ -5372,10 +5379,6 @@ mod tests {
 
     #[test]
     fn capture_state_is_released_when_the_bus_goes_idle() {
-        // The capture box exists only while a section is open or an event
-        // is retained: once the last section finishes with an empty queue,
-        // an idle bus retains no capture storage, and the sequence counter
-        // stays monotonic across the box being freed and rebuilt.
         let bus = CoreEventBus::new();
         let (channel, receiver) = ChannelEventHandler::with_capacity(1);
         let _subscription = bus.subscribe_handler(channel);
@@ -5517,12 +5520,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        // A refusing handler that owns another subscription: after the
-        // host unsubscribes it and releases its own reference, the
-        // retained entry holds the last one. Popping that entry runs
-        // the destructor, which unsubscribes the owned subscription
-        // and retakes the capture lock to notify progress — under the
-        // lock that deadlocks the drain.
+        // The retained entry holds the last reference to this handler.
         struct RefusingOwner(Mutex<Option<Subscription>>);
         impl EventHandler for RefusingOwner {
             fn handle_event(&self, _: Arc<Event>) {}
