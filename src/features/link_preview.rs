@@ -179,10 +179,17 @@ fn first_link_url(text: &str) -> Option<String> {
         };
         // A scheme glued to a preceding letter, digit or `+` belongs to a
         // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
+        // Skip the whole token: resuming after the scheme would preview a
+        // URL nested in its query instead of the next standalone one.
         if start > 0 {
             let prev = bytes[start - 1];
             if prev.is_ascii_alphanumeric() || prev == b'+' {
-                search_from = start + scheme_len;
+                let token_len = rest
+                    .find(|c: char| {
+                        c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
+                    })
+                    .unwrap_or(rest.len());
+                search_from = start + token_len;
                 continue;
             }
         }
@@ -2464,6 +2471,15 @@ mod tests {
         assert_eq!(
             first_link_url("skip shttp://example.com/a and pick https://example.com/b").as_deref(),
             Some("https://example.com/b")
+        );
+        // A URL nested in the rejected token's query is part of that token,
+        // not the next standalone link.
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
