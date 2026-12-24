@@ -98,6 +98,10 @@ pub enum DisconnectReason {
     StreamEnded,
     /// A transport-level read/IO error ended the connection.
     ReadError(String),
+    /// The client closed the socket after receiving a `<stream:error>` that
+    /// requires recycling the connection (e.g. `429`, `503`, other `5xx`, or
+    /// `xml-not-well-formed`).
+    StreamError { code: String },
     /// Local primary app-state initialization failed after authentication.
     /// The connection may be retried once its backend or key material recovers.
     PrimaryAppStateInitializationFailed,
@@ -116,6 +120,13 @@ impl std::fmt::Display for DisconnectReason {
             },
             Self::StreamEnded => write!(f, "stream ended (EOF)"),
             Self::ReadError(e) => write!(f, "read error: {e}"),
+            Self::StreamError { code } => {
+                if code.is_empty() {
+                    write!(f, "stream error")
+                } else {
+                    write!(f, "stream error: {code}")
+                }
+            }
             Self::PrimaryAppStateInitializationFailed => {
                 write!(f, "primary app-state initialization failed")
             }
@@ -140,8 +151,10 @@ impl DisconnectReason {
             // A Close frame with a normal / going-away / no code is graceful; any
             // other code (protocol/server error, restart, etc.) stays loud.
             Self::ServerClose { code, .. } => matches!(code, None | Some(1000) | Some(1001)),
-            // A transport read/IO error is a real failure — never quiet.
-            Self::ReadError(_) | Self::PrimaryAppStateInitializationFailed => false,
+            // A transport read/IO error or client-retired stream error is a real failure — never quiet.
+            Self::ReadError(_)
+            | Self::StreamError { .. }
+            | Self::PrimaryAppStateInitializationFailed => false,
             // Unknown reason: stay loud, don't assume it was benign.
             Self::Unknown => false,
         }
@@ -606,6 +619,25 @@ mod tests {
             serde_json::to_string(&reason).unwrap(),
             "\"primary_app_state_initialization_failed\""
         );
+    }
+
+    #[test]
+    fn stream_error_disconnect_reason_is_not_clean_and_serializes_code() {
+        let reason = DisconnectReason::StreamError {
+            code: "503".to_string(),
+        };
+        assert!(!reason.is_clean_shutdown());
+        assert_eq!(reason.to_string(), "stream error: 503");
+        assert_eq!(
+            serde_json::to_string(&reason).unwrap(),
+            r#"{"stream_error":{"code":"503"}}"#
+        );
+
+        let empty = DisconnectReason::StreamError {
+            code: String::new(),
+        };
+        assert!(!empty.is_clean_shutdown());
+        assert_eq!(empty.to_string(), "stream error");
     }
 
     #[test]

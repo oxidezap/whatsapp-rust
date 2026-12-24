@@ -3513,8 +3513,15 @@ async fn test_stream_error_neighbours_keep_their_events() {
 
 #[tokio::test]
 async fn test_stream_error_503_keeps_reconnect() {
+    use wacore::types::events::{Event, EventHandler};
+
     let client = create_offline_sync_test_client().await;
     client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client
+        .subscribe_handler(collector.clone() as Arc<dyn EventHandler>)
+        .detach();
+
     let node = NodeBuilder::new("stream:error").attr("code", "503").build();
     client.handle_stream_error(&node.as_node_ref()).await;
     assert!(
@@ -3539,6 +3546,25 @@ async fn test_stream_error_503_keeps_reconnect() {
         wacore::session_engine::lifecycle::CloseCause::Unexpected,
         "503 must report as an unexpected disconnect, not swallow the event"
     );
+    let events = collector.events();
+    let stream_errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &**event {
+            Event::StreamError(stream_error) => Some(stream_error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stream_errors.len(),
+        1,
+        "503 must dispatch exactly one StreamError, got {events:?}"
+    );
+    assert_eq!(stream_errors[0].code, "503");
+    let raw = stream_errors[0]
+        .raw
+        .as_ref()
+        .expect("503 StreamError must include the raw stanza");
+    assert_eq!(raw.tag, "stream:error");
 }
 
 /// Every 5xx outside 515/516 closes the socket; the penalty for a repeated
