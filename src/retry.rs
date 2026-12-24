@@ -3113,22 +3113,25 @@ impl Client {
         Some(permit)
     }
 
-    /// Acquire-before-spawn admission for one detached retry task. The
-    /// permit is acquired first; the callback then runs synchronously to
-    /// build the future, and this helper's detached wrapper owns the
-    /// permit guard until that future ends or is dropped. On saturation
-    /// the callback never runs, no task is spawned, and the aggregated
-    /// diagnostic is recorded instead.
-    pub(crate) fn spawn_admitted_retry_task<F, Fut>(&self, task: F) -> bool
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = ()> + wacore::runtime::Spawnable,
-    {
+    fn admit_retry_task(&self) -> Option<Arc<async_lock::SemaphoreGuardArc>> {
         let Some(permit) = self.try_acquire_retry_task_permit() else {
             self.record_retry_task_saturation();
+            return None;
+        };
+        Some(Arc::new(permit))
+    }
+
+    /// One slot covers the receipt and any retirement that outlives it.
+    /// At capacity the callback never runs and no task is spawned.
+    pub(crate) fn spawn_admitted_retry_task<F, Fut>(&self, task: F) -> bool
+    where
+        F: FnOnce(Arc<async_lock::SemaphoreGuardArc>) -> Fut,
+        Fut: Future<Output = ()> + wacore::runtime::Spawnable,
+    {
+        let Some(permit) = self.admit_retry_task() else {
             return false;
         };
-        let future = task();
+        let future = task(Arc::clone(&permit));
         self.runtime.spawn_detached(Box::pin(async move {
             let _permit = permit;
             future.await;
@@ -3161,6 +3164,19 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn handle_retry_receipt(
+        self: &Arc<Self>,
+        receipt: &Receipt,
+        node: &Arc<OwnedNodeRef>,
+    ) -> Result<(), RetryReceiptError> {
+        let Some(permit) = self.admit_retry_task() else {
+            return Ok(());
+        };
+        self.handle_admitted_retry_receipt(receipt, node, &permit)
+            .await
+    }
+
     /// Handle an inbound `<receipt type="retry">`.
     ///
     /// WA Web authorizes these through `isRetryEligible` (`WAWebApiMessageInfoStore`).
@@ -3172,10 +3188,11 @@ impl Client {
     /// `ALREADY_DELIVERED` and `DEVICE_NOT_RECIPIENT` need a per-(message, device)
     /// receipt store we do not keep, so they are a known parity gap, not enforced here.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.handle_receipt", level = "debug", skip_all, fields(chat = %receipt.source.chat.observe(), sender = %receipt.source.sender.observe(), count = tracing::field::Empty), err(Debug)))]
-    pub(crate) async fn handle_retry_receipt(
+    pub(crate) async fn handle_admitted_retry_receipt(
         self: &Arc<Self>,
         receipt: &Receipt,
         node: &Arc<OwnedNodeRef>,
+        permit: &Arc<async_lock::SemaphoreGuardArc>,
     ) -> Result<(), RetryReceiptError> {
         let Some(head) = self.parse_retry_receipt_head(receipt, node)? else {
             return Ok(());
@@ -3224,7 +3241,9 @@ impl Client {
                 Some(queued) => (&queued.receipt, &queued.node),
                 None => (receipt, node),
             };
-            if let Err(error) = self.process_retry_receipt(head, receipt, node).await
+            if let Err(error) = self
+                .process_retry_receipt(head, receipt, node, permit)
+                .await
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -3367,6 +3386,7 @@ impl Client {
         head: RetryReceiptHead,
         receipt: &Receipt,
         node: &Arc<OwnedNodeRef>,
+        permit: &Arc<async_lock::SemaphoreGuardArc>,
     ) -> Result<(), RetryReceiptError> {
         let nr = node.get();
         let RetryReceiptHead {
@@ -3709,7 +3729,7 @@ impl Client {
                         let groups = self.groups();
                         if tracked
                             && self
-                                .finish_pending_retry_retirement(&info.chat, deadline)
+                                .finish_pending_retry_retirement(&info.chat, deadline, permit)
                                 .await
                         {
                             return true;
@@ -9696,6 +9716,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn dispatched_retry_retires_with_the_last_available_permit() {
+        use wacore_binary::builder::NodeBuilder;
+        let client = retry_repair_client("last_retirement_slot").await;
+        let group = Jid::group("120363000000000333");
+        let key = group.to_string();
+        let participant = "1555000597@s.whatsapp.net";
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sender_key_status(&key, &[(participant, true)])
+            .await
+            .unwrap();
+        backend
+            .put_group_retirement_intent(&key, &[5; 16])
+            .await
+            .unwrap();
+        let id = "LAST-SLOT";
+        client.add_recent_message(&group, id, &hello(), None).await;
+        let _held: Vec<_> = (1..RETRY_TASK_CAPACITY)
+            .map(|_| client.try_acquire_retry_task_permit().unwrap())
+            .collect();
+        let node = NodeBuilder::new("receipt")
+            .attr("type", "retry")
+            .attr("from", &group)
+            .attr("id", id)
+            .attr("participant", participant)
+            .children([NodeBuilder::new("retry")
+                .attr("id", id)
+                .attr("count", "1")
+                .build()])
+            .build();
+        client.handle_receipt_inline(crate::test_utils::node_to_owned_ref(&node));
+        assert!(client.try_acquire_retry_task_permit().is_none());
+        let _released = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.retry_task_permits.acquire_arc(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            backend
+                .group_retirement_intent(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn saturated_retry_workers_leave_retirement_pending_for_the_next_receipt() {
         let client = retry_repair_client("saturated_retirement").await;
         let group: Jid = "120363000000000330@g.us".parse().unwrap();
@@ -12038,7 +12113,7 @@ pub(crate) mod tests {
             .collect();
 
         let calls_at_capacity = Arc::clone(&calls);
-        let spawned = client.spawn_admitted_retry_task(move || {
+        let spawned = client.spawn_admitted_retry_task(move |_| {
             calls_at_capacity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             async {}
         });
@@ -12060,7 +12135,7 @@ pub(crate) mod tests {
         let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
         let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
         let calls_below = Arc::clone(&calls);
-        let spawned = client.spawn_admitted_retry_task(move || {
+        let spawned = client.spawn_admitted_retry_task(move |_| {
             calls_below.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             async move {
                 let _ = started_tx.send(());

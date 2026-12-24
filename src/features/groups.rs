@@ -8741,11 +8741,11 @@ impl Client {
     }
 
     /// A recorded duty takes precedence over optional membership evidence.
-    /// At capacity it stays pending for the next receipt or removal.
     pub(crate) async fn finish_pending_retry_retirement(
         self: &Arc<Self>,
         jid: &Jid,
         deadline: impl Future<Output = ()> + Unpin,
+        permit: &Arc<async_lock::SemaphoreGuardArc>,
     ) -> bool {
         use futures::future::{Either, select};
         // Bound only the read. Once a write starts, a late completion must
@@ -8761,29 +8761,27 @@ impl Client {
         }
         let held = guard._guard;
         let (done, wait) = futures::channel::oneshot::channel();
-        // The write may outlive the receipt, so it owns a slot and the lock.
-        if self.spawn_admitted_retry_task(move || {
-            let client = Arc::clone(self);
-            let group = jid.clone();
-            async move {
-                let guard = GroupMetadataGuard {
-                    client: &client,
-                    jid: &group,
-                    _guard: held,
-                };
-                if let Err(error) = guard.force_retire_sender_key_on_remove().await {
-                    log::warn!(
-                        "Pending sender-key retirement failed for {}: {}",
-                        group.observe(),
-                        sender_key_failure_reason(&error)
-                    );
-                }
-                drop(guard);
-                let _ = done.send(());
+        let client = Arc::clone(self);
+        let group = jid.clone();
+        let permit = Arc::clone(permit);
+        self.runtime.spawn_detached(Box::pin(async move {
+            let _permit = permit;
+            let guard = GroupMetadataGuard {
+                client: &client,
+                jid: &group,
+                _guard: held,
+            };
+            if let Err(error) = guard.force_retire_sender_key_on_remove().await {
+                log::warn!(
+                    "Pending sender-key retirement failed for {}: {}",
+                    group.observe(),
+                    sender_key_failure_reason(&error)
+                );
             }
-        }) {
-            let _ = wait.await;
-        }
+            drop(guard);
+            let _ = done.send(());
+        }));
+        let _ = wait.await;
         true
     }
 
