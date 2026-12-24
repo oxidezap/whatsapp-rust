@@ -673,10 +673,14 @@ impl Client {
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .batches
-            .iter()
-            .map(|batch| batch.mutations.len())
-            .sum();
+            .as_ref()
+            .map_or(0, |queue| {
+                queue
+                    .batches
+                    .iter()
+                    .map(|batch| batch.mutations.len())
+                    .sum()
+            });
         // `get()`, not the builder: a report must not be what constructs the
         // processor, so an un-synced client still reports zero.
         let (app_state_key_cache, app_state_recovery_requests) =
