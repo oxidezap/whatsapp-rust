@@ -2368,6 +2368,10 @@ mod publication {
             self.after = self.stores.revisions();
         }
 
+        pub(super) fn unchanged(&self) -> bool {
+            self.before == self.stores.revisions()
+        }
+
         pub(super) fn matches(&self, info: &Arc<GroupRoutingInfo>) -> bool {
             self.stores
                 .backend
@@ -3985,11 +3989,12 @@ mod recovery_state {
                 .groups
                 .iter()
                 .position(|(g, _)| super::same_exact_jid(g, jid));
-            if matches!(event, Event::Check | Event::Matches(_)) {
-                if let Some(expected) = index.and_then(|i| reader.groups[i].1) {
-                    drop(registered);
-                    return matches!(event, Event::Matches(warm) if members(warm) == Some(expected));
-                }
+            let checking = matches!(event, Event::Check | Event::Matches(_));
+            if checking && let Some(expected) = index.and_then(|i| reader.groups[i].1) {
+                drop(registered);
+                return matches!(event, Event::Matches(warm) if members(warm) == Some(expected));
+            }
+            if checking {
                 return reader.allowlist == index.is_some();
             }
             let proof = match event {
@@ -3997,9 +4002,8 @@ mod recovery_state {
                 _ => None,
             };
             if proof.is_none() && same_cache != reader.allowlist {
-                if let Some(i) = index {
-                    reader.groups.swap_remove(i);
-                }
+                let Some(i) = index else { continue };
+                reader.groups.swap_remove(i);
             } else if let Some(i) = index {
                 reader.groups[i].1 = proof;
             } else {
@@ -4607,8 +4611,8 @@ impl<'a> Groups<'a> {
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map.clone());
         }
-        let (metadata, previous) = match start {
-            Start::Cold(guard) => (guard, None),
+        let (mut metadata, previous, unchanged) = match start {
+            Start::Cold(guard) => (guard, None, false),
             Start::Warm(cached) => {
                 let guard = self.client.lock_group_metadata(jid).await;
                 if !guard.matches_retry_snapshot(&cached).await {
@@ -4616,8 +4620,18 @@ impl<'a> Groups<'a> {
                         "group changed during retry".into(),
                     ));
                 }
+                let unchanged = cached.addressing_mode == mode
+                    && cached.participants == info.participants
+                    && wire_map.iter().all(|(lid, pn)| {
+                        cached
+                            .phone_jid_for_lid_user(lid)
+                            .is_none_or(|prior| same_participant_jid(prior, pn))
+                            && cached
+                                .lid_user_for_phone_user(&pn.user)
+                                .is_none_or(|prior| prior == lid)
+                    });
                 let previous = recovery_state::predecessor(self.client, jid, cached.info);
-                (guard, previous)
+                (guard, previous, unchanged)
             }
         };
         let check_generation = || {
@@ -4629,13 +4643,31 @@ impl<'a> Groups<'a> {
                 .ok_or(IqError::NotConnected)
         };
         check_generation()?;
-        // Cancellation during enrichment must release the lane without
-        // making a roster contradicted by this full reply usable again.
-        metadata.begin_retry_publication();
-        let mapping_valid = mapping?;
-        self.fill_routing_pns(&mut info, required_pn).await;
+        let mapping_valid = mapping.inspect_err(|_| metadata.begin_retry_publication())?;
+        // Quarantine contradicted membership before yielding. A removal is
+        // free to proceed during enrichment and supersedes this reply.
+        if mode == AddressingMode::Lid
+            && info
+                .participants
+                .iter()
+                .any(|p| p.is_lid() && info.phone_jid_for_lid_user(&p.user).is_none())
+        {
+            if !unchanged {
+                metadata.begin_retry_publication();
+            }
+            let checkpoint = metadata._guard.checkpoint();
+            drop(metadata);
+            self.fill_routing_pns(&mut info, required_pn).await;
+            metadata = self.client.lock_group_metadata(jid).await;
+            if !checkpoint.unchanged() {
+                return Err(GroupError::InvalidRequest(
+                    "group changed during phone lookup".into(),
+                ));
+            }
+        }
         let previous = previous.map(|prior| prior.for_reply(&info));
         check_generation()?;
+        metadata.begin_retry_publication();
         self.learn_wire_mappings(&wire_map).await;
         let preservation = metadata.retirement_preservation(info.addressing_mode).await;
         check_generation()?;
@@ -14231,11 +14263,28 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_retry_phone_lookup_cannot_restore_a_departed_member() {
-        check_interrupted_retry_lookup(false).await;
-        check_interrupted_retry_lookup(true).await;
+        check_interrupted_retry_lookup(LookupInterruption::Cancel).await;
+        check_interrupted_retry_lookup(LookupInterruption::Reconnect).await;
     }
 
-    async fn check_interrupted_retry_lookup(reconnect: bool) {
+    #[tokio::test]
+    async fn unchanged_retry_lookup_preserves_membership_on_cancellation() {
+        check_interrupted_retry_lookup(LookupInterruption::Unchanged).await;
+    }
+
+    #[tokio::test]
+    async fn peer_removal_can_preempt_retry_phone_lookup() {
+        check_interrupted_retry_lookup(LookupInterruption::Removal).await;
+    }
+
+    enum LookupInterruption {
+        Cancel,
+        Reconnect,
+        Unchanged,
+        Removal,
+    }
+
+    async fn check_interrupted_retry_lookup(interruption: LookupInterruption) {
         use wacore_binary::builder::NodeBuilder;
         let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
         let (entered, reading) = async_channel::bounded(1);
@@ -14249,8 +14298,13 @@ mod tests {
         crate::test_utils::wait_for_lid_pn_startup(&client).await;
         let group: Jid = "120363000000000286@g.us".parse().unwrap();
         let member = Jid::lid("100000000000101");
+        let unchanged = matches!(interruption, LookupInterruption::Unchanged);
         let old = Arc::new(GroupRoutingInfo::new(
-            vec![member.clone()],
+            if unchanged {
+                vec![Jid::lid("100000000000102"), Jid::lid("100000000000103")]
+            } else {
+                vec![member.clone()]
+            },
             AddressingMode::Lid,
         ));
         assert!(
@@ -14295,7 +14349,18 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        if reconnect {
+        if matches!(interruption, LookupInterruption::Removal) {
+            let mutation = client.lock_group_membership_change(&group, None, true);
+            tokio::pin!(mutation);
+            let guard = futures::poll!(&mut mutation);
+            assert!(
+                guard.is_ready(),
+                "optional lookup blocked membership change"
+            );
+            drop(guard);
+            release.send(()).await.unwrap();
+            assert!(task.await.unwrap().is_err());
+        } else if matches!(interruption, LookupInterruption::Reconnect) {
             client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
             release.send(()).await.unwrap();
             assert!(task.await.unwrap().is_err());
@@ -14311,6 +14376,18 @@ mod tests {
             assert!(task.await.unwrap_err().is_cancelled());
         }
         assert!(client.try_group_distribution_lock(&group).await.is_some());
+        if unchanged {
+            let retained = client.groups().retry_roster(&group).await.unwrap();
+            assert!(retained.same_roster(&old));
+            assert!(
+                client
+                    .groups()
+                    .retry_membership_agrees(&group, &retained, &old.participants[0])
+                    .await
+            );
+            assert_eq!(socket.sent_count(), 1);
+            return;
+        }
         assert!(client.groups().retry_roster(&group).await.is_none());
         assert!(
             !client
