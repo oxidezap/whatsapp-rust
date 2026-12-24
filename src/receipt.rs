@@ -516,9 +516,7 @@ impl OfflineReceiptBuffer {
         self.entries.push(info);
     }
 
-    /// Take every entry for a flush, stamped with the epoch a failed send
-    /// must still match to requeue. The backing capacity leaves with the
-    /// entries, so nothing is retained between offline windows.
+    /// Take every entry, stamped with the requeue epoch.
     fn take(&mut self) -> (u64, Vec<Arc<MessageInfo>>) {
         (self.epoch, std::mem::take(&mut self.entries))
     }
@@ -541,9 +539,7 @@ impl OfflineReceiptBuffer {
         self.entries = Vec::new();
     }
 
-    /// Put a failed flush's entries back ahead of anything buffered since
-    /// the take — they are the older receipts. Refused once a `clear` has
-    /// moved the epoch on.
+    /// Put failed entries back ahead of newer ones; refused after a clear.
     fn requeue(&mut self, epoch: u64, mut failed: Vec<Arc<MessageInfo>>) -> bool {
         if epoch != self.epoch {
             return false;
@@ -1263,8 +1259,7 @@ impl Client {
                 }
             }
             if !failed.is_empty() {
-                // Group-major collection, original arrival order restored:
-                // the requeued entries precede anything buffered since.
+                // Restore original arrival order.
                 failed.sort_unstable();
                 let failed = failed
                     .into_iter()

@@ -967,9 +967,7 @@ impl CoreEventBus {
                     .push(Arc::clone(&entry.handler));
             }
         }
-        let Some(pending) = refused else {
-            return None;
-        };
+        let pending = refused?;
         // A guaranteed refusal inside a section — or behind an already
         // retained event, whose ordering this event now shares — is
         // retained for the drain instead of dropped. The section owner
