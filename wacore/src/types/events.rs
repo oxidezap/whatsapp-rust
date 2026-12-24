@@ -1259,6 +1259,7 @@ impl GuaranteedSection {
     /// without waiting. Producers racing the drain against shutdown check
     /// this first, so a section that completed before shutdown fired is
     /// not reported abandoned.
+    #[inline(never)]
     pub fn completed_outcome(&mut self) -> Option<SectionDrain> {
         if let Some(outcome) = self.final_outcome {
             return Some(outcome);
@@ -1307,6 +1308,7 @@ impl GuaranteedSection {
     /// that must not stall past shutdown race this future against their
     /// shutdown signal. Unsubscribing releases the handler's retained
     /// events as dropped: there is nobody left to guarantee delivery to.
+    #[inline(never)]
     pub async fn drain(&mut self) -> SectionDrain {
         // A cached Dropped outcome still owes delivery of the retained
         // queue through this section's target; only Accepted is final
