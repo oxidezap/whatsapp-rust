@@ -109,20 +109,36 @@ impl AudioEndpoints {
     }
 }
 
-macro_rules! impl_media_builder_methods {
+macro_rules! impl_video_method {
     () => {
+        /// Enable video media with an encoded H.264 source and sink.
+        pub fn video<S, K>(mut self, source: S, sink: K) -> Self
+        where
+            S: VideoSource,
+            K: VideoSink,
+        {
+            self.video = Some(VideoEndpoints::new(source, sink));
+            self
+        }
+    };
+}
+
+macro_rules! impl_audio_transition_methods {
+    ($ready:ty) => {
         /// Provide the microphone source and speaker sink for the call. Channel senders and
         /// receivers implementing the corresponding endpoint traits can be passed directly.
-        pub fn audio<S, K>(mut self, source: S, sink: K) -> Self
+        ///
+        /// Consuming: returns the ready builder, the only phase that can `start`. There is no
+        /// ready-phase audio setter, so a second call does not silently replace the endpoints.
+        pub fn audio<S, K>(self, source: S, sink: K) -> $ready
         where
             S: AudioSource,
             K: AudioSink,
         {
-            self.audio = Some(AudioEndpoints::Pcm {
+            self.into_ready(AudioEndpoints::Pcm {
                 source: Arc::new(source),
                 sink: Arc::new(sink),
-            });
-            self
+            })
         }
 
         /// Like [`audio`](Self::audio), but negotiate standard Opus instead of MLOW.
@@ -130,16 +146,15 @@ macro_rules! impl_media_builder_methods {
         /// MLOW's decoder drops the peer's 10 ms frames at talkspurt starts, so the first second of
         /// what the callee says can go missing (#1098). Opus does not, and the native build decodes
         /// it with libopus.
-        pub fn audio_opus<S, K>(mut self, source: S, sink: K) -> Self
+        pub fn audio_opus<S, K>(self, source: S, sink: K) -> $ready
         where
             S: AudioSource,
             K: AudioSink,
         {
-            self.audio = Some(AudioEndpoints::PcmOpus {
+            self.into_ready(AudioEndpoints::PcmOpus {
                 source: Arc::new(source),
                 sink: Arc::new(sink),
-            });
-            self
+            })
         }
 
         /// Send and receive complete codec payloads instead of using the built-in PCM adapter.
@@ -161,27 +176,16 @@ macro_rules! impl_media_builder_methods {
         /// is to end this call and place a new one on the codec the peer named -- re-encoding in
         /// place does not resume the outbound audio, since the format this call was built with is
         /// what the engine compares against for its lifetime.
-        pub fn encoded_audio<S, K>(mut self, format: AudioFormat, source: S, sink: K) -> Self
+        pub fn encoded_audio<S, K>(self, format: AudioFormat, source: S, sink: K) -> $ready
         where
             S: EncodedAudioSource,
             K: EncodedAudioSink,
         {
-            self.audio = Some(AudioEndpoints::Encoded {
+            self.into_ready(AudioEndpoints::Encoded {
                 format,
                 source: Arc::new(source),
                 sink: Arc::new(sink),
-            });
-            self
-        }
-
-        /// Enable video media with an encoded H.264 source and sink.
-        pub fn video<S, K>(mut self, source: S, sink: K) -> Self
-        where
-            S: VideoSource,
-            K: VideoSink,
-        {
-            self.video = Some(VideoEndpoints::new(source, sink));
-            self
+            })
         }
     };
 }
@@ -470,14 +474,39 @@ async fn start_direct_accept(
     }
 }
 
-/// Builder returned by [`Voip::accept`](crate::Voip::accept). Holds the offer and, once
-/// [`audio`](Self::audio) is called, the source/sink; [`start`](Self::start) prepares the engine,
-/// sends the callee's `<preaccept>` then `<accept>`, and starts the media plane. Borrows the
-/// client so it can't outlive it.
+/// Builder returned by [`Voip::accept`](crate::Voip::accept). Holds the offer until
+/// [`audio`](Self::audio) consumes it into a [`ReadyAcceptCall`]; only the ready builder can
+/// [`start`](ReadyAcceptCall::start), which prepares the engine, sends the callee's
+/// `<preaccept>` then `<accept>`, and starts the media plane. Borrows the client so it can't
+/// outlive it.
+///
+/// ```compile_fail
+/// # fn no_audio<'a>(builder: whatsapp_rust::voip::AcceptCall<'a>) {
+/// let _future = builder.start();
+/// # }
+/// ```
 pub struct AcceptCall<'a> {
     pub(crate) client: &'a Client,
     pub(crate) incoming: &'a IncomingCall,
-    audio: Option<AudioEndpoints>,
+    video: Option<VideoEndpoints>,
+    local_only_on_cancel: bool,
+    #[cfg(test)]
+    cleanup_completed: Option<async_channel::Sender<()>>,
+}
+
+/// [`AcceptCall`] after [`audio`](AcceptCall::audio) supplied the endpoints. The audio pair is a
+/// plain field here, not an `Option`, so `start` needs no runtime presence check and a second
+/// audio call cannot replace the endpoints.
+///
+/// ```compile_fail
+/// # fn twice<'a>(builder: whatsapp_rust::voip::ReadyAcceptCall<'a>) {
+/// let _ready = builder.audio((), ());
+/// # }
+/// ```
+pub struct ReadyAcceptCall<'a> {
+    pub(crate) client: &'a Client,
+    pub(crate) incoming: &'a IncomingCall,
+    audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
     local_only_on_cancel: bool,
     #[cfg(test)]
@@ -509,7 +538,6 @@ impl<'a> AcceptCall<'a> {
         Self {
             client,
             incoming,
-            audio: None,
             video: None,
             local_only_on_cancel: false,
             #[cfg(test)]
@@ -523,7 +551,20 @@ impl<'a> AcceptCall<'a> {
         self
     }
 
-    impl_media_builder_methods!();
+    fn into_ready(self, audio: AudioEndpoints) -> ReadyAcceptCall<'a> {
+        ReadyAcceptCall {
+            client: self.client,
+            incoming: self.incoming,
+            audio,
+            video: self.video,
+            local_only_on_cancel: self.local_only_on_cancel,
+            #[cfg(test)]
+            cleanup_completed: self.cleanup_completed,
+        }
+    }
+
+    impl_audio_transition_methods!(ReadyAcceptCall<'a>);
+    impl_video_method!();
 
     /// End only local resources if this startup future is dropped.
     ///
@@ -532,6 +573,18 @@ impl<'a> AcceptCall<'a> {
     /// then completes synchronously on drop; an in-flight answer may still have reached the peer,
     /// so remote termination is unconfirmed. Explicit setup errors retain normal peer cleanup
     /// while the future is alive. This does not change the returned handle's lifetime policy.
+    #[must_use]
+    pub fn local_only_on_cancel(mut self) -> Self {
+        self.local_only_on_cancel = true;
+        self
+    }
+}
+
+impl<'a> ReadyAcceptCall<'a> {
+    impl_video_method!();
+
+    /// End only local resources if this startup future is dropped. See
+    /// [`AcceptCall::local_only_on_cancel`] for the full policy.
     #[must_use]
     pub fn local_only_on_cancel(mut self) -> Self {
         self.local_only_on_cancel = true;
@@ -554,8 +607,8 @@ impl<'a> AcceptCall<'a> {
         )
     )]
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
+        let audio = self.audio;
         if self.incoming.group.is_none() {
-            let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
             let mut handle = start_direct_accept(
                 self.client.direct_host()?,
                 self.incoming,
@@ -570,7 +623,6 @@ impl<'a> AcceptCall<'a> {
             return Ok(handle);
         }
 
-        let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
         let mut handle = start_group_accept(
             self.client.direct_host()?,
             self.incoming,
@@ -913,13 +965,27 @@ async fn build_accept_spec(
 }
 
 /// Builder returned by [`Voip::call`](crate::Voip::call). Mirrors [`AcceptCall`]:
-/// holds the peer and, once [`audio`](Self::audio) is called, the source/sink, then [`start`](Self::start)
-/// generates the callKey, encrypts it per peer device, sends the `<offer>`, and registers the call.
-/// Borrows the client so it can't outlive it.
+/// holds the peer until [`audio`](Self::audio) consumes it into a [`ReadyOutgoingCall`]; only the
+/// ready builder can [`start`](ReadyOutgoingCall::start), which generates the callKey, encrypts it
+/// per peer device, sends the `<offer>`, and registers the call. Borrows the client so it can't
+/// outlive it.
+///
+/// ```compile_fail
+/// # fn no_audio<'a>(builder: whatsapp_rust::voip::OutgoingCall<'a>) {
+/// let _future = builder.start();
+/// # }
+/// ```
 pub struct OutgoingCall<'a> {
     pub(crate) client: &'a Client,
     pub(crate) peer: &'a Jid,
-    audio: Option<AudioEndpoints>,
+    video: Option<VideoEndpoints>,
+}
+
+/// [`OutgoingCall`] after [`audio`](OutgoingCall::audio) supplied the endpoints.
+pub struct ReadyOutgoingCall<'a> {
+    pub(crate) client: &'a Client,
+    pub(crate) peer: &'a Jid,
+    audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
 }
 
@@ -928,12 +994,25 @@ impl<'a> OutgoingCall<'a> {
         Self {
             client,
             peer,
-            audio: None,
             video: None,
         }
     }
 
-    impl_media_builder_methods!();
+    fn into_ready(self, audio: AudioEndpoints) -> ReadyOutgoingCall<'a> {
+        ReadyOutgoingCall {
+            client: self.client,
+            peer: self.peer,
+            audio,
+            video: self.video,
+        }
+    }
+
+    impl_audio_transition_methods!(ReadyOutgoingCall<'a>);
+    impl_video_method!();
+}
+
+impl<'a> ReadyOutgoingCall<'a> {
+    impl_video_method!();
 
     /// Generate the callKey, encrypt it per peer device, send the `<offer>`, register the outgoing
     /// call, and return a dormant [`CallHandle`]. The initiator's relay is NOT in the offer; it
@@ -951,7 +1030,7 @@ impl<'a> OutgoingCall<'a> {
         )
     )]
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
-        let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
+        let audio = self.audio;
         let host = self.client.direct_host()?;
         let mut handle = start_direct_outgoing(host, self.peer, audio, self.video.take()).await?;
         handle.client = client_weak(self.client);
@@ -960,13 +1039,29 @@ impl<'a> OutgoingCall<'a> {
 }
 
 /// Builder for a native ad-hoc call with at least two remote users, or a group-bound call with at
-/// least one.
+/// least one. [`audio`](Self::audio) consumes it into a [`ReadyOutgoingGroupCall`]; only the ready
+/// builder can [`start`](ReadyOutgoingGroupCall::start).
+///
+/// ```compile_fail
+/// # fn no_audio<'a>(builder: whatsapp_rust::voip::OutgoingGroupCall<'a>) {
+/// let _future = builder.start();
+/// # }
+/// ```
 pub struct OutgoingGroupCall<'a> {
     client: &'a Client,
     targets: &'a [Jid],
     group_jid: Option<Jid>,
     exclude_local_user: bool,
-    audio: Option<AudioEndpoints>,
+    video: Option<VideoEndpoints>,
+}
+
+/// [`OutgoingGroupCall`] after [`audio`](OutgoingGroupCall::audio) supplied the endpoints.
+pub struct ReadyOutgoingGroupCall<'a> {
+    client: &'a Client,
+    targets: &'a [Jid],
+    group_jid: Option<Jid>,
+    exclude_local_user: bool,
+    audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
 }
 
@@ -977,7 +1072,6 @@ impl<'a> OutgoingGroupCall<'a> {
             targets,
             group_jid: None,
             exclude_local_user: false,
-            audio: None,
             video: None,
         }
     }
@@ -988,12 +1082,34 @@ impl<'a> OutgoingGroupCall<'a> {
         self
     }
 
-    impl_media_builder_methods!();
+    fn into_ready(self, audio: AudioEndpoints) -> ReadyOutgoingGroupCall<'a> {
+        ReadyOutgoingGroupCall {
+            client: self.client,
+            targets: self.targets,
+            group_jid: self.group_jid,
+            exclude_local_user: self.exclude_local_user,
+            audio,
+            video: self.video,
+        }
+    }
+
+    impl_audio_transition_methods!(ReadyOutgoingGroupCall<'a>);
+    impl_video_method!();
+}
+
+impl<'a> ReadyOutgoingGroupCall<'a> {
+    /// Bind the call to an existing WhatsApp group.
+    pub fn group(mut self, group_jid: Jid) -> Self {
+        self.group_jid = Some(group_jid);
+        self
+    }
+
+    impl_video_method!();
 
     /// Resolve all selected users/devices, send one call-scoped offer, wait for the authoritative
     /// relay snapshot, install a requested shared epoch, and start the group media driver.
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
-        let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
+        let audio = self.audio;
         let mut handle = start_group_call(
             self.client.direct_host()?,
             self.targets,
@@ -1340,10 +1456,25 @@ async fn start_group_call(
 }
 
 /// Builder for a call to the current remote roster of an existing WhatsApp group.
+/// [`audio`](Self::audio) consumes it into a [`ReadyGroupBoundCall`]; only the ready builder can
+/// [`start`](ReadyGroupBoundCall::start).
+///
+/// ```compile_fail
+/// # fn no_audio<'a>(builder: whatsapp_rust::voip::GroupBoundCall<'a>) {
+/// let _future = builder.start();
+/// # }
+/// ```
 pub struct GroupBoundCall<'a> {
     client: &'a Client,
     group_jid: &'a Jid,
-    audio: Option<AudioEndpoints>,
+    video: Option<VideoEndpoints>,
+}
+
+/// [`GroupBoundCall`] after [`audio`](GroupBoundCall::audio) supplied the endpoints.
+pub struct ReadyGroupBoundCall<'a> {
+    client: &'a Client,
+    group_jid: &'a Jid,
+    audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
 }
 
@@ -1352,16 +1483,29 @@ impl<'a> GroupBoundCall<'a> {
         Self {
             client,
             group_jid,
-            audio: None,
             video: None,
         }
     }
 
-    impl_media_builder_methods!();
+    fn into_ready(self, audio: AudioEndpoints) -> ReadyGroupBoundCall<'a> {
+        ReadyGroupBoundCall {
+            client: self.client,
+            group_jid: self.group_jid,
+            audio,
+            video: self.video,
+        }
+    }
+
+    impl_audio_transition_methods!(ReadyGroupBoundCall<'a>);
+    impl_video_method!();
+}
+
+impl<'a> ReadyGroupBoundCall<'a> {
+    impl_video_method!();
 
     /// Resolve the current group roster, exclude this account, and place one group-bound call.
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
-        let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
+        let audio = self.audio;
         let mut handle = start_group_bound_call(
             self.client.direct_host()?,
             self.group_jid,
@@ -1379,11 +1523,27 @@ impl<'a> GroupBoundCall<'a> {
 /// A pending admission keeps its captured heartbeat alive while `start()` waits. Once an
 /// authoritative group snapshot with relay material arrives, the same registered generation is
 /// promoted into the media driver without losing roster or key updates received in the meantime.
+/// [`audio`](Self::audio) consumes it into a [`ReadyCallLinkCall`]; only the ready builder can
+/// [`start`](ReadyCallLinkCall::start).
+///
+/// ```compile_fail
+/// # fn no_audio<'a>(builder: whatsapp_rust::voip::CallLinkCall<'a>) {
+/// let _future = builder.start();
+/// # }
+/// ```
 pub struct CallLinkCall<'a> {
     client: &'a Client,
     token_or_url: &'a str,
     media: CallLinkMedia,
-    audio: Option<AudioEndpoints>,
+    video: Option<VideoEndpoints>,
+}
+
+/// [`CallLinkCall`] after [`audio`](CallLinkCall::audio) supplied the endpoints.
+pub struct ReadyCallLinkCall<'a> {
+    client: &'a Client,
+    token_or_url: &'a str,
+    media: CallLinkMedia,
+    audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
 }
 
@@ -1393,16 +1553,30 @@ impl<'a> CallLinkCall<'a> {
             client,
             token_or_url,
             media,
-            audio: None,
             video: None,
         }
     }
 
-    impl_media_builder_methods!();
+    fn into_ready(self, audio: AudioEndpoints) -> ReadyCallLinkCall<'a> {
+        ReadyCallLinkCall {
+            client: self.client,
+            token_or_url: self.token_or_url,
+            media: self.media,
+            audio,
+            video: self.video,
+        }
+    }
+
+    impl_audio_transition_methods!(ReadyCallLinkCall<'a>);
+    impl_video_method!();
+}
+
+impl<'a> ReadyCallLinkCall<'a> {
+    impl_video_method!();
 
     /// Join, wait for admission when required, and attach the shared relay media engine.
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
-        let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
+        let audio = self.audio;
         let mut handle = start_call_link(
             self.client.direct_host()?,
             self.token_or_url,
@@ -6064,6 +6238,34 @@ mod tests {
                         "group call requires 2..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
                     )
         ));
+    }
+
+    #[tokio::test]
+    async fn builder_cycles_repeat_and_video_order_is_free() {
+        let client = make_client().await;
+        let peer = Jid::new("222222222222222", Server::Lid);
+        for i in 0..16 {
+            let (_mic_tx, mic_rx) = async_channel::unbounded::<Vec<i16>>();
+            let (speaker_tx, _speaker_rx) = async_channel::unbounded::<Vec<i16>>();
+            let voip = client.voip();
+            let builder = voip.call(&peer);
+            let new_size = size_of_val(&builder);
+            let ready = if i % 2 == 0 {
+                let (_video_tx, video_rx) = async_channel::unbounded::<Vec<u8>>();
+                let (sink_tx, _sink_rx) = async_channel::unbounded::<VideoFrame>();
+                builder.video(video_rx, sink_tx).audio(mic_rx, speaker_tx)
+            } else {
+                let ready = builder.audio(mic_rx, speaker_tx);
+                let (_video_tx, video_rx) = async_channel::unbounded::<Vec<u8>>();
+                let (sink_tx, _sink_rx) = async_channel::unbounded::<VideoFrame>();
+                ready.video(video_rx, sink_tx)
+            };
+            assert!(
+                size_of_val(&ready) >= new_size,
+                "ready builder at cycle {i} must not shrink below the pre-audio builder"
+            );
+            drop(ready);
+        }
     }
 
     #[test]
