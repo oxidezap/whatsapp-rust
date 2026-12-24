@@ -1242,7 +1242,7 @@ impl Client {
         let mut primary_failure: Option<crate::store::error::StoreError> = None;
         let mut alternate_failure: Option<crate::store::error::StoreError> = None;
         let mut mapping_failure: Option<crate::store::error::StoreError> = None;
-        let mut alternate_read_done = false;
+        let mut alternate_read: Option<String> = None;
         let primary = match buffered {
             Some(s) => Some(s),
             None => match backend
@@ -1272,8 +1272,8 @@ impl Client {
                 };
                 match alternate_jid {
                     Some(alternate) => {
-                        alternate_read_done = true;
                         let alternate_str = alternate.to_non_ad_string();
+                        alternate_read = Some(alternate_str.clone());
                         match self
                             .msg_secret_buffer
                             .lookup(&chat_str, &alternate_str, target_id)
@@ -1314,28 +1314,43 @@ impl Client {
                 // yet. Read it now, under the recovered identity, before
                 // the resolver: otherwise a stored secret sits unread
                 // while the caller is told it is missing.
+                // Skipping is keyed by identity, not by a done flag: the
+                // mapping can change between the two reads, and a secret
+                // stored under the new identity must not be skipped just
+                // because the old one was already consulted (and its
+                // failure, if any, belongs to the old identity's read).
                 let recovered = match &alternate_jid {
-                    Some(jid) if !alternate_read_done => {
+                    Some(jid) => {
                         let alternate_str = jid.to_non_ad_string();
-                        match self
-                            .msg_secret_buffer
-                            .lookup(&chat_str, &alternate_str, target_id)
-                            .map(|(secret, _)| secret)
-                        {
-                            Some(s) => Some(s),
-                            None => match backend
-                                .get_msg_secret(&chat_str, &alternate_str, target_id)
-                                .await
+                        if alternate_read.as_deref() == Some(alternate_str.as_str()) {
+                            None
+                        } else {
+                            match self
+                                .msg_secret_buffer
+                                .lookup(&chat_str, &alternate_str, target_id)
+                                .map(|(secret, _)| secret)
                             {
-                                Ok(found) => found,
-                                Err(e) => {
-                                    alternate_failure = Some(e);
-                                    None
+                                Some(s) => {
+                                    alternate_failure = None;
+                                    Some(s)
                                 }
-                            },
+                                None => match backend
+                                    .get_msg_secret(&chat_str, &alternate_str, target_id)
+                                    .await
+                                {
+                                    Ok(found) => {
+                                        alternate_failure = None;
+                                        found
+                                    }
+                                    Err(e) => {
+                                        alternate_failure = Some(e);
+                                        None
+                                    }
+                                },
+                            }
                         }
                     }
-                    _ => None,
+                    None => None,
                 };
                 let alternate = alternate_jid.map(|jid| jid.to_non_ad_string());
                 match recovered {
@@ -1832,9 +1847,6 @@ mod wasa_live_root_tests {
     }
     #[tokio::test]
     async fn recovered_mapping_reads_the_alternate_secret() {
-        use wacore::store::traits::{MsgSecretStore as _, ProtocolStore as _};
-        use wacore_binary::JidExt as _;
-
         let failing = Arc::new(AtomicBool::new(false));
         let gate_enabled = Arc::new(AtomicBool::new(false));
         let (unpark, parked) = async_channel::bounded(1);
@@ -1849,6 +1861,15 @@ mod wasa_live_root_tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        // Startup warming runs to completion before the seed lands, so it
+        // cannot cache the row and skip the backend reads below.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lid-pn startup warm-up must finish");
         // Seed after creation so startup cache warming cannot see the row:
         // the first mapping read must miss the cache and hit the backend.
         inner
@@ -1884,10 +1905,7 @@ mod wasa_live_root_tests {
         // once the failure flag drops, succeeds with the alternate. The
         // secret stored under that alternate must then be read, not
         // reported missing behind the resolver's miss.
-        tokio::time::timeout(std::time::Duration::from_secs(10), entry.recv())
-            .await
-            .expect("second mapping read must park")
-            .expect("entered signal");
+        entry.recv().await.expect("second mapping read must park");
         failing.store(false, Ordering::SeqCst);
         unpark.send(()).await.unwrap();
         let (author, secret) = task
@@ -1896,5 +1914,81 @@ mod wasa_live_root_tests {
             .expect("recovered alternate secret resolves");
         assert_eq!(author.to_non_ad_string(), "15550000001@s.whatsapp.net");
         assert_eq!(secret.as_slice(), &[7u8; 32]);
+    }
+    #[tokio::test]
+    async fn mapping_identity_change_between_reads_reads_the_new_alternate() {
+        // The alternate identity is read twice in one lookup (once for the
+        // alternate secret read, once for the resolver). If the mapping
+        // changes in between, the recovered identity's stored secret must
+        // be read instead of being skipped behind the first identity's
+        // miss. The gate parks the alternate read under the first identity
+        // while the test rewrites the mapping, so the change lands
+        // deterministically between the two mapping reads.
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        let (mut probe, _) = ProbeBackend::new();
+        let inner = probe.backend.clone();
+        probe.gate_method = "get_msg_secret";
+        probe.gate_skip = 1;
+        probe.gate_once = true;
+        probe.gate_enabled = Some(Arc::clone(&gate_enabled));
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lid-pn startup warm-up must finish");
+        inner
+            .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+                lid: "10000000001".into(),
+                phone_number: "15550000001".into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        inner
+            .put_msg_secret(
+                "12020700001@g.us",
+                "10000000002@lid",
+                "IDENTITY-CHANGE",
+                &[9u8; 32],
+            )
+            .await
+            .unwrap();
+        gate_enabled.store(true, Ordering::SeqCst);
+        let chat: Jid = "12020700001@g.us".parse().unwrap();
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            let mut key = wa::MessageKey::default();
+            key.id = Some("IDENTITY-CHANGE".into());
+            key.participant = Some("15550000001@s.whatsapp.net".into());
+            task_client.resolve_outgoing_addon_parent(&chat, &key).await
+        });
+        entry
+            .recv()
+            .await
+            .expect("alternate read under the first identity must park");
+        client
+            .add_lid_pn_mapping(
+                "10000000002",
+                "15550000001",
+                wacore::types::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        unpark.send(()).await.unwrap();
+        let (author, secret) = task
+            .await
+            .expect("resolve task")
+            .expect("secret under the recovered identity resolves");
+        assert_eq!(author.to_non_ad_string(), "15550000001@s.whatsapp.net");
+        assert_eq!(secret.as_slice(), &[9u8; 32]);
     }
 }
