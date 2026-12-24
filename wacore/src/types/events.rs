@@ -1529,9 +1529,6 @@ impl Drop for GuaranteedSection {
             self.close();
         }
         if self.final_outcome.is_none() {
-            // Abandoned section: its retained events stay queued for the
-            // next drain, and its overflow records may now be pruned —
-            // no producer will report this section's outcome.
             let _ = self.finish(SectionDrain::Dropped);
         }
     }

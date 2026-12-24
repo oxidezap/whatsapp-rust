@@ -454,10 +454,6 @@ async fn expired_status_is_dropped_on_the_receive_path_using_its_instance_clock(
     }
 }
 
-/// A repeat preview adds its count however late it lands on the instance
-/// monotonic clock: there is no accumulation window to fall out of, and no
-/// repeat sends a batch of its own. Frame counts, not coordinator beliefs,
-/// are what the assertions read.
 #[tokio::test]
 async fn offline_preview_accumulates_however_late_it_lands() {
     let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());

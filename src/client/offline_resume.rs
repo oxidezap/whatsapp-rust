@@ -1416,9 +1416,6 @@ mod tests {
         );
     }
 
-    /// A repeat preview adds to the announcement however late it lands:
-    /// there is no accumulation window to fall out of, and no repeat can
-    /// claim another first batch.
     #[test]
     fn repeated_previews_always_accumulate() {
         let coord = OfflineBatchCoordinator::new();
