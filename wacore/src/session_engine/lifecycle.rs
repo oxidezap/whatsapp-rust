@@ -1325,8 +1325,8 @@ mod tests {
 
     #[test]
     fn the_close_cause_stays_packed_inside_the_snapshot() {
-        assert_eq!(std::mem::size_of::<CloseCause>(), 2);
+        assert_eq!(size_of::<CloseCause>(), 2);
         #[cfg(target_pointer_width = "64")]
-        assert!(std::mem::size_of::<LifecycleSnapshot>() <= 64);
+        assert!(size_of::<LifecycleSnapshot>() <= 64);
     }
 }
