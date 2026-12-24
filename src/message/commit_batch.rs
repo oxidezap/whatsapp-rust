@@ -2559,7 +2559,17 @@ impl Client {
             self.inbound_commit_batch.clear_failed_delivered(&pending);
             let siblings = self.inbound_commit_batch.take_failed_siblings(&pending);
             if !siblings.is_empty() {
-                Box::pin(self.replay_pending_batch(Arc::from(siblings), true)).await;
+                let client = Arc::downgrade(self);
+                let guard = scopeguard::guard(siblings.clone(), move |entries| {
+                    if let Some(client) = client.upgrade() {
+                        client
+                            .inbound_commit_batch
+                            .retain_failed_publication(&entries);
+                    }
+                });
+                if Box::pin(self.replay_pending_batch(Arc::from(siblings), true)).await {
+                    scopeguard::ScopeGuard::into_inner(guard);
+                }
             }
             self.complete_dispatch_publication(
                 publication,
