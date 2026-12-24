@@ -365,6 +365,8 @@ fn group_audience_envelope_roundtrips_and_keeps_legacy_records_absent() {
 #[cfg(test)]
 #[tokio::test]
 async fn audience_rebind_unions_devices_for_the_same_payload_only() {
+    use wacore::proto_helpers::MessageBuilderExt;
+
     let client = crate::test_utils::create_test_client().await;
     let group: Jid = "120363000000000001@g.us".parse().unwrap();
     let first = Jid::pn_device("10001", 2);
