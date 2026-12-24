@@ -1097,6 +1097,12 @@ impl Client {
     fn spawn_link_preview_settings_backfill(
         &self,
         guard: SettingsBackfillGuard,
+        // Async callers are already inside the executor, so they take
+        // the guaranteed spawn: a runtime that never overrode the
+        // best-effort path must still settle on first async use.
+        // Synchronous getters may run on any thread and stay
+        // best-effort.
+        guaranteed: bool,
     ) -> Option<event_listener::EventListener> {
         let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
             guard.release_without_cooldown();
@@ -1106,10 +1112,16 @@ impl Client {
         // listener created after that notify would wait forever.
         let done = self.link_preview_state().settings_backfill.done.listen();
         let claim = guard.claim_id();
-        let spawned = self.runtime.try_spawn_detached(Box::pin(async move {
+        let task = Box::pin(async move {
             let settled = client.run_link_preview_settings_backfill().await;
             guard.settle(settled);
-        }));
+        });
+        let spawned = if guaranteed {
+            self.runtime.spawn_detached(task);
+            true
+        } else {
+            self.runtime.try_spawn_detached(task)
+        };
         if spawned {
             Some(done)
         } else {
@@ -1146,7 +1158,7 @@ impl Client {
                 .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
             {
                 SettingsBackfillClaim::Run(guard) => {
-                    match self.spawn_link_preview_settings_backfill(guard) {
+                    match self.spawn_link_preview_settings_backfill(guard, true) {
                         Some(done) => done.await,
                         None => return,
                     }
@@ -1177,7 +1189,7 @@ impl Client {
         else {
             return;
         };
-        let _ = self.spawn_link_preview_settings_backfill(guard);
+        let _ = self.spawn_link_preview_settings_backfill(guard, false);
     }
 
     async fn wait_for_pending(

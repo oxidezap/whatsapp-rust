@@ -6470,13 +6470,6 @@ impl Client {
                     && !list.has_more_patches
                     && (regular_whole_replay_served || new_state.version == 0)
                 {
-                    // The whole collection was replayed from a
-                    // snapshot or genesis (or it is empty at
-                    // genesis), link-preview settings included; no
-                    // backfill replay is owed for this account,
-                    // whatever the assignments finish below makes of
-                    // the outcome. A patches-only answer from a saved
-                    // cursor proves no such replay and does not mark.
                     self.note_regular_snapshot_applied().await;
                 }
                 if name == WAPatchName::Regular && !list.has_more_patches {
