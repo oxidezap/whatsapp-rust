@@ -20398,17 +20398,24 @@ mod tests {
             blocked.is_finished(),
             "cold send must fail on the bounded routing wait"
         );
-        // Either lock can be the one that times out (metadata guard on the
-        // cold path, distribution lock on the warm path), so pin the
-        // refusal text rather than the variant that carried it.
+        // The cold path times out in the metadata guard before the send
+        // reaches its own distribution lock, so the refusal arrives typed
+        // as a group-query failure wrapping the lock timeout, not as a
+        // send-preparation failure. Pin that classification.
         match blocked.await.expect("blocked task must not panic") {
-            Err(error) => {
+            Err(SendError::GroupQuery(group)) => {
+                let GroupError::Internal(inner) = group.as_ref() else {
+                    panic!("cold send must fail in the metadata guard, got: {group:?}");
+                };
                 assert!(
-                    error.to_string().contains("distribution lock"),
-                    "unexpected cold-send error: {error}"
+                    matches!(
+                        inner.downcast_ref::<SendInternalError>(),
+                        Some(SendInternalError::GroupDistributionLockTimeout)
+                    ),
+                    "unexpected cold-send error: {inner}"
                 );
             }
-            Ok(_) => panic!("cold send must fail closed"),
+            other => panic!("cold send must fail closed, got: {other:?}"),
         }
         assert_eq!(
             scheduled_message_frame_count(&fixture.transport, "BLOCKED-SEND").await,

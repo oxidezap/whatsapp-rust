@@ -1232,6 +1232,10 @@ impl Client {
             .msg_secret_buffer
             .lookup(&chat_str, &author_str, target_id)
             .map(|(secret, _)| secret);
+        // A store failure is not a miss. Keep the first one: if every
+        // fallback also misses, the caller gets that store error instead of
+        // a MissingMaterial refusal that claims no secret was stored.
+        let mut store_failure: Option<crate::store::error::StoreError> = None;
         let secret = match buffered {
             Some(s) => Some(s),
             None => match backend
@@ -1239,12 +1243,19 @@ impl Client {
                 .await
             {
                 Ok(Some(s)) => Some(s),
-                Ok(None) => self
+                Ok(None) => match self
                     .alternate_msg_secret_lookup(&backend, &chat_str, &author, target_id)
                     .await
-                    .unwrap_or(None),
+                {
+                    Ok(found) => found,
+                    Err(e) => {
+                        store_failure = Some(e);
+                        None
+                    }
+                },
                 Err(e) => {
                     log::warn!("backend error reading message_secret for addon send: {e:?}");
+                    store_failure = Some(e);
                     None
                 }
             },
@@ -1252,27 +1263,38 @@ impl Client {
         let secret = match secret {
             Some(s) => s,
             None => {
-                let alternate = self
-                    .alternate_msg_secret_jid(&author)
+                let alternate = match self.alternate_msg_secret_jid(&author).await {
+                    Ok(Some(jid)) => Some(jid.to_non_ad_string()),
+                    Ok(None) => None,
+                    Err(e) => {
+                        store_failure.get_or_insert(e);
+                        None
+                    }
+                };
+                match self
+                    .resolve_msg_secret_via_app(
+                        &chat_str,
+                        &author_str,
+                        alternate.as_deref(),
+                        target_id,
+                    )
                     .await
-                    .ok()
-                    .flatten()
-                    .map(|j| j.to_non_ad_string());
-                self.resolve_msg_secret_via_app(
-                    &chat_str,
-                    &author_str,
-                    alternate.as_deref(),
-                    target_id,
-                )
-                .await
-                .map(|found| found.secret.to_vec())
-                .ok_or_else(|| {
-                    SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
-                        crate::error::MissingMaterial::StoredMessageSecret {
-                            target_id: target_id.to_owned(),
-                        },
-                    ))
-                })?
+                    .map(|found| found.secret.to_vec())
+                {
+                    Some(s) => s,
+                    None => {
+                        return Err(match store_failure {
+                            Some(e) => SendError::Store(wacore::error::BoxedErrorSource::new(e)),
+                            None => SendError::InvalidRequest(
+                                crate::error::InvalidSendRequest::MissingMaterial(
+                                    crate::error::MissingMaterial::StoredMessageSecret {
+                                        target_id: target_id.to_owned(),
+                                    },
+                                ),
+                            ),
+                        });
+                    }
+                }
             }
         };
         Ok((author, secret))
@@ -1668,5 +1690,23 @@ mod wasa_live_root_tests {
             .encrypt_wasa_message(&muse_bot, "M-PROMPT", &ordinary_prompt, None)
             .await;
         assert!(prompt_err.is_err());
+    }
+    #[tokio::test]
+    async fn store_failure_is_not_reported_as_a_missing_secret() {
+        let (mut probe, _) = ProbeBackend::new();
+        probe.fail_before_method = Some(("get_msg_secret", Arc::new(AtomicBool::new(true))));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let chat: Jid = "12020700001@g.us".parse().unwrap();
+        let mut key = wa::MessageKey::default();
+        key.id = Some("STORE-FAIL-SECRET".into());
+        key.participant = Some("15550000001@s.whatsapp.net".into());
+        let error = client
+            .resolve_outgoing_addon_parent(&chat, &key)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::SendError::Store(_)),
+            "a failing secret store must surface as Store, got {error:?}"
+        );
     }
 }

@@ -184,7 +184,9 @@ impl std::fmt::Display for RecipientRequirement {
 }
 
 /// Material the send path needed from the caller or from stored state and
-/// did not have. Nothing was encrypted or sent.
+/// did not have. The refusal lands before publication, but not always
+/// before preparation: comment creation, for one, encrypts the body before
+/// the thread author LID check runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissingMaterial {
     StoredMessageSecret { target_id: String },
@@ -240,12 +242,21 @@ impl std::fmt::Display for MissingMaterial {
 /// An argument value the send path refused before doing any work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidArgument {
-    MessageSecretLength { got: usize },
+    MessageSecretLength {
+        got: usize,
+    },
     RetryCountOutOfRange,
-    ExtraStanzaChildReserved { tag: String },
-    ExtraStanzaChildConflicts { tag: String },
+    ExtraStanzaChildReserved {
+        tag: String,
+    },
+    ExtraStanzaChildConflicts {
+        tag: String,
+    },
     StanzaIdOverrideNotAllowed,
     RevokeStanzaIdMustDiffer,
+    /// Late refusal, not upfront validation: the stanza is already built
+    /// and its state already confirmed when the duplicate ack waiter is
+    /// found, so this variant must not be read as "rejected before work".
     MessageIdAlreadyPendingAck,
     GroupHistoryRetryRecordTooLarge,
     RecipientOnlyForDirectRetransmission,
@@ -365,8 +376,15 @@ impl std::fmt::Display for InvalidSendRequest {
                     f.write_str("target message key missing participant and remote_jid")
                 }
             },
+            // The payload keeps the rejected input for matching. Rendering
+            // redacts it like a refused address: a malformed JID string can
+            // still carry a phone number.
             Self::InvalidKeyFieldValue { field, value } => {
-                write!(f, "invalid {field} in target key: {value}")
+                write!(
+                    f,
+                    "invalid {field} in target key: {}",
+                    wacore_binary::jid::observe_str(value)
+                )
             }
             Self::EmptyField(field) => write!(f, "{field}"),
             // The payload keeps the raw address for matching. Rendering
@@ -701,6 +719,29 @@ mod boxed_source_tests {
             error
                 .sources()
                 .any(|source| source.is::<crate::ClientError>())
+        );
+    }
+    #[test]
+    #[cfg(not(feature = "tracing-pii"))]
+    fn invalid_key_field_value_redacts_the_rejected_input() {
+        let raw = "15550000001@not-a-jid";
+        let reason = crate::error::InvalidSendRequest::InvalidKeyFieldValue {
+            field: crate::error::KeyField::Participant,
+            value: raw.to_owned(),
+        };
+        assert!(!reason.to_string().contains("15550000001"));
+        assert!(!format!("{reason:?}").contains("15550000001"));
+        let error = crate::SendError::InvalidRequest(reason);
+        assert!(!error.to_string().contains("15550000001"));
+        assert!(!format!("{error:?}").contains("15550000001"));
+        assert!(
+            matches!(
+                error,
+                crate::SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::InvalidKeyFieldValue { value, .. }
+                ) if value == raw
+            ),
+            "the payload still carries the rejected input for matching"
         );
     }
 }
