@@ -673,9 +673,38 @@ impl Client {
             );
             self.clear_offline_receipt_buffer();
         }
+        let mut section = self.core.event_bus.begin_guaranteed_section();
         self.core.event_bus.dispatch(Event::OfflineSyncCompleted(
             OfflineSyncCompleted::builder().count(count).build(),
         ));
+        if section.completed_outcome().is_none()
+            && let Some(client) = self.self_weak.get().and_then(|w| w.upgrade())
+        {
+            let client = Arc::downgrade(&client);
+            self.runtime
+                .spawn(Box::pin(async move {
+                    loop {
+                        let Some(client) = client.upgrade() else {
+                            return;
+                        };
+                        if client.shutdown_signal().is_fired()
+                            || client
+                                .drain_guaranteed_section_bounded(
+                                    client.core.event_bus.begin_retained_drain_section(),
+                                    Duration::from_secs(5),
+                                )
+                                .await
+                            || client.core.event_bus.captured_pending() == 0
+                        {
+                            return;
+                        }
+                        let runtime = client.runtime.clone();
+                        drop(client);
+                        runtime.sleep(Duration::from_millis(50)).await;
+                    }
+                }))
+                .detach();
+        }
         // Notified last, so a waiter that wakes on it can already see the
         // event: the notifier is the coarser signal and firing it first left a
         // window where the drain looked finished and its event had not been

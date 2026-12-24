@@ -2426,7 +2426,6 @@ impl Client {
                         .spawn(Box::pin(async move {
                             let mut ack_tx = ack_tx;
                             let mut section = section;
-                            let mut tail = false;
                             loop {
                                 let Some(client) = client.upgrade() else {
                                     return;
@@ -2449,27 +2448,13 @@ impl Client {
                                         if let Some(tx) = ack_tx.take() {
                                             let _ = tx.send(true);
                                         }
-                                        if client.core.event_bus.captured_pending() == 0 {
-                                            return;
-                                        }
-                                        // Events retained past this
-                                        // section (e.g. offline-sync
-                                        // completion queued behind it)
-                                        // may have no drainer of their own.
-                                        tail = true;
-                                        section =
-                                            client.core.event_bus.begin_retained_drain_section();
+                                        return;
                                     }
                                     wacore::types::events::SectionDrain::Dropped => {
                                         if let Some(tx) = ack_tx.take() {
                                             let _ = tx.send(false);
                                         }
-                                        if tail || client.core.event_bus.captured_pending() == 0 {
-                                            return;
-                                        }
-                                        tail = true;
-                                        section =
-                                            client.core.event_bus.begin_retained_drain_section();
+                                        return;
                                     }
                                     wacore::types::events::SectionDrain::Waiting => {}
                                 }
