@@ -169,11 +169,11 @@ pub enum RecipientRequirement {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MissingMaterial {
     #[error(
-        "no messageSecret stored for target {target_id}; the parent message was not          captured (received before this session, or msg_secret_policy disabled without          a resolver)"
+        "no messageSecret stored for target {target_id}; the parent message was not captured (received before this session, or msg_secret_policy disabled without a resolver)"
     )]
     StoredMessageSecret { target_id: String },
     #[error(
-        "community announcement group edits require EditRequest::with_secret and the          original message secret"
+        "community announcement group edits require EditRequest::with_secret and the original message secret"
     )]
     OriginalMessageSecret,
     #[error("scheduled repair needs a reveal envelope")]
@@ -185,7 +185,7 @@ pub enum MissingMaterial {
     #[error("creation send did not report a sender identity")]
     SenderIdentity,
     #[error(
-        "cannot send status: device has no LID yet. Finish pairing / LID migration          before posting status."
+        "cannot send status: device has no LID yet. Finish pairing / LID migration before posting status."
     )]
     OwnLid,
     #[error("no LID for the comment thread author")]
@@ -193,7 +193,7 @@ pub enum MissingMaterial {
     #[error("a direct retransmission to another local device requires a recipient")]
     RetransmissionRecipient,
     #[error(
-        "send_message to status@broadcast requires          reaction_message.key.participant = status author (user JID).          Use client.status() for posting new statuses."
+        "send_message to status@broadcast requires reaction_message.key.participant = status author (user JID). Use client.status() for posting new statuses."
     )]
     StatusReactionAuthor,
 }
@@ -212,12 +212,10 @@ pub enum InvalidArgument {
     RetryCountOutOfRange,
     #[error("extra stanza child <{tag}> is reserved by the send pipeline")]
     ExtraStanzaChildReserved { tag: String },
-    #[error(
-        "extra stanza child <{tag}> conflicts with the one this send derives from the          message"
-    )]
+    #[error("extra stanza child <{tag}> conflicts with the one this send derives from the message")]
     ExtraStanzaChildConflicts { tag: String },
     #[error(
-        "status posts do not accept a stanza_id override; revokes/reactions do not          accept a message_id override"
+        "status posts do not accept a stanza_id override; revokes/reactions do not accept a message_id override"
     )]
     StanzaIdOverrideNotAllowed,
     #[error("status revoke stanza ID must differ from the revoked message ID")]
@@ -633,5 +631,48 @@ mod boxed_source_tests {
             ),
             "the payload still carries the rejected input for matching"
         );
+    }
+    #[test]
+    fn long_refusal_messages_render_with_single_spaces() {
+        use crate::error::{InvalidArgument, MissingMaterial};
+        // The multi-line literals used to join with a backslash
+        // continuation. Pin the exact joined phrases so a formatter or
+        // derive change that reintroduces runs of spaces fails here.
+        let cases: [(String, &str); 6] = [
+            (
+                MissingMaterial::StoredMessageSecret {
+                    target_id: "TARGET".into(),
+                }
+                .to_string(),
+                "was not captured (received before this session, or msg_secret_policy disabled without a resolver)",
+            ),
+            (
+                MissingMaterial::OriginalMessageSecret.to_string(),
+                "require EditRequest::with_secret and the original message secret",
+            ),
+            (
+                MissingMaterial::OwnLid.to_string(),
+                "Finish pairing / LID migration before posting status.",
+            ),
+            (
+                MissingMaterial::StatusReactionAuthor.to_string(),
+                "requires reaction_message.key.participant = status author (user JID). Use client.status() for posting new statuses.",
+            ),
+            (
+                InvalidArgument::ExtraStanzaChildConflicts { tag: "biz".into() }.to_string(),
+                "conflicts with the one this send derives from the message",
+            ),
+            (
+                InvalidArgument::StanzaIdOverrideNotAllowed.to_string(),
+                "revokes/reactions do not accept a message_id override",
+            ),
+        ];
+        for (rendered, phrase) in cases {
+            assert!(
+                rendered.contains(phrase),
+                "expected {phrase:?} in {rendered:?}"
+            );
+            assert!(!rendered.contains("  "), "double space in {rendered:?}");
+        }
     }
 }
