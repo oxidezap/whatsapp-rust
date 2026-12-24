@@ -72,7 +72,8 @@ impl std::fmt::Debug for ProfiledHttpClient {
 /// which keeps paying the vtable and the `async_trait` future box by design.
 /// The ureq adapter this crate ships by default gets a typed variant instead,
 /// dispatched by match with no vtable hop and no boxed future, and the mobile
-/// media profile wraps either arm without erasing it. Internal callers use the
+/// media profile wraps either arm behind one erased wrapper (see the
+/// [`AnyHttpClient::Profiled`] variant). Internal callers use the
 /// inherent methods, which mirror the trait one for one; the trait impl below
 /// forwards to them, so an `AnyHttpClient` can still cross an erased boundary
 /// (for example `Arc<dyn HttpClient>`) at the cost of that one box.
@@ -93,8 +94,11 @@ pub enum AnyHttpClient {
     Ureq(Arc<UreqHttpClient>),
     /// A consumer-supplied client behind the [`HttpClient`] trait object.
     Erased(Arc<dyn HttpClient>),
-    /// Any arm with a mobile media profile applied to every request.
-    Profiled(Arc<ProfiledHttpClient>),
+    /// Any arm with a mobile media profile applied to every request. Holds
+    /// the [`ProfiledHttpClient`] wrapper erased, so the legacy accessor can
+    /// hand this arm out as-is in every feature configuration; dispatch on
+    /// mobile-profiled paths pays the trait hop, unprofiled paths never do.
+    Profiled(Arc<dyn HttpClient>),
 }
 
 impl std::fmt::Debug for AnyHttpClient {
@@ -139,7 +143,7 @@ impl AnyHttpClient {
     pub(crate) fn erased_arc(&self) -> &Arc<dyn HttpClient> {
         match self {
             Self::Erased(client) => client,
-            Self::Profiled(profiled) => profiled.inner.erased_arc(),
+            Self::Profiled(client) => client,
         }
     }
 
@@ -149,12 +153,10 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_typed(request).await,
             Self::Erased(client) => client.execute(request).await,
-            // Recursion through the profiled arm needs one boxed future; it
-            // is paid only on mobile-profiled media paths, never on the
-            // bundled adapter's direct arm.
-            Self::Profiled(profiled) => {
-                Box::pin(profiled.inner.execute(profiled.profile.apply(request))).await
-            }
+            // The wrapper applies the profile itself; this arm is the one
+            // place internal dispatch pays a trait hop, on mobile-profiled
+            // paths only.
+            Self::Profiled(client) => client.execute(request).await,
         }
     }
 
@@ -164,7 +166,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.supports_streaming(),
             Self::Erased(client) => client.supports_streaming(),
-            Self::Profiled(profiled) => profiled.inner.supports_streaming(),
+            Self::Profiled(client) => client.supports_streaming(),
         }
     }
 
@@ -176,7 +178,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.streaming_admission(),
             Self::Erased(client) => client.streaming_admission(),
-            Self::Profiled(profiled) => profiled.inner.streaming_admission(),
+            Self::Profiled(client) => client.streaming_admission(),
         }
     }
 
@@ -189,9 +191,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_streaming(request),
             Self::Erased(client) => client.execute_streaming(request),
-            Self::Profiled(profiled) => profiled
-                .inner
-                .execute_streaming(profiled.profile.apply(request)),
+            Self::Profiled(client) => client.execute_streaming(request),
         }
     }
 
@@ -201,7 +201,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.supports_async_streaming(),
             Self::Erased(client) => client.supports_async_streaming(),
-            Self::Profiled(profiled) => profiled.inner.supports_async_streaming(),
+            Self::Profiled(client) => client.supports_async_streaming(),
         }
     }
 
@@ -214,9 +214,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_async_streaming(request),
             Self::Erased(client) => client.execute_async_streaming(request),
-            Self::Profiled(profiled) => profiled
-                .inner
-                .execute_async_streaming(profiled.profile.apply(request)),
+            Self::Profiled(client) => client.execute_async_streaming(request),
         }
     }
 
@@ -226,7 +224,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.supports_upload_streaming(),
             Self::Erased(client) => client.supports_upload_streaming(),
-            Self::Profiled(profiled) => profiled.inner.supports_upload_streaming(),
+            Self::Profiled(client) => client.supports_upload_streaming(),
         }
     }
 
@@ -241,11 +239,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.execute_upload(request, body, content_length),
             Self::Erased(client) => client.execute_upload(request, body, content_length),
-            Self::Profiled(profiled) => {
-                profiled
-                    .inner
-                    .execute_upload(profiled.profile.apply(request), body, content_length)
-            }
+            Self::Profiled(client) => client.execute_upload(request, body, content_length),
         }
     }
 
@@ -255,7 +249,7 @@ impl AnyHttpClient {
             #[cfg(feature = "ureq-client")]
             Self::Ureq(client) => client.resource_report(),
             Self::Erased(client) => client.resource_report(),
-            Self::Profiled(profiled) => profiled.inner.resource_report(),
+            Self::Profiled(client) => client.resource_report(),
         }
     }
 }
@@ -323,6 +317,60 @@ impl HttpClient for AnyHttpClient {
 
     fn resource_report(&self) -> Option<HttpResourceReport> {
         AnyHttpClient::resource_report(self)
+    }
+}
+
+/// The profile application behind the erased arm: applies the profile to
+/// every request, then dispatches on the inner client's inherent methods.
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl HttpClient for ProfiledHttpClient {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.inner.execute(self.profile.apply(request)).await
+    }
+
+    fn supports_streaming(&self) -> bool {
+        self.inner.supports_streaming()
+    }
+
+    fn streaming_admission(
+        &self,
+    ) -> Option<BoxFuture<'_, Result<StreamingRequestPermit, HttpError>>> {
+        self.inner.streaming_admission()
+    }
+
+    fn execute_streaming(&self, request: HttpRequest) -> Result<StreamingHttpResponse, HttpError> {
+        self.inner.execute_streaming(self.profile.apply(request))
+    }
+
+    fn supports_async_streaming(&self) -> bool {
+        self.inner.supports_async_streaming()
+    }
+
+    fn execute_async_streaming(
+        &self,
+        request: HttpRequest,
+    ) -> Option<BoxFuture<'_, Result<AsyncStreamingHttpResponse, HttpError>>> {
+        self.inner
+            .execute_async_streaming(self.profile.apply(request))
+    }
+
+    fn supports_upload_streaming(&self) -> bool {
+        self.inner.supports_upload_streaming()
+    }
+
+    fn execute_upload(
+        &self,
+        request: HttpRequest,
+        body: UploadBody,
+        content_length: u64,
+    ) -> Result<HttpResponse, HttpError> {
+        self.inner
+            .execute_upload(self.profile.apply(request), body, content_length)
+    }
+
+    fn resource_report(&self) -> Option<HttpResourceReport> {
+        self.inner.resource_report()
     }
 }
 
@@ -498,8 +546,14 @@ mod tests {
             streamed.body.read_to_end(&mut body).unwrap();
             assert_eq!(body, b"streamed");
         }
+        // The erased view of a profiled client applies the same profile.
+        let dyn_client: Arc<dyn HttpClient> = Arc::new(client.clone());
+        dyn_client
+            .execute(get("https://cdn.invalid/a"))
+            .await
+            .unwrap();
         let requests = capture.requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         for request in requests.iter() {
             assert_eq!(
                 request.headers.get("User-Agent").map(String::as_str),
