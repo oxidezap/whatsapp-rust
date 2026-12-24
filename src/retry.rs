@@ -3688,40 +3688,35 @@ impl Client {
                 _ if is_peer => true,
                 Some(g) => g.participants.iter().any(|p| p.user == info.requester.user),
                 None if !authorized => {
-                    // The withheld warm roster still says who is a
-                    // member for rotation purposes; tracking alone
-                    // cannot distinguish a departed device from a
-                    // current member whose write failed.
-                    if let Some(hint) = self.groups().retry_membership_hint(&info.chat).await {
-                        let member = hint
-                            .participants
-                            .iter()
-                            .any(|p| p.user == info.requester.user);
-                        // A stale listing must not skip a retirement a
-                        // peer already recorded for this tracked device.
-                        if member {
-                            let devices = self.skdm_device_map(&group_jid).await;
-                            if [&info.requester, &resolved_jid].iter().any(|jid| {
-                                devices.device_has_key(&jid.user, jid.device()).is_some()
-                            }) {
-                                self.groups()
-                                    .finish_pending_retry_retirement(&info.chat)
-                                    .await;
-                            }
+                    let devices = self.skdm_device_map(&group_jid).await;
+                    let tracked_lid = resolved_jid.is_lid()
+                        && devices
+                            .device_has_key(&resolved_jid.user, resolved_jid.device())
+                            .is_some();
+                    let tracked = tracked_lid
+                        || devices
+                            .device_has_key(&info.requester.user, info.requester.device())
+                            .is_some();
+                    let groups = self.groups();
+                    let member = match groups.retry_membership_hint(&info.chat).await {
+                        None => tracked,
+                        Some(hint) => {
+                            hint.participants
+                                .iter()
+                                .any(|p| same_participant_jid(p, &info.requester))
+                                || (tracked_lid
+                                    && groups.tracked_lid_in_hint(
+                                        &info.chat,
+                                        &hint,
+                                        &info.requester,
+                                        &resolved_jid,
+                                    ))
                         }
-                        member
-                    } else {
-                        let devices = self.skdm_device_map(&group_jid).await;
-                        let tracked = [&info.requester, &resolved_jid]
-                            .iter()
-                            .any(|jid| devices.device_has_key(&jid.user, jid.device()).is_some());
-                        if tracked {
-                            self.groups()
-                                .finish_pending_retry_retirement(&info.chat)
-                                .await;
-                        }
-                        tracked
+                    };
+                    if member && tracked {
+                        groups.finish_pending_retry_retirement(&info.chat).await;
                     }
+                    member
                 }
                 None => true,
             };
@@ -8870,6 +8865,54 @@ mod tests {
             assert_eq!(transport.sent_count(), 2);
             assert_eq!(count_group_queries(&transport, 0).await, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_local_write_keeps_a_tracked_lid_member_for_rotation_only() {
+        use std::sync::atomic::AtomicBool;
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_before_method = Some(("put_group_metadata", Arc::new(AtomicBool::new(true))));
+        let sender = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let f = OwnDeviceRetryFixture::with_sender("failed_local_write", sender).await;
+        let transport = install_capturing_roster_socket(&f);
+        let group: Jid = "120363000000000327@g.us".parse().unwrap();
+        f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+        crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+        let info = GroupRoutingInfo::with_lid_to_pn_map(
+            vec![f.peer_lid.to_non_ad()],
+            AddressingMode::Lid,
+            std::collections::HashMap::from([(f.peer_lid.user.clone(), f.peer_pn.to_non_ad())]),
+        );
+        assert!(
+            !f.client
+                .lock_group_metadata(&group)
+                .await
+                .publish(Arc::new(info))
+                .await
+        );
+        let key = group.to_string();
+        let device = f.peer_lid.to_string();
+        f.client
+            .persistence_manager
+            .set_sender_key_status(&key, &[(&device, true)])
+            .await
+            .unwrap();
+        let id = "TRACKED-ALIAS";
+        bind_peer(&f, &group, id, &hello()).await;
+        drive_retry(&f.client, &group, Some(&f.peer_pn), id, "1", false, [])
+            .await
+            .unwrap();
+        assert_eq!(transport.sent_count(), 0);
+        assert_eq!(
+            f.client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap(),
+            vec![(device, true)]
+        );
     }
 
     #[tokio::test]
