@@ -1783,12 +1783,16 @@ enum BizCategory<'a> {
     PaymentSimple(&'a str),
     /// Nested form with `name="mixed"`.
     Mixed,
+    /// Nested form with `v="2" name="send_location"`.
+    SendLocation,
 }
 
 /// Pick the `<biz>` shape for a native-flow message from its first button.
 ///
-/// Only the payment family keeps a literal flow name. Every other name routes
-/// through `mixed`, because live probes (issue #1132: fifteen sends from a
+/// The payment family and `send_location` keep a literal flow name. A location
+/// request sent as `mixed` is acked and never delivered; as `send_location`
+/// with `v="2"` it renders on Android. Every other name routes through
+/// `mixed`, because live probes (issue #1132: fifteen sends from a
 /// Business account to a consumer handset) found that every one of the named
 /// nested shapes is refused — `cta_url`, `call_permission_request` and
 /// `payment_info` with a 473, `open_webview` and `galaxy_message` with a 405 —
@@ -1816,6 +1820,8 @@ fn classify_button(button_name: &str) -> BizCategory<'_> {
         "payment_status" => BizCategory::PaymentSimple("payment_status"),
         "payment_method" => BizCategory::PaymentSimple("payment_method"),
         "payment_reminder" => BizCategory::PaymentSimple("payment_reminder"),
+
+        "send_location" => BizCategory::SendLocation,
 
         _ => BizCategory::Mixed,
     }
@@ -1891,11 +1897,12 @@ fn infer_biz_node(msg: &wa::Message, now_unix_secs: u64) -> Option<Node> {
             .attr("privacy_mode_ts", &privacy_mode_ts)
             .attr("native_flow_name", flow_name)
             .build(),
-        BizCategory::Mixed => build_nested_biz(&privacy_mode_ts, "mixed"),
+        BizCategory::Mixed => build_nested_biz(&privacy_mode_ts, "9", "mixed"),
+        BizCategory::SendLocation => build_nested_biz(&privacy_mode_ts, "2", "send_location"),
     })
 }
 
-fn build_nested_biz(privacy_mode_ts: &str, flow_name: &str) -> Node {
+fn build_nested_biz(privacy_mode_ts: &str, version: &str, flow_name: &str) -> Node {
     NodeBuilder::new("biz")
         .attr("actual_actors", "2")
         .attr("host_storage", "2")
@@ -1905,7 +1912,7 @@ fn build_nested_biz(privacy_mode_ts: &str, flow_name: &str) -> Node {
                 .attr("type", "native_flow")
                 .attr("v", "1")
                 .children([NodeBuilder::new("native_flow")
-                    .attr("v", "9")
+                    .attr("v", version)
                     .attr("name", flow_name)
                     .build()])
                 .build(),
@@ -14519,8 +14526,8 @@ mod tests {
             }
         }
 
-        /// quick_reply / cta_copy / cta_call / single_select / send_location
-        /// and unknown future button names route through `name="mixed"`.
+        /// quick_reply / cta_copy / cta_call / single_select and unknown future
+        /// button names route through `name="mixed"`.
         #[test]
         fn mixed_form_for_dropped_buttons() {
             let cases: &[&str] = &[
@@ -14528,7 +14535,6 @@ mod tests {
                 "cta_copy",
                 "cta_call",
                 "single_select",
-                "send_location",
                 "future_button_xyz",
             ];
             for button in cases {
@@ -14536,6 +14542,25 @@ mod tests {
                     .unwrap_or_else(|| panic!("{button}: should produce biz"));
                 assert_nested_biz(&biz, "mixed", button);
             }
+        }
+
+        /// A location request keeps its own flow name and version.
+        #[test]
+        fn send_location_keeps_its_flow_name() {
+            let biz = infer_biz_node(&msg_with_native_flow_button("send_location"), FIXED_NOW)
+                .expect("send_location should produce biz");
+            assert_biz_common_attrs(&biz, "send_location");
+            let flow = biz
+                .get_optional_child("interactive")
+                .and_then(|node| node.get_optional_child("native_flow"))
+                .expect("missing <native_flow>");
+            let mut attrs = flow.attrs();
+            assert_eq!(attrs.optional_string("v").as_deref(), Some("2"));
+            assert_eq!(
+                attrs.optional_string("name").as_deref(),
+                Some("send_location")
+            );
+            assert!(biz.get_optional_child("quality_control").is_some());
         }
 
         /// Non-interactive messages produce no `<biz>` (no fan-out into the
