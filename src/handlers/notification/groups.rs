@@ -1037,7 +1037,7 @@ pub(crate) async fn handle_group_notification(
                         );
                     }
                     PatchableSnapshot::RecoveryFailed { .. } => {
-                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                        debug!(target: "Client/Group", "Group metadata recovery failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
                 }
@@ -1089,7 +1089,7 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                if !scope.is_current(client) {
+                if !metadata.note_membership_mutation(Some(scope)) {
                     return false;
                 }
                 let replacement = match (notification.participant.as_ref(), participants.as_slice())
