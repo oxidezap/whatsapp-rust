@@ -237,21 +237,23 @@ fn first_link_url(text: &str) -> Option<String> {
                             // A parenthesized URL inside the token's query
                             // is still nested; only a scheme after the
                             // token's enclosing group closed starts anew.
-                            let before = depth
-                                + rest[scan..at.saturating_sub(1)]
-                                    .bytes()
-                                    .map(|b| match b {
-                                        b'(' | b'[' | b'{' => 1,
-                                        b')' | b']' | b'}' => -1,
-                                        _ => 0,
-                                    })
-                                    .sum::<i32>();
+                            let prefix_end = at.saturating_sub(1).max(scan);
+                            let mut before = depth;
+                            let mut min_depth = depth;
+                            for b in &rest.as_bytes()[scan..prefix_end] {
+                                before += match b {
+                                    b'(' | b'[' | b'{' => 1,
+                                    b')' | b']' | b'}' => -1,
+                                    _ => 0,
+                                };
+                                min_depth = min_depth.min(before);
+                            }
+                            let prev_byte = rest.as_bytes()[at - 1];
+                            let group_closed = min_depth < 0
+                                || (matches!(prev_byte, b')' | b']' | b'}') && before <= 0);
                             if is_scheme
-                                && before < 0
-                                && matches!(
-                                    rest.as_bytes()[at - 1],
-                                    b'(' | b'[' | b'{' | b')' | b']' | b'}'
-                                )
+                                && group_closed
+                                && matches!(prev_byte, b'(' | b'[' | b'{' | b')' | b']' | b'}')
                             {
                                 next = at;
                                 break 'token;
@@ -261,6 +263,14 @@ fn first_link_url(text: &str) -> Option<String> {
                                 - i32::from(matches!(rest.as_bytes()[at - 1], b')' | b']' | b'}'));
                             scan = at + 1;
                         }
+                        depth += rest.as_bytes()[scan..delim]
+                            .iter()
+                            .map(|b| match b {
+                                b'(' | b'[' | b'{' => 1,
+                                b')' | b']' | b'}' => -1,
+                                _ => 0,
+                            })
+                            .sum::<i32>();
                         if delim < seg_end {
                             next = delim;
                             break;
@@ -2581,6 +2591,22 @@ mod tests {
         assert_eq!(
             first_link_url("(shttp://example.com/a)(https://example.com/b)").as_deref(),
             Some("https://example.com/b")
+        );
+        assert_eq!(
+            first_link_url("shttp://help.example https://example.net/b").as_deref(),
+            Some("https://example.net/b")
+        );
+        assert_eq!(first_link_url("shttp://example.org/caféhelp"), None);
+        assert_eq!(
+            first_link_url("(shttp://example.org/a)https://example.net/b").as_deref(),
+            Some("https://example.net/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "(shttp://example.org/a)||note||(https://example.net/b) https://example.com/c"
+            )
+            .as_deref(),
+            Some("https://example.net/b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
