@@ -161,6 +161,7 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
     depths[opener_kind] = 1;
     let mut scheme_kind = 0u8;
     let mut seen_scheme = false;
+    let mut seen_query_marker = false;
     for (offset, c) in text[opener + 1..limit].char_indices() {
         let i = opener + 1 + offset;
         if !seen_scheme {
@@ -173,16 +174,15 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
             {
                 let prev = bytes[i - 1];
-                let query_value = bytes[opener + 1..i]
-                    .iter()
-                    .any(|b| matches!(b, b'=' | b'?' | b'#' | b'&'));
-                scheme_kind = if query_value {
+                scheme_kind = if seen_query_marker {
                     0
                 } else if matches!(
                     prev,
-                    b'(' | b'[' | b'{' | b'*' | b'_' | b'~' | b'/' | b'-' | b',' | b':' | b';'
+                    b'(' | b'[' | b'{' | b'*' | b'_' | b'~' | b'/' | b'-' | b','
                 ) {
                     2
+                } else if matches!(prev, b':' | b';') {
+                    3
                 } else if prev.is_ascii_alphanumeric() || prev == b'+' {
                     1
                 } else {
@@ -193,6 +193,12 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
                 }
                 seen_scheme = true;
             }
+        }
+        if !seen_scheme
+            && depths.iter().sum::<usize>() == 1
+            && matches!(c, '=' | '?' | '#' | '&')
+        {
+            seen_query_marker = true;
         }
         match c {
             '(' => depths[0] += 1,
@@ -224,39 +230,65 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
     (scheme_kind, limit)
 }
 
-/// Whether the bracketed group opening at byte `opener` separates a
-/// link from a rejected token ending right before it. A group holding
-/// a standalone link (`(https://b)`, `(path/https://b)`) does. Any
-/// other group does only when chained to an address group or a bare
-/// link, as in `](shttp://b)(https://c)`; inside a query, as in
-/// `?q=:)(shttp://b)&docs=...`, it is query text.
-fn bracket_group_separates_link(text: &str, opener: usize, limit: usize) -> bool {
+/// How the bracketed group opening at byte `opener` separates a link
+/// from a rejected token ending right before it: not at all (0), the
+/// token ends before the group (1), or the token ends after the group
+/// (2), with where the group segment ends. A group holding a
+/// standalone link (`(https://b)`, `(path/https://b)`) separates
+/// before it. A group holding only a glued address (`(shttp://b)`)
+/// separates before it only when chained to another address group or
+/// a bare link, as in `](shttp://b)(https://c)`. Any other group is
+/// transparent only when chained to a link, and the token then ends
+/// after it so its own scheme is not rescanned. Inside a query
+/// (`token_query`), only a standalone link group separates.
+fn bracket_group_separates_link(
+    text: &str,
+    opener: usize,
+    limit: usize,
+    token_query: bool,
+) -> (u8, usize) {
     let bytes = text.as_bytes();
     let (kind, end) = group_segment_scheme(text, opener, limit);
     if kind == 2 {
-        return true;
+        return (1, end);
+    }
+    if kind == 3 {
+        return if token_query { (0, end) } else { (1, end) };
     }
     if end >= limit || !matches!(bytes[end], b')' | b']' | b'}') {
-        return false;
+        return (0, end);
     }
     let mut next = end + 1;
     while next < limit && matches!(bytes[next], b',' | b';' | b':' | b'.' | b'!') {
         next += 1;
     }
     if next >= limit {
-        return false;
+        return (0, end);
     }
     let rest = &bytes[next..limit];
-    if rest
+    let bare_scheme = rest
         .get(.."https://".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
         || rest
             .get(.."http://".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
-    {
-        return true;
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
+    if bare_scheme {
+        if token_query && (kind == 0 || next != end + 1) {
+            return (0, end);
+        }
+        return if kind == 1 { (1, end) } else { (2, end) };
     }
-    matches!(bytes[next], b'(' | b'[' | b'{') && group_segment_scheme(text, next, limit).0 > 0
+    if !matches!(bytes[next], b'(' | b'[' | b'{') {
+        return (0, end);
+    }
+    let next_kind = group_segment_scheme(text, next, limit).0;
+    if next_kind == 2 {
+        return if kind == 1 { (1, end) } else { (2, end) };
+    }
+    if next_kind == 0 || token_query {
+        return (0, end);
+    }
+    if kind == 1 { (1, end) } else { (2, end) }
 }
 
 /// The first URL worth previewing in `text`: the first `http://` or
@@ -357,7 +389,11 @@ fn first_link_url(text: &str) -> Option<String> {
                 }
                 let mut depths = [0usize; 3];
                 let mut token_len = bound;
+                let mut token_query = false;
                 for (i, c) in rest[..bound].char_indices() {
+                    if matches!(c, '?' | '#') && depths == [0; 3] {
+                        token_query = true;
+                    }
                     match c {
                         '(' => depths[0] += 1,
                         '[' => depths[1] += 1,
@@ -372,17 +408,27 @@ fn first_link_url(text: &str) -> Option<String> {
                                 // An enclosing group already ends the token;
                                 // scanning the next group then would rescan
                                 // nested groups for every rejected address.
-                                let next_group_has_link = bracket_depths[kind] == 0
-                                    && bytes
-                                        .get(start + i + 1)
-                                        .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
-                                    && bracket_group_separates_link(
+                                let (action, group_end) = if bracket_depths[kind] > 0 {
+                                    (1, start + i)
+                                } else if bytes
+                                    .get(start + i + 1)
+                                    .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
+                                {
+                                    bracket_group_separates_link(
                                         text,
                                         start + i + 1,
                                         start + bound,
-                                    );
-                                if bracket_depths[kind] > 0 || next_group_has_link {
+                                        token_query,
+                                    )
+                                } else {
+                                    (0, start + i)
+                                };
+                                if action == 1 {
                                     token_len = i;
+                                    break;
+                                }
+                                if action == 2 {
+                                    token_len = group_end - start;
                                     break;
                                 }
                             } else {
@@ -2865,6 +2911,41 @@ mod tests {
         assert_eq!(
             first_link_url("shttp://a](x\u{2003}https://example.org/b)").as_deref(),
             Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a?q=:)(x)(shttp://b)&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a?q=:)(ref:https://example.org/guide)&mode=raw https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url("shttp://a]([#docs]/https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](docs=https://example.org/b),https://example.net/c")
+                .as_deref(),
+            Some("https://example.net/c")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](docs=https://example.org/b)(https://example.net/c)")
+                .as_deref(),
+            Some("https://example.net/c")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?q=:)(x),https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
