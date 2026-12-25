@@ -2608,7 +2608,7 @@ impl Client {
                         }
                         return;
                     };
-                    if accepted != Some(Some(true)) {
+                    if accepted != Some(true) {
                         if let Some(tx) = ack_tx {
                             let _ = tx.send(Some(false));
                         }
