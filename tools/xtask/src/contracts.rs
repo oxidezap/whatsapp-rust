@@ -234,10 +234,10 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
     for file in parcel.files.iter().filter(|f| f.path.ends_with(".rs")) {
         match std::fs::read_to_string(root.join(&file.path)) {
             Ok(text) => {
-                for attribute in attributes(&text).into_iter().filter(|a| is_ignore(&a.text)) {
+                for attribute in attributes(&text).into_iter().filter(|a| is_ignore(&a.code)) {
                     let key = (
                         file.path.clone(),
-                        attribute.text,
+                        attribute.code,
                         attribute.test.unwrap_or_default(),
                     );
                     if !actual.insert(key.clone()) {
@@ -324,8 +324,6 @@ fn normalize(attribute: &str) -> String {
 /// from the comment-blanked source, preserving literal values such as
 /// `#[ignore = "requires network"]` for exact allowance matching.
 struct Attribute {
-    /// Literal-preserving text, for error messages.
-    text: String,
     /// Literal-blanked, raw-identifier-normalized text: predicates and
     /// allowance keys use this, so a doc literal containing `,ignore)`
     /// is not an ignore and `r#ignore` is.
@@ -335,7 +333,7 @@ struct Attribute {
 }
 
 fn attributes(source: &str) -> Vec<Attribute> {
-    let (cleaned, code_only) = blank_non_code(source);
+    let (_cleaned, code_only) = blank_non_code(source);
     let bytes = code_only.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
@@ -358,7 +356,6 @@ fn attributes(source: &str) -> Vec<Attribute> {
             }
             if j < bytes.len() {
                 found.push(Attribute {
-                    text: normalize(&cleaned[i..=j]),
                     code: normalize_code(&code_only[i..=j]),
                     test: next_fn_name(&code_only[j + 1..]),
                 });
