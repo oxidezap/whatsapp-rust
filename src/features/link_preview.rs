@@ -243,9 +243,10 @@ fn bracket_group_separates_link(
     limit: usize,
     token_query: bool,
     token_fragment: bool,
-    cache: &mut HashMap<(usize, bool, bool), (u8, usize)>,
+    candidate: bool,
+    cache: &mut HashMap<(usize, bool, bool, bool), (u8, usize)>,
 ) -> (u8, usize) {
-    if let Some(result) = cache.get(&(opener, token_query, token_fragment)) {
+    if let Some(result) = cache.get(&(opener, token_query, token_fragment, candidate)) {
         return *result;
     }
     let bytes = text.as_bytes();
@@ -266,7 +267,11 @@ fn bracket_group_separates_link(
             first_end = end;
             first = false;
             if kind == 2 {
-                break (1, end);
+                break if candidate && (token_query || token_fragment) {
+                    (0, end)
+                } else {
+                    (1, end)
+                };
             }
             if kind == 3 {
                 let continuation = bytes.get(end + 1).is_some_and(|b| {
@@ -283,8 +288,22 @@ fn bracket_group_separates_link(
                 };
             }
         } else {
-            if kind == 2 || kind == 3 {
+            if kind == 2 {
                 break (if first_kind == 1 { 1 } else { 2 }, first_end);
+            }
+            if kind == 3 {
+                let continuation = bytes.get(end + 1).is_some_and(|b| {
+                    matches!(b, b'&' | b'?' | b'#' | b'=')
+                        || (*b == b';'
+                            && bytes
+                                .get(end + 2)
+                                .is_some_and(|next| !next.is_ascii_whitespace()))
+                });
+                break if token_query || (token_fragment && continuation) {
+                    (0, first_end)
+                } else {
+                    (if first_kind == 1 { 1 } else { 2 }, first_end)
+                };
             }
             if kind == 0 {
                 chain_transparent = true;
@@ -313,7 +332,7 @@ fn bracket_group_separates_link(
                 .get(.."http://".len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
         if bare_scheme {
-            if token_query && (first_kind == 0 || chain_transparent) {
+            if (token_query || token_fragment) && (first_kind == 0 || chain_transparent) {
                 break (0, first_end);
             }
             break (if first_kind == 1 { 1 } else { 2 }, first_end);
@@ -332,7 +351,7 @@ fn bracket_group_separates_link(
             1
         };
         cache.insert(
-            (visited_opener, token_query, token_fragment),
+            (visited_opener, token_query, token_fragment, candidate),
             (action, visited_end),
         );
     }
@@ -356,8 +375,6 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut bracket_cursor = 0usize;
     let mut bracket_span = 0usize;
     let mut bracket_depths = [0usize; 3];
-    let mut bracket_in_quote = false;
-    let mut bracket_in_single_quote = false;
     let mut group_cache = HashMap::new();
     while search_from < bytes.len() {
         // One pass over the remaining bytes finds the next scheme
@@ -413,32 +430,25 @@ fn first_link_url(text: &str) -> Option<String> {
                     continue;
                 }
             }
-            if bytes[bracket_cursor] == b'"' && !bracket_in_single_quote {
-                bracket_in_quote = !bracket_in_quote;
-            } else if bytes[bracket_cursor] == b'\''
-                && !bracket_in_quote
-                && (if bracket_in_single_quote {
-                    bracket_cursor > 0
-                        && matches!(bytes[bracket_cursor - 1], b'(' | b'[' | b'{' | b')' | b']' | b'}')
-                } else {
-                    (bracket_cursor == 0
-                        || bytes[bracket_cursor - 1].is_ascii_whitespace())
-                        && bytes
-                            .get(bracket_cursor + 1)
-                            .is_some_and(|b| matches!(b, b'(' | b'[' | b'{' | b')' | b']' | b'}'))
-                })
+            if matches!(bytes[bracket_cursor], b'"' | b'\'')
+                && bytes
+                    .get(bracket_cursor + 1)
+                    .is_some_and(|b| matches!(b, b'(' | b'[' | b'{' | b')' | b']' | b'}'))
+                && bytes.get(bracket_cursor + 2) == Some(&bytes[bracket_cursor])
             {
-                bracket_in_single_quote = !bracket_in_single_quote;
-            } else if !bracket_in_quote && !bracket_in_single_quote {
-                match bytes[bracket_cursor] {
-                    b'(' => bracket_depths[0] += 1,
-                    b'[' => bracket_depths[1] += 1,
-                    b'{' => bracket_depths[2] += 1,
-                    b')' => bracket_depths[0] = bracket_depths[0].saturating_sub(1),
-                    b']' => bracket_depths[1] = bracket_depths[1].saturating_sub(1),
-                    b'}' => bracket_depths[2] = bracket_depths[2].saturating_sub(1),
-                    _ => {}
-                }
+                // A quoted bracket literal, as in `He typed "("`, does
+                // not open a group around a later link.
+                bracket_cursor += 3;
+                continue;
+            }
+            match bytes[bracket_cursor] {
+                b'(' => bracket_depths[0] += 1,
+                b'[' => bracket_depths[1] += 1,
+                b'{' => bracket_depths[2] += 1,
+                b')' => bracket_depths[0] = bracket_depths[0].saturating_sub(1),
+                b']' => bracket_depths[1] = bracket_depths[1].saturating_sub(1),
+                b'}' => bracket_depths[2] = bracket_depths[2].saturating_sub(1),
+                _ => {}
             }
             bracket_cursor += 1;
         }
@@ -461,7 +471,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 let mut token_query = false;
                 let mut token_fragment = false;
                 let mut skipped_group = false;
-                let mut consumed_enclosing = None;
+                let mut consumed_enclosing = [0usize; 3];
                 for (i, c) in rest[..bound].char_indices() {
                     if c == '?' && depths == [0; 3] && !token_fragment {
                         token_query = true;
@@ -507,6 +517,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                                 start + bound,
                                                 false,
                                                 false,
+                                                false,
                                                 &mut group_cache,
                                             )
                                         }
@@ -522,6 +533,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                         start + bound,
                                         token_query,
                                         token_fragment,
+                                        false,
                                         &mut group_cache,
                                     )
                                 } else {
@@ -535,9 +547,12 @@ fn first_link_url(text: &str) -> Option<String> {
                                     token_len = group_end - start;
                                     skipped_group = true;
                                     if bracket_depths[kind] > 0 {
-                                        consumed_enclosing = Some(kind);
+                                        consumed_enclosing[kind] += 1;
                                     }
                                     break;
+                                }
+                                if bracket_depths[kind] > 0 {
+                                    consumed_enclosing[kind] += 1;
                                 }
                             } else {
                                 depths[kind] -= 1;
@@ -557,8 +572,9 @@ fn first_link_url(text: &str) -> Option<String> {
                 // not grouping around later candidates. A transparent
                 // group skipped whole is balanced, so its closer at
                 // `token_len` must not be counted without its opener.
-                if let Some(kind) = consumed_enclosing {
-                    bracket_depths[kind] -= 1;
+                for kind in 0..3 {
+                    bracket_depths[kind] =
+                        bracket_depths[kind].saturating_sub(consumed_enclosing[kind]);
                 }
                 bracket_cursor = start + token_len + usize::from(skipped_group);
                 search_from = start + token_len;
@@ -601,6 +617,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 start + bound,
                                 candidate_query,
                                 candidate_fragment,
+                                true,
                                 &mut group_cache,
                             )
                             .0
@@ -3241,6 +3258,35 @@ mod tests {
             first_link_url("shttp://a#ref?x](see:https://example.org/b) https://example.net/news")
                 .as_deref(),
             Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/search?q=:)(https://example.net/guide)&page=2"
+            )
+            .as_deref(),
+            Some("https://example.org/search?q=:)(https://example.net/guide)&page=2")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a?q=:)(note)(ref:https://example.org/guide)&mode=raw https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url("\"(shttp://a)https://example.org/b\"").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("He typed '(draft' then (shttp://a)https://example.org/b").as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a#ref?x=:)(note),https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
