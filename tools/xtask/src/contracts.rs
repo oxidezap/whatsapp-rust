@@ -330,13 +330,18 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Violations) {
 }
 
 fn is_ignore(attribute: &str) -> bool {
-    if attribute.starts_with("#[ignore]") || attribute.starts_with("#[ignore=") {
+    // Outer `#[ignore]` and inner `#![ignore]` both skip the test.
+    let body = attribute
+        .strip_prefix("#![")
+        .or_else(|| attribute.strip_prefix("#["))
+        .unwrap_or(attribute);
+    if body.starts_with("ignore]") || body.starts_with("ignore=") {
         return true;
     }
     // `cfg_attr(predicate, attr)`: only the applied attribute counts,
     // never a cfg flag that happens to be named `ignore`.
-    let Some(inner) = attribute
-        .strip_prefix("#[cfg_attr(")
+    let Some(inner) = body
+        .strip_prefix("cfg_attr(")
         .and_then(|rest| rest.strip_suffix(")]"))
     else {
         return false;
@@ -451,9 +456,13 @@ fn attributes(source: &str) -> Vec<Attribute> {
     let mut found = Vec::new();
     let mut i = 0;
     while i + 1 < bytes.len() {
-        // Rust accepts `# [ignore]`; comments are blanked to spaces.
+        // Rust accepts `# [ignore]` and inner `#![ignore]`; comments
+        // are blanked to spaces.
         let bracket = (bytes[i] == b'#').then(|| {
             let mut k = i + 1;
+            if bytes.get(k) == Some(&b'!') {
+                k += 1;
+            }
             while k < bytes.len() {
                 let c = code_only[k..].chars().next().unwrap_or('\0');
                 if !c.is_whitespace() {
@@ -480,10 +489,16 @@ fn attributes(source: &str) -> Vec<Attribute> {
                 j += 1;
             }
             if j < bytes.len() {
+                let inner = bytes.get(i + 1) == Some(&b'!');
                 found.push(Attribute {
                     code: normalize_code(&code_only[i..=j]),
                     key: normalize_key(&source[i..=j]),
-                    test: next_fn_name(&code_only[j + 1..]),
+                    // An inner attribute belongs to the enclosing fn.
+                    test: if inner {
+                        enclosing_fn_name(&code_only[..i])
+                    } else {
+                        next_fn_name(&code_only[j + 1..])
+                    },
                 });
                 i = j + 1;
                 continue;
@@ -538,6 +553,45 @@ fn next_fn_name(rest: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Name of the fn whose body contains the end of `before`, for inner
+/// attributes: brace stack over blanked code, nearest enclosing fn.
+fn enclosing_fn_name(before: &str) -> Option<String> {
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut chars = before.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        match c {
+            '{' => stack.push(pending.take()),
+            '}' => {
+                stack.pop();
+            }
+            ';' => pending = None,
+            _ if c.is_alphanumeric() || c == '_' => {
+                let mut end = start + c.len_utf8();
+                while let Some(&(idx, c)) = chars.peek() {
+                    if c.is_alphanumeric() || c == '_' {
+                        end = idx + c.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if &before[start..end] == "fn" {
+                    let tail = before[end..].trim_start();
+                    let tail = tail.strip_prefix("r#").unwrap_or(tail);
+                    let name: String = tail
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    pending = (!name.is_empty()).then_some(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.into_iter().rev().find_map(|name| name)
 }
 
 /// Blank comments and string/char literals. Byte positions are preserved
@@ -986,6 +1040,14 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "#[test]\nfn a() {}\n#[test]\n# [ignore]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // An inner ignore inside the fn body skips the test too.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\nfn b() { #![ignore] }\n",
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
