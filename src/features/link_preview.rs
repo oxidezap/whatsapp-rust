@@ -144,45 +144,81 @@ fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
 }
 
 /// The first scheme in the bracketed group opening at byte `opener`,
-/// searching no further than byte `limit`: whether it stands alone
-/// (not glued to a preceding letter, digit or `+`), and where its
-/// segment ends. Only the segment up to the first whitespace, delimiter
-/// or closing bracket is scanned, so repeated `](` pairs cannot make
-/// the lookahead quadratic: each lookahead covers a segment the token
-/// scan then traverses once.
-fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> Option<(bool, usize)> {
+/// searching no further than byte `limit`, classified as standalone
+/// (2), a glued address at the start of the group (1), or other query
+/// text such as an assignment value (0), with where its segment ends.
+/// Only the segment up to the group's closing bracket, whitespace or a
+/// delimiter is scanned, so repeated `](` pairs cannot make the
+/// lookahead quadratic: each lookahead covers a segment the token scan
+/// then traverses once.
+fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> Option<(u8, usize)> {
+    let opener_kind = match bytes[opener] {
+        b'(' => 0,
+        b'[' => 1,
+        _ => 2,
+    };
+    let mut depths = [0usize; 3];
+    depths[opener_kind] = 1;
+    let mut scheme_kind = None;
     let mut i = opener + 1;
     while i < limit {
-        let rest = &bytes[i..limit];
-        if rest
-            .get(.."https://".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
-            || rest
-                .get(.."http://".len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
-        {
-            let prev = bytes[i - 1];
-            let standalone = !prev.is_ascii_alphanumeric() && prev != b'+';
-            let mut end = i;
-            while end < limit && !is_segment_delimiter(bytes[end]) {
-                end += 1;
+        if scheme_kind.is_none() {
+            let rest = &bytes[i..limit];
+            if rest
+                .get(.."https://".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+                || rest
+                    .get(.."http://".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+            {
+                let prev = bytes[i - 1];
+                let kind = if matches!(
+                    prev,
+                    b'(' | b'[' | b'{' | b'*' | b'_' | b'~' | b'/' | b'-' | b','
+                ) {
+                    2
+                } else if (prev.is_ascii_alphanumeric() || prev == b'+')
+                    && bytes[opener + 1..i].iter().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'+' | b'-' | b'.' | b'(' | b'[' | b'{' | b'*' | b'_' | b'~')
+                    })
+                {
+                    1
+                } else {
+                    0
+                };
+                if kind == 2 {
+                    return Some((kind, i));
+                }
+                scheme_kind = Some(kind);
             }
-            return Some((standalone, end));
         }
-        if is_segment_delimiter(bytes[i]) {
-            return None;
+        match bytes[i] {
+            b'(' => depths[0] += 1,
+            b'[' => depths[1] += 1,
+            b'{' => depths[2] += 1,
+            b')' | b']' | b'}' => {
+                let kind = match bytes[i] {
+                    b')' => 0,
+                    b']' => 1,
+                    _ => 2,
+                };
+                if depths[kind] == 0 {
+                    return scheme_kind.map(|kind| (kind, i));
+                }
+                depths[kind] -= 1;
+                if depths[opener_kind] == 0 {
+                    return scheme_kind.map(|kind| (kind, i));
+                }
+            }
+            byte if byte <= b' ' || matches!(byte, b'<' | b'>' | b'"' | b'\'' | b'`') => {
+                return scheme_kind.map(|kind| (kind, i));
+            }
+            _ => {}
         }
         i += 1;
     }
-    None
-}
-
-fn is_segment_delimiter(byte: u8) -> bool {
-    byte <= b' '
-        || matches!(
-            byte,
-            b'<' | b'>' | b'"' | b'\'' | b')' | b']' | b'}' | b'`' | b'|'
-        )
+    scheme_kind.map(|kind| (kind, limit))
 }
 
 /// Whether the bracketed group opening at byte `opener` separates a
@@ -192,18 +228,21 @@ fn is_segment_delimiter(byte: u8) -> bool {
 /// to another address group or a bare link, as in
 /// `](shttp://b)(https://c)`; inside a query, as in
 /// `?q=:)(shttp://b)&docs=...`, it is query text. A group with no
-/// scheme (`(x)`) never does.
+/// scheme, or only an assignment value, never does.
 fn bracket_group_separates_link(bytes: &[u8], opener: usize, limit: usize) -> bool {
-    let Some((standalone, end)) = group_segment_scheme(bytes, opener, limit) else {
+    let Some((kind, end)) = group_segment_scheme(bytes, opener, limit) else {
         return false;
     };
-    if standalone {
+    if kind == 2 {
         return true;
     }
-    if end >= limit || !matches!(bytes[end], b')' | b']' | b'}') {
+    if kind == 0 || end >= limit || !matches!(bytes[end], b')' | b']' | b'}') {
         return false;
     }
-    let next = end + 1;
+    let mut next = end + 1;
+    while next < limit && matches!(bytes[next], b',' | b';' | b':' | b'.' | b'!' | b'?') {
+        next += 1;
+    }
     if next >= limit {
         return false;
     }
@@ -217,7 +256,8 @@ fn bracket_group_separates_link(bytes: &[u8], opener: usize, limit: usize) -> bo
     {
         return true;
     }
-    matches!(bytes[next], b'(' | b'[' | b'{') && group_segment_scheme(bytes, next, limit).is_some()
+    matches!(bytes[next], b'(' | b'[' | b'{')
+        && group_segment_scheme(bytes, next, limit).is_some_and(|(kind, _)| kind > 0)
 }
 
 /// The first URL worth previewing in `text`: the first `http://` or
@@ -2761,6 +2801,32 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?q=:)(docs=https://example.org/guide) https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](shttp://b/release(v1))(https://example.org/c)").as_deref(),
+            Some("https://example.org/c")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](shttp://b),https://example.org/c").as_deref(),
+            Some("https://example.org/c")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?q=:)(x=shttp://b)(y=shttp://c)&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](shttp://b?q=x|y)(https://example.org/c)").as_deref(),
+            Some("https://example.org/c")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
