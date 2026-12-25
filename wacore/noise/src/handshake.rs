@@ -1,5 +1,6 @@
 use crate::error::NoiseError;
 use crate::state::{NoiseCipher, NoiseState};
+use rand::CryptoRng;
 use thiserror::Error;
 use wacore_libsignal::protocol::{KeyPair, PrivateKey, PublicKey};
 use waproto::whatsapp::{self as wa, HandshakeMessage};
@@ -217,9 +218,9 @@ impl HandshakeUtils {
     }
 
     /// Verifies the server's certificate chain, always strictly. Bypass
-    /// remains available only through the `*_with_cert_policy`
-    /// constructors, whose outcomes carry no trusted chain instead of a
-    /// differently-typed one.
+    /// remains available only by passing an explicit bypass
+    /// [`NoiseCertPolicy`] to a state constructor, whose outcome then
+    /// carries no trusted chain instead of a differently-typed one.
     pub fn verify_server_cert(
         cert_decrypted: &[u8],
         static_decrypted: &[u8; 32],
@@ -504,29 +505,17 @@ pub struct XxHandshakeState {
 }
 
 impl XxHandshakeState {
-    /// # Arguments
-    /// * `static_kp` - The device's static Noise key pair
-    /// * `client_payload` - The encoded client payload bytes
-    /// * `prologue` - The prologue/header bytes (e.g., WA_CONN_HEADER)
-    pub fn new(static_kp: KeyPair, client_payload: Vec<u8>, prologue: &[u8]) -> Result<Self> {
-        Self::new_with_cert_policy(
-            static_kp,
-            client_payload,
-            prologue,
-            NoiseCertPolicy::default(),
-        )
-    }
-
-    /// Explicit-policy variant of `new`. The policy is fixed for the life of
-    /// the handshake; a bypass-accepted chain never reaches the trusted
-    /// outcome type.
-    pub fn new_with_cert_policy(
+    /// The cert policy is fixed for the life of the handshake; a
+    /// bypass-accepted chain never reaches the trusted outcome type.
+    /// Randomness is the caller's: this state machine reads no ambient RNG.
+    pub fn new(
         static_kp: KeyPair,
         client_payload: Vec<u8>,
         prologue: &[u8],
         cert_policy: NoiseCertPolicy,
+        rng: &mut impl CryptoRng,
     ) -> Result<Self> {
-        let ephemeral_kp = KeyPair::generate(&mut rand::rng());
+        let ephemeral_kp = KeyPair::generate(rng);
         let mut noise = NoiseHandshake::new(wacore_binary::consts::NOISE_PATTERN_XX, prologue)?;
         noise.authenticate(ephemeral_kp.public_key.public_key_bytes());
 
@@ -707,8 +696,9 @@ impl IkHandshakeState {
         server_static_pub: [u8; 32],
         client_payload: Vec<u8>,
         prologue: &[u8],
+        rng: &mut impl CryptoRng,
     ) -> Result<Self> {
-        let ephemeral_kp = KeyPair::generate(&mut rand::rng());
+        let ephemeral_kp = KeyPair::generate(rng);
         let noise = NoiseHandshake::new(wacore_binary::consts::NOISE_PATTERN_IK, prologue)?;
 
         Ok(Self {
@@ -856,13 +846,8 @@ pub struct XxFallbackHandshakeState {
 }
 
 impl XxFallbackHandshakeState {
-    pub fn from_ik_failure(inputs: IkFallbackInputs, prologue: &[u8]) -> Result<Self> {
-        Self::from_ik_failure_with_cert_policy(inputs, prologue, NoiseCertPolicy::default())
-    }
-
-    /// Explicit-policy variant of `from_ik_failure`, with the same
-    /// no-promotion guarantee as `new_with_cert_policy`.
-    pub fn from_ik_failure_with_cert_policy(
+    /// Same no-promotion guarantee as [`XxHandshakeState::new`].
+    pub fn from_ik_failure(
         inputs: IkFallbackInputs,
         prologue: &[u8],
         cert_policy: NoiseCertPolicy,
@@ -1164,13 +1149,14 @@ mod tests {
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"login-payload".to_vec();
 
-        let state = XxHandshakeState::new_with_cert_policy(
+        let state = XxHandshakeState::new(
             client_static.clone(),
             payload.clone(),
             &prologue,
             // Zero-signed responder fixture: the bypass under test here is
             // explicit per-handshake policy, not a build flag.
             NoiseCertPolicy::DangerSkipCertChainVerify,
+            &mut rand::rng(),
         )
         .unwrap();
         let client_hello = state.build_client_hello().unwrap();
@@ -1228,11 +1214,12 @@ mod tests {
 
         // Explicit Strict: must reject. No build flag bypasses an explicit
         // Strict.
-        let mut state = XxHandshakeState::new_with_cert_policy(
+        let mut state = XxHandshakeState::new(
             client_static.clone(),
             payload.clone(),
             &prologue,
             NoiseCertPolicy::Strict,
+            &mut rand::rng(),
         )
         .unwrap();
         let client_hello = state.build_client_hello().unwrap();
@@ -1262,11 +1249,12 @@ mod tests {
             NoiseCertPolicy::Strict,
             NoiseCertPolicy::DangerSkipCertChainVerify,
         ] {
-            let state = XxHandshakeState::new_with_cert_policy(
+            let state = XxHandshakeState::new(
                 client_static.clone(),
                 b"x".to_vec(),
                 &prologue,
                 policy,
+                &mut rand::rng(),
             )
             .unwrap();
             let err = match state.finish() {
@@ -1293,10 +1281,8 @@ mod tests {
                 client_payload: b"x".to_vec(),
                 server_hello_bytes: Vec::new(),
             };
-            let state = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
-                inputs, &prologue, policy,
-            )
-            .unwrap();
+            let state =
+                XxFallbackHandshakeState::from_ik_failure(inputs, &prologue, policy).unwrap();
             let err = match state.finish() {
                 Ok(_) => panic!("fallback finish before ServerHello must fail"),
                 Err(err) => err,
@@ -1321,6 +1307,7 @@ mod tests {
             server_static_pub,
             payload.clone(),
             &prologue,
+            &mut rand::rng(),
         )
         .unwrap();
         let (client_hello, awaiting) = state.into_client_hello().unwrap();
@@ -1348,6 +1335,7 @@ mod tests {
             server_static_pub,
             payload.clone(),
             &prologue,
+            &mut rand::rng(),
         )
         .unwrap();
         let (ik_hello, awaiting) = ik.into_client_hello().unwrap();
@@ -1363,7 +1351,7 @@ mod tests {
             IkServerHelloOutcome::Continue(_) => panic!("expected Fallback"),
         };
 
-        let fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
+        let fb = XxFallbackHandshakeState::from_ik_failure(
             inputs,
             &prologue,
             // Zero-signed responder fixture: the bypass under test here is
@@ -1411,8 +1399,14 @@ mod tests {
         let bogus_static = [0xDEu8; 32];
 
         let client_static = KeyPair::generate(&mut rand::rng());
-        let mut state =
-            IkHandshakeState::new(client_static, bogus_static, b"x".to_vec(), &prologue).unwrap();
+        let mut state = IkHandshakeState::new(
+            client_static,
+            bogus_static,
+            b"x".to_vec(),
+            &prologue,
+            &mut rand::rng(),
+        )
+        .unwrap();
         let hello = state.build_client_hello().unwrap();
 
         // Responder uses its actual key, so the mac will not match.
@@ -1432,11 +1426,12 @@ mod tests {
         let (responder, _) = TestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
 
-        let mut state = XxHandshakeState::new_with_cert_policy(
+        let mut state = XxHandshakeState::new(
             client_static.clone(),
             b"login-payload".to_vec(),
             &prologue,
             NoiseCertPolicy::DangerSkipCertChainVerify,
+            &mut rand::rng(),
         )
         .unwrap();
         let client_hello = state.build_client_hello().unwrap();
@@ -1496,6 +1491,7 @@ mod tests {
             server_static_pub,
             b"x".to_vec(),
             &prologue,
+            &mut rand::rng(),
         )
         .unwrap();
         let err = match state.read_server_hello(&sh_bytes) {
@@ -1507,9 +1503,14 @@ mod tests {
             "read before build must not select fallback, got: {err:?}"
         );
 
-        let mut state =
-            IkHandshakeState::new(client_static, server_static_pub, b"x".to_vec(), &prologue)
-                .unwrap();
+        let mut state = IkHandshakeState::new(
+            client_static,
+            server_static_pub,
+            b"x".to_vec(),
+            &prologue,
+            &mut rand::rng(),
+        )
+        .unwrap();
         state.build_client_hello().unwrap();
         let err = state.build_client_hello().unwrap_err();
         assert!(

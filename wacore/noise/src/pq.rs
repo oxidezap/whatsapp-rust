@@ -32,7 +32,7 @@ use libcrux_ml_kem::mlkem512::avx2 as native;
 #[cfg(miri)]
 use libcrux_ml_kem::mlkem512::portable as native;
 use libcrux_ml_kem::mlkem512::{MlKem512Ciphertext, MlKem512PrivateKey, MlKem512PublicKey};
-use rand::RngExt;
+use rand::{CryptoRng, RngExt};
 use wacore_libsignal::protocol::KeyPair;
 use waproto::protobuf::MessageField;
 use waproto::whatsapp::{self as wa, HandshakeMessage};
@@ -57,7 +57,7 @@ mod portable {
         Decapsulate, KeyExport,
         ml_kem_512::{DecapsulationKey, EncapsulationKey},
     };
-    use rand::RngExt;
+    use rand::{CryptoRng, RngExt};
     use zeroize::Zeroizing;
 
     pub(super) fn required() -> bool {
@@ -73,6 +73,7 @@ mod portable {
 
     pub(super) fn encapsulate(
         public: &[u8; MLKEM512_PUBLIC_KEY_LEN],
+        rng: &mut impl CryptoRng,
     ) -> Result<(
         [u8; MLKEM512_CIPHERTEXT_LEN],
         Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
@@ -80,7 +81,7 @@ mod portable {
         let key = EncapsulationKey::new(public.into()).map_err(|_| invalid_public_key())?;
         // Supply fresh coins only after validating the key.
         let mut randomness = Zeroizing::new([0u8; MLKEM512_SHARED_SECRET_LEN]);
-        rand::rng().fill(&mut *randomness);
+        rng.fill(&mut *randomness);
         Ok(encapsulate_with_coins(&key, *randomness))
     }
 
@@ -233,18 +234,19 @@ pub fn decode_pq_ik_server_ciphertext_tlv(tlv: &[u8]) -> Result<[u8; MLKEM512_CI
 
 fn encapsulate_mlkem512(
     raw_public_key: &[u8; MLKEM512_PUBLIC_KEY_LEN],
+    rng: &mut impl CryptoRng,
 ) -> Result<(
     [u8; MLKEM512_CIPHERTEXT_LEN],
     Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
 )> {
     #[cfg(target_arch = "x86_64")]
     if portable::required() {
-        return portable::encapsulate(raw_public_key);
+        return portable::encapsulate(raw_public_key, rng);
     }
     let pk = validated_public_key(raw_public_key)?;
     // Supply fresh coins only after validating the key.
     let mut randomness = Zeroizing::new([0u8; MLKEM512_SHARED_SECRET_LEN]);
-    rand::rng().fill(&mut *randomness);
+    rng.fill(&mut *randomness);
     let (ct, ss) = native::encapsulate(&pk, *randomness);
     Ok((*ct.as_slice(), Zeroizing::new(ss)))
 }
@@ -332,9 +334,11 @@ fn decapsulate_mlkem512(
     ))
 }
 
-fn generate_ephemeral_mlkem512() -> (EphemeralKemPrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
+fn generate_ephemeral_mlkem512(
+    rng: &mut impl CryptoRng,
+) -> (EphemeralKemPrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
     let mut seed = Zeroizing::new([0u8; MLKEM512_SEED_LEN]);
-    rand::rng().fill(&mut *seed);
+    rng.fill(&mut *seed);
     generate_ephemeral_mlkem512_from_seed(*seed)
 }
 
@@ -426,6 +430,7 @@ fn process_pq_xx_server_hello_into(
     cert_chain_out: &mut Option<ChainAcceptance>,
     server_static_out: &mut Option<[u8; 32]>,
     server_mlkem512_out: &mut Option<[u8; MLKEM512_PUBLIC_KEY_LEN]>,
+    rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>> {
     let (server_ephemeral_raw, server_static_ciphertext, payload_ciphertext) =
         HandshakeUtils::parse_server_hello(response_bytes).map_err(|e| {
@@ -456,7 +461,7 @@ fn process_pq_xx_server_hello_into(
 
     // KEM step runs immediately after decrypting ServerHello.payload and BEFORE
     // encrypting ClientFinish.static: mixHash(ct_768) then mixKey(ss_32).
-    let (ct_768, ss_32) = encapsulate_mlkem512(&server_mlkem512_pub)?;
+    let (ct_768, ss_32) = encapsulate_mlkem512(&server_mlkem512_pub, rng)?;
     noise.authenticate(&ct_768);
     noise.mix_into_key(&ss_32[..])?;
     drop(ss_32);
@@ -493,22 +498,14 @@ pub struct XxKemFsHandshakeState {
 }
 
 impl XxKemFsHandshakeState {
-    pub fn new(static_kp: KeyPair, client_payload: Vec<u8>, prologue: &[u8]) -> Result<Self> {
-        Self::new_with_cert_policy(
-            static_kp,
-            client_payload,
-            prologue,
-            NoiseCertPolicy::default(),
-        )
-    }
-
-    pub fn new_with_cert_policy(
+    pub fn new(
         static_kp: KeyPair,
         client_payload: Vec<u8>,
         prologue: &[u8],
         cert_policy: NoiseCertPolicy,
+        rng: &mut impl CryptoRng,
     ) -> Result<Self> {
-        let ephemeral_kp = KeyPair::generate(&mut rand::rng());
+        let ephemeral_kp = KeyPair::generate(rng);
         let mut noise =
             NoiseHandshake::new(wacore_binary::consts::NOISE_PATTERN_XXKEM_FS, prologue)?;
         noise.authenticate(ephemeral_kp.public_key.public_key_bytes());
@@ -539,6 +536,7 @@ impl XxKemFsHandshakeState {
     pub fn read_server_hello_and_build_client_finish(
         &mut self,
         response_bytes: &[u8],
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>> {
         if self.server_hello_started {
             return Err(HandshakeError::Crypto(
@@ -556,11 +554,16 @@ impl XxKemFsHandshakeState {
             &mut self.cert_chain,
             &mut self.server_static_pub,
             &mut self.server_mlkem512_pub,
+            rng,
         )
     }
 
-    pub fn into_client_finish(mut self, response_bytes: &[u8]) -> Result<XxKemFsClientFinish> {
-        let message = self.read_server_hello_and_build_client_finish(response_bytes)?;
+    pub fn into_client_finish(
+        mut self,
+        response_bytes: &[u8],
+        rng: &mut impl CryptoRng,
+    ) -> Result<XxKemFsClientFinish> {
+        let message = self.read_server_hello_and_build_client_finish(response_bytes, rng)?;
         Ok(XxKemFsClientFinish {
             message,
             noise: self.noise,
@@ -631,8 +634,9 @@ impl IkKemFsHandshakeState {
         server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
         client_payload: Vec<u8>,
         prologue: &[u8],
+        rng: &mut impl CryptoRng,
     ) -> Result<Self> {
-        let ephemeral_kp = KeyPair::generate(&mut rand::rng());
+        let ephemeral_kp = KeyPair::generate(rng);
         let noise = NoiseHandshake::new(wacore_binary::consts::NOISE_PATTERN_IKKEM_FS, prologue)?;
 
         Ok(Self {
@@ -647,18 +651,21 @@ impl IkKemFsHandshakeState {
         })
     }
 
-    pub fn into_client_hello(mut self) -> Result<(Vec<u8>, IkKemFsAwaitingServerHello)> {
-        let message = self.build_client_hello()?;
+    pub fn into_client_hello(
+        mut self,
+        rng: &mut impl CryptoRng,
+    ) -> Result<(Vec<u8>, IkKemFsAwaitingServerHello)> {
+        let message = self.build_client_hello(rng)?;
         Ok((message, IkKemFsAwaitingServerHello(self)))
     }
 
-    pub fn build_client_hello(&mut self) -> Result<Vec<u8>> {
+    pub fn build_client_hello(&mut self, rng: &mut impl CryptoRng) -> Result<Vec<u8>> {
         if self.ephemeral_kem_priv.is_some() || self.client_hello_failed {
             return Err(HandshakeError::Crypto(
                 "IKkem-FS ClientHello already built".into(),
             ));
         }
-        match self.build_client_hello_inner() {
+        match self.build_client_hello_inner(rng) {
             Ok(message) => Ok(message),
             Err(err) => {
                 self.client_hello_failed = true;
@@ -667,7 +674,7 @@ impl IkKemFsHandshakeState {
         }
     }
 
-    fn build_client_hello_inner(&mut self) -> Result<Vec<u8>> {
+    fn build_client_hello_inner(&mut self, rng: &mut impl CryptoRng) -> Result<Vec<u8>> {
         // Pre-message `<- s`: X25519 static public key ONLY.
         self.noise.authenticate(&self.server_static_pub);
 
@@ -676,13 +683,13 @@ impl IkKemFsHandshakeState {
         self.noise.authenticate(ephemeral_pub_bytes);
 
         // -> ekem: encapsulate to server static ML-KEM-512 public key
-        let (ct1, ss1) = encapsulate_mlkem512(&self.server_mlkem512_pub)?;
+        let (ct1, ss1) = encapsulate_mlkem512(&self.server_mlkem512_pub, rng)?;
         self.noise.authenticate(&ct1);
         self.noise.mix_into_key(&ss1[..])?;
         drop(ss1);
 
         // -> ekem_eph: generate ephemeral ML-KEM-512 keypair, mix [0x11, 0x00] || pk_800
-        let (eph_kem_priv, eph_kem_pub) = generate_ephemeral_mlkem512();
+        let (eph_kem_priv, eph_kem_pub) = generate_ephemeral_mlkem512(rng);
         let mut eph_payload = [0u8; IK_EPHEMERAL_PAYLOAD_LEN];
         eph_payload[..2].copy_from_slice(&CLIENT_KEM_EPHEMERAL_PREFIX);
         eph_payload[2..].copy_from_slice(&eph_kem_pub);
@@ -797,11 +804,7 @@ pub struct XxKemFsFallbackHandshakeState {
 }
 
 impl XxKemFsFallbackHandshakeState {
-    pub fn from_ik_failure(inputs: IkKemFsFallbackInputs, prologue: &[u8]) -> Result<Self> {
-        Self::from_ik_failure_with_cert_policy(inputs, prologue, NoiseCertPolicy::default())
-    }
-
-    pub fn from_ik_failure_with_cert_policy(
+    pub fn from_ik_failure(
         inputs: IkKemFsFallbackInputs,
         prologue: &[u8],
         cert_policy: NoiseCertPolicy,
@@ -826,7 +829,7 @@ impl XxKemFsFallbackHandshakeState {
         })
     }
 
-    pub fn build_client_finish(&mut self) -> Result<Vec<u8>> {
+    pub fn build_client_finish(&mut self, rng: &mut impl CryptoRng) -> Result<Vec<u8>> {
         if self.client_finish_started {
             return Err(HandshakeError::Crypto(
                 "XXkem-FSfallback ClientFinish already built".into(),
@@ -843,11 +846,12 @@ impl XxKemFsFallbackHandshakeState {
             &mut self.cert_chain,
             &mut self.server_static_pub,
             &mut self.server_mlkem512_pub,
+            rng,
         )
     }
 
-    pub fn into_client_finish(mut self) -> Result<XxKemFsClientFinish> {
-        let message = self.build_client_finish()?;
+    pub fn into_client_finish(mut self, rng: &mut impl CryptoRng) -> Result<XxKemFsClientFinish> {
+        let message = self.build_client_finish(rng)?;
         Ok(XxKemFsClientFinish {
             message,
             noise: self.noise,
@@ -893,7 +897,7 @@ mod tests {
         fn new() -> Self {
             let identity_kp = KeyPair::generate(&mut rand::rng());
             let server_static_pub: [u8; 32] = *identity_kp.public_key.public_key_bytes();
-            let (kem_priv, kem_pub) = generate_ephemeral_mlkem512();
+            let (kem_priv, kem_pub) = generate_ephemeral_mlkem512(&mut rand::rng());
             let cert_chain_bytes = crate::test_util::build_cert_chain_bytes(&server_static_pub);
             Self {
                 identity_kp,
@@ -1032,7 +1036,7 @@ mod tests {
 
             let se_kp = KeyPair::generate(&mut rand::rng());
             nh.authenticate(se_kp.public_key.public_key_bytes());
-            let (ct2, ss2) = encapsulate_mlkem512(&ckem_eph_pub).unwrap();
+            let (ct2, ss2) = encapsulate_mlkem512(&ckem_eph_pub, &mut rand::rng()).unwrap();
             nh.authenticate(&ct2);
             nh.mix_into_key(&ss2[..]).unwrap();
             drop(ss2);
@@ -1089,23 +1093,50 @@ mod tests {
     }
 
     #[test]
+    fn injected_rng_makes_ikkem_fs_client_hello_deterministic() {
+        use rand::SeedableRng;
+
+        let server = PqTestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rngs::StdRng::seed_from_u64(41));
+        let hello = |seed: u64| {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let ik = IkKemFsHandshakeState::new(
+                client_static.clone(),
+                server.server_static_pub(),
+                server.kem_pub,
+                b"deterministic-payload".to_vec(),
+                &WA_CONN_HEADER,
+                &mut rng,
+            )
+            .unwrap();
+            ik.into_client_hello(&mut rng).unwrap().0
+        };
+
+        // Ephemeral, encapsulation coins and the KEM ephemeral seed all come
+        // from the injected RNG: same seed, same wire bytes.
+        assert_eq!(hello(42), hello(42));
+        assert_ne!(hello(42), hello(43));
+    }
+
+    #[test]
     fn xxkem_fs_round_trip_and_encrypted_transport() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"xxkem-fs-login-payload".to_vec();
 
-        let state = XxKemFsHandshakeState::new_with_cert_policy(
+        let state = XxKemFsHandshakeState::new(
             client_static,
             payload.clone(),
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
+            &mut rand::rng(),
         )
         .unwrap();
         let ch = state.build_client_hello().unwrap();
         let (sh, server_nh, server_eph) =
             server.respond_xx(NOISE_PATTERN_XXKEM_FS, &ch, &WA_CONN_HEADER);
 
-        let cf = state.into_client_finish(&sh).unwrap();
+        let cf = state.into_client_finish(&sh, &mut rand::rng()).unwrap();
         let (server_write, server_read, got_payload) =
             server.finish_xx(server_nh, &server_eph, cf.message());
         let outcome = cf.finish().unwrap();
@@ -1134,9 +1165,10 @@ mod tests {
             server.kem_pub,
             payload.clone(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
-        let (ch, awaiting) = ik.into_client_hello().unwrap();
+        let (ch, awaiting) = ik.into_client_hello(&mut rand::rng()).unwrap();
         let (sh, server_write, server_read, got_payload) =
             server.respond_ikkem_fs(&ch, &WA_CONN_HEADER).unwrap();
 
@@ -1171,9 +1203,10 @@ mod tests {
             stale_server.kem_pub,
             payload.clone(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
-        let (ch, awaiting) = ik.into_client_hello().unwrap();
+        let (ch, awaiting) = ik.into_client_hello(&mut rand::rng()).unwrap();
 
         // Current server cannot decrypt IKkem-FS -> responds with XXkem-FSfallback.
         assert!(
@@ -1191,13 +1224,13 @@ mod tests {
             }
         };
 
-        let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+        let fb = XxKemFsFallbackHandshakeState::from_ik_failure(
             inputs,
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
         )
         .unwrap();
-        let cf = fb.into_client_finish().unwrap();
+        let cf = fb.into_client_finish(&mut rand::rng()).unwrap();
         let (server_write, server_read, got_payload) =
             current_server.finish_xx(server_nh, &server_eph, cf.message());
         let outcome = cf.finish().unwrap();
@@ -1219,7 +1252,7 @@ mod tests {
     #[test]
     fn ikkem_fs_falls_back_when_only_mlkem_key_rotated() {
         let current_server = PqTestResponder::new();
-        let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
+        let (_, stale_kem_pub) = generate_ephemeral_mlkem512(&mut rand::rng());
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"kem-rotated-payload".to_vec();
 
@@ -1229,9 +1262,10 @@ mod tests {
             stale_kem_pub,
             payload.clone(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
-        let (ch, awaiting) = ik.into_client_hello().unwrap();
+        let (ch, awaiting) = ik.into_client_hello(&mut rand::rng()).unwrap();
         assert!(
             current_server
                 .respond_ikkem_fs(&ch, &WA_CONN_HEADER)
@@ -1246,13 +1280,13 @@ mod tests {
                 panic!("rotated ML-KEM key must trigger XXkem-FSfallback")
             }
         };
-        let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+        let fb = XxKemFsFallbackHandshakeState::from_ik_failure(
             inputs,
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
         )
         .unwrap();
-        let cf = fb.into_client_finish().unwrap();
+        let cf = fb.into_client_finish(&mut rand::rng()).unwrap();
         let (server_write, server_read, got_payload) =
             current_server.finish_xx(server_nh, &server_eph, cf.message());
         let outcome = cf.finish().unwrap();
@@ -1272,11 +1306,12 @@ mod tests {
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"xxkem-fs-login-payload".to_vec();
 
-        let mut state = XxKemFsHandshakeState::new_with_cert_policy(
+        let mut state = XxKemFsHandshakeState::new(
             client_static,
             payload.clone(),
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
+            &mut rand::rng(),
         )
         .unwrap();
         let ch = state.build_client_hello().unwrap();
@@ -1284,10 +1319,10 @@ mod tests {
             server.respond_xx(NOISE_PATTERN_XXKEM_FS, &ch, &WA_CONN_HEADER);
 
         let cf_bytes = state
-            .read_server_hello_and_build_client_finish(&sh)
+            .read_server_hello_and_build_client_finish(&sh, &mut rand::rng())
             .unwrap();
         let err = state
-            .read_server_hello_and_build_client_finish(&sh)
+            .read_server_hello_and_build_client_finish(&sh, &mut rand::rng())
             .unwrap_err();
         assert!(
             matches!(err, HandshakeError::Crypto(_)),
@@ -1311,11 +1346,12 @@ mod tests {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
 
-        let mut state = XxKemFsHandshakeState::new_with_cert_policy(
+        let mut state = XxKemFsHandshakeState::new(
             client_static,
             b"payload".to_vec(),
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
+            &mut rand::rng(),
         )
         .unwrap();
         let ch = state.build_client_hello().unwrap();
@@ -1323,11 +1359,11 @@ mod tests {
 
         assert!(
             state
-                .read_server_hello_and_build_client_finish(&[0xff])
+                .read_server_hello_and_build_client_finish(&[0xff], &mut rand::rng())
                 .is_err()
         );
         let err = state
-            .read_server_hello_and_build_client_finish(&sh)
+            .read_server_hello_and_build_client_finish(&sh, &mut rand::rng())
             .unwrap_err();
         assert!(
             matches!(err, HandshakeError::Crypto(_)),
@@ -1356,6 +1392,7 @@ mod tests {
             [0x22; MLKEM512_PUBLIC_KEY_LEN],
             b"x".to_vec(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
         let err = match state.read_server_hello(&sh_bytes) {
@@ -1377,11 +1414,12 @@ mod tests {
             server.kem_pub,
             b"payload".to_vec(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
 
         assert!(matches!(
-            state.build_client_hello(),
+            state.build_client_hello(&mut rand::rng()),
             Err(HandshakeError::Crypto(_))
         ));
         assert!(state.ephemeral_kem_priv.is_none());
@@ -1399,10 +1437,11 @@ mod tests {
             server.kem_pub,
             b"x".to_vec(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
-        state.build_client_hello().unwrap();
-        let err = state.build_client_hello().unwrap_err();
+        state.build_client_hello(&mut rand::rng()).unwrap();
+        let err = state.build_client_hello(&mut rand::rng()).unwrap_err();
         assert!(
             matches!(err, HandshakeError::Crypto(_)),
             "second build must be rejected, got: {err:?}"
@@ -1412,7 +1451,7 @@ mod tests {
     #[test]
     fn xxkem_fs_fallback_second_build_is_rejected_and_first_finish_still_matches() {
         let current_server = PqTestResponder::new();
-        let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
+        let (_, stale_kem_pub) = generate_ephemeral_mlkem512(&mut rand::rng());
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"kem-rotated-payload".to_vec();
 
@@ -1422,9 +1461,10 @@ mod tests {
             stale_kem_pub,
             payload.clone(),
             &WA_CONN_HEADER,
+            &mut rand::rng(),
         )
         .unwrap();
-        let (ch, awaiting) = ik.into_client_hello().unwrap();
+        let (ch, awaiting) = ik.into_client_hello(&mut rand::rng()).unwrap();
         assert!(
             current_server
                 .respond_ikkem_fs(&ch, &WA_CONN_HEADER)
@@ -1437,15 +1477,15 @@ mod tests {
             IkKemFsServerHelloOutcome::Fallback(inputs) => *inputs,
             IkKemFsServerHelloOutcome::Continue(_) => panic!("expected Fallback"),
         };
-        let mut fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+        let mut fb = XxKemFsFallbackHandshakeState::from_ik_failure(
             inputs,
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
         )
         .unwrap();
 
-        let cf_bytes = fb.build_client_finish().unwrap();
-        let err = fb.build_client_finish().unwrap_err();
+        let cf_bytes = fb.build_client_finish(&mut rand::rng()).unwrap();
+        let err = fb.build_client_finish(&mut rand::rng()).unwrap_err();
         assert!(
             matches!(err, HandshakeError::Crypto(_)),
             "second build must be rejected before touching the transcript, got: {err:?}"
@@ -1557,16 +1597,16 @@ mod tests {
         // First 12-bit coefficient is q, then q - 1.
         key[..2].copy_from_slice(&3329u16.to_le_bytes());
         assert!(matches!(
-            encapsulate_mlkem512(&key),
+            encapsulate_mlkem512(&key, &mut rand::rng()),
             Err(HandshakeError::Crypto(_))
         ));
         #[cfg(target_arch = "x86_64")]
         assert!(matches!(
-            portable::encapsulate(&key),
+            portable::encapsulate(&key, &mut rand::rng()),
             Err(HandshakeError::Crypto(_))
         ));
         key[0] -= 1;
-        assert!(encapsulate_mlkem512(&key).is_ok());
+        assert!(encapsulate_mlkem512(&key, &mut rand::rng()).is_ok());
     }
 
     #[test]
@@ -1785,13 +1825,13 @@ mod tests {
             client_payload: client_payload.to_vec(),
             server_hello_bytes: s[7].to_vec(),
         };
-        let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+        let fb = XxKemFsFallbackHandshakeState::from_ik_failure(
             inputs,
             &WA_CONN_HEADER,
             NoiseCertPolicy::DangerSkipCertChainVerify,
         )
         .unwrap();
-        let cf = fb.into_client_finish().unwrap();
+        let cf = fb.into_client_finish(&mut rand::rng()).unwrap();
         let client_finish_bytes = cf.message().to_vec();
 
         // Responder continuation in the reference _fallback order. A wrong
