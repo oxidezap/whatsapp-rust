@@ -288,9 +288,12 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
 }
 
 fn is_ignore(attribute: &str) -> bool {
-    attribute.starts_with("#[ignore")
+    attribute.starts_with("#[ignore]")
+        || attribute.starts_with("#[ignore=")
         || (attribute.starts_with("#[cfg_attr(")
-            && (attribute.contains(",ignore)") || attribute.contains(",ignore=")))
+            && [",ignore)", ",ignore,", ",ignore="]
+                .iter()
+                .any(|needle| attribute.contains(needle)))
 }
 
 fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
@@ -311,9 +314,11 @@ fn normalize(attribute: &str) -> String {
 }
 
 /// Complete `#[...]` attributes in source order, whitespace removed.
-/// Comments and string/char literals are blanked first, so a commented-out
-/// or quoted `#[test]` is not counted and a rustfmt-wrapped multi-line
-/// `cfg_attr` is still one attribute.
+/// Detection runs on source with comments and literals blanked, so a
+/// commented-out or quoted `#[test]` is not counted and a rustfmt-wrapped
+/// multi-line `cfg_attr` is still one attribute; the extracted text comes
+/// from the comment-blanked source, preserving literal values such as
+/// `#[ignore = "requires network"]` for exact allowance matching.
 struct Attribute {
     text: String,
     /// Name of the next `fn` after the attribute, when there is one.
@@ -321,8 +326,8 @@ struct Attribute {
 }
 
 fn attributes(source: &str) -> Vec<Attribute> {
-    let cleaned = blank_non_code(source);
-    let bytes = cleaned.as_bytes();
+    let (cleaned, code_only) = blank_non_code(source);
+    let bytes = code_only.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -345,7 +350,7 @@ fn attributes(source: &str) -> Vec<Attribute> {
             if j < bytes.len() {
                 found.push(Attribute {
                     text: normalize(&cleaned[i..=j]),
-                    test: next_fn_name(&cleaned[j + 1..]),
+                    test: next_fn_name(&code_only[j + 1..]),
                 });
                 i = j + 1;
                 continue;
@@ -366,33 +371,40 @@ fn next_fn_name(rest: &str) -> Option<String> {
     None
 }
 
-/// Replace comments and literals with spaces, preserving byte positions.
+/// Blank comments in both outputs; blank string/char literals only in the
+/// second. Byte positions are preserved and scanning is byte-based, so
+/// non-ASCII comments and identifiers cannot split a UTF-8 boundary.
 /// Block comments nest in Rust; raw strings carry their hash count.
-fn blank_non_code(source: &str) -> String {
+fn blank_non_code(source: &str) -> (String, String) {
     let bytes = source.as_bytes();
-    let mut out = bytes.to_vec();
-    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
-        for byte in &mut out[from..to.min(bytes.len())] {
+    let mut cleaned = bytes.to_vec();
+    let mut code_only = bytes.to_vec();
+    fn blank(out: &mut [u8], from: usize, to: usize) {
+        for byte in &mut out[from..to] {
             if *byte != b'\n' {
                 *byte = b' ';
             }
         }
-    };
+    }
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &source[i..];
-        if rest.starts_with("//") {
-            let end = rest.find('\n').map_or(bytes.len(), |n| i + n);
-            blank(&mut out, i, end);
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            let end = rest
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(bytes.len(), |n| i + n);
+            blank(&mut cleaned, i, end);
+            blank(&mut code_only, i, end);
             i = end;
-        } else if rest.starts_with("/*") {
+        } else if rest.starts_with(b"/*") {
             let mut depth = 0usize;
             let mut j = i;
             while j + 1 < bytes.len() {
-                if &source[j..j + 2] == "/*" {
+                if &bytes[j..j + 2] == b"/*" {
                     depth += 1;
                     j += 2;
-                } else if &source[j..j + 2] == "*/" {
+                } else if &bytes[j..j + 2] == b"*/" {
                     depth -= 1;
                     j += 2;
                     if depth == 0 {
@@ -402,57 +414,83 @@ fn blank_non_code(source: &str) -> String {
                     j += 1;
                 }
             }
-            blank(&mut out, i, j);
-            i = j;
-        } else if let Some(hashes) = raw_string_hashes(rest) {
-            let opener = 1 + hashes + 1;
-            let closer = format!("\"{}\"", "#".repeat(hashes));
-            let end = rest[opener..]
-                .find(&closer)
-                .map_or(bytes.len(), |n| i + opener + n + closer.len());
-            blank(&mut out, i, end);
+            let end = j.min(bytes.len());
+            blank(&mut cleaned, i, end);
+            blank(&mut code_only, i, end);
             i = end;
-        } else if bytes[i] == b'"' {
-            let mut j = i + 1;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'\\' => j += 2,
-                    b'"' => {
-                        j += 1;
-                        break;
-                    }
-                    _ => j += 1,
-                }
-            }
-            blank(&mut out, i, j);
-            i = j;
-        } else if bytes[i] == b'\'' && is_char_literal(rest) {
-            let end = rest[1..].find('\'').map_or(bytes.len(), |n| i + n + 2);
-            blank(&mut out, i, end);
+        } else if let Some(end) = literal_end(bytes, i) {
+            blank(&mut code_only, i, end);
             i = end;
         } else {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
+    (
+        String::from_utf8(cleaned).unwrap_or_else(|_| source.to_owned()),
+        String::from_utf8(code_only).unwrap_or_else(|_| source.to_owned()),
+    )
 }
 
-/// `r#"..."#` hash count, also for `br#"..."#`; plain `r` identifiers and
-/// lifetimes return None.
-fn raw_string_hashes(rest: &str) -> Option<usize> {
-    let rest = rest.strip_prefix('b').unwrap_or(rest);
-    let rest = rest.strip_prefix('r')?;
-    let hashes = rest.bytes().take_while(|b| *b == b'#').count();
-    rest[hashes..].starts_with('"').then_some(hashes)
+/// End index (exclusive) of the string, raw-string, byte-string or char
+/// literal starting at `i`, if one starts there.
+fn literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if boundary {
+        let after_b = rest.strip_prefix(b"b").unwrap_or(rest);
+        if let Some(after_r) = after_b.strip_prefix(b"r") {
+            let hashes = after_r.iter().take_while(|b| **b == b'#').count();
+            if after_r.get(hashes) == Some(&b'"') {
+                let opener = bytes.len() - after_r.len() + hashes + 1;
+                let mut j = opener;
+                while j < bytes.len() {
+                    if bytes[j] == b'"'
+                        && bytes[j + 1..].iter().take(hashes).all(|b| *b == b'#')
+                        && j + 1 + hashes <= bytes.len()
+                    {
+                        return Some(j + 1 + hashes);
+                    }
+                    j += 1;
+                }
+                return Some(bytes.len());
+            }
+        }
+        if after_b.starts_with(b"\"") && (rest.starts_with(b"b\"") || rest.starts_with(b"\"")) {
+            let mut j = bytes.len() - after_b.len() + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'"' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            return Some(bytes.len());
+        }
+    }
+    if bytes[i] == b'\'' {
+        // `'a'`, `'\\n'`, `'\\u{1}'` are literals; `'a` alone is a lifetime.
+        let mut j = i + 1;
+        if bytes.get(j) == Some(&b'\\') {
+            while j < bytes.len() && bytes[j] != b'\'' {
+                j += 1;
+            }
+            return (j < bytes.len()).then_some(j + 1);
+        }
+        // One char (possibly multi-byte) then the closing quote.
+        let width = utf8_width(bytes.get(j).copied()?);
+        if bytes.get(j + width) == Some(&b'\'') {
+            return Some(j + width + 1);
+        }
+    }
+    None
 }
 
-/// `'a'`, `'\\n'`, `'\\u{1}'` are literals; `'a` alone is a lifetime.
-fn is_char_literal(rest: &str) -> bool {
-    let mut chars = rest[1..].chars();
-    match chars.next() {
-        Some('\\') => chars.any(|c| c == '\''),
-        Some(_) => chars.next() == Some('\''),
-        None => false,
+fn utf8_width(first: u8) -> usize {
+    match first {
+        0..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
     }
 }
 
@@ -637,5 +675,40 @@ mod tests {
         assert!(run(dir.path(), true).is_err());
         let contract = std::fs::read_to_string(dir.path().join(CONTRACT_PATH)).unwrap();
         assert!(contract.contains("\"min_tests\":2"), "{contract}");
+    }
+
+    #[test]
+    fn scanner_survives_raw_strings_unicode_and_trailing_commas() {
+        // Raw string, unicode block comment and identifier before the
+        // tests must not blank or crash the scan.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "const R: &str = r#\"#[ignore] fn fake() {} \"#;\n/* explicação — ç */\n#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        // Trailing comma still enables the ignore.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n#[test]\n#[cfg_attr(all(), ignore,)]\nfn c() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // A string-valued ignore can be declared exactly as written.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[ignore = \"requires network\"]\nfn b() {}\n",
+        )
+        .unwrap();
+        let contract_path = dir.path().join(CONTRACT_PATH);
+        let contract = std::fs::read_to_string(&contract_path).unwrap().replace(
+            "#[cfg_attr(miri, ignore)]",
+            "#[ignore = \\\"requires network\\\"]",
+        );
+        std::fs::write(&contract_path, contract).unwrap();
+        run(dir.path(), false).unwrap();
     }
 }
