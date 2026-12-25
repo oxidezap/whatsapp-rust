@@ -61,6 +61,12 @@ jobs:
       - name: Check sealed parcel contracts
         if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
         run: forge xt ci sealed-contracts
+      # Static check: no Rust file past 800 lines; existing ones are
+      # pinned exactly in tools/xtask/file-size-baseline.json and the
+      # baseline only shrinks.
+      - name: Check file-size ratchet
+        if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
+        run: forge xt ci file-size
       - name: Check formatting
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo fmt --all -- --check

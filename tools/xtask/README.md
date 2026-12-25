@@ -22,6 +22,7 @@ runtime libraries do not depend on this crate.
 | `cargo xt ci test-feature-packages PACKAGES...` | Test native feature sets for each package |
 | `cargo xt ci sync-bartender-image --check` | Check canonical service image pins (`--write` updates) |
 | `cargo xt ci sealed-contracts` | Verify sealed parcel contracts in `contracts.json` (`--seal` rewrites inventory, fixture hashes and a raised test floor) |
+| `cargo xt ci file-size` | Verify the 800-line Rust file-size ratchet in `file-size-baseline.json` (`--update` only shrinks the baseline) |
 | `cargo xt ci measure-binary-size --out-dir DIR` | Measure release binary and attribution |
 | `cargo xt ci measure-binary-size --gate-only --out-dir DIR` | Measure the same release binary and dependency count without bloat/llvm-lines |
 | `cargo xt ci binary-size-report --head DIR --base DIR --out-dir DIR` | Render report and absolute-budget gate |
