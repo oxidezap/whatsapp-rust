@@ -27,6 +27,8 @@ pub enum GroupNodeError {
     MissingId,
     #[error("missing or invalid leave result for the requested community")]
     InvalidCommunityLeaveResult,
+    #[error("expected a group JID")]
+    InvalidGroupTarget,
     #[error("missing group or community create result")]
     MissingCreateResult,
     #[error("missing group or community invite result")]
@@ -3122,6 +3124,13 @@ impl IqSpec for SetGroupMembershipApprovalIq {
     }
 }
 
+fn validate_group_target(jid: &Jid) -> Result<(), GroupNodeError> {
+    if !jid.is_group() || jid.user.is_empty() || jid.device != 0 {
+        return Err(GroupNodeError::InvalidGroupTarget);
+    }
+    Ok(())
+}
+
 /// Outlined body for `define_group_property_toggle_iq!` impls, so the generated
 /// types share one instantiation instead of each duplicating it.
 fn build_property_toggle_iq(group_jid: &Jid, tag: &'static str) -> InfoQuery<'static> {
@@ -3141,22 +3150,23 @@ macro_rules! define_group_property_toggle_iq {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         pub struct $name {
-            pub group_jid: Jid,
-            pub enabled: bool,
+            group_jid: Jid,
+            enabled: bool,
         }
 
         impl $name {
-            pub fn new(group_jid: &Jid, enabled: bool) -> Self {
-                Self {
+            pub fn new(group_jid: &Jid, enabled: bool) -> Result<Self, GroupNodeError> {
+                validate_group_target(group_jid)?;
+                Ok(Self {
                     group_jid: group_jid.clone(),
                     enabled,
-                }
+                })
             }
         }
 
         impl IqSpec for $name {
             type Response = ();
-            type Error = std::convert::Infallible;
+            type Error = GroupNodeError;
 
             fn build_iq(&self) -> InfoQuery<'static> {
                 build_property_toggle_iq(&self.group_jid, if self.enabled { $on } else { $off })
@@ -3208,10 +3218,11 @@ pub struct LeaveCommunityIq {
 }
 
 impl LeaveCommunityIq {
-    pub fn new(parent: &Jid) -> Self {
-        Self {
+    pub fn new(parent: &Jid) -> Result<Self, GroupNodeError> {
+        validate_group_target(parent)?;
+        Ok(Self {
             parent: parent.clone(),
-        }
+        })
     }
 }
 
@@ -3605,8 +3616,13 @@ impl JoinLinkedGroupIq {
     }
 
     /// Select the subgroup type explicitly without changing legacy untyped joins.
-    pub fn with_kind(self, kind: LinkedGroupJoinKind) -> TypedJoinLinkedGroupIq {
-        TypedJoinLinkedGroupIq { join: self, kind }
+    pub fn with_kind(
+        self,
+        kind: LinkedGroupJoinKind,
+    ) -> Result<TypedJoinLinkedGroupIq, GroupNodeError> {
+        validate_group_target(&self.parent_jid)?;
+        validate_group_target(&self.subgroup_jid)?;
+        Ok(TypedJoinLinkedGroupIq { join: self, kind })
     }
 }
 
@@ -5524,7 +5540,7 @@ mod tests {
     #[test]
     fn community_leave_uses_the_requested_parents_result_in_a_batch() {
         let parent = Jid::group("123");
-        let spec = LeaveCommunityIq::new(&parent);
+        let spec = LeaveCommunityIq::new(&parent).unwrap();
         for (error, expected) in [
             (None, Some(200)),
             (Some("403"), Some(403)),
@@ -5551,6 +5567,28 @@ mod tests {
                 )),
             }
         }
+    }
+
+    #[test]
+    fn community_request_types_reject_non_group_targets() {
+        let user = Jid::lid("123");
+        let group = Jid::group("123");
+        assert!(matches!(
+            LeaveCommunityIq::new(&user),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            SetAllowSubgroupSuggestionsIq::new(&user, true),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            JoinLinkedGroupIq::new(&group, &user).with_kind(LinkedGroupJoinKind::Regular),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            JoinLinkedGroupIq::new(&user, &group).with_kind(LinkedGroupJoinKind::Regular),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use wacore::iq::groups::{
     LinkSubgroupsIq, QueryLinkedGroupIq, SetAllowSubgroupSuggestionsIq, UnlinkSubgroupsIq,
 };
 use wacore::iq::mex_operations::{fetch_all_subgroups, query_subgroup_participant_count};
-use wacore_binary::{Jid, JidExt as _};
+use wacore_binary::Jid;
 
 /// How the subgroup queries say the request came from a user acting now, which
 /// is the only context WA Web sends from the web client.
@@ -349,11 +349,9 @@ impl<'a> Community<'a> {
     /// subgroup rosters can remain stale until their removal notifications arrive
     /// or the caller refreshes them.
     pub async fn leave(&self, community_jid: &Jid) -> Result<(), CommunityError> {
-        validate_group(community_jid)?;
-        let code = self
-            .client
-            .execute(LeaveCommunityIq::new(community_jid))
-            .await?;
+        let spec = LeaveCommunityIq::new(community_jid)
+            .map_err(|error| CommunityError::InvalidRequest(error.to_string()))?;
+        let code = self.client.execute(spec).await?;
         if code != 200 {
             return Err(CommunityError::LeaveRejected(code));
         }
@@ -371,10 +369,9 @@ impl<'a> Community<'a> {
         community_jid: &Jid,
         enabled: bool,
     ) -> Result<(), CommunityError> {
-        validate_group(community_jid)?;
-        self.client
-            .execute(SetAllowSubgroupSuggestionsIq::new(community_jid, enabled))
-            .await?;
+        let spec = SetAllowSubgroupSuggestionsIq::new(community_jid, enabled)
+            .map_err(|error| CommunityError::InvalidRequest(error.to_string()))?;
+        self.client.execute(spec).await?;
         Ok(())
     }
 
@@ -655,16 +652,14 @@ impl<'a> Community<'a> {
         subgroup_jid: &Jid,
         kind: SubgroupKind,
     ) -> Result<JoinGroupResult, CommunityError> {
-        validate_group(community_jid)?;
-        validate_group(subgroup_jid)?;
         let kind = match kind {
             SubgroupKind::Announcement => LinkedGroupJoinKind::Announcement,
             SubgroupKind::General | SubgroupKind::Regular => LinkedGroupJoinKind::Regular,
         };
-        let result = self
-            .client
-            .execute(JoinLinkedGroupIq::new(community_jid, subgroup_jid).with_kind(kind))
-            .await?;
+        let spec = JoinLinkedGroupIq::new(community_jid, subgroup_jid)
+            .with_kind(kind)
+            .map_err(|error| CommunityError::InvalidRequest(error.to_string()))?;
+        let result = self.client.execute(spec).await?;
         if let JoinGroupResult::Joined(jid) = &result {
             self.client
                 .lock_group_metadata(jid)
@@ -714,15 +709,6 @@ impl<'a> Community<'a> {
             .await?;
         Ok(response.into_iter().map(Into::into).collect())
     }
-}
-
-fn validate_group(jid: &Jid) -> Result<(), CommunityError> {
-    if !jid.is_group() || jid.user.is_empty() || jid.device != 0 {
-        return Err(CommunityError::InvalidRequest(
-            "expected a group JID".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
