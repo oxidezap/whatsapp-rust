@@ -90,7 +90,10 @@ fn expansion_preserves_unknown_values_and_generated_tag_dispatch() {
     assert_eq!(Marker::default().into_node().tag, "synthetic-marker");
     assert_eq!(Offset::default().offset, Some(-1));
     let offset_node = wacore_binary::builder::NodeBuilder::new("synthetic-offset").build();
-    assert_eq!(Offset::try_from_node(&offset_node).unwrap().offset, Some(-1));
+    assert_eq!(
+        Offset::try_from_node(&offset_node).unwrap().offset,
+        Some(-1)
+    );
     // A present but unparseable value reads as absent, not as the default.
     let invalid_offset = wacore_binary::builder::NodeBuilder::new("synthetic-offset")
         .attr("offset", "abc")
@@ -99,7 +102,11 @@ fn expansion_preserves_unknown_values_and_generated_tag_dispatch() {
     let limits_node = wacore_binary::builder::NodeBuilder::new("synthetic-limits").build();
     assert_eq!(
         Limits::try_from_node(&limits_node).unwrap(),
-        Limits { a: Some(7), b: Some(8), c: Some(9) }
+        Limits {
+            a: Some(7),
+            b: Some(8),
+            c: Some(9)
+        }
     );
     let invalid_limits = wacore_binary::builder::NodeBuilder::new("synthetic-limits")
         .attr("a", "abc")
@@ -108,13 +115,20 @@ fn expansion_preserves_unknown_values_and_generated_tag_dispatch() {
         .build();
     assert_eq!(
         Limits::try_from_node(&invalid_limits).unwrap(),
-        Limits { a: None, b: None, c: None }
+        Limits {
+            a: None,
+            b: None,
+            c: None
+        }
     );
     // Non-lenient u32 overflow stays an error even with a default.
     let overflow_limits = wacore_binary::builder::NodeBuilder::new("synthetic-limits")
         .attr("c", "4294967296")
         .build();
-    assert!(Limits::try_from_node(&overflow_limits).is_err());
+    assert!(matches!(
+        Limits::try_from_node(&overflow_limits),
+        Err(wacore::protocol::ProtocolNodeError::AttributeOverflow { name: "c" })
+    ));
     let text: TextCode = serde_json::from_str("\"future-code\"").unwrap();
     assert_eq!(text, TextCode::Unknown("future-code".into()));
     assert_eq!(serde_json::to_string(&text).unwrap(), "\"future-code\"");
