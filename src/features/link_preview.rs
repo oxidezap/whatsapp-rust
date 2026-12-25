@@ -203,6 +203,16 @@ fn first_link_url(text: &str) -> Option<String> {
                 // suffix for every repeated span.
                 let mut next = rest.len();
                 let mut stack: Vec<u8> = Vec::new();
+                // Whether an opener directly precedes the glued token:
+                // only then can a closer in the token close a real
+                // enclosing group, rather than being a literal query
+                // closer.
+                let mut tok = start;
+                while tok > 0 && (bytes[tok - 1].is_ascii_alphanumeric() || bytes[tok - 1] == b'+')
+                {
+                    tok -= 1;
+                }
+                let enclosing = tok > 0 && matches!(bytes[tok - 1], b'(' | b'[' | b'{');
                 let mut group_closed = false;
                 let mut seg = scheme_len;
                 let mut sidx = span;
@@ -250,7 +260,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                         };
                                         if stack.last() == Some(&opener) {
                                             stack.pop();
-                                        } else if stack.is_empty() {
+                                        } else if stack.is_empty() && enclosing {
                                             group_closed = true;
                                         }
                                     }
@@ -258,7 +268,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 }
                             }
                             let prev_byte = rest.as_bytes()[at - 1];
-                            let closed_here = group_closed
+                            let closed_here = (group_closed || enclosing)
                                 && match prev_byte {
                                     // Scheme opening its own group right
                                     // after the enclosing one closed.
@@ -301,7 +311,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                     };
                                     if stack.last() == Some(&opener) {
                                         stack.pop();
-                                    } else if stack.is_empty() {
+                                    } else if stack.is_empty() && enclosing {
                                         group_closed = true;
                                     }
                                 }
@@ -320,7 +330,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                     };
                                     if stack.last() == Some(&opener) {
                                         stack.pop();
-                                    } else if stack.is_empty() {
+                                    } else if stack.is_empty() && enclosing {
                                         group_closed = true;
                                     }
                                 }
