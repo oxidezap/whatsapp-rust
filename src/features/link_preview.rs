@@ -388,19 +388,19 @@ fn bracket_group_separates_link(
                 };
             }
             if kind == 3 {
-                let continuation = end < limit
+                let continuation = (end < limit
                     && matches!(
                         (bytes[current], bytes[end]),
                         (b'(', b')') | (b'[', b']') | (b'{', b'}')
                     )
-                    && bytes.get(end + 1).is_some_and(|b| {
+                    && (bytes.get(end + 1).is_some_and(|b| {
                         matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
                             || (*b == b';'
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
                     })
-                    || continuation_after_group_chain(text, end, limit, closer_cache)
+                        || continuation_after_group_chain(text, end, limit, closer_cache)))
                     || text[end..group_closer_end(text, current, limit, closer_cache)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
@@ -427,19 +427,19 @@ fn bracket_group_separates_link(
                 };
             }
             if kind == 3 {
-                let continuation = end < limit
+                let continuation = (end < limit
                     && matches!(
                         (bytes[current], bytes[end]),
                         (b'(', b')') | (b'[', b']') | (b'{', b'}')
                     )
-                    && bytes.get(end + 1).is_some_and(|b| {
+                    && (bytes.get(end + 1).is_some_and(|b| {
                         matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
                             || (*b == b';'
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
                     })
-                    || continuation_after_group_chain(text, end, limit, closer_cache)
+                        || continuation_after_group_chain(text, end, limit, closer_cache)))
                     || text[end..group_closer_end(text, current, limit, closer_cache)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
