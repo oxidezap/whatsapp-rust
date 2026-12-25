@@ -10,8 +10,14 @@
         {
           "path": "wacore/noise/src/pq.rs",
           "attribute": "#[cfg_attr(miri, ignore)]",
-          "count": 2,
-          "reason": "ML-KEM rotation/backend variants take minutes under Miri; they run natively"
+          "test": "ikkem_fs_falls_back_to_xxkem_fs_fallback_on_rotated_keys",
+          "reason": "ML-KEM key-rotation variant takes minutes under Miri; it runs natively"
+        },
+        {
+          "path": "wacore/noise/src/pq.rs",
+          "attribute": "#[cfg_attr(miri, ignore)]",
+          "test": "portable_and_native_agree_on_keys_ciphertexts_and_implicit_rejection",
+          "reason": "Sixteen ML-KEM backend-agreement cases take minutes under Miri; they run natively"
         }
       ],
       "files": [
@@ -41,7 +47,7 @@
         },
         {
           "path": "wacore/noise/src/handshake.rs",
-          "class": "core"
+          "class": "shell"
         },
         {
           "path": "wacore/noise/src/lib.rs",
@@ -49,7 +55,7 @@
         },
         {
           "path": "wacore/noise/src/pq.rs",
-          "class": "core"
+          "class": "shell"
         },
         {
           "path": "wacore/noise/src/state.rs",

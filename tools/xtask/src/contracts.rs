@@ -39,7 +39,9 @@ struct AllowedIgnore {
     /// `#[cfg_attr(miri, ignore)]` to `#[ignore]` must not reuse the
     /// allowance, because the test would stop running natively.
     attribute: String,
-    count: usize,
+    /// The one test the allowance belongs to; moving the ignore to a
+    /// different test is a new allowance, not the same one.
+    test: String,
     reason: String,
 }
 
@@ -79,10 +81,6 @@ pub fn run(root: &Path, seal: bool) -> Result<()> {
         for parcel in &mut contracts.parcels {
             reseal(root, parcel)?;
         }
-        let mut text = serde_json::to_string_pretty(&contracts)?;
-        text.push('\n');
-        xtask_support::write(&path, text.as_bytes())?;
-        println!("Resealed {CONTRACT_PATH}; review the diff before committing.");
     }
     let mut errors = Vec::new();
     let mut claimed = BTreeSet::new();
@@ -93,6 +91,17 @@ pub fn run(root: &Path, seal: bool) -> Result<()> {
         }
         verify(root, parcel, &mut claimed, &mut errors);
     }
+    // A reseal is written only when it verifies, or when the sole
+    // violations are files awaiting classification; a failed seal must
+    // not persist a raised floor for a tree that does not pass.
+    let pending_classification =
+        !errors.is_empty() && errors.iter().all(|e| e.contains("is unclassified"));
+    if seal && (errors.is_empty() || pending_classification) {
+        let mut text = serde_json::to_string_pretty(&contracts)?;
+        text.push('\n');
+        xtask_support::write(&path, text.as_bytes())?;
+        println!("Resealed {CONTRACT_PATH}; review the diff before committing.");
+    }
     if errors.is_empty() {
         for parcel in &contracts.parcels {
             println!(
@@ -100,11 +109,7 @@ pub fn run(root: &Path, seal: bool) -> Result<()> {
                 parcel.name,
                 parcel.files.len(),
                 parcel.min_tests,
-                parcel
-                    .allowed_ignores
-                    .iter()
-                    .map(|a| a.count)
-                    .sum::<usize>()
+                parcel.allowed_ignores.len()
             );
         }
         Ok(())
@@ -223,57 +228,62 @@ fn verify_file(root: &Path, parcel: &str, file: &ContractFile, errors: &mut Vec<
 }
 
 /// PASS without skip: every ignore attribute in the parcel must be
-/// declared, with its exact condition and a reason, at its exact count.
+/// declared for that exact test, with its exact condition and a reason.
 fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
-    let mut actual: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut actual: BTreeSet<(String, String, String)> = BTreeSet::new();
     for file in parcel.files.iter().filter(|f| f.path.ends_with(".rs")) {
         match std::fs::read_to_string(root.join(&file.path)) {
             Ok(text) => {
-                for attribute in attributes(&text).into_iter().filter(|a| is_ignore(a)) {
-                    *actual.entry((file.path.clone(), attribute)).or_default() += 1;
+                for attribute in attributes(&text).into_iter().filter(|a| is_ignore(&a.text)) {
+                    let key = (
+                        file.path.clone(),
+                        attribute.text,
+                        attribute.test.unwrap_or_default(),
+                    );
+                    if !actual.insert(key.clone()) {
+                        errors.push(format!(
+                            "{}: {} has duplicate {} on {:?}",
+                            parcel.name, key.0, key.1, key.2
+                        ));
+                    }
                 }
             }
             Err(error) => errors.push(format!("{}: read {}: {error}", parcel.name, file.path)),
         }
     }
-    let mut declared: BTreeMap<(String, String), &AllowedIgnore> = BTreeMap::new();
+    let mut declared: BTreeSet<(String, String, String)> = BTreeSet::new();
     for allowed in &parcel.allowed_ignores {
-        if allowed.reason.trim().is_empty() || allowed.count == 0 {
+        if allowed.reason.trim().is_empty() || allowed.test.trim().is_empty() {
             errors.push(format!(
-                "{}: allowed ignore for {} needs a positive count and a reason",
+                "{}: allowed ignore for {} needs a test name and a reason",
                 parcel.name, allowed.path
             ));
         }
-        let key = (allowed.path.clone(), normalize(&allowed.attribute));
-        if declared.insert(key, allowed).is_some() {
+        let key = (
+            allowed.path.clone(),
+            normalize(&allowed.attribute),
+            allowed.test.clone(),
+        );
+        if !declared.insert(key) {
             errors.push(format!(
-                "{}: duplicate allowed ignore for {} {}",
-                parcel.name, allowed.path, allowed.attribute
+                "{}: duplicate allowed ignore for {} {} on {:?}",
+                parcel.name, allowed.path, allowed.attribute, allowed.test
             ));
         }
     }
-    for ((path, attribute), count) in &actual {
-        match declared.get(&(path.clone(), attribute.clone())) {
-            Some(allowed) if allowed.count == *count => {}
-            Some(allowed) => errors.push(format!(
-                "{}: {path} has {count} x {attribute}, contract allows {}",
-                parcel.name, allowed.count
-            )),
-            None => errors.push(format!(
-                "{}: {path} has {count} undeclared {attribute}; \
-                 declare it with a reason or remove the ignore",
-                parcel.name
-            )),
-        }
+    for (path, attribute, test) in actual.difference(&declared) {
+        errors.push(format!(
+            "{}: {path} has undeclared {attribute} on {test:?}; \
+             declare it with a reason or remove the ignore",
+            parcel.name
+        ));
     }
-    for (path, attribute) in declared.keys() {
-        if !actual.contains_key(&(path.clone(), attribute.clone())) {
-            errors.push(format!(
-                "{}: allowed ignore {attribute} for {path} matches nothing; \
-                 remove the stale allowance",
-                parcel.name
-            ));
-        }
+    for (path, attribute, test) in declared.difference(&actual) {
+        errors.push(format!(
+            "{}: allowed ignore {attribute} on {test:?} in {path} matches nothing; \
+             remove the stale allowance",
+            parcel.name
+        ));
     }
 }
 
@@ -290,7 +300,7 @@ fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
             .with_context(|| format!("read {}", file.path))?;
         tests += attributes(&text)
             .iter()
-            .filter(|a| a.as_str() == "#[test]" || a.starts_with("#[tokio::test"))
+            .filter(|a| a.text == "#[test]" || a.text.starts_with("#[tokio::test"))
             .count();
     }
     Ok(tests)
@@ -304,7 +314,13 @@ fn normalize(attribute: &str) -> String {
 /// Comments and string/char literals are blanked first, so a commented-out
 /// or quoted `#[test]` is not counted and a rustfmt-wrapped multi-line
 /// `cfg_attr` is still one attribute.
-fn attributes(source: &str) -> Vec<String> {
+struct Attribute {
+    text: String,
+    /// Name of the next `fn` after the attribute, when there is one.
+    test: Option<String>,
+}
+
+fn attributes(source: &str) -> Vec<Attribute> {
     let cleaned = blank_non_code(source);
     let bytes = cleaned.as_bytes();
     let mut found = Vec::new();
@@ -327,7 +343,10 @@ fn attributes(source: &str) -> Vec<String> {
                 j += 1;
             }
             if j < bytes.len() {
-                found.push(normalize(&cleaned[i..=j]));
+                found.push(Attribute {
+                    text: normalize(&cleaned[i..=j]),
+                    test: next_fn_name(&cleaned[j + 1..]),
+                });
                 i = j + 1;
                 continue;
             }
@@ -335,6 +354,16 @@ fn attributes(source: &str) -> Vec<String> {
         i += 1;
     }
     found
+}
+
+fn next_fn_name(rest: &str) -> Option<String> {
+    let mut words = rest.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+    while let Some(word) = words.next() {
+        if word == "fn" {
+            return words.find(|w| !w.is_empty()).map(str::to_owned);
+        }
+    }
+    None
 }
 
 /// Replace comments and literals with spaces, preserving byte positions.
@@ -447,6 +476,18 @@ fn walk(root: &Path, parcel: &Parcel) -> Result<BTreeSet<String>> {
             "parcel {:?}: root {declared:?} must be a plain relative path",
             parcel.name
         );
+        // read_dir follows a symlinked root, so reject links on the
+        // declared path itself, not only on entries inside it.
+        let mut current = root.to_path_buf();
+        for component in relative.components() {
+            current.push(component);
+            let metadata =
+                std::fs::symlink_metadata(&current).with_context(|| format!("stat {current:?}"))?;
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "symlink in parcel root: {current:?}"
+            );
+        }
         let mut stack = vec![root.join(relative)];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).with_context(|| format!("read {dir:?}"))? {
@@ -501,7 +542,7 @@ mod tests {
             "min_tests": 2,
             "allowed_ignores": [{
                 "path": "parcel/lib.rs", "attribute": "#[cfg_attr(miri, ignore)]",
-                "count": 1, "reason": "miri is too slow"
+                "test": "b", "reason": "miri is too slow"
             }],
             "files": [
                 {"path": "parcel/lib.rs", "class": "core"},
@@ -536,11 +577,18 @@ mod tests {
 
     #[test]
     fn deleted_test_and_undeclared_ignore_fail() {
+        // Delete the unignored test, keep the ignored one: only the
+        // floor can catch this, and reseal must not lower it.
         let dir = fixture_tree();
-        std::fs::write(dir.path().join("parcel/lib.rs"), "#[test]\nfn a() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
         assert!(run(dir.path(), false).is_err());
-        // Reseal must not lower the floor or drop the ignore allowance.
         assert!(run(dir.path(), true).is_err());
+        let contract = std::fs::read_to_string(dir.path().join(CONTRACT_PATH)).unwrap();
+        assert!(contract.contains("\"min_tests\":2"), "{contract}");
         let dir = fixture_tree();
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
@@ -578,5 +626,16 @@ mod tests {
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
+        // A failed seal writes nothing: the extra ignored test must not
+        // leave a raised floor behind in the contract.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n#[test]\n#[ignore]\nfn c() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), true).is_err());
+        let contract = std::fs::read_to_string(dir.path().join(CONTRACT_PATH)).unwrap();
+        assert!(contract.contains("\"min_tests\":2"), "{contract}");
     }
 }
