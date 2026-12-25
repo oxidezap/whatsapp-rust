@@ -391,7 +391,20 @@ fn bracket_group_separates_link(
                     .take_while(|c| {
                         !c.is_whitespace()
                             && !c.is_control()
-                            && !matches!(c, '<' | '>' | '"' | '\'')
+                            && !matches!(
+                                c,
+                                '<' | '>'
+                                    | '"'
+                                    | '\''
+                                    | ','
+                                    | ';'
+                                    | '('
+                                    | ')'
+                                    | '['
+                                    | ']'
+                                    | '{'
+                                    | '}'
+                            )
                     })
                     .any(|c| c == '&');
                 if bare_continues {
@@ -498,6 +511,12 @@ fn first_link_url(text: &str) -> Option<String> {
                 }
             }
             if matches!(bytes[bracket_cursor], b'"' | b'\'')
+                && (bracket_cursor == 0
+                    || text[..bracket_cursor].chars().last().is_some_and(|prev| {
+                        prev.is_whitespace()
+                            || prev.is_control()
+                            || matches!(prev, '(' | '[' | '{' | '<' | ':' | ';' | ',')
+                    }))
                 && bytes
                     .get(bracket_cursor + 1)
                     .is_some_and(|b| matches!(b, b'(' | b'[' | b'{' | b')' | b']' | b'}'))
@@ -3466,6 +3485,10 @@ mod tests {
         assert_eq!(
             first_link_url("https://example.org/a#s](see:https://example.net/guide)").as_deref(),
             Some("https://example.org/a#s")
+        );
+        assert_eq!(
+            first_link_url("(\"http://\")\"https://example.org/a)b\"").as_deref(),
+            Some("https://example.org/a)b")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
