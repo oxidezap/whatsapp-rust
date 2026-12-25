@@ -9,6 +9,7 @@
       "allowed_ignores": [
         {
           "path": "wacore/noise/src/pq.rs",
+          "attribute": "#[cfg_attr(miri, ignore)]",
           "count": 2,
           "reason": "ML-KEM rotation/backend variants take minutes under Miri; they run natively"
         }

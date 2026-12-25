@@ -35,6 +35,10 @@ struct Parcel {
 #[serde(deny_unknown_fields)]
 struct AllowedIgnore {
     path: String,
+    /// The exact attribute, whitespace-insensitive: broadening
+    /// `#[cfg_attr(miri, ignore)]` to `#[ignore]` must not reuse the
+    /// allowance, because the test would stop running natively.
+    attribute: String,
     count: usize,
     reason: String,
 }
@@ -218,22 +222,21 @@ fn verify_file(root: &Path, parcel: &str, file: &ContractFile, errors: &mut Vec<
     }
 }
 
-/// PASS without skip: every `#[ignore]` / `cfg_attr(.., ignore)` in the parcel
-/// must be declared, with a reason, at its exact count.
+/// PASS without skip: every ignore attribute in the parcel must be
+/// declared, with its exact condition and a reason, at its exact count.
 fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
-    let mut actual: BTreeMap<String, usize> = BTreeMap::new();
+    let mut actual: BTreeMap<(String, String), usize> = BTreeMap::new();
     for file in parcel.files.iter().filter(|f| f.path.ends_with(".rs")) {
         match std::fs::read_to_string(root.join(&file.path)) {
             Ok(text) => {
-                let count = text.lines().filter(|line| is_ignore(line)).count();
-                if count > 0 {
-                    actual.insert(file.path.clone(), count);
+                for attribute in attributes(&text).into_iter().filter(|a| is_ignore(a)) {
+                    *actual.entry((file.path.clone(), attribute)).or_default() += 1;
                 }
             }
             Err(error) => errors.push(format!("{}: read {}: {error}", parcel.name, file.path)),
         }
     }
-    let mut declared: BTreeMap<&str, &AllowedIgnore> = BTreeMap::new();
+    let mut declared: BTreeMap<(String, String), &AllowedIgnore> = BTreeMap::new();
     for allowed in &parcel.allowed_ignores {
         if allowed.reason.trim().is_empty() || allowed.count == 0 {
             errors.push(format!(
@@ -241,31 +244,32 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
                 parcel.name, allowed.path
             ));
         }
-        if declared.insert(&allowed.path, allowed).is_some() {
+        let key = (allowed.path.clone(), normalize(&allowed.attribute));
+        if declared.insert(key, allowed).is_some() {
             errors.push(format!(
-                "{}: duplicate allowed ignore for {}",
-                parcel.name, allowed.path
+                "{}: duplicate allowed ignore for {} {}",
+                parcel.name, allowed.path, allowed.attribute
             ));
         }
     }
-    for (path, count) in &actual {
-        match declared.get(path.as_str()) {
+    for ((path, attribute), count) in &actual {
+        match declared.get(&(path.clone(), attribute.clone())) {
             Some(allowed) if allowed.count == *count => {}
             Some(allowed) => errors.push(format!(
-                "{}: {path} has {count} ignored tests, contract allows {}",
+                "{}: {path} has {count} x {attribute}, contract allows {}",
                 parcel.name, allowed.count
             )),
             None => errors.push(format!(
-                "{}: {path} has {count} undeclared ignored test(s); \
-                 declare them with a reason or remove the ignore",
+                "{}: {path} has {count} undeclared {attribute}; \
+                 declare it with a reason or remove the ignore",
                 parcel.name
             )),
         }
     }
-    for path in declared.keys() {
-        if !actual.contains_key(*path) {
+    for (path, attribute) in declared.keys() {
+        if !actual.contains_key(&(path.clone(), attribute.clone())) {
             errors.push(format!(
-                "{}: allowed ignore for {path} no longer matches any ignored test; \
+                "{}: allowed ignore {attribute} for {path} matches nothing; \
                  remove the stale allowance",
                 parcel.name
             ));
@@ -273,9 +277,10 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
     }
 }
 
-fn is_ignore(line: &str) -> bool {
-    let line = line.trim();
-    line.starts_with("#[ignore") || (line.starts_with("#[cfg_attr(") && line.contains(", ignore"))
+fn is_ignore(attribute: &str) -> bool {
+    attribute.starts_with("#[ignore")
+        || (attribute.starts_with("#[cfg_attr(")
+            && (attribute.contains(",ignore)") || attribute.contains(",ignore=")))
 }
 
 fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
@@ -283,15 +288,143 @@ fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
     for file in parcel.files.iter().filter(|f| f.path.ends_with(".rs")) {
         let text = std::fs::read_to_string(root.join(&file.path))
             .with_context(|| format!("read {}", file.path))?;
-        tests += text
-            .lines()
-            .filter(|line| {
-                let line = line.trim();
-                line == "#[test]" || line.starts_with("#[tokio::test")
-            })
+        tests += attributes(&text)
+            .iter()
+            .filter(|a| a.as_str() == "#[test]" || a.starts_with("#[tokio::test"))
             .count();
     }
     Ok(tests)
+}
+
+fn normalize(attribute: &str) -> String {
+    attribute.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Complete `#[...]` attributes in source order, whitespace removed.
+/// Comments and string/char literals are blanked first, so a commented-out
+/// or quoted `#[test]` is not counted and a rustfmt-wrapped multi-line
+/// `cfg_attr` is still one attribute.
+fn attributes(source: &str) -> Vec<String> {
+    let cleaned = blank_non_code(source);
+    let bytes = cleaned.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            let mut depth = 0usize;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                found.push(normalize(&cleaned[i..=j]));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Replace comments and literals with spaces, preserving byte positions.
+/// Block comments nest in Rust; raw strings carry their hash count.
+fn blank_non_code(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for byte in &mut out[from..to.min(bytes.len())] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &source[i..];
+        if rest.starts_with("//") {
+            let end = rest.find('\n').map_or(bytes.len(), |n| i + n);
+            blank(&mut out, i, end);
+            i = end;
+        } else if rest.starts_with("/*") {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j + 1 < bytes.len() {
+                if &source[j..j + 2] == "/*" {
+                    depth += 1;
+                    j += 2;
+                } else if &source[j..j + 2] == "*/" {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+        } else if let Some(hashes) = raw_string_hashes(rest) {
+            let opener = 1 + hashes + 1;
+            let closer = format!("\"{}\"", "#".repeat(hashes));
+            let end = rest[opener..]
+                .find(&closer)
+                .map_or(bytes.len(), |n| i + opener + n + closer.len());
+            blank(&mut out, i, end);
+            i = end;
+        } else if bytes[i] == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'"' => {
+                        j += 1;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+        } else if bytes[i] == b'\'' && is_char_literal(rest) {
+            let end = rest[1..].find('\'').map_or(bytes.len(), |n| i + n + 2);
+            blank(&mut out, i, end);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
+}
+
+/// `r#"..."#` hash count, also for `br#"..."#`; plain `r` identifiers and
+/// lifetimes return None.
+fn raw_string_hashes(rest: &str) -> Option<usize> {
+    let rest = rest.strip_prefix('b').unwrap_or(rest);
+    let rest = rest.strip_prefix('r')?;
+    let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+    rest[hashes..].starts_with('"').then_some(hashes)
+}
+
+/// `'a'`, `'\\n'`, `'\\u{1}'` are literals; `'a` alone is a lifetime.
+fn is_char_literal(rest: &str) -> bool {
+    let mut chars = rest[1..].chars();
+    match chars.next() {
+        Some('\\') => chars.any(|c| c == '\''),
+        Some(_) => chars.next() == Some('\''),
+        None => false,
+    }
 }
 
 /// Every regular file under the parcel roots, as sorted repo-relative paths.
@@ -367,7 +500,8 @@ mod tests {
             "roots": ["parcel"],
             "min_tests": 2,
             "allowed_ignores": [{
-                "path": "parcel/lib.rs", "count": 1, "reason": "miri is too slow"
+                "path": "parcel/lib.rs", "attribute": "#[cfg_attr(miri, ignore)]",
+                "count": 1, "reason": "miri is too slow"
             }],
             "files": [
                 {"path": "parcel/lib.rs", "class": "core"},
@@ -411,6 +545,36 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "#[test]\nfn a() {}\n#[test]\n#[ignore]\nfn b() {}\n#[test]\n#[ignore]\nfn c() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+    }
+
+    #[test]
+    fn ignore_condition_and_commented_tests_are_sealed() {
+        // Broadening cfg_attr(miri, ignore) to #[ignore] keeps the count
+        // but must not reuse the allowance.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[ignore]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // A rustfmt-wrapped multi-line cfg_attr is one attribute and
+        // matches the declared condition.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(\n    miri,\n    ignore\n)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        // Commented-out and quoted #[test] do not hold the floor up.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "/* #[test] fn a() {} */\nconst S: &str = \"#[test] \";\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
