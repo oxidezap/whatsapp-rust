@@ -417,10 +417,12 @@ fn normalize_key(attribute: &str) -> String {
         {
             i += 2;
         } else {
-            if !bytes[i].is_ascii_whitespace() {
-                key.push(bytes[i]);
+            // Unicode whitespace outside literals normalizes away too.
+            let c = attribute[i..].chars().next().unwrap_or('\0');
+            if !c.is_whitespace() {
+                key.extend_from_slice(&bytes[i..i + c.len_utf8()]);
             }
-            i += 1;
+            i += c.len_utf8();
         }
     }
     String::from_utf8(key).unwrap_or_else(|_| normalize(attribute))
@@ -449,9 +451,21 @@ fn attributes(source: &str) -> Vec<Attribute> {
     let mut found = Vec::new();
     let mut i = 0;
     while i + 1 < bytes.len() {
-        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+        // Rust accepts `# [ignore]`; comments are blanked to spaces.
+        let bracket = (bytes[i] == b'#').then(|| {
+            let mut k = i + 1;
+            while k < bytes.len() {
+                let c = code_only[k..].chars().next().unwrap_or('\0');
+                if !c.is_whitespace() {
+                    break;
+                }
+                k += c.len_utf8();
+            }
+            k
+        });
+        if let Some(k) = bracket.filter(|&k| bytes.get(k) == Some(&b'[')) {
             let mut depth = 0usize;
-            let mut j = i + 1;
+            let mut j = k;
             while j < bytes.len() {
                 match bytes[j] {
                     b'[' => depth += 1,
@@ -480,30 +494,47 @@ fn attributes(source: &str) -> Vec<Attribute> {
     found
 }
 
+/// The attributed item's fn name, when the attribute belongs to a fn:
+/// scanning stops at the item boundary, so an ignore on a struct
+/// cannot borrow the next test's name and reuse its allowance.
 fn next_fn_name(rest: &str) -> Option<String> {
     let mut chars = rest.char_indices().peekable();
+    let mut depth = 0usize;
     while let Some((start, c)) = chars.next() {
-        if !(c.is_alphanumeric() || c == '_') {
-            continue;
-        }
-        let mut end = start + c.len_utf8();
-        while let Some(&(idx, c)) = chars.peek() {
-            if c.is_alphanumeric() || c == '_' {
-                end = idx + c.len_utf8();
-                chars.next();
-            } else {
-                break;
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            ';' | '{' | '}' if depth == 0 => return None,
+            _ if c.is_alphanumeric() || c == '_' => {
+                let mut end = start + c.len_utf8();
+                while let Some(&(idx, c)) = chars.peek() {
+                    if c.is_alphanumeric() || c == '_' {
+                        end = idx + c.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if depth > 0 {
+                    continue;
+                }
+                match &rest[start..end] {
+                    "fn" => {
+                        // `fn r#b` is test `b`, the name the harness reports.
+                        let tail = rest[end..].trim_start();
+                        let tail = tail.strip_prefix("r#").unwrap_or(tail);
+                        let name: String = tail
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        return (!name.is_empty()).then_some(name);
+                    }
+                    // Qualifiers that can precede `fn` on the same item.
+                    "pub" | "async" | "unsafe" | "extern" | "const" | "default" => {}
+                    _ => return None,
+                }
             }
-        }
-        if &rest[start..end] == "fn" {
-            // `fn r#b` is test `b`, the name the harness reports.
-            let tail = rest[end..].trim_start();
-            let tail = tail.strip_prefix("r#").unwrap_or(tail);
-            let name: String = tail
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            return (!name.is_empty()).then_some(name);
+            _ => {}
         }
     }
     None
@@ -932,6 +963,37 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "const N: char = '\\n'; /* #[test] */\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // Reverting the escape skip makes `'"'` a literal and counts #[test].
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "'\\''\"'#[test]\";\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // Unicode whitespace and `# [` spellings normalize like ASCII.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(\u{2028}miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n# [ignore]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // An ignore on a struct cannot borrow the next test's allowance.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[cfg_attr(miri, ignore)]\nstruct Marker;\n#[test]\nfn b() {}\n",
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
