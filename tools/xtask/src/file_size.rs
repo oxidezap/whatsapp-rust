@@ -103,12 +103,18 @@ pub fn run(root: &Path, update: bool) -> Result<()> {
         for message in violations.blocking.iter().chain(&violations.stale) {
             eprintln!("file-size guard: {message}");
         }
-        bail!(
-            "{} violation(s); split the file, or run \
-             `cargo xt ci file-size --update` to shrink the baseline \
-             (it never adds or raises entries)",
-            violations.blocking.len() + violations.stale.len()
-        )
+        let total = violations.blocking.len() + violations.stale.len();
+        if violations.blocking.is_empty() {
+            bail!(
+                "{total} violation(s); run `cargo xt ci file-size --update` \
+                 to shrink stale baseline entries (it never adds or raises entries)"
+            )
+        } else {
+            bail!(
+                "{total} violation(s); split the file, or make a reviewed \
+                 baseline edit in the same diff to add or raise the entry"
+            )
+        }
     }
 }
 
@@ -327,10 +333,16 @@ mod tests {
         std::fs::create_dir_all(baseline_path.parent().unwrap()).unwrap();
         let original = "{\"files\":{\"src/shrunk.rs\":900}}\n";
         std::fs::write(&baseline_path, original).unwrap();
-        // src/new.rs is blocking, so --update must not persist the shrink.
-        assert!(run(root.path(), true).is_err());
+        // src/new.rs is blocking, so --update must not persist the shrink,
+        // and the failure must not advise running it.
+        let error = run(root.path(), true).unwrap_err().to_string();
+        assert!(error.contains("reviewed baseline edit"), "{error}");
+        assert!(!error.contains("--update"), "{error}");
         assert_eq!(std::fs::read_to_string(&baseline_path).unwrap(), original);
         std::fs::remove_file(root.path().join("src/new.rs")).unwrap();
+        // Stale-only failure without --update names the command that fixes it.
+        let error = run(root.path(), false).unwrap_err().to_string();
+        assert!(error.contains("--update"), "{error}");
         run(root.path(), true).unwrap();
         assert_eq!(
             std::fs::read_to_string(&baseline_path).unwrap(),
