@@ -455,3 +455,31 @@ mod tests {
         assert!(!app_state_key_share_requires_reconnect(&non_transport));
     }
 }
+
+#[cfg(test)]
+mod enc_padding_version_tests {
+    use super::*;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn out_of_range_enc_padding_version_does_not_alias_version_3() {
+        // 259 narrows to 3 as a u8, and version 3 skips PKCS unpadding.
+        for (version, expected) in [
+            (None, 2u8),
+            (Some("3"), 3),
+            (Some("255"), 255),
+            (Some("256"), 2),
+            (Some("259"), 2),
+        ] {
+            let mut builder = NodeBuilder::new("enc")
+                .attr("type", "msg")
+                .bytes(vec![1, 2, 3]);
+            if let Some(version) = version {
+                builder = builder.attr("v", version);
+            }
+            let node = builder.build();
+            let payload = EncPayload::from_node_ref(&node.as_node_ref(), 0).expect("enc payload");
+            assert_eq!(payload.padding_version, expected, "v={version:?}");
+        }
+    }
+}
