@@ -143,6 +143,57 @@ fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
     before.is_whitespace() || matches!(before, '(' | '[' | '{' | '<' | '"' | '\'')
 }
 
+/// Advance a bracket stack over `bytes`. A closer truncates through its
+/// matching opener, discarding unmatched openers opened inside the
+/// group; the per-kind counts keep a closer with no matching opener
+/// from rescanning the stack, and a matching closer's scan is paid for
+/// by the entries it removes. Returns whether a closer closed a group
+/// opened before `bytes` (the stack was empty and `enclosing`).
+fn advance_bracket_stack(
+    bytes: &[u8],
+    stack: &mut Vec<u8>,
+    counts: &mut [usize; 3],
+    enclosing: bool,
+) -> bool {
+    let mut closed_enclosing = false;
+    for &byte in bytes {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                let kind = match byte {
+                    b'(' => 0,
+                    b'[' => 1,
+                    _ => 2,
+                };
+                stack.push(byte);
+                counts[kind] += 1;
+            }
+            b')' | b']' | b'}' => {
+                let (opener, kind) = match byte {
+                    b')' => (b'(', 0),
+                    b']' => (b'[', 1),
+                    _ => (b'{', 2),
+                };
+                if counts[kind] > 0 {
+                    if let Some(pos) = stack.iter().rposition(|b| *b == opener) {
+                        for discarded in stack.drain(pos..) {
+                            let discarded_kind = match discarded {
+                                b'(' => 0,
+                                b'[' => 1,
+                                _ => 2,
+                            };
+                            counts[discarded_kind] -= 1;
+                        }
+                    }
+                } else if stack.is_empty() && enclosing {
+                    closed_enclosing = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    closed_enclosing
+}
+
 /// The first URL worth previewing in `text`: the first `http://` or
 /// `https://` occurrence outside code and spoiler spans, cut at whitespace
 /// and peeled of trailing sentence punctuation.
@@ -163,6 +214,12 @@ fn first_link_url(text: &str) -> Option<String> {
     // scan for it is paid for by the entries it removes.
     let mut enclosing_stack: Vec<u8> = Vec::new();
     let mut enclosing_counts = [0usize; 3];
+    // Quoted brackets are literal prose, not groups, and a `?`/`#` in
+    // the token before a glued scheme is query context for it. Both are
+    // tracked in the same prefix sweep.
+    let mut in_double_quote = false;
+    let mut in_single_quote = false;
+    let mut token_query = false;
     let mut scanned_to = 0usize;
     let mut scan_span = 0usize;
     while search_from < bytes.len() {
@@ -206,6 +263,11 @@ fn first_link_url(text: &str) -> Option<String> {
             if let Some((lo, hi)) = excluded.get(scan_span)
                 && scanned_to >= *lo
             {
+                if text[*lo..*hi].chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
+                }) {
+                    token_query = false;
+                }
                 scanned_to = *hi;
                 continue;
             }
@@ -217,36 +279,54 @@ fn first_link_url(text: &str) -> Option<String> {
                 enclosing_stack.clear();
                 enclosing_counts = [0; 3];
             }
-            match bytes[scanned_to] {
-                b'(' | b'[' | b'{' => {
-                    let kind = match bytes[scanned_to] {
-                        b'(' => 0,
-                        b'[' => 1,
-                        _ => 2,
-                    };
-                    enclosing_stack.push(bytes[scanned_to]);
-                    enclosing_counts[kind] += 1;
+            let byte = bytes[scanned_to];
+            match byte {
+                b'"' => {
+                    in_double_quote = !in_double_quote;
+                    token_query = false;
                 }
-                b')' | b']' | b'}' => {
-                    let (opener, kind) = match bytes[scanned_to] {
-                        b')' => (b'(', 0),
-                        b']' => (b'[', 1),
-                        _ => (b'{', 2),
-                    };
-                    if enclosing_counts[kind] > 0
-                        && let Some(pos) = enclosing_stack.iter().rposition(|b| *b == opener)
-                    {
-                        for discarded in enclosing_stack.drain(pos..) {
-                            let discarded_kind = match discarded {
-                                b'(' => 0,
-                                b'[' => 1,
-                                _ => 2,
-                            };
-                            enclosing_counts[discarded_kind] -= 1;
-                        }
+                // An apostrophe inside a word is not a quote delimiter;
+                // a single quote only opens after whitespace or an
+                // opener and only closes before whitespace or
+                // punctuation.
+                b'\'' if !in_double_quote => {
+                    let opens = scanned_to == 0
+                        || bytes[scanned_to - 1].is_ascii_whitespace()
+                        || matches!(bytes[scanned_to - 1], b'(' | b'[' | b'{' | b'<' | b'"');
+                    let closes = bytes.get(scanned_to + 1).is_none_or(|next| {
+                        next.is_ascii_whitespace()
+                            || matches!(
+                                next,
+                                b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'}' | b'"'
+                            )
+                    });
+                    if (in_single_quote && closes) || (!in_single_quote && opens) {
+                        in_single_quote = !in_single_quote;
+                        token_query = false;
                     }
                 }
+                b'?' | b'#' if !in_double_quote && !in_single_quote => token_query = true,
+                _ if byte.is_ascii_whitespace()
+                    || byte.is_ascii_control()
+                    || matches!(byte, b'<' | b'>')
+                    || (byte >= 0x80
+                        && text.is_char_boundary(scanned_to)
+                        && text[scanned_to..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_whitespace() || c.is_control())) =>
+                {
+                    token_query = false;
+                }
                 _ => {}
+            }
+            if !in_double_quote && !in_single_quote {
+                advance_bracket_stack(
+                    &bytes[scanned_to..scanned_to + 1],
+                    &mut enclosing_stack,
+                    &mut enclosing_counts,
+                    false,
+                );
             }
             scanned_to += 1;
         }
@@ -272,10 +352,18 @@ fn first_link_url(text: &str) -> Option<String> {
                 let mut seg = scheme_len;
                 let mut sidx = span;
                 // Whether a `?`/`#` has been seen in the token up to
-                // `query_to`. With no enclosing group, a bracket chain
-                // after one is query text, not a new group.
-                let mut query = false;
+                // `query_to`, counting any before the glued scheme
+                // itself. A bracket chain after one is query text, not
+                // a new group, unless it closes the enclosing group.
+                let mut query = token_query;
                 let mut query_to = scheme_len;
+                // Bracket stack of the token up to `stack_to`, so a
+                // closer that only closes a group opened inside the
+                // token is not mistaken for the enclosing group's end.
+                let mut token_stack: Vec<u8> = Vec::new();
+                let mut token_counts = [0usize; 3];
+                let mut stack_to = scheme_len;
+                let mut group_closed = false;
                 'token: loop {
                     let seg_end = excluded.get(sidx).map_or(rest.len(), |(lo, _)| {
                         lo.saturating_sub(start).min(rest.len())
@@ -341,7 +429,16 @@ fn first_link_url(text: &str) -> Option<String> {
                                             .any(|b| b == b'?' || b == b'#');
                                     query_to = query_upto;
                                 }
-                                if saw_closer && (enclosing || !query) {
+                                if stack_to < at {
+                                    group_closed = advance_bracket_stack(
+                                        &rest.as_bytes()[stack_to..at],
+                                        &mut token_stack,
+                                        &mut token_counts,
+                                        enclosing,
+                                    ) || group_closed;
+                                    stack_to = at;
+                                }
+                                if saw_closer && (group_closed || !query) {
                                     next = at;
                                     break 'token;
                                 }
@@ -353,6 +450,14 @@ fn first_link_url(text: &str) -> Option<String> {
                                 || rest[query_to..delim]
                                     .bytes()
                                     .any(|b| b == b'?' || b == b'#');
+                        }
+                        if stack_to < delim {
+                            group_closed = advance_bracket_stack(
+                                &rest.as_bytes()[stack_to..delim],
+                                &mut token_stack,
+                                &mut token_counts,
+                                enclosing,
+                            ) || group_closed;
                         }
                         if delim < seg_end {
                             next = delim;
@@ -372,6 +477,7 @@ fn first_link_url(text: &str) -> Option<String> {
                             }
                             seg = hi.saturating_sub(start);
                             query_to = seg;
+                            stack_to = seg;
                             sidx += 1;
                         }
                         None => break,
@@ -2739,6 +2845,27 @@ mod tests {
             first_link_url("(React with [:-)] then shttp://example.com/a)https://example.net/b")
                 .as_deref(),
             Some("https://example.net/b")
+        );
+        // A closer that only closes a group opened inside the query does
+        // not end the enclosing group.
+        assert_eq!(
+            first_link_url(
+                "(git+https://example.com/repo?q=[(v1)https://example.org/guide]&mode=raw) https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        // A quoted bracket literal is not an enclosing group.
+        assert_eq!(
+            first_link_url("He wrote \"(draft\" then git+https://a?q=:)(https://b) https://c")
+                .as_deref(),
+            Some("https://c")
+        );
+        // Query context before the glued scheme still counts.
+        assert_eq!(
+            first_link_url("ssh://example.com/repo?docs=git+https://a)(https://b) https://c")
+                .as_deref(),
+            Some("https://c")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
