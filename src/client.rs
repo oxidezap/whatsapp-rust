@@ -105,7 +105,7 @@ use crate::store::{commands::DeviceCommand, persistence_manager::PersistenceMana
 use crate::types::enc_handler::EncHandler;
 use crate::types::events::{ConnectFailureReason, Event};
 
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 
 use rand::{Rng, RngExt};
 use scopeguard;
