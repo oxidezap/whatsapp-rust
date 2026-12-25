@@ -150,7 +150,8 @@ fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
 /// group's closing bracket, whitespace or a delimiter is scanned, so
 /// repeated `](` pairs cannot make the lookahead quadratic: each
 /// lookahead covers a segment the token scan then traverses once.
-fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> (u8, usize) {
+fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) {
+    let bytes = text.as_bytes();
     let opener_kind = match bytes[opener] {
         b'(' => 0,
         b'[' => 1,
@@ -160,8 +161,8 @@ fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> (u8, usize
     depths[opener_kind] = 1;
     let mut scheme_kind = 0u8;
     let mut seen_scheme = false;
-    let mut i = opener + 1;
-    while i < limit {
+    for (offset, c) in text[opener + 1..limit].char_indices() {
+        let i = opener + 1 + offset;
         if !seen_scheme {
             let rest = &bytes[i..limit];
             if rest
@@ -193,14 +194,14 @@ fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> (u8, usize
                 seen_scheme = true;
             }
         }
-        match bytes[i] {
-            b'(' => depths[0] += 1,
-            b'[' => depths[1] += 1,
-            b'{' => depths[2] += 1,
-            b')' | b']' | b'}' => {
-                let kind = match bytes[i] {
-                    b')' => 0,
-                    b']' => 1,
+        match c {
+            '(' => depths[0] += 1,
+            '[' => depths[1] += 1,
+            '{' => depths[2] += 1,
+            ')' | ']' | '}' => {
+                let kind = match c {
+                    ')' => 0,
+                    ']' => 1,
                     _ => 2,
                 };
                 if depths[kind] == 0 {
@@ -211,12 +212,11 @@ fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> (u8, usize
                     return (scheme_kind, i);
                 }
             }
-            byte if byte <= b' ' || matches!(byte, b'<' | b'>' | b'"' | b'\'' | b'`') => {
+            _ if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`') => {
                 return (scheme_kind, i);
             }
             _ => {}
         }
-        i += 1;
     }
     (scheme_kind, limit)
 }
@@ -227,8 +227,9 @@ fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> (u8, usize
 /// other group does only when chained to an address group or a bare
 /// link, as in `](shttp://b)(https://c)`; inside a query, as in
 /// `?q=:)(shttp://b)&docs=...`, it is query text.
-fn bracket_group_separates_link(bytes: &[u8], opener: usize, limit: usize) -> bool {
-    let (kind, end) = group_segment_scheme(bytes, opener, limit);
+fn bracket_group_separates_link(text: &str, opener: usize, limit: usize) -> bool {
+    let bytes = text.as_bytes();
+    let (kind, end) = group_segment_scheme(text, opener, limit);
     if kind == 2 {
         return true;
     }
@@ -252,7 +253,7 @@ fn bracket_group_separates_link(bytes: &[u8], opener: usize, limit: usize) -> bo
     {
         return true;
     }
-    matches!(bytes[next], b'(' | b'[' | b'{') && group_segment_scheme(bytes, next, limit).0 > 0
+    matches!(bytes[next], b'(' | b'[' | b'{') && group_segment_scheme(text, next, limit).0 > 0
 }
 
 /// The first URL worth previewing in `text`: the first `http://` or
@@ -369,7 +370,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                     .get(start + i + 1)
                                     .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
                                     && bracket_group_separates_link(
-                                        bytes,
+                                        text,
                                         start + i + 1,
                                         start + bound,
                                     );
@@ -2853,6 +2854,10 @@ mod tests {
         assert_eq!(
             first_link_url("git+https://example.com/repo?q=:)(x=shttp://b)(https://z)").as_deref(),
             Some("https://z")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](x\u{2003}https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
