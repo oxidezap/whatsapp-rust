@@ -399,8 +399,7 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    })
-                        || continuation_after_group_chain(text, end, limit, closer_cache)))
+                    }) || continuation_after_group_chain(text, end, limit, closer_cache)))
                     || text[end..group_closer_end(text, current, limit, closer_cache)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
@@ -438,8 +437,7 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    })
-                        || continuation_after_group_chain(text, end, limit, closer_cache)))
+                    }) || continuation_after_group_chain(text, end, limit, closer_cache)))
                     || text[end..group_closer_end(text, current, limit, closer_cache)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
