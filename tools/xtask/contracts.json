@@ -1,0 +1,90 @@
+{
+  "parcels": [
+    {
+      "name": "noise",
+      "roots": [
+        "wacore/noise"
+      ],
+      "min_tests": 82,
+      "allowed_ignores": [
+        {
+          "path": "wacore/noise/src/pq.rs",
+          "attribute": "#[cfg_attr(miri, ignore)]",
+          "test": "tests::ikkem_fs_falls_back_to_xxkem_fs_fallback_on_rotated_keys",
+          "reason": "ML-KEM key-rotation variant takes minutes under Miri; it runs natively"
+        },
+        {
+          "path": "wacore/noise/src/pq.rs",
+          "attribute": "#[cfg_attr(miri, ignore)]",
+          "test": "tests::portable_and_native_agree_on_keys_ciphertexts_and_implicit_rejection",
+          "reason": "Sixteen ML-KEM backend-agreement cases take minutes under Miri; they run natively"
+        }
+      ],
+      "files": [
+        {
+          "path": "wacore/noise/Cargo.toml",
+          "class": "meta"
+        },
+        {
+          "path": "wacore/noise/benches/noise_benchmark.rs",
+          "class": "bench"
+        },
+        {
+          "path": "wacore/noise/build.rs",
+          "class": "meta"
+        },
+        {
+          "path": "wacore/noise/src/edge_routing.rs",
+          "class": "core"
+        },
+        {
+          "path": "wacore/noise/src/error.rs",
+          "class": "core"
+        },
+        {
+          "path": "wacore/noise/src/framing.rs",
+          "class": "core"
+        },
+        {
+          "path": "wacore/noise/src/handshake.rs",
+          "class": "shell"
+        },
+        {
+          "path": "wacore/noise/src/lib.rs",
+          "class": "core"
+        },
+        {
+          "path": "wacore/noise/src/pq.rs",
+          "class": "shell"
+        },
+        {
+          "path": "wacore/noise/src/state.rs",
+          "class": "core"
+        },
+        {
+          "path": "wacore/noise/src/test_util.rs",
+          "class": "test"
+        },
+        {
+          "path": "wacore/noise/tests/cert_chain_verify.rs",
+          "class": "test"
+        },
+        {
+          "path": "wacore/noise/tests/fixtures/NOTICE-pq-python-reference.md",
+          "class": "fixture",
+          "sha256": "fddfaf6b40d791351b7605daf4e79f5871275fe624277899742b4dec93e04c39"
+        },
+        {
+          "path": "wacore/noise/tests/fixtures/pq_ikkem_fs_python_ref.bin",
+          "class": "fixture",
+          "sha256": "8add7adfca2ce791346bf158cb1eb1b613aa570c265aa4410b44e4e8bcb7b00b"
+        },
+        {
+          "path": "wacore/noise/tests/fixtures/pq_xxkem_fs_fallback_python_ref.bin",
+          "class": "fixture",
+          "sha256": "54327d3c1a76af273b4bc83a06fdd86887b6a61e637e0cc570f6081bb0721638"
+        }
+      ]
+    }
+  ]
+}

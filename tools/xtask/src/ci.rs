@@ -116,6 +116,12 @@ pub enum Task {
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Verify sealed parcel contracts (inventory, fixture hashes, test
+    /// floor, declared ignores); `--seal` rewrites the mechanical parts.
+    SealedContracts {
+        #[arg(long)]
+        seal: bool,
+    },
     /// Check/write workflow literals from the canonical Bartender image pin.
     SyncBartenderImage {
         #[arg(long, conflicts_with = "write")]
@@ -461,6 +467,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             println!("{}", feature_names(&metadata(root)?, &package)?)
         }
         Task::NextestTimed { label, args } => return timed(root, &label, &args),
+        Task::SealedContracts { seal } => super::contracts::run(root, seal)?,
         Task::SyncBartenderImage { write, .. } => sync_bartender(root, write)?,
         Task::MeasureBinarySize {
             out_dir,
