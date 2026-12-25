@@ -259,103 +259,98 @@ fn bracket_group_separates_link(
     // result below, so later rejected schemes inside the chain do not
     // rescan the remaining groups.
     let mut visited = Vec::new();
-    let result = loop {
-        let (kind, end) = group_segment_scheme(text, current, limit);
-        visited.push((current, kind, end));
-        if first {
-            first_kind = kind;
-            first_end = end;
-            first = false;
-            if kind == 2 {
-                break if candidate && (token_query || token_fragment) {
-                    (0, end)
-                } else {
-                    (1, end)
-                };
-            }
-            if kind == 3 {
-                let continuation = bytes.get(end + 1).is_some_and(|b| {
-                    matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
-                        || (*b == b';'
-                            && text[end + 2..]
-                                .chars()
-                                .next()
-                                .is_some_and(|next| {
+    let result =
+        loop {
+            let (kind, end) = group_segment_scheme(text, current, limit);
+            visited.push((current, kind, end));
+            if first {
+                first_kind = kind;
+                first_end = end;
+                first = false;
+                if kind == 2 {
+                    break if candidate && (token_query || token_fragment) {
+                        (0, end)
+                    } else {
+                        (1, end)
+                    };
+                }
+                if kind == 3 {
+                    let continuation = bytes.get(end + 1).is_some_and(|b| {
+                        matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
+                            || (*b == b';'
+                                && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                });
-                break if (candidate && (token_query || token_fragment))
-                    || (continuation && (token_query || token_fragment))
-                {
-                    (0, end)
-                } else {
-                    (1, end)
-                };
+                    });
+                    break if (candidate && (token_query || token_fragment))
+                        || (continuation && (token_query || token_fragment))
+                    {
+                        (0, end)
+                    } else {
+                        (1, end)
+                    };
+                }
+            } else {
+                if candidate && (token_query || token_fragment) {
+                    break (0, first_end);
+                }
+                if kind == 2 {
+                    break (if first_kind == 1 { 1 } else { 2 }, first_end);
+                }
+                if kind == 3 {
+                    let continuation = bytes.get(end + 1).is_some_and(|b| {
+                        matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
+                            || (*b == b';'
+                                && text[end + 2..].chars().next().is_some_and(|next| {
+                                    !next.is_whitespace() && !next.is_control()
+                                }))
+                    });
+                    break if continuation && (token_query || token_fragment) {
+                        (0, first_end)
+                    } else {
+                        (if first_kind == 1 { 1 } else { 2 }, first_end)
+                    };
+                }
+                if kind == 0 {
+                    chain_transparent = true;
+                }
             }
-        } else {
-            if candidate && (token_query || token_fragment) {
+            let matching_closer = end < limit
+                && matches!(
+                    (bytes[current], bytes[end]),
+                    (b'(', b')') | (b'[', b']') | (b'{', b'}')
+                );
+            if !matching_closer {
                 break (0, first_end);
             }
-            if kind == 2 {
+            let mut next = end + 1;
+            while next < limit && matches!(bytes[next], b',' | b';' | b':' | b'.' | b'!') {
+                next += 1;
+            }
+            if next >= limit {
+                break (0, first_end);
+            }
+            let rest = &bytes[next..limit];
+            let bare_scheme = rest
+                .get(.."https://".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+                || rest
+                    .get(.."http://".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
+            if bare_scheme {
+                if candidate && (token_query || token_fragment) {
+                    break (0, first_end);
+                }
+                if (token_query || token_fragment) && (first_kind == 0 || chain_transparent) {
+                    break (0, first_end);
+                }
                 break (if first_kind == 1 { 1 } else { 2 }, first_end);
             }
-            if kind == 3 {
-                let continuation = bytes.get(end + 1).is_some_and(|b| {
-                    matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
-                        || (*b == b';'
-                            && text[end + 2..]
-                                .chars()
-                                .next()
-                                .is_some_and(|next| {
-                                    !next.is_whitespace() && !next.is_control()
-                                }))
-                });
-                break if continuation && (token_query || token_fragment) {
-                    (0, first_end)
-                } else {
-                    (if first_kind == 1 { 1 } else { 2 }, first_end)
-                };
-            }
-            if kind == 0 {
-                chain_transparent = true;
-            }
-        }
-        let matching_closer = end < limit
-            && matches!(
-                (bytes[current], bytes[end]),
-                (b'(', b')') | (b'[', b']') | (b'{', b'}')
-            );
-        if !matching_closer {
-            break (0, first_end);
-        }
-        let mut next = end + 1;
-        while next < limit && matches!(bytes[next], b',' | b';' | b':' | b'.' | b'!') {
-            next += 1;
-        }
-        if next >= limit {
-            break (0, first_end);
-        }
-        let rest = &bytes[next..limit];
-        let bare_scheme = rest
-            .get(.."https://".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
-            || rest
-                .get(.."http://".len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
-        if bare_scheme {
-            if candidate && (token_query || token_fragment) {
+            if !matches!(bytes[next], b'(' | b'[' | b'{') {
                 break (0, first_end);
             }
-            if (token_query || token_fragment) && (first_kind == 0 || chain_transparent) {
-                break (0, first_end);
-            }
-            break (if first_kind == 1 { 1 } else { 2 }, first_end);
-        }
-        if !matches!(bytes[next], b'(' | b'[' | b'{') {
-            break (0, first_end);
-        }
-        current = next;
-    };
+            current = next;
+        };
     for (visited_opener, visited_kind, visited_end) in visited {
         let action = if result.0 == 0 {
             0
@@ -551,8 +546,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                                 start + i + 1,
                                                 start + bound,
                                             )
-                                            .0
-                                                == 0 =>
+                                            .0 == 0 =>
                                         {
                                             // The enclosing group has ended,
                                             // so its query/fragment context
@@ -667,8 +661,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 true,
                                 &mut group_cache,
                             )
-                            .0
-                                != 0
+                            .0 != 0
                         {
                             end = i;
                             break;
@@ -681,10 +674,7 @@ fn first_link_url(text: &str) -> Option<String> {
                         }
                     }
                 }
-                _ if c.is_whitespace()
-                    || c.is_control()
-                    || matches!(c, '<' | '>' | '"' | '\'') =>
-                {
+                _ if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'') => {
                     end = i;
                     break;
                 }
@@ -3307,10 +3297,8 @@ mod tests {
             Some("https://example.org/b")
         );
         assert_eq!(
-            first_link_url(
-                "https://example.org/search?q=:)(https://example.net/guide)&page=2"
-            )
-            .as_deref(),
+            first_link_url("https://example.org/search?q=:)(https://example.net/guide)&page=2")
+                .as_deref(),
             Some("https://example.org/search?q=:)(https://example.net/guide)&page=2")
         );
         assert_eq!(
@@ -3350,8 +3338,7 @@ mod tests {
             Some("https://example.org/b")
         );
         assert_eq!(
-            first_link_url("(He wrote \"draft)\" then shttp://a)https://example.org/b")
-                .as_deref(),
+            first_link_url("(He wrote \"draft)\" then shttp://a)https://example.org/b").as_deref(),
             Some("https://example.org/b")
         );
         assert_eq!(
