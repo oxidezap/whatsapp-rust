@@ -341,25 +341,30 @@ fn is_ignore(attribute: &str) -> bool {
     else {
         return false;
     };
+    // Every top-level argument after the predicate is an applied
+    // attribute; any of them can be the ignore.
     let mut depth = 0usize;
-    let mut applied = None;
+    let mut start = None;
+    let mut applied = Vec::new();
     for (index, byte) in inner.bytes().enumerate() {
         match byte {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
-                applied = Some(&inner[index + 1..]);
-                break;
+                if let Some(from) = start {
+                    applied.push(&inner[from..index]);
+                }
+                start = Some(index + 1);
             }
             _ => {}
         }
     }
-    applied.is_some_and(|attr| {
-        attr == "ignore"
-            || attr.starts_with("ignore=")
-            || attr.starts_with("ignore,")
-            || attr.starts_with("ignore(")
-    })
+    if let Some(from) = start {
+        applied.push(&inner[from..]);
+    }
+    applied
+        .iter()
+        .any(|attr| *attr == "ignore" || attr.starts_with("ignore=") || attr.starts_with("ignore("))
 }
 
 fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
@@ -871,6 +876,14 @@ mod tests {
         )
         .unwrap();
         run(dir.path(), false).unwrap();
+        // An ignore after another applied attribute still counts.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n#[test]\n#[cfg_attr(all(), allow(dead_code), ignore)]\nfn c() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
         // The literal in the condition is part of the allowance:
         // retargeting windows to linux is a new allowance.
         let dir = fixture_tree();
