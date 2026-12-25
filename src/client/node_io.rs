@@ -1076,19 +1076,39 @@ impl Client {
             // flush is not held behind a full mailbox, then keep draining
             // detached: delivery can still land, only the ack is withheld
             // for redelivery.
-            let accepted = match outcome {
-                wacore::types::events::SectionDrain::Accepted => true,
-                wacore::types::events::SectionDrain::Waiting
-                    if guard.is_some() && client.outbound_flush.is_closed() =>
-                {
-                    drop(guard);
-                    client
-                        .drain_guaranteed_section_outcome(&mut section, None, false, false)
-                        .await
-                        == wacore::types::events::SectionDrain::Accepted
+            if outcome == wacore::types::events::SectionDrain::Waiting
+                && guard.is_some()
+                && client.outbound_flush.is_closed()
+            {
+                drop(guard);
+                // Weak from here: a paused client whose host drops its last
+                // handle must still reach terminal shutdown instead of
+                // being kept alive by this drain.
+                let runtime = client.runtime.clone();
+                let terminal = client.shutdown_signal();
+                let weak = Arc::downgrade(&client);
+                drop(client);
+                loop {
+                    if weak.upgrade().is_none() || terminal.is_fired() {
+                        return;
+                    }
+                    match Self::drain_section_without_client(
+                        &runtime,
+                        &terminal,
+                        &mut section,
+                        Duration::from_secs(5),
+                        false,
+                    )
+                    .await
+                    {
+                        wacore::types::events::SectionDrain::Waiting => {
+                            runtime.sleep(Duration::from_millis(50)).await;
+                        }
+                        _ => return,
+                    }
                 }
-                _ => false,
-            };
+            }
+            let accepted = outcome == wacore::types::events::SectionDrain::Accepted;
             if accepted
                 && !shutdown.is_fired()
                 && !client.outbound_flush.is_closed()
