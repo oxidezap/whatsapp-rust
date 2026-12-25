@@ -247,8 +247,6 @@ impl Client {
             if let Some(outcome) = section.completed_outcome() {
                 return outcome == SectionDrain::Accepted;
             }
-            // Registered before the re-check, so a stop landing in the
-            // gap is not missed and parked on for good.
             let changed = self.session_state_notifier.listen();
             if stopped() {
                 return false;

@@ -457,18 +457,13 @@ impl Client {
                 if self.completed_message_publication(info, &item.message) {
                     return InboundCommitState::Durable;
                 }
-                // Pending claim: wait for the retained original on this
-                // lane's scope, then ack this redelivery once its claim
-                // completes instead of forcing another server resend.
+                // Pending claim: wait for the retained original's claim
+                // to complete, then ack this redelivery instead of
+                // forcing another server resend. Polling the claim (not
+                // draining the retained queue) keeps unrelated retained
+                // events from stalling this lane past completion.
                 let never = wacore::runtime::ShutdownSignal::never();
                 let scope = lane_shutdown.unwrap_or(&never);
-                let mut retained = self.core.event_bus.begin_retained_drain_section();
-                if !self
-                    .drain_guaranteed_section_scoped(&mut retained, scope)
-                    .await
-                {
-                    return InboundCommitState::Failed;
-                }
                 for _ in 0..500 {
                     if self.completed_message_publication(info, &item.message) {
                         return InboundCommitState::Durable;

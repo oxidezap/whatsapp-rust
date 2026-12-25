@@ -1049,6 +1049,31 @@ impl Client {
             .await;
     }
 
+    /// Drain a receipt section and ack off the socket reader. The stanza
+    /// itself was already intercepted/handled inline in arrival order;
+    /// only acceptance waiting moves to a task.
+    fn spawn_receipt_section_ack(
+        self: &Arc<Self>,
+        section: wacore::types::events::GuaranteedSection,
+        generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+        ack: Option<Arc<wacore_binary::OwnedNodeRef>>,
+        offline: Option<offline_resume::OfflinePendingGuard>,
+    ) {
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            let accepted = client
+                .drain_guaranteed_section_in_generation(section, Some(generation))
+                .await;
+            if accepted
+                && !shutdown.is_fired()
+                && let Some(node) = ack
+            {
+                client.maybe_deferred_ack(node, &shutdown, offline).await;
+            }
+        }));
+    }
+
     async fn dispatch_node_scoped(
         self: &Arc<Self>,
         node: Arc<wacore_binary::OwnedNodeRef>,
@@ -1130,6 +1155,18 @@ impl Client {
             // A claimed message never reaches the lane that would settle it.
             if reaches_message_handler(tag, nr) {
                 *offline = self.offline_batch.admit(generation, &node);
+            }
+            if tag == Some(StanzaTag::Receipt)
+                && let Some(section) = section.take()
+            {
+                self.spawn_receipt_section_ack(
+                    section,
+                    generation,
+                    shutdown.clone(),
+                    ack,
+                    offline.take(),
+                );
+                return;
             }
             let accepted = match section.take() {
                 Some(section) => {
@@ -1232,6 +1269,19 @@ impl Client {
             }
         }
 
+        if tag == Some(StanzaTag::Receipt)
+            && self.has_stanza_interceptors()
+            && let Some(section) = section.take()
+        {
+            self.spawn_receipt_section_ack(
+                section,
+                generation,
+                shutdown.clone(),
+                (!cancelled).then_some(deferred_ack_node).flatten(),
+                offline.take(),
+            );
+            return;
+        }
         // Drain even when the handler cancelled its ack: events it already
         // dispatched are still owed acceptance. The ack itself additionally
         // requires the drain to have completed.
@@ -1307,7 +1357,6 @@ impl Client {
             Ok(StanzaTag::Notification) => self.queues_group_notification(node),
             Ok(StanzaTag::Receipt) => {
                 !self.synchronous_ack
-                    && !self.has_stanza_interceptors()
                     && !self.raw_node_forwarding_enabled()
                     && !self
                         .core

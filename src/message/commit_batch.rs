@@ -4653,8 +4653,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["LATE"]
         );
-        // Late acceptance completes the claim, so a redelivery whose
-        // receipt was lost is suppressed instead of duplicating.
         let mut completed = false;
         for _ in 0..10_000 {
             completed = client
