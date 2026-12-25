@@ -4400,6 +4400,18 @@ mod tests {
     use waproto::protobuf::Message;
     use waproto::whatsapp as wa;
 
+    #[test]
+    fn closed_adapter_absorbs_pairing_notices() {
+        for kind in [
+            EventKind::PairPasskeyRequest,
+            EventKind::PairPasskeyConfirmation,
+            EventKind::PairPasskeyError,
+        ] {
+            assert!(kind.absorbs_when_closed(), "{kind:?}");
+        }
+        assert!(!EventKind::Messages.absorbs_when_closed());
+    }
+
     /// A new kind must go at the end. The discriminant doubles as an
     /// `EventInterest` bit index and is what a consumer persists or transmits,
     /// so inserting one in the middle silently re-points every stored mask
