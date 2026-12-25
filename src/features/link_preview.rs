@@ -304,6 +304,9 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut token_query_depth = 0usize;
     let mut token_authority = false;
     let mut token_scheme_possible = false;
+    let mut token_scheme_start = 0usize;
+    let mut token_authority_depth = 0usize;
+    let last_single_quote = text.rfind('\'').unwrap_or(0);
     // Brackets opened inside a query, tracked apart from enclosing
     // text groups so their closers cannot terminate one.
     let mut query_stack: Vec<u8> = Vec::new();
@@ -356,6 +359,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 }) {
                     token_query = false;
                     token_authority = false;
+                    token_scheme_possible = false;
                 }
                 scanned_to = *hi;
                 continue;
@@ -377,23 +381,33 @@ fn first_link_url(text: &str) -> Option<String> {
                 query_counts = [0; 3];
             }
             let byte = bytes[scanned_to];
-            if bytes[scanned_to..].starts_with(b"://") {
+            if bytes[scanned_to..].starts_with(b"://") && !token_authority {
                 token_authority = true;
+                token_authority_depth = enclosing_stack.len();
             }
-            // A scheme colon (`magnet:?xs=...`) is authority too, even
-            // without `//`.
+            // A known scheme colon (`magnet:?xs=...`) is authority
+            // too, even without `//`; a prose label (`Note:`) is not.
             if byte == b':' && token_scheme_possible {
-                token_authority = true;
+                let scheme = &text[token_scheme_start..scanned_to];
+                if [
+                    "magnet", "mailto", "tel", "sms", "smsto", "geo", "bitcoin", "urn", "data",
+                    "blob", "about", "file", "ftp", "ssh", "git", "ws", "wss", "http", "https",
+                ]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+                    && !token_authority
+                {
+                    token_authority = true;
+                    token_authority_depth = enclosing_stack.len();
+                }
                 token_scheme_possible = false;
             } else if byte.is_ascii_alphabetic()
-                && (scanned_to == 0
-                    || bytes[scanned_to - 1].is_ascii_whitespace()
-                    || matches!(
-                        bytes[scanned_to - 1],
-                        b'"' | b'\'' | b'(' | b'[' | b'{' | b'<'
-                    ))
+                && text[..scanned_to].chars().next_back().is_none_or(|prev| {
+                    prev.is_whitespace() || matches!(prev, '"' | '\'' | '(' | '[' | '{' | '<')
+                })
             {
                 token_scheme_possible = true;
+                token_scheme_start = scanned_to;
             } else if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
                 token_scheme_possible = false;
             }
@@ -473,9 +487,13 @@ fn first_link_url(text: &str) -> Option<String> {
                     // An elision (`'90s`) is not a quote opener.
                     let mut after = text[scanned_to + 1..].chars();
                     let elision = match (after.next(), after.next(), after.next()) {
-                        (Some(a), Some(b), c) if a.is_ascii_digit() && b.is_ascii_digit() => {
-                            c.is_none_or(|c| c == 's' || (c.is_ascii_punctuation() && c != '\''))
-                        }
+                        (Some(a), Some(b), c) if a.is_ascii_digit() && b.is_ascii_digit() => c
+                            .is_none_or(|c| {
+                                c == 's'
+                                    || (c.is_ascii_punctuation()
+                                        && c != '\''
+                                        && scanned_to >= last_single_quote)
+                            }),
                         (Some(a), Some(b), _) => a.is_ascii_digit() && b == 's',
                         _ => false,
                     };
@@ -554,10 +572,21 @@ fn first_link_url(text: &str) -> Option<String> {
                         &mut enclosing_counts,
                         depth,
                     );
+                    if token_query
+                        && matches!(byte, b'(' | b'[' | b'{')
+                        && enclosing_stack.len() > depth
+                    {
+                        // A sentence-owned prose group: its closure
+                        // ends the query context that opened it.
+                        token_query_depth = enclosing_stack.len();
+                    }
                     if enclosing_stack.len() < token_query_depth {
                         // A closed label's `?`/`#` is not query context
                         // for the token after it.
                         token_query = false;
+                    }
+                    if enclosing_stack.len() < token_authority_depth {
+                        token_authority = false;
                     }
                 }
             }
@@ -3306,6 +3335,33 @@ mod tests {
         assert_eq!(
             first_link_url("ssh://x?q=rock'n'roll(git+https://a)(https://b) https://c").as_deref(),
             Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("See issue #(42)(shttp://x)(https://b) https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("\"See\u{a0}magnet:?xs=git+https://a)(https://b)\" https://c")
+                .as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("He asked \"Note:Really?(shttp://a)(https://b)\" https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("\"Check||draft note||:Really?(shttp://a)(https://b)\" https://c")
+                .as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("He wrote '42: (draft' then git+https://a?q=:)(https://b) https://c")
+                .as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("([ssh://x]?(git+https://a)(https://b)) https://c").as_deref(),
+            Some("https://b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
