@@ -1307,6 +1307,7 @@ impl Client {
             Ok(StanzaTag::Notification) => self.queues_group_notification(node),
             Ok(StanzaTag::Receipt) => {
                 !self.synchronous_ack
+                    && !self.has_stanza_interceptors()
                     && !self.raw_node_forwarding_enabled()
                     && !self
                         .core
