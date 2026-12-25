@@ -334,6 +334,7 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut bracket_span = 0usize;
     let mut bracket_depths = [0usize; 3];
     let mut bracket_in_quote = false;
+    let mut bracket_in_single_quote = false;
     while search_from < bytes.len() {
         // One pass over the remaining bytes finds the next scheme
         // candidate of either form, instead of searching the suffix once
@@ -388,9 +389,23 @@ fn first_link_url(text: &str) -> Option<String> {
                     continue;
                 }
             }
-            if bytes[bracket_cursor] == b'"' {
+            if bytes[bracket_cursor] == b'"' && !bracket_in_single_quote {
                 bracket_in_quote = !bracket_in_quote;
-            } else if !bracket_in_quote {
+            } else if bytes[bracket_cursor] == b'\''
+                && !bracket_in_quote
+                && (if bracket_in_single_quote {
+                    bracket_cursor > 0
+                        && matches!(bytes[bracket_cursor - 1], b'(' | b'[' | b'{' | b')' | b']' | b'}')
+                } else {
+                    (bracket_cursor == 0
+                        || bytes[bracket_cursor - 1].is_ascii_whitespace())
+                        && bytes
+                            .get(bracket_cursor + 1)
+                            .is_some_and(|b| matches!(b, b'(' | b'[' | b'{' | b')' | b']' | b'}'))
+                })
+            {
+                bracket_in_single_quote = !bracket_in_single_quote;
+            } else if !bracket_in_quote && !bracket_in_single_quote {
                 match bytes[bracket_cursor] {
                     b'(' => bracket_depths[0] += 1,
                     b'[' => bracket_depths[1] += 1,
@@ -422,6 +437,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 let mut token_query = false;
                 let mut token_fragment = false;
                 let mut skipped_group = false;
+                let mut consumed_enclosing = None;
                 for (i, c) in rest[..bound].char_indices() {
                     if c == '?' && depths == [0; 3] {
                         token_query = true;
@@ -457,12 +473,16 @@ fn first_link_url(text: &str) -> Option<String> {
                                             .0
                                                 == 0 =>
                                         {
+                                            // The enclosing group has ended,
+                                            // so its query/fragment context
+                                            // does not carry into the next
+                                            // group.
                                             bracket_group_separates_link(
                                                 text,
                                                 start + i + 1,
                                                 start + bound,
-                                                token_query,
-                                                token_fragment,
+                                                false,
+                                                false,
                                             )
                                         }
                                         _ => (1, start + i),
@@ -488,6 +508,9 @@ fn first_link_url(text: &str) -> Option<String> {
                                 if action == 2 {
                                     token_len = group_end - start;
                                     skipped_group = true;
+                                    if bracket_depths[kind] > 0 {
+                                        consumed_enclosing = Some(kind);
+                                    }
                                     break;
                                 }
                             } else {
@@ -508,6 +531,9 @@ fn first_link_url(text: &str) -> Option<String> {
                 // not grouping around later candidates. A transparent
                 // group skipped whole is balanced, so its closer at
                 // `token_len` must not be counted without its opener.
+                if let Some(kind) = consumed_enclosing {
+                    bracket_depths[kind] -= 1;
+                }
                 bracket_cursor = start + token_len + usize::from(skipped_group);
                 search_from = start + token_len;
                 continue;
@@ -3166,6 +3192,19 @@ mod tests {
         assert_eq!(
             first_link_url("He typed \"(\" and sent https://example.org/a)b").as_deref(),
             Some("https://example.org/a)b")
+        );
+        assert_eq!(
+            first_link_url("(shttp://a?q=x)(note)https://example.org/b https://example.net/news")
+                .as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("(shttp://a)(note) https://example.org/a)b").as_deref(),
+            Some("https://example.org/a)b")
+        );
+        assert_eq!(
+            first_link_url("He typed '(' then https://example.org/search?q=:)&page=2").as_deref(),
+            Some("https://example.org/search?q=:)&page=2")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
