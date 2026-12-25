@@ -319,9 +319,9 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    }) || continuation_after_group_chain(text, end, limit);
-                break if continuation && (token_query || token_fragment)
-                {
+                    })
+                    || continuation_after_group_chain(text, end, limit);
+                break if continuation && (token_query || token_fragment) {
                     (0, end)
                 } else {
                     (1, end)
@@ -350,7 +350,8 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    }) || continuation_after_group_chain(text, end, limit);
+                    })
+                    || continuation_after_group_chain(text, end, limit);
                 break if continuation && (token_query || token_fragment) {
                     (0, first_end)
                 } else {
@@ -727,9 +728,9 @@ fn first_link_url(text: &str) -> Option<String> {
                         candidate_depths[kind] -= 1;
                         if candidate_depths[kind] < bracket_depths[kind] {
                             let continuation = (candidate_query || candidate_fragment)
-                                && bytes.get(start + i + 1).is_some_and(|b| {
-                                    matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
-                                });
+                                && bytes
+                                    .get(start + i + 1)
+                                    .is_some_and(|b| matches!(b, b'&' | b'?' | b'#' | b'=' | b'/'));
                             if continuation {
                                 candidate_depths[kind] += 1;
                             } else {
@@ -3456,8 +3457,10 @@ mod tests {
             Some("https://example.net/news")
         );
         assert_eq!(
-            first_link_url("https://example.org/search?q=rust](shttp://b),https://example.net/guide")
-                .as_deref(),
+            first_link_url(
+                "https://example.org/search?q=rust](shttp://b),https://example.net/guide"
+            )
+            .as_deref(),
             Some("https://example.org/search?q=rust")
         );
         assert_eq!(
