@@ -108,6 +108,36 @@ impl From<super::contextual::IqResponseError> for GroupNodeError {
     }
 }
 
+impl crate::protocol::ProtocolNodeErrorFactory for GroupNodeError {
+    fn from_node_error(tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        use crate::protocol::ProtocolNodeError as NodeError;
+        match error {
+            NodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            NodeError::MissingAttribute { name: "jid" } if tag == "participant" => {
+                Self::MissingParticipantJid
+            }
+            NodeError::MissingAttribute { name } if tag == "add_request" => {
+                Self::MissingAddRequestAttribute(name)
+            }
+            NodeError::MissingAttribute { name } => Self::MissingNodeAttribute {
+                node: tag,
+                attribute: name,
+            },
+            NodeError::InvalidInteger {
+                name: "expiration",
+                source,
+            } if tag == "add_request" => Self::InvalidAddRequestExpiration(source),
+            NodeError::Binary(error) => error.into(),
+            NodeError::UnknownWireValue(error) => error.into(),
+            other => Self::Binary(crate::error::BoxedErrorSource::new(
+                wacore_binary::BinaryError::AttrParse(other.to_string()),
+            )),
+        }
+    }
+}
+
 impl std::fmt::Debug for GroupNodeError {
     #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1498,9 +1528,17 @@ impl ProtocolNode for GroupMetadataResponse {
     }
 }
 /// Request to get all groups the user is participating in.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(
+    tag = "participating",
+    error = "GroupNodeError",
+    empty_children,
+    no_default
+)]
 pub struct GroupParticipatingRequest {
+    #[child(name = "participants", presence)]
     pub include_participants: bool,
+    #[child(name = "description", presence)]
     pub include_description: bool,
 }
 
@@ -1527,38 +1565,6 @@ impl GroupParticipatingRequest {
 impl Default for GroupParticipatingRequest {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl ProtocolNode for GroupParticipatingRequest {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "participating"
-    }
-
-    fn into_node(self) -> Node {
-        let mut children = Vec::new();
-        if self.include_participants {
-            children.push(NodeBuilder::new("participants").build());
-        }
-        if self.include_description {
-            children.push(NodeBuilder::new("description").build());
-        }
-        NodeBuilder::new("participating").children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "participating" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "participating",
-                actual: node.tag.to_string(),
-            });
-        }
-        Ok(Self {
-            include_participants: node.get_optional_child("participants").is_some(),
-            include_description: node.get_optional_child("description").is_some(),
-        })
     }
 }
 
@@ -2309,106 +2315,41 @@ impl IqSpec for GroupCreateIq {
 /// V4 invite token returned in `<participant error="403">` when privacy
 /// blocks a direct add; lets callers fall back to a `GroupInviteMessage`.
 /// Wire: `<add_request code="..." expiration="N"/>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "add_request", error = "GroupNodeError")]
 pub struct AddRequestInfo {
+    #[attr(name = "code")]
     pub code: String,
+    #[attr(name = "expiration", u64, strict)]
     pub expiration: u64,
 }
 
 /// Response for participant change operations. Success: `error` is None;
 /// `type` is often omitted by the server. On `error == "403"` the
 /// `<add_request>` child (`add_request` field) carries the V4 invite token.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "participant", error = "GroupNodeError")]
 #[non_exhaustive]
 pub struct ParticipantChangeResponse {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "type", optional)]
     pub status: Option<String>,
+    #[attr(name = "error", optional)]
     pub error: Option<String>,
+    #[attr(name = "phone_number", jid, optional)]
     pub phone_number: Option<Jid>,
+    #[attr(name = "username", optional)]
     pub username: Option<String>,
+    // Absent is `None`; present but malformed is a hard error so a server-side
+    // drop of the V4 invite token doesn't silently disappear.
+    #[child(name = "add_request")]
     pub add_request: Option<AddRequestInfo>,
 }
 
 impl ParticipantChangeResponse {
     pub fn is_ok(&self) -> bool {
         self.error.is_none()
-    }
-}
-
-impl ProtocolNode for ParticipantChangeResponse {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "participant"
-    }
-
-    fn into_node(self) -> ::wacore_binary::node::Node {
-        let mut builder =
-            ::wacore_binary::builder::NodeBuilder::new("participant").attr("jid", &self.jid);
-        if let Some(s) = self.status {
-            builder = builder.attr("type", s);
-        }
-        if let Some(e) = self.error {
-            builder = builder.attr("error", e);
-        }
-        if let Some(ref pn) = self.phone_number {
-            builder = builder.attr("phone_number", pn);
-        }
-        if let Some(u) = self.username {
-            builder = builder.attr("username", u);
-        }
-        if let Some(ar) = self.add_request {
-            builder = builder.children([::wacore_binary::builder::NodeBuilder::new("add_request")
-                .attr("code", ar.code)
-                .attr("expiration", ar.expiration)
-                .build()]);
-        }
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &::wacore_binary::node::NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "participant" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "participant",
-                actual: node.tag.to_string(),
-            });
-        }
-        let mut attrs = node.attrs();
-        let jid = attrs
-            .optional_jid("jid")
-            .ok_or(GroupNodeError::MissingParticipantJid)?;
-        let status = attrs.optional_string("type").map(|c| c.into_owned());
-        let error = attrs.optional_string("error").map(|c| c.into_owned());
-        let phone_number = attrs.optional_jid("phone_number");
-        let username = attrs.optional_string("username").map(|c| c.into_owned());
-
-        // Absent → None. Present but malformed → hard error so a server-side
-        // drop of the V4 invite token doesn't silently disappear.
-        let add_request = node
-            .get_optional_child("add_request")
-            .map(|n| -> Result<AddRequestInfo, GroupNodeError> {
-                let mut a = n.attrs();
-                let code = a
-                    .optional_string("code")
-                    .ok_or(GroupNodeError::MissingAddRequestAttribute("code"))?
-                    .into_owned();
-                let expiration = a
-                    .optional_string("expiration")
-                    .ok_or(GroupNodeError::MissingAddRequestAttribute("expiration"))?
-                    .parse::<u64>()
-                    .map_err(GroupNodeError::InvalidAddRequestExpiration)?;
-                Ok(AddRequestInfo { code, expiration })
-            })
-            .transpose()?;
-
-        Ok(Self {
-            jid,
-            status,
-            error,
-            phone_number,
-            username,
-            add_request,
-        })
     }
 }
 

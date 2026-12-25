@@ -93,6 +93,7 @@ impl crate::protocol::ProtocolNodeErrorFactory for BotParseError {
             }
             crate::protocol::ProtocolNodeError::Binary(e) => Self::Binary(e),
             crate::protocol::ProtocolNodeError::UnknownWireValue(e) => Self::UnknownWireValue(e),
+            other @ crate::protocol::ProtocolNodeError::InvalidInteger { .. } => Self::Node(other),
         }
     }
 }
