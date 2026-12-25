@@ -147,6 +147,65 @@ mod tests {
         assert_eq!(schemas::FAVORITES.value_field, Some("favoritesAction"));
     }
 
+    #[tokio::test]
+    async fn replace_and_clear_round_trip_as_ordered_sets() {
+        use crate::features::chat_actions::capture_app_state_mutation;
+        use crate::lid_pn_cache::LearningSource;
+        use wacore_binary::Jid;
+        for clear in [false, true] {
+            let mutation = capture_app_state_mutation("regular_high", move |client| async move {
+                client
+                    .add_lid_pn_mapping("9001", "1001", LearningSource::Usync)
+                    .await
+                    .unwrap();
+                let chats = [
+                    Jid::group("333"),
+                    Jid::pn("1001"),
+                    Jid::lid("234"),
+                    Jid::pn("1002"),
+                ];
+                client
+                    .chat_actions()
+                    .set_favorites(if clear { &[] } else { &chats })
+                    .await
+            })
+            .await;
+            assert_eq!(mutation.index, ["favorites"]);
+            assert_eq!(mutation.operation, wa::syncd_mutation::SyncdOperation::SET);
+            assert!(mutation.action_value.as_ref().unwrap().timestamp.is_some());
+            let (_, events) = run(&mutation);
+            assert_eq!(events.len(), 1);
+            if clear {
+                assert!(ids(&events[0]).is_empty());
+            } else {
+                assert_eq!(
+                    ids(&events[0]),
+                    ["333@g.us", "9001@lid", "234@lid", "1002@s.whatsapp.net"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_chat_rejects_the_whole_replacement() {
+        use crate::features::chat_actions::AppStateError;
+        use wacore_binary::Jid;
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        for invalid in [
+            Jid::pn_device("123", 1),
+            "status@broadcast".parse().unwrap(),
+            Jid::lid(""),
+        ] {
+            assert!(matches!(
+                client
+                    .chat_actions()
+                    .set_favorites(&[Jid::lid("1"), invalid])
+                    .await,
+                Err(AppStateError::InvalidRequest(_))
+            ));
+        }
+    }
+
     #[test]
     fn inbound_favorites_dispatch_the_list_in_order() {
         // Deliberately not sorted: the phone's order is the user's order.
