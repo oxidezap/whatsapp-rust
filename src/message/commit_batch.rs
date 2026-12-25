@@ -2564,24 +2564,51 @@ impl Client {
                 let connection = self.connection_shutdown_signal();
                 let guard = self.outbound_flush.try_track();
                 self.runtime.spawn_detached(Box::pin(async move {
-                    let _guard = guard;
+                    let guard = guard;
+                    let mut cleanup_rx = cleanup_rx;
                     let accepted = {
                         use futures::FutureExt as _;
-                        let cleanup = cleanup_rx.fuse();
+                        let cleanup = (&mut cleanup_rx).fuse();
                         let ended = wacore::runtime::wait_for_shutdown(&connection).fuse();
                         futures::pin_mut!(cleanup, ended);
                         futures::select_biased! {
                             accepted = cleanup => accepted.unwrap_or(Some(false)),
-                            _ = ended => Some(false),
+                            _ = ended => None,
                         }
                     };
+                    if accepted.is_none() {
+                        // The connection ended before acceptance, so the ack
+                        // and journal cleanup are withheld. The retained
+                        // event still drains across reconnects, though:
+                        // keep the publication claim alive until it resolves
+                        // so redelivery cannot publish a second copy.
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Some(false));
+                        }
+                        drop(guard);
+                        if cleanup_rx.await.unwrap_or(Some(false)) == Some(true)
+                            && let Some(client) = client.upgrade()
+                        {
+                            client.complete_dispatch_publication(
+                                publication,
+                                pending_share.iter().map(|item| &item.info),
+                                false,
+                            );
+                            client
+                                .inbound_commit_batch
+                                .live_retention
+                                .published(&pending_share);
+                        }
+                        return;
+                    }
+                    let _guard = guard;
                     let Some(client) = client.upgrade() else {
                         if let Some(tx) = ack_tx {
                             let _ = tx.send(Some(false));
                         }
                         return;
                     };
-                    if accepted != Some(true) {
+                    if accepted != Some(Some(true)) {
                         if let Some(tx) = ack_tx {
                             let _ = tx.send(Some(false));
                         }

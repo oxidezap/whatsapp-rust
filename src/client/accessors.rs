@@ -294,6 +294,21 @@ impl Client {
         section.completed_outcome() == Some(SectionDrain::Accepted)
     }
 
+    /// Events captured past a completed section's target have no producer
+    /// waiting on them; arrange a detached drain so freeing mailbox space
+    /// still delivers them on an otherwise idle connection.
+    fn spawn_retained_tail_drain(&self, section: &mut wacore::types::events::GuaranteedSection) {
+        let bus = &self.core.event_bus;
+        if bus.captured_pending() == 0 {
+            return;
+        }
+        let target = bus.captured_next_seq().saturating_sub(1);
+        if section.target_seq().is_some_and(|own| target <= own) {
+            return;
+        }
+        self.spawn_detached_retained_drain(target);
+    }
+
     /// Outcome variant: `Waiting` is shutdown, reconnect or timeout
     /// abandoning the drain with events still retained, as opposed to
     /// `Dropped`, where capture overflow actually lost an event.
@@ -307,7 +322,10 @@ impl Client {
     ) -> wacore::types::events::SectionDrain {
         use wacore::types::events::SectionDrain;
         match section.completed_outcome() {
-            Some(SectionDrain::Accepted) => return SectionDrain::Accepted,
+            Some(SectionDrain::Accepted) => {
+                self.spawn_retained_tail_drain(section);
+                return SectionDrain::Accepted;
+            }
             Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
             _ => {}
         }
@@ -348,7 +366,10 @@ impl Client {
                 }
             };
             match outcome {
-                Some(SectionDrain::Accepted) => return SectionDrain::Accepted,
+                Some(SectionDrain::Accepted) => {
+                    self.spawn_retained_tail_drain(section);
+                    return SectionDrain::Accepted;
+                }
                 Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
                 Some(SectionDrain::Waiting) => {
                     let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();

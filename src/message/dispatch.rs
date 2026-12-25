@@ -225,6 +225,15 @@ impl Client {
         })
     }
 
+    pub(super) fn any_pending_publication(&self, info: &Arc<MessageInfo>) -> bool {
+        self.with_message_dispatch(info, false, |claim| {
+            claim
+                .payloads
+                .iter()
+                .any(|payload| payload.publication.state() == PUBLICATION_PENDING)
+        })
+    }
+
     pub(super) fn hook_publication_from_producer(
         &self,
         info: &Arc<MessageInfo>,

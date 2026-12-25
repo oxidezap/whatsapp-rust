@@ -240,7 +240,12 @@ impl Client {
                     return true;
                 }
                 // Genuine duplicate (never buffered, or already committed): ack it.
-                Ok(None) => self.ack_received_message(info),
+                Ok(None) => {
+                    if self.any_pending_publication(info) {
+                        return false;
+                    }
+                    self.ack_received_message(info);
+                }
                 // Fail closed: a transient read error must not ack a message whose
                 // hook may not have committed. Leave it unacked for the next replay.
                 Err(e) => log::warn!(
@@ -251,41 +256,8 @@ impl Client {
         } else {
             let failed = self.inbound_commit_batch.take_failed_publication(info);
             if !failed.is_empty() {
-                // A retained copy can coexist with the original event still
-                // waiting in the capture queue. Replaying now would publish
-                // the same plaintext twice once the mailbox frees, so wait
-                // for that publication to resolve first: completion acks
-                // this redelivery, interruption falls through to replay,
-                // and a still-pending original withholds the ack.
-                if failed
-                    .iter()
-                    .any(|entry| self.pending_message_publication(&entry.info, &entry.message))
-                {
-                    for _ in 0..500 {
-                        if failed.iter().all(|entry| {
-                            self.completed_message_publication(&entry.info, &entry.message)
-                        }) {
-                            self.ack_received_message(info);
-                            return true;
-                        }
-                        if !failed.iter().any(|entry| {
-                            self.pending_message_publication(&entry.info, &entry.message)
-                        }) {
-                            break;
-                        }
-                        self.runtime
-                            .sleep(std::time::Duration::from_millis(10))
-                            .await;
-                    }
-                    if failed
-                        .iter()
-                        .any(|entry| self.pending_message_publication(&entry.info, &entry.message))
-                    {
-                        self.inbound_commit_batch.retain_failed_publication(&failed);
-                        return false;
-                    }
-                }
-                // Restore the copy if replay is cancelled or panics.
+                // Restore the copy if this redelivery is cancelled or panics
+                // before a terminal outcome below disarms the guard.
                 let client = Arc::clone(self);
                 let restore = failed.clone();
                 let guard = scopeguard::guard((), move |()| {
@@ -293,6 +265,37 @@ impl Client {
                         .inbound_commit_batch
                         .retain_failed_publication(&restore);
                 });
+                // A retained copy can coexist with the original event still
+                // waiting in the capture queue. Replaying now would publish
+                // the same plaintext twice once the mailbox frees, and
+                // waiting here would hold a processing permit behind that
+                // mailbox, so withhold the ack and let a later redelivery
+                // resolve against the completed claim.
+                if failed
+                    .iter()
+                    .any(|entry| self.pending_message_publication(&entry.info, &entry.message))
+                {
+                    return false;
+                }
+                // Completion can land before the failed copy clears. Only
+                // ack on it when every retained part has a distinct
+                // fingerprint: one completed claim cannot prove two
+                // byte-identical parts were both accepted.
+                let mut fingerprints: Vec<_> = failed
+                    .iter()
+                    .map(|entry| MessageDispatch::fingerprint(&entry.message))
+                    .collect();
+                fingerprints.sort_unstable();
+                fingerprints.dedup();
+                if fingerprints.len() == failed.len()
+                    && failed.iter().all(|entry| {
+                        self.completed_message_publication(&entry.info, &entry.message)
+                    })
+                {
+                    scopeguard::ScopeGuard::into_inner(guard);
+                    self.ack_received_message(info);
+                    return true;
+                }
                 let delivered = if self.inbound_commit_batch.is_active() {
                     let mut delivered = true;
                     for item in failed {
@@ -311,6 +314,9 @@ impl Client {
                     scopeguard::ScopeGuard::into_inner(guard);
                 }
                 return delivered;
+            }
+            if self.any_pending_publication(info) {
+                return false;
             }
             self.ack_received_message(info);
         }
