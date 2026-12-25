@@ -1385,6 +1385,10 @@ mod tests {
         assert!(!scope.delivery_committed(true));
         drop(producer);
         assert!(!scope.is_failed());
+        // Release the sent scope so the reused arrival registers afresh;
+        // shadowing alone would keep the first registration live and
+        // `receipt_for` would return it again below.
+        drop(scope);
 
         // A failure before the producer finishes is equally terminal:
         // finishing, requesting and committing afterwards never send.
