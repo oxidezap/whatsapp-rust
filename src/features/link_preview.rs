@@ -177,6 +177,17 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = start + 1;
             continue;
         };
+        while span < excluded.len() && start >= excluded[span].1 {
+            span += 1;
+        }
+        if let Some((lo, hi)) = excluded.get(span)
+            && start >= *lo
+        {
+            // Skip the whole span. Restarting one byte later would rescan
+            // it for every URL-shaped word inside.
+            search_from = *hi;
+            continue;
+        }
         // A scheme glued to a preceding letter, digit or `+` belongs to a
         // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
         // Skip that token whole: resuming after the scheme would preview a
@@ -186,11 +197,14 @@ fn first_link_url(text: &str) -> Option<String> {
         if start > 0 {
             let prev = bytes[start - 1];
             if prev.is_ascii_alphanumeric() || prev == b'+' {
-                let token_end = rest
+                let bound = excluded.get(span).map_or(rest.len(), |(lo, _)| {
+                    lo.saturating_sub(start).min(rest.len())
+                });
+                let token_end = rest[..bound]
                     .find(|c: char| {
                         c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
                     })
-                    .unwrap_or(rest.len());
+                    .unwrap_or(bound);
                 let mut next = token_end;
                 let mut scan = scheme_len;
                 while scan < token_end {
@@ -222,17 +236,6 @@ fn first_link_url(text: &str) -> Option<String> {
                 search_from = start + next;
                 continue;
             }
-        }
-        while span < excluded.len() && start >= excluded[span].1 {
-            span += 1;
-        }
-        if let Some((lo, hi)) = excluded.get(span)
-            && start >= *lo
-        {
-            // Skip the whole span. Restarting one byte later would rescan
-            // it for every URL-shaped word inside.
-            search_from = *hi;
-            continue;
         }
         // The next excluded span can begin inside the candidate with no
         // delimiter in between. Searching only up to its start keeps the
