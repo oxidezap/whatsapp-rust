@@ -212,11 +212,13 @@ struct BorrowedBracketStack<'a> {
 
 fn advance_token_bracket_stack(
     bytes: &[u8],
+    prev_byte: Option<u8>,
     enclosing: &mut BorrowedBracketStack<'_>,
     query: &mut BorrowedBracketStack<'_>,
+    prose_counts: &mut [usize; 3],
     token_stack: &mut Vec<u8>,
     token_counts: &mut [usize; 3],
-) {
+) -> bool {
     fn kind_of(byte: u8) -> usize {
         match byte {
             b'(' | b')' => 0,
@@ -224,8 +226,18 @@ fn advance_token_bracket_stack(
             _ => 2,
         }
     }
+    // An opener right after `?` is a prose group in the prefix sweep,
+    // below the query-local stack; counting it here instead of pushing
+    // it on the token stack keeps both sweeps' nesting consistent
+    // without rescanning the borrowed stacks. Returns whether such a
+    // prose group closed.
+    let mut prose_closed = false;
+    let mut prev = prev_byte;
     for &byte in bytes {
         match byte {
+            b'(' | b'[' | b'{' if prev == Some(b'?') => {
+                prose_counts[kind_of(byte)] += 1;
+            }
             b'(' | b'[' | b'{' => {
                 token_stack.push(byte);
                 token_counts[kind_of(byte)] += 1;
@@ -255,6 +267,15 @@ fn advance_token_bracket_stack(
                     *token_counts = [0; 3];
                 } else if token_counts[kind] == 0
                     && query.counts[kind] == 0
+                    && prose_counts[kind] > 0
+                {
+                    prose_counts[kind] -= 1;
+                    prose_closed = true;
+                    token_stack.clear();
+                    *token_counts = [0; 3];
+                } else if token_counts[kind] == 0
+                    && query.counts[kind] == 0
+                    && prose_counts[kind] == 0
                     && enclosing.counts[kind] > 0
                     && let Some(pos) = enclosing.stack[..enclosing.len]
                         .iter()
@@ -272,7 +293,9 @@ fn advance_token_bracket_stack(
             }
             _ => {}
         }
+        prev = Some(byte);
     }
+    prose_closed
 }
 
 /// The first URL worth previewing in `text`: the first `http://` or
@@ -302,6 +325,7 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut in_single_quote = false;
     let mut token_query = false;
     let mut token_query_depth = 0usize;
+    let mut token_authority = false;
     // Brackets opened inside a query, tracked apart from enclosing
     // text groups so their closers cannot terminate one.
     let mut query_stack: Vec<u8> = Vec::new();
@@ -374,6 +398,9 @@ fn first_link_url(text: &str) -> Option<String> {
                 query_counts = [0; 3];
             }
             let byte = bytes[scanned_to];
+            if bytes[scanned_to..].starts_with(b"://") {
+                token_authority = true;
+            }
             match byte {
                 // A quote only opens after whitespace or an opener, so
                 // an inch mark (`15"`) or an apostrophe inside a word
@@ -394,6 +421,7 @@ fn first_link_url(text: &str) -> Option<String> {
                     // delimiter wherever it appears, so query context
                     // does not carry across one either.
                     token_query = false;
+                    token_authority = false;
                 }
                 b'\'' if !in_double_quote => {
                     let opens = text[..scanned_to].chars().next_back().is_none_or(|prev| {
@@ -422,20 +450,30 @@ fn first_link_url(text: &str) -> Option<String> {
                             )
                     });
                     // An elision (`'90s`) is not a quote opener.
-                    let elision = text[scanned_to + 1..]
-                        .chars()
-                        .next()
-                        .is_some_and(|next| next.is_ascii_digit());
+                    let mut after = text[scanned_to + 1..].chars();
+                    let elision = match (after.next(), after.next(), after.next()) {
+                        (Some(a), Some(b), Some(c)) => {
+                            a.is_ascii_digit() && b.is_ascii_digit() && c == 's'
+                        }
+                        (Some(a), Some(b), _) => a.is_ascii_digit() && b == 's',
+                        _ => false,
+                    };
                     if (in_single_quote && closes) || (!in_single_quote && opens && !elision) {
                         in_single_quote = !in_single_quote;
-                        token_query = false;
                     }
+                    token_query = false;
+                    token_authority = false;
                 }
                 b'?' | b'#' => {
-                    if !token_query {
-                        token_query_depth = enclosing_stack.len();
+                    // Inside quotes a `?` is sentence punctuation
+                    // unless the token already carries an authority
+                    // (`ssh://x?q=...`).
+                    if !(in_double_quote || in_single_quote) || token_authority {
+                        if !token_query {
+                            token_query_depth = enclosing_stack.len();
+                        }
+                        token_query = true;
                     }
-                    token_query = true;
                 }
                 _ if byte.is_ascii_whitespace()
                     || byte.is_ascii_control()
@@ -448,6 +486,7 @@ fn first_link_url(text: &str) -> Option<String> {
                             .is_some_and(|c| c.is_whitespace() || c.is_control())) =>
                 {
                     token_query = false;
+                    token_authority = false;
                 }
                 _ => {}
             }
@@ -465,7 +504,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 if token_query
                     && kind.is_some_and(|kind| {
                         (matches!(byte, b'(' | b'[' | b'{')
-                            && !(scanned_to > 0 && matches!(bytes[scanned_to - 1], b'?' | b'#')))
+                            && !(scanned_to > 0 && bytes[scanned_to - 1] == b'?'))
                             || query_counts[kind] > 0
                     })
                 {
@@ -537,6 +576,8 @@ fn first_link_url(text: &str) -> Option<String> {
                 };
                 let mut token_stack: Vec<u8> = Vec::new();
                 let mut token_counts = [0usize; 3];
+                let mut prose_counts = [0usize; 3];
+                let mut prose_closed = false;
                 let mut stack_to = scheme_len;
                 'token: loop {
                     let seg_end = excluded.get(sidx).map_or(rest.len(), |(lo, _)| {
@@ -604,16 +645,22 @@ fn first_link_url(text: &str) -> Option<String> {
                                     query_to = query_upto;
                                 }
                                 if !quoted && stack_to < at {
-                                    advance_token_bracket_stack(
+                                    prose_closed = advance_token_bracket_stack(
                                         &rest.as_bytes()[stack_to..at],
+                                        stack_to.checked_sub(1).map(|i| rest.as_bytes()[i]),
                                         &mut enclosing_base,
                                         &mut query_base,
+                                        &mut prose_counts,
                                         &mut token_stack,
                                         &mut token_counts,
-                                    );
+                                    ) || prose_closed;
                                     stack_to = at;
                                 }
-                                if saw_closer && (enclosing_base.len < enclosing_depth || !query) {
+                                if saw_closer
+                                    && (enclosing_base.len < enclosing_depth
+                                        || prose_closed
+                                        || !query)
+                                {
                                     next = at;
                                     break 'token;
                                 }
@@ -627,13 +674,15 @@ fn first_link_url(text: &str) -> Option<String> {
                                     .any(|b| b == b'?' || b == b'#');
                         }
                         if !quoted && stack_to < delim {
-                            advance_token_bracket_stack(
+                            prose_closed = advance_token_bracket_stack(
                                 &rest.as_bytes()[stack_to..delim],
+                                stack_to.checked_sub(1).map(|i| rest.as_bytes()[i]),
                                 &mut enclosing_base,
                                 &mut query_base,
+                                &mut prose_counts,
                                 &mut token_stack,
                                 &mut token_counts,
-                            );
+                            ) || prose_closed;
                         }
                         if delim < seg_end {
                             next = delim;
@@ -3159,6 +3208,31 @@ mod tests {
         );
         assert_eq!(
             first_link_url("Songs from the '90s: (shttp://?)||note||(https://b)").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url(
+                "(ssh://example.com/repo#(git+https://example.org/a)(https://example.net/b)) https://example.com/news"
+            )
+            .as_deref(),
+            Some("https://example.com/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "He wrote '42 (draft' then git+https://example.org/a?q=:)(https://example.net/b) https://example.com/news"
+            )
+            .as_deref(),
+            Some("https://example.com/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "He asked \"Really?(shttp://example.org/a)(https://example.net/b)\" https://example.com/news"
+            )
+            .as_deref(),
+            Some("https://example.net/b")
+        );
+        assert_eq!(
+            first_link_url("ssh://x?q=value'git+https://a(v1)(https://b) https://c").as_deref(),
             Some("https://b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
