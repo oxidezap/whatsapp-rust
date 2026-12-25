@@ -344,8 +344,11 @@ fn bracket_group_separates_link(
             if kind == 2 {
                 break if candidate
                     && (token_query || token_fragment)
-                    && continuation_after_group_chain(text, group_closer_end(text, current, limit), limit)
-                {
+                    && continuation_after_group_chain(
+                        text,
+                        group_closer_end(text, current, limit),
+                        limit,
+                    ) {
                     (0, end)
                 } else {
                     (1, end)
@@ -363,7 +366,8 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    }) || continuation_after_group_chain(text, end, limit)
+                    })
+                    || continuation_after_group_chain(text, end, limit)
                     || text[end..group_closer_end(text, current, limit)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
@@ -378,8 +382,11 @@ fn bracket_group_separates_link(
             if kind == 2 {
                 break if candidate
                     && (token_query || token_fragment)
-                    && continuation_after_group_chain(text, group_closer_end(text, current, limit), limit)
-                {
+                    && continuation_after_group_chain(
+                        text,
+                        group_closer_end(text, current, limit),
+                        limit,
+                    ) {
                     (0, first_end)
                 } else {
                     (if first_kind == 1 { 1 } else { 2 }, first_end)
@@ -397,7 +404,8 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    }) || continuation_after_group_chain(text, end, limit)
+                    })
+                    || continuation_after_group_chain(text, end, limit)
                     || text[end..group_closer_end(text, current, limit)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
@@ -577,7 +585,10 @@ fn first_link_url(text: &str) -> Option<String> {
                     || text[..bracket_cursor].chars().last().is_some_and(|prev| {
                         prev.is_whitespace()
                             || prev.is_control()
-                            || matches!(prev, '(' | '[' | '{' | '<' | ':' | ';' | ',' | '?' | '!' | '.')
+                            || matches!(
+                                prev,
+                                '(' | '[' | '{' | '<' | ':' | ';' | ',' | '?' | '!' | '.'
+                            )
                     }))
                 && bytes
                     .get(bracket_cursor + 1)
@@ -3575,9 +3586,7 @@ mod tests {
                 "https://example.org/search?q=:)(shttp://b),https://[2001:db8::1]/guide&page=2"
             )
             .as_deref(),
-            Some(
-                "https://example.org/search?q=:)(shttp://b),https://[2001:db8::1]/guide&page=2"
-            )
+            Some("https://example.org/search?q=:)(shttp://b),https://[2001:db8::1]/guide&page=2")
         );
         assert_eq!(
             first_link_url("He wrote \" (draft\" then https://example.org/a)b").as_deref(),
@@ -3610,10 +3619,8 @@ mod tests {
             Some("https://example.org/a)b")
         );
         assert_eq!(
-            first_link_url(
-                "Results (use https://example.org/search?q=:)&page=2 to reproduce)."
-            )
-            .as_deref(),
+            first_link_url("Results (use https://example.org/search?q=:)&page=2 to reproduce).")
+                .as_deref(),
             Some("https://example.org/search?q=:)&page=2")
         );
         // A bracket inside an earlier rejected address does not enclose
