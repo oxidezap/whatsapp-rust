@@ -218,9 +218,9 @@ impl HandshakeUtils {
     }
 
     /// Verifies the server's certificate chain, always strictly. Bypass
-    /// remains available only through the `*_with_cert_policy`
-    /// constructors, whose outcomes carry no trusted chain instead of a
-    /// differently-typed one.
+    /// remains available only by passing an explicit bypass
+    /// [`NoiseCertPolicy`] to a state constructor, whose outcome then
+    /// carries no trusted chain instead of a differently-typed one.
     pub fn verify_server_cert(
         cert_decrypted: &[u8],
         static_decrypted: &[u8; 32],
