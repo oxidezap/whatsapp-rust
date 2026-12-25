@@ -47,19 +47,19 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: forge +1.100.1 xt ci nextest-timed consumers -- --locked -p whatsapp-xtask consumers::tests
+        run: forge +1.101.0 xt ci nextest-timed consumers -- --locked -p whatsapp-xtask consumers::tests
       # Both independent runners need their own executable. run also validates
       # the registry, so no additional lane-independent check step is necessary.
       # Delegation checks this exact driver build command (see the xtask ownership tests).
       - name: Build driver
-        run: forge +1.100.1 build --locked -p whatsapp-xtask
+        run: forge +1.101.0 build --locked -p whatsapp-xtask
       - name: Run isolated native profiles and shared negative controls
         if: matrix.lane == 'native'
         # Bound compilation within a profile; the registry stays sequential.
         # Keep this step-local so scheduling does not change the Rust cache key.
         env:
           CARGO_BUILD_JOBS: "2"
-        run: target/debug/whatsapp-xtask ci consumers run --lane native --toolchain 1.100.1 --expected-head "$EXPECTED_SHA"
+        run: target/debug/whatsapp-xtask ci consumers run --lane native --toolchain 1.101.0 --expected-head "$EXPECTED_SHA"
       - name: Run isolated MSRV profiles and shared negative controls
         if: matrix.lane == 'msrv'
         env:

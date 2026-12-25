@@ -5,7 +5,7 @@
       "roots": [
         "wacore/noise"
       ],
-      "min_tests": 82,
+      "min_tests": 83,
       "allowed_ignores": [
         {
           "path": "wacore/noise/src/pq.rs",
@@ -47,7 +47,7 @@
         },
         {
           "path": "wacore/noise/src/handshake.rs",
-          "class": "shell"
+          "class": "core"
         },
         {
           "path": "wacore/noise/src/lib.rs",
@@ -55,7 +55,7 @@
         },
         {
           "path": "wacore/noise/src/pq.rs",
-          "class": "shell"
+          "class": "core"
         },
         {
           "path": "wacore/noise/src/state.rs",

@@ -66,7 +66,7 @@ jobs:
         run: |
           # The hosted image supplies a matching Chrome/ChromeDriver pair.
           export CHROMEDRIVER="${CHROMEWEBDRIVER}/chromedriver"
-          target/debug/whatsapp-xtask ci consumers run --lane wasm --toolchain 1.100.1
+          target/debug/whatsapp-xtask ci consumers run --lane wasm --toolchain 1.101.0
       # The SQLite store reaches wasm through `storages/sqlite-storage/src/pool.rs`,
       # which swaps r2d2 and tokio's blocking pool for a single connection behind a
       # lock. Both of those type-check on wasm and only fail when a thread is actually

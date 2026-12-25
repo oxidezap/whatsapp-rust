@@ -179,11 +179,12 @@ pub async fn run_xx_handshake(
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
-    let handshake_state = XxHandshakeState::new_with_cert_policy(
+    let handshake_state = XxHandshakeState::new(
         device.noise_key.clone(),
         client_payload,
         &WA_CONN_HEADER,
         cert_policy,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
@@ -224,6 +225,7 @@ pub async fn run_ik_handshake(
         server_static_pub,
         client_payload,
         &WA_CONN_HEADER,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
@@ -255,11 +257,8 @@ pub async fn run_ik_handshake(
                 "[socket] resumeNoiseHandshake failed: serverStaticCiphertext not null: \
                  doFallbackHandshake continuing handshake with given server hello"
             );
-            let fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
-                *inputs,
-                &WA_CONN_HEADER,
-                cert_policy,
-            )?;
+            let fb =
+                XxFallbackHandshakeState::from_ik_failure(*inputs, &WA_CONN_HEADER, cert_policy)?;
             let client_finish = fb.into_client_finish()?;
             debug!(
                 "[socket] continueFullHandshakeCore client finish and deriving secrets (XXfallback)"
@@ -329,11 +328,12 @@ pub async fn run_xxkem_fs_handshake(
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
-    let handshake_state = XxKemFsHandshakeState::new_with_cert_policy(
+    let handshake_state = XxKemFsHandshakeState::new(
         device.noise_key.clone(),
         client_payload,
         &WA_CONN_HEADER,
         cert_policy,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
@@ -342,7 +342,7 @@ pub async fn run_xxkem_fs_handshake(
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
     let buffered_bytes = boxed_buffered(frame_decoder.take_buffered());
-    let client_finish = handshake_state.into_client_finish(&resp_frame)?;
+    let client_finish = handshake_state.into_client_finish(&resp_frame, &mut rand::rng())?;
     let success = send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
     info!("Handshake complete (XXkem-FS), switching to encrypted communication");
     Ok(success)
@@ -382,11 +382,12 @@ pub async fn run_ikkem_fs_handshake(
         resumption.server_mlkem512_pub,
         client_payload,
         &WA_CONN_HEADER,
+        &mut rand::rng(),
     )?;
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
     let awaiting = {
-        let (client_hello, awaiting) = ik.into_client_hello()?;
+        let (client_hello, awaiting) = ik.into_client_hello(&mut rand::rng())?;
         send_first_handshake_message(&transport, device, &client_hello).await?;
         awaiting
     };
@@ -405,12 +406,12 @@ pub async fn run_ikkem_fs_handshake(
         }
         IkKemFsServerHelloOutcome::Fallback(inputs) => {
             *fallback_taken = true;
-            let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+            let fb = XxKemFsFallbackHandshakeState::from_ik_failure(
                 *inputs,
                 &WA_CONN_HEADER,
                 cert_policy,
             )?;
-            let client_finish = fb.into_client_finish()?;
+            let client_finish = fb.into_client_finish(&mut rand::rng())?;
             let success =
                 send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
             info!("Handshake complete (XXkem-FSfallback), switching to encrypted communication");
