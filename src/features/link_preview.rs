@@ -211,8 +211,14 @@ fn first_link_url(text: &str) -> Option<String> {
                 {
                     let mut closers = [0i32; 3];
                     let mut i = start;
-                    while i > 0 {
+                    // Bounded: rescanning the whole prefix per rejected
+                    // scheme is quadratic on a long line.
+                    let floor = start.saturating_sub(128);
+                    while i > floor {
                         i -= 1;
+                        if excluded.iter().any(|(lo, hi)| i >= *lo && i < *hi) {
+                            continue;
+                        }
                         match bytes[i] {
                             b'\n' => break,
                             b')' => closers[0] += 1,
