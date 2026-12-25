@@ -8,15 +8,14 @@ use std::collections::{HashMap, HashSet};
 use wacore::WireEnum;
 
 use crate::client::{Client, ClientError};
-use crate::features::mex::{MexError, MexRequest, mex_request};
+use crate::features::mex::{MexError, mex_request};
 use crate::request::IqError;
 use thiserror::Error;
-use wacore::iq::mex::MexDoc;
 use wacore::iq::mex_operations::{
     change_newsletter_owner, create_newsletter, delete_newsletter, demote_newsletter_admin,
     fetch_all_newsletters_metadata, fetch_newsletter, fetch_newsletter_admin_capabilities,
-    fetch_newsletter_admin_info, fetch_newsletter_followers, join_newsletter, leave_newsletter,
-    update_newsletter, update_newsletter_user_setting,
+    fetch_newsletter_admin_info, fetch_newsletter_followers, fetch_newsletters_admin_capabilities,
+    join_newsletter, leave_newsletter, update_newsletter, update_newsletter_user_setting,
 };
 use wacore::iq::newsletter::{MyAddOnsSpec, NEWSLETTER_XMLNS};
 pub use wacore::iq::newsletter::{NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction};
@@ -717,15 +716,10 @@ impl<'a> Newsletter<'a> {
     pub async fn list_admin_capabilities(
         &self,
     ) -> Result<HashMap<Jid, HashSet<String>>, NewsletterError> {
-        // The plural query in Web 1060750762 postdates the pinned MEX catalog.
-        const DOC: MexDoc = MexDoc {
-            name: "WAWebMexFetchNewslettersAdminCapabilitiesJobQuery",
-            id: "29854140540934001",
-        };
         let response = self
             .client
             .mex()
-            .execute(MexRequest::new_raw(DOC, &[], serde_json::json!({})))
+            .execute(mex_request!(fetch_newsletters_admin_capabilities {}))
             .await?;
         let data = response
             .data
