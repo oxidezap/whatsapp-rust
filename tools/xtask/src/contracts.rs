@@ -534,7 +534,7 @@ fn attributes(source: &str) -> Vec<Attribute> {
         // are blanked to spaces.
         let bracket = (bytes[i] == b'#').then(|| {
             let mut k = i + 1;
-            let mut skip_ws = |k: &mut usize| {
+            let skip_ws = |k: &mut usize| {
                 while *k < bytes.len() {
                     let c = code_only[*k..].chars().next().unwrap_or('\0');
                     if !c.is_whitespace() {
