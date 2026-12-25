@@ -178,7 +178,11 @@ fn group_segment_scheme(bytes: &[u8], opener: usize, limit: usize) -> Option<(bo
 }
 
 fn is_segment_delimiter(byte: u8) -> bool {
-    byte <= b' ' || matches!(byte, b'<' | b'>' | b'"' | b'\'' | b')' | b']' | b'}' | b'`' | b'|')
+    byte <= b' '
+        || matches!(
+            byte,
+            b'<' | b'>' | b'"' | b'\'' | b')' | b']' | b'}' | b'`' | b'|'
+        )
 }
 
 /// Whether the bracketed group opening at byte `opener` separates a
@@ -213,8 +217,7 @@ fn bracket_group_separates_link(bytes: &[u8], opener: usize, limit: usize) -> bo
     {
         return true;
     }
-    matches!(bytes[next], b'(' | b'[' | b'{')
-        && group_segment_scheme(bytes, next, limit).is_some()
+    matches!(bytes[next], b'(' | b'[' | b'{') && group_segment_scheme(bytes, next, limit).is_some()
 }
 
 /// The first URL worth previewing in `text`: the first `http://` or
