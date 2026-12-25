@@ -157,7 +157,7 @@ fn first_link_url(text: &str) -> Option<String> {
     // Bracket stack of the text before the current candidate, advanced
     // once over the whole message so enclosing-group detection stays
     // linear instead of rescanning the prefix per rejected scheme.
-    let mut enclosing_stack: Vec<u8> = Vec::new();
+    let mut enclosing_stack = [0i32; 3];
     let mut scanned_to = 0usize;
     let mut scan_span = 0usize;
     while search_from < bytes.len() {
@@ -206,20 +206,15 @@ fn first_link_url(text: &str) -> Option<String> {
             }
             // A blank line ends any enclosing group from earlier prose.
             if bytes[scanned_to] == b'\n' && bytes.get(scanned_to + 1) == Some(&b'\n') {
-                enclosing_stack.clear();
+                enclosing_stack = [0; 3];
             }
             match bytes[scanned_to] {
-                b'(' | b'[' | b'{' => enclosing_stack.push(bytes[scanned_to]),
-                b')' | b']' | b'}' => {
-                    let opener = match bytes[scanned_to] {
-                        b')' => b'(',
-                        b']' => b'[',
-                        _ => b'{',
-                    };
-                    if let Some(pos) = enclosing_stack.iter().rposition(|b| *b == opener) {
-                        enclosing_stack.truncate(pos);
-                    }
-                }
+                b'(' => enclosing_stack[0] += 1,
+                b'[' => enclosing_stack[1] += 1,
+                b'{' => enclosing_stack[2] += 1,
+                b')' => enclosing_stack[0] = (enclosing_stack[0] - 1).max(0),
+                b']' => enclosing_stack[1] = (enclosing_stack[1] - 1).max(0),
+                b'}' => enclosing_stack[2] = (enclosing_stack[2] - 1).max(0),
                 _ => {}
             }
             scanned_to += 1;
@@ -243,7 +238,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 // only then can a closer in the token close a real
                 // enclosing group, rather than being a literal query
                 // closer.
-                let enclosing = !enclosing_stack.is_empty();
+                let enclosing = enclosing_stack.iter().any(|d| *d > 0);
                 let mut group_closed = false;
                 let mut seg = scheme_len;
                 let mut sidx = span;
