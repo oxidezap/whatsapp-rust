@@ -674,6 +674,7 @@ impl<'a> ChatActions<'a> {
 
     /// Replace the account's favorite chats in display order. An empty slice clears the list.
     /// Supply bare user or group JIDs. Known phone numbers use their cached LIDs.
+    /// A chat listed more than once keeps its first position.
     pub async fn set_favorites(&self, chats: &[Jid]) -> Result<(), AppStateError> {
         if chats.iter().any(|jid| {
             jid.user.is_empty()
@@ -688,11 +689,13 @@ impl<'a> ChatActions<'a> {
         }
         // WAWebFavoritesSync writes the whole ordered list, including an empty SET.
         let mut action = wa::sync_action_value::FavoritesAction::default();
+        let mut seen = std::collections::HashSet::with_capacity(chats.len());
         action.favorites = self
             .client
             .resolve_lid_mappings(chats)
             .await
             .into_iter()
+            .filter(|jid| seen.insert(jid.clone()))
             .map(|jid| {
                 let mut favorite = wa::sync_action_value::favorites_action::Favorite::default();
                 favorite.id = Some(jid.to_string());

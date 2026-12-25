@@ -163,6 +163,8 @@ mod tests {
                     Jid::pn("1001"),
                     Jid::lid("234"),
                     Jid::pn("1002"),
+                    Jid::lid("9001"),
+                    Jid::group("333"),
                 ];
                 client
                     .chat_actions()
