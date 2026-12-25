@@ -39,8 +39,9 @@ struct AllowedIgnore {
     /// `#[cfg_attr(miri, ignore)]` to `#[ignore]` must not reuse the
     /// allowance, because the test would stop running natively.
     attribute: String,
-    /// The one test the allowance belongs to; moving the ignore to a
-    /// different test is a new allowance, not the same one.
+    /// The one test the allowance belongs to, module-qualified
+    /// (`tests::name`); moving the ignore to a different test is a
+    /// new allowance, not the same one.
     test: String,
     reason: String,
 }
@@ -490,15 +491,23 @@ fn attributes(source: &str) -> Vec<Attribute> {
             }
             if j < bytes.len() {
                 let inner = bytes.get(i + 1) == Some(&b'!');
+                // Module-qualified identity: `a::same` and `b::same`
+                // are different tests and cannot share an allowance.
+                let mut path = scope_path(&code_only[..i]);
+                let test = if inner {
+                    // An inner attribute belongs to the enclosing fn,
+                    // already the last segment of the scope path.
+                    (!path.is_empty()).then(|| path.join("::"))
+                } else {
+                    next_fn_name(&code_only[j + 1..]).map(|name| {
+                        path.push(name);
+                        path.join("::")
+                    })
+                };
                 found.push(Attribute {
                     code: normalize_code(&code_only[i..=j]),
                     key: normalize_key(&source[i..=j]),
-                    // An inner attribute belongs to the enclosing fn.
-                    test: if inner {
-                        enclosing_fn_name(&code_only[..i])
-                    } else {
-                        next_fn_name(&code_only[j + 1..])
-                    },
+                    test,
                 });
                 i = j + 1;
                 continue;
@@ -534,16 +543,7 @@ fn next_fn_name(rest: &str) -> Option<String> {
                     continue;
                 }
                 match &rest[start..end] {
-                    "fn" => {
-                        // `fn r#b` is test `b`, the name the harness reports.
-                        let tail = rest[end..].trim_start();
-                        let tail = tail.strip_prefix("r#").unwrap_or(tail);
-                        let name: String = tail
-                            .chars()
-                            .take_while(|c| c.is_alphanumeric() || *c == '_')
-                            .collect();
-                        return (!name.is_empty()).then_some(name);
-                    }
+                    "fn" => return ident_after(rest, end),
                     // Qualifiers that can precede `fn` on the same item.
                     "pub" | "async" | "unsafe" | "extern" | "const" | "default" => {}
                     _ => return None,
@@ -555,9 +555,10 @@ fn next_fn_name(rest: &str) -> Option<String> {
     None
 }
 
-/// Name of the fn whose body contains the end of `before`, for inner
-/// attributes: brace stack over blanked code, nearest enclosing fn.
-fn enclosing_fn_name(before: &str) -> Option<String> {
+/// Module/fn scope path at the end of `before`: brace stack over
+/// blanked code, so same-named tests in different modules (or nested
+/// fns) keep distinct identities.
+fn scope_path(before: &str) -> Vec<String> {
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut pending: Option<String> = None;
     let mut chars = before.char_indices().peekable();
@@ -578,20 +579,26 @@ fn enclosing_fn_name(before: &str) -> Option<String> {
                         break;
                     }
                 }
-                if &before[start..end] == "fn" {
-                    let tail = before[end..].trim_start();
-                    let tail = tail.strip_prefix("r#").unwrap_or(tail);
-                    let name: String = tail
-                        .chars()
-                        .take_while(|c| c.is_alphanumeric() || *c == '_')
-                        .collect();
-                    pending = (!name.is_empty()).then_some(name);
+                if matches!(&before[start..end], "mod" | "fn") {
+                    pending = ident_after(before, end);
                 }
             }
             _ => {}
         }
     }
-    stack.into_iter().rev().find_map(|name| name)
+    stack.into_iter().flatten().collect()
+}
+
+/// Identifier following position `end`, raw prefix stripped:
+/// `fn r#b` is test `b`, the name the harness reports.
+fn ident_after(source: &str, end: usize) -> Option<String> {
+    let tail = source[end..].trim_start();
+    let tail = tail.strip_prefix("r#").unwrap_or(tail);
+    let name: String = tail
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Blank comments and string/char literals. Byte positions are preserved
@@ -1048,6 +1055,14 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "#[test]\nfn a() {}\n#[test]\nfn b() { #![ignore] }\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // Same fn name in another module is a different test.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\nmod x { #[test] fn b() {} }\nmod y { #[test] #[cfg_attr(miri, ignore)] fn b() {} }\n",
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
