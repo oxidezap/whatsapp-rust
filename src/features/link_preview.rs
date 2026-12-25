@@ -275,7 +275,7 @@ fn bracket_group_separates_link(
             }
             if kind == 3 {
                 let continuation = bytes.get(end + 1).is_some_and(|b| {
-                    matches!(b, b'&' | b'?' | b'#' | b'=')
+                    matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
                         || (*b == b';'
                             && text[end + 2..]
                                 .chars()
@@ -284,7 +284,9 @@ fn bracket_group_separates_link(
                                     !next.is_whitespace() && !next.is_control()
                                 }))
                 });
-                break if token_query || (token_fragment && continuation) {
+                break if (candidate && (token_query || token_fragment))
+                    || (continuation && (token_query || token_fragment))
+                {
                     (0, end)
                 } else {
                     (1, end)
@@ -299,7 +301,7 @@ fn bracket_group_separates_link(
             }
             if kind == 3 {
                 let continuation = bytes.get(end + 1).is_some_and(|b| {
-                    matches!(b, b'&' | b'?' | b'#' | b'=')
+                    matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
                         || (*b == b';'
                             && text[end + 2..]
                                 .chars()
@@ -308,7 +310,7 @@ fn bracket_group_separates_link(
                                     !next.is_whitespace() && !next.is_control()
                                 }))
                 });
-                break if token_query || (token_fragment && continuation) {
+                break if continuation && (token_query || token_fragment) {
                     (0, first_end)
                 } else {
                     (if first_kind == 1 { 1 } else { 2 }, first_end)
@@ -449,6 +451,39 @@ fn first_link_url(text: &str) -> Option<String> {
                 // not open a group around a later link.
                 bracket_cursor += 3;
                 continue;
+            }
+            if matches!(bytes[bracket_cursor], b'"' | b'\'')
+                && (bytes[bracket_cursor] == b'"'
+                    || ((bracket_cursor == 0
+                        || matches!(
+                            bytes[bracket_cursor - 1],
+                            b' ' | b'\t' | b'\n' | b'(' | b'[' | b'{'
+                        ))
+                        && bytes
+                            .get(bracket_cursor + 1)
+                            .is_some_and(|b| !b.is_ascii_whitespace())))
+            {
+                // Brackets inside quoted prose do not open or close a
+                // group, unless the quoted text itself contains an
+                // address whose grouping brackets still matter.
+                let quote = bytes[bracket_cursor];
+                let span_end = bytes[bracket_cursor + 1..]
+                    .iter()
+                    .take(512)
+                    .position(|b| *b == quote || *b == b'\n')
+                    .map(|offset| bracket_cursor + 1 + offset)
+                    .filter(|end| bytes[*end] == quote);
+                if let Some(end) = span_end {
+                    let span = &bytes[bracket_cursor + 1..end];
+                    let contains_scheme = span.windows(7).any(|window| {
+                        window.eq_ignore_ascii_case(b"http://")
+                            || window.eq_ignore_ascii_case(b"https:/")
+                    });
+                    if !contains_scheme {
+                        bracket_cursor = end + 1;
+                        continue;
+                    }
+                }
             }
             match bytes[bracket_cursor] {
                 b'(' => bracket_depths[0] += 1,
@@ -3309,6 +3344,22 @@ mod tests {
                 "git+https://a#readme](see:https://example.org/b);\u{a0}https://example.net/news"
             )
             .as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("(He wrote \"draft)\" then shttp://a)https://example.org/b")
+                .as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/a#section:)(label:https://example.net/guide)/details"
+            )
+            .as_deref(),
+            Some("https://example.org/a#section:)(label:https://example.net/guide)/details")
+        );
+        assert_eq!(
+            first_link_url("shttp://a?mode=raw](note)(see:https://example.org/b)").as_deref(),
             Some("https://example.org/b")
         );
         // A bracket inside an earlier rejected address does not enclose
