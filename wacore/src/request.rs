@@ -355,7 +355,14 @@ impl RequestUtils {
             let error_child = response_node.get_optional_child_by_tag(&["error"]);
             if let Some(error_node) = error_child {
                 let mut parser = error_node.attrs();
-                let code = parser.optional_u64("code").unwrap_or(0) as u16;
+                // Narrowed, not truncated: `65942 as u16` is 406, so a cast would
+                // let an out-of-range code arrive as a status callers act on. A
+                // code that does not fit in a u16 falls back to 0, the same value
+                // used when the attribute is absent or unparseable.
+                let code = parser
+                    .optional_u64("code")
+                    .and_then(|raw| u16::try_from(raw).ok())
+                    .unwrap_or(0);
                 let text = parser
                     .optional_string("text")
                     .as_deref()
@@ -538,6 +545,34 @@ mod iq_error_tests {
                 assert!(backoff.is_none());
             }
             other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_iq_response_out_of_range_code_does_not_alias_a_status() {
+        // 65942 narrows to 406 as a u16, 65940 narrows to 404, and 65536 narrows to 0.
+        for (code, expected) in [
+            ("404", 404u16),
+            ("406", 406),
+            ("65535", 65535),
+            ("65536", 0),
+            ("65940", 0),
+            ("65942", 0),
+            ("not-a-number", 0),
+        ] {
+            let node = NodeBuilder::new("iq")
+                .attr("type", "error")
+                .children([NodeBuilder::new("error").attr("code", code).build()])
+                .build();
+            let err = RequestUtils::new("t".to_string())
+                .parse_iq_response(&node.as_node_ref())
+                .unwrap_err();
+            match err {
+                IqError::ServerError { code: parsed, .. } => {
+                    assert_eq!(parsed, expected, "code={code}");
+                }
+                other => panic!("expected ServerError, got {other:?}"),
+            }
         }
     }
 
