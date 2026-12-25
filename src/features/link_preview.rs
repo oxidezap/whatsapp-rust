@@ -802,8 +802,7 @@ fn first_link_url(text: &str) -> Option<String> {
             if c.is_whitespace() || c.is_control() {
                 seen_whitespace = true;
             }
-            let after_sentence = pos > 0
-                && matches!(rest.as_bytes()[pos - 1], b'.' | b'!' | b'?');
+            let after_sentence = pos > 0 && matches!(rest.as_bytes()[pos - 1], b'.' | b'!' | b'?');
             if !seen_whitespace || after_sentence {
                 match c {
                     ')' => last_closer[0] = Some(pos),
