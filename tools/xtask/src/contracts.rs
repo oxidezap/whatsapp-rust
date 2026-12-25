@@ -437,7 +437,10 @@ fn literal_end(bytes: &[u8], i: usize) -> Option<usize> {
     let rest = &bytes[i..];
     let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
     if boundary {
-        let after_b = rest.strip_prefix(b"b").unwrap_or(rest);
+        let after_b = rest
+            .strip_prefix(b"b")
+            .or_else(|| rest.strip_prefix(b"c"))
+            .unwrap_or(rest);
         if let Some(after_r) = after_b.strip_prefix(b"r") {
             let hashes = after_r.iter().take_while(|b| **b == b'#').count();
             if after_r.get(hashes) == Some(&b'"') {
@@ -455,7 +458,9 @@ fn literal_end(bytes: &[u8], i: usize) -> Option<usize> {
                 return Some(bytes.len());
             }
         }
-        if after_b.starts_with(b"\"") && (rest.starts_with(b"b\"") || rest.starts_with(b"\"")) {
+        if after_b.starts_with(b"\"")
+            && (rest.starts_with(b"b\"") || rest.starts_with(b"c\"") || rest.starts_with(b"\""))
+        {
             let mut j = bytes.len() - after_b.len() + 1;
             while j < bytes.len() {
                 match bytes[j] {
@@ -684,7 +689,7 @@ mod tests {
         let dir = fixture_tree();
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
-            "const R: &str = r#\"#[ignore] fn fake() {} \"#;\n/* explicação — ç */\n#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+            "const R: &str = r#\"#[ignore] fn fake() {} \"#;\nconst C: &std::ffi::CStr = c\"hello!\";\n/* explicação — ç */\n#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
         )
         .unwrap();
         run(dir.path(), false).unwrap();
