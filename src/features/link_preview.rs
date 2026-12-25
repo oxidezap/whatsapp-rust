@@ -277,9 +277,12 @@ fn bracket_group_separates_link(
                 let continuation = bytes.get(end + 1).is_some_and(|b| {
                     matches!(b, b'&' | b'?' | b'#' | b'=')
                         || (*b == b';'
-                            && bytes
-                                .get(end + 2)
-                                .is_some_and(|next| !next.is_ascii_whitespace()))
+                            && text[end + 2..]
+                                .chars()
+                                .next()
+                                .is_some_and(|next| {
+                                    !next.is_whitespace() && !next.is_control()
+                                }))
                 });
                 break if token_query || (token_fragment && continuation) {
                     (0, end)
@@ -288,6 +291,9 @@ fn bracket_group_separates_link(
                 };
             }
         } else {
+            if candidate && (token_query || token_fragment) {
+                break (0, first_end);
+            }
             if kind == 2 {
                 break (if first_kind == 1 { 1 } else { 2 }, first_end);
             }
@@ -295,9 +301,12 @@ fn bracket_group_separates_link(
                 let continuation = bytes.get(end + 1).is_some_and(|b| {
                     matches!(b, b'&' | b'?' | b'#' | b'=')
                         || (*b == b';'
-                            && bytes
-                                .get(end + 2)
-                                .is_some_and(|next| !next.is_ascii_whitespace()))
+                            && text[end + 2..]
+                                .chars()
+                                .next()
+                                .is_some_and(|next| {
+                                    !next.is_whitespace() && !next.is_control()
+                                }))
                 });
                 break if token_query || (token_fragment && continuation) {
                     (0, first_end)
@@ -3287,6 +3296,20 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/search?q=:)(note)(https://example.net/guide)&page=2"
+            )
+            .as_deref(),
+            Some("https://example.org/search?q=:)(note)(https://example.net/guide)&page=2")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a#readme](see:https://example.org/b);\u{a0}https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.org/b")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
