@@ -1061,7 +1061,11 @@ impl Client {
         offline: Option<offline_resume::OfflinePendingGuard>,
     ) {
         let client = Arc::clone(self);
-        self.outbound_flush.spawn(&*self.runtime, async move {
+        // Tracked so shutdown flush waits for the ack this drain gates;
+        // a closed scope still lets the ack proceed untracked.
+        let guard = self.outbound_flush.try_track();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let _guard = guard;
             let accepted = client
                 .drain_guaranteed_section_in_generation(section, Some(generation))
                 .await;
@@ -1071,7 +1075,7 @@ impl Client {
             {
                 client.maybe_deferred_ack(node, &shutdown, offline).await;
             }
-        });
+        }));
     }
 
     async fn dispatch_node_scoped(
