@@ -44,7 +44,7 @@ jobs:
       # rust-toolchain.toml and the ownership test guards the drift.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
@@ -100,7 +100,7 @@ jobs:
         validation: [contracts, packages]
         include:
           - lane: native
-            toolchain: 1.100.1
+            toolchain: 1.101.0
           - lane: msrv
             toolchain: 1.95.0
           - lane: wasm
@@ -189,7 +189,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LANE: native
-      TOOLCHAIN: 1.100.1
+      TOOLCHAIN: 1.101.0
       EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}
       CARGO_INCREMENTAL: "0"
@@ -281,7 +281,7 @@ jobs:
       - name: Build the qualification driver
         run: mbx build --locked -p whatsapp-xtask
       - name: Validate native semver shard
-        run: target/debug/whatsapp-xtask ci compatibility --lane native --toolchain 1.100.1 --semver-shard-index ${{ matrix.index }} --semver-shard-count 2
+        run: target/debug/whatsapp-xtask ci compatibility --lane native --toolchain 1.101.0 --semver-shard-index ${{ matrix.index }} --semver-shard-count 2
       - name: Record native semver exact source commit
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

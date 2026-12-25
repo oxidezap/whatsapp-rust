@@ -6,7 +6,7 @@ inputs:
     required: true
   forge-version:
     description: Pinned Forge release tag to install
-    default: 'v0.2.1'
+    default: 'v0.2.4'
   restore-cache:
     description: Restore the Forge store before the job builds
     default: 'true'
