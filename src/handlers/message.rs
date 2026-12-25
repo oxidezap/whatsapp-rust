@@ -293,10 +293,12 @@ async fn process_queued(
         .connection_generation
         .load(std::sync::atomic::Ordering::Acquire)
         != spawn_generation
+        || shutdown.is_fired()
     {
         log::debug!(target: "MessageQueue", "Stale worker exiting; remaining messages will be redelivered by server");
         return false;
     }
+    let scope = shutdown.clone();
     // Two clock reads per message, kept: sampling or gating on lane
     // backlog would stop reporting the single pathological message
     // this guard exists to catch.
@@ -332,7 +334,7 @@ async fn process_queued(
     // Last, once the handler is done asking anything of the client: the
     // resume may only request more backlog for what this lane has finished.
     drop(offline);
-    true
+    !scope.is_fired()
 }
 
 #[cfg(test)]

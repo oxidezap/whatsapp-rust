@@ -197,6 +197,20 @@ impl Client {
         })
     }
 
+    pub(super) fn completed_message_publication(
+        &self,
+        info: &Arc<MessageInfo>,
+        message: &wa::Message,
+    ) -> bool {
+        let fingerprint = MessageDispatch::fingerprint(message);
+        self.with_message_dispatch(info, false, |claim| {
+            claim.payloads.iter().any(|payload| {
+                payload.fingerprint == fingerprint
+                    && payload.publication.state() == PUBLICATION_COMPLETE
+            })
+        })
+    }
+
     pub(super) fn hook_publication_from_producer(
         &self,
         info: &Arc<MessageInfo>,
@@ -433,13 +447,18 @@ impl Client {
         if info.source.chat.is_newsletter() {
             // The claim is what keeps a redelivery after a withheld ack
             // from publishing twice when the retained event is accepted
-            // late: probe suppresses a completed claim, and the guard
-            // below completes it only on mailbox acceptance.
+            // late. Only a completed claim may ack the redelivery: a
+            // pending claim's event is still retained, so acking now
+            // would lose it if shutdown beat the mailbox freeing.
             if matches!(
                 self.probe_message_dispatch(info, &item.message, None).await,
                 ProbeOutcome::Suppress { .. }
             ) {
-                return InboundCommitState::Durable;
+                return if self.completed_message_publication(info, &item.message) {
+                    InboundCommitState::Durable
+                } else {
+                    InboundCommitState::Failed
+                };
             }
             let mut publication = PublicationGuard::default();
             self.admit_message_dispatch(
