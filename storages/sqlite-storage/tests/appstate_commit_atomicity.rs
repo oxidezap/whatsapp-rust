@@ -8,11 +8,49 @@ use wacore::store::{error::StoreError, traits::AppSyncStore};
 use whatsapp_rust_sqlite_storage::SqliteDatabase;
 
 #[tokio::test]
+async fn snapshot_batch_transfers_rows_and_replaces_the_previous_collection() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let mut rows: Vec<_> = (0..=100)
+        .map(|n| AppStateMutationMAC {
+            index_mac: vec![n; 32],
+            value_mac: vec![n; 17],
+        })
+        .collect();
+    store
+        .commit_snapshot_batch("regular", HashState::default(), &mut rows, None)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    for n in [0, 99, 100] {
+        assert_eq!(
+            store.get_mutation_mac("regular", &[n; 32]).await.unwrap(),
+            Some(vec![n; 17])
+        );
+    }
+
+    store
+        .commit_snapshot_with_labels("regular", HashState::default(), &[], None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_mutation_mac("regular", &[100; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
     for statement in [
         "INSERT ON app_state_versions",
         "DELETE ON app_state_mutation_macs",
-        "INSERT ON app_state_mutation_macs",
+        "INSERT ON app_state_mutation_macs WHEN NEW.index_mac = zeroblob(32)",
     ] {
         let fixture = fixture::Fixture::new();
         let db = SqliteDatabase::open(&fixture.url(), Default::default())
@@ -54,12 +92,17 @@ async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
             })
             .await
             .unwrap();
+        let mut additions = vec![new.clone(); 100];
+        additions.push(AppStateMutationMAC {
+            index_mac: vec![0; 32],
+            value_mac: vec![33; 32],
+        });
         let err = store
             .commit_patch(
                 "regular",
                 after.clone(),
                 std::slice::from_ref(&old.index_mac),
-                std::slice::from_ref(&new),
+                &additions,
             )
             .await
             .unwrap_err();

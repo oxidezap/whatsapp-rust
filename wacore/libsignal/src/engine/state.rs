@@ -753,6 +753,26 @@ pub struct SignedPreKeyRecord {
     pub signature: [u8; 64],
     pub timestamp: u64,
 }
+/// IDs travel in three bytes and WhatsApp refuses `2^24 - 1` itself
+/// (`WASignalPQTypes.PQ_PRE_KEY_NON_INCLUSIVE_UPPER_BORDER`).
+pub const KYBER_PRE_KEY_ID_LIMIT: u32 = (1 << 24) - 1;
+/// A signed ML-KEM-1024 prekey. `seed` is the FIPS 203 decapsulation seed
+/// `d || z`; `signature` is the identity key's XEdDSA signature over the raw
+/// 1568-byte encapsulation key. One-time keys are deleted after use;
+/// last-resort keys stay on the server and survive use.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KyberPreKeyRecord {
+    pub id: u32,
+    pub seed: [u8; 64],
+    pub signature: [u8; 64],
+    pub timestamp: u64,
+    pub last_resort: bool,
+}
+impl Drop for KyberPreKeyRecord {
+    fn drop(&mut self) {
+        Zeroize::zeroize(&mut self.seed);
+    }
+}
 
 #[cfg(test)]
 mod shared_storage_tests {

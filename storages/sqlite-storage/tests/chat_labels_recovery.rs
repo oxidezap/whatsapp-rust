@@ -983,3 +983,127 @@ async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
         ChatLabelsSyncState::Uninitialized
     );
 }
+
+#[tokio::test]
+async fn sqlite_read_all_chat_labels_persists_and_recovers_predefined_and_favorites() {
+    let fixture = fixture::Fixture::new();
+    let chat_a = "12025550111@s.whatsapp.net";
+    let chat_b = "12025550112@s.whatsapp.net";
+
+    {
+        let db = SqliteDatabase::open(&fixture.url(), Default::default())
+            .await
+            .unwrap();
+        let store = db.provision_device(1).await.unwrap();
+
+        let mut predefined = ChatLabel::new("1", "New Customer");
+        predefined.predefined_id = Some(1);
+        predefined.list_type = Some(2); // ListType::PREDEFINED
+        predefined.order_index = Some(0);
+
+        let mut predefined_no_type = ChatLabel::new("2", "Pending Payment");
+        predefined_no_type.predefined_id = Some(2);
+        predefined_no_type.order_index = Some(1);
+
+        let mut favorites = ChatLabel::new("3", "Favorites");
+        favorites.list_type = Some(4); // ListType::FAVORITES
+        favorites.order_index = Some(2);
+
+        let snap_ops = vec![
+            LabelMutationOp::UpsertLabel(custom_label("5", "Work", Some(3))),
+            LabelMutationOp::UpsertLabel(predefined),
+            LabelMutationOp::UpsertLabel(predefined_no_type),
+            LabelMutationOp::UpsertLabel(favorites),
+            LabelMutationOp::UpsertMembership(membership("5", chat_a)),
+            LabelMutationOp::UpsertMembership(membership("1", chat_a)),
+            LabelMutationOp::UpsertMembership(membership("2", chat_b)),
+            LabelMutationOp::UpsertMembership(membership("3", chat_b)),
+        ];
+        store
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &snap_ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let v2_ops = vec![
+            LabelMutationOp::RemoveMembership {
+                label_id: "2".into(),
+                chat_jid: chat_b.parse().unwrap(),
+            },
+            LabelMutationOp::UpsertMembership(membership("1", chat_b)),
+        ];
+        store
+            .commit_patch_with_labels(
+                "regular",
+                HashState {
+                    version: 2,
+                    hash: [2; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                Some(LabelCommit {
+                    replace: false,
+                    ops: &v2_ops,
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.store(1);
+
+    let custom_view = store.read_chat_labels().await.unwrap();
+    assert_eq!(custom_view.verified_version(), Some(2));
+    assert_eq!(
+        custom_view
+            .labels
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["5"]
+    );
+    assert_eq!(custom_view.memberships.len(), 1);
+
+    let all_view = store.read_all_chat_labels().await.unwrap();
+    assert_eq!(all_view.verified_version(), Some(2));
+    assert_eq!(
+        all_view
+            .labels
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1", "2", "3", "5"]
+    );
+    assert_eq!(
+        all_view
+            .chats_for_label("1")
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![chat_a, chat_b]
+    );
+    assert_eq!(all_view.chats_for_label("2").count(), 0);
+    assert_eq!(
+        all_view
+            .chats_for_label("3")
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![chat_b]
+    );
+}

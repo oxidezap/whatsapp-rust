@@ -3,7 +3,8 @@
 use super::IndexMac;
 use crate::appstate::hash::HashState;
 use crate::appstate::keys::ExpandedAppStateKeys;
-use crate::appstate::processor::{PatchProcessingResult, ProcessedSnapshot};
+use crate::appstate::patch_decode::PatchSnapshot;
+use crate::appstate::processor::{PatchProcessingResult, ProcessedSnapshot, process_snapshot_view};
 use crate::appstate::{AppStateError, Mutation, process_patch, process_snapshot};
 use std::{collections::HashMap, sync::Arc};
 use waproto::whatsapp as wa;
@@ -65,31 +66,37 @@ pub fn prepare_patch(
 }
 
 pub struct PreparedSnapshot {
-    snapshot: wa::SyncdSnapshot,
+    snapshot: PatchSnapshot,
     state: HashState,
     result: ProcessedSnapshot,
 }
 
 impl PreparedSnapshot {
-    pub fn into_parts(self) -> (wa::SyncdSnapshot, HashState, ProcessedSnapshot) {
+    pub fn into_parts(self) -> (PatchSnapshot, HashState, ProcessedSnapshot) {
         (self.snapshot, self.state, self.result)
     }
 }
 
 pub fn prepare_snapshot(
-    snapshot: wa::SyncdSnapshot,
+    snapshot: PatchSnapshot,
     keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
     validate_macs: bool,
     collection: &str,
 ) -> Result<PreparedSnapshot, AppStateError> {
     let mut state = HashState::default();
-    let result = process_snapshot(
-        &snapshot,
-        &mut state,
-        |id| lookup_app_state_key(keys, id),
-        validate_macs,
-        collection,
-    )?;
+    let lookup = |id: &[u8]| lookup_app_state_key(keys, id);
+    let result = match &snapshot {
+        PatchSnapshot::Owned(snapshot) => {
+            process_snapshot(snapshot, &mut state, lookup, validate_macs, collection)
+        }
+        PatchSnapshot::Downloaded(snapshot) => process_snapshot_view(
+            snapshot.view(),
+            &mut state,
+            lookup,
+            validate_macs,
+            collection,
+        ),
+    }?;
     Ok(PreparedSnapshot {
         snapshot,
         state,

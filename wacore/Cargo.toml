@@ -1,6 +1,6 @@
 [package]
 name = "wacore"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -49,7 +49,7 @@ voip = ["voip-control", "dep:aes-gcm", "dep:zerocopy", "wacore-derive/verify-pro
 voip-mlow = ["voip"]
 # Heap profiling of the codec hot paths via the `voip_profile` example (dhat as global allocator).
 # Dev/profiling only; off by default and not pulled into normal builds.
-dhat-heap = ["dep:dhat"]
+dhat-heap = []
 # Per-stage MLow codec bench surface (`voip::mlow::stage_bench`), so `voip_benchmark` can attribute
 # encoder CPU to a stage. Pure bench scaffolding: `#[doc(hidden)]` would hide it from rustdoc but
 # still compile it into every consumer, so it is a feature. Dev/bench only; off by default.
@@ -69,7 +69,6 @@ bytes = { workspace = true }
 cbc = { workspace = true }
 compact_str = { workspace = true }
 ctr = { workspace = true }
-dhat = { version = "0.3", optional = true }
 event-listener = { workspace = true }
 futures = { workspace = true, features = ["std"] }
 getrandom = { workspace = true, optional = true }
@@ -84,7 +83,7 @@ portable-atomic = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde-big-array = { workspace = true }
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["raw_value", "std"] }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 # `serde` for the inline reporting-token buffers on `MsgMetaInfo`, which the
@@ -107,6 +106,9 @@ zerocopy = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+# Global allocator for the `voip_profile` example under `dhat-heap`. Dev-only:
+# examples are dev targets, so this never enters the shipped dependency graph.
+dhat = "0.3"
 # Differential oracle only; IDNA/ICU must not enter the media runtime.
 url = { version = "2.5.8", default-features = false }
 # Compact oracle fixtures; pure Rust, test-only, including on wasm targets.
@@ -117,6 +119,8 @@ divan = { workspace = true }
 # (zlib-rs directly), so flate2 stays out of the release dependency set.
 flate2 = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
+# PQ Noise runner tests drive a fake ML-KEM-512 server. Test-only.
+libcrux-ml-kem = { workspace = true, features = ["mlkem512"] }
 # `rt-multi-thread` is test-only: the wire-gate race test needs two threads to
 # actually interleave a lease insert with the lock-free gate query.
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

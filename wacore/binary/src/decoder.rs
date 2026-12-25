@@ -47,6 +47,12 @@ static NIBBLE_PAIRS: [[u8; 2]; 256] = {
 /// unbounded `read_node_ref` recursion (real WA trees are well under 20 levels).
 pub(crate) const MAX_NODE_DEPTH: usize = 128;
 
+/// Minimum wire size of a single attribute (1-byte key token + 1-byte value token).
+const MIN_ATTR_WIRE_BYTES: usize = 2;
+
+/// Minimum wire size of a single child node (`LIST_8`, `list_size >= 1`, 1-byte tag token).
+const MIN_CHILD_NODE_WIRE_BYTES: usize = 3;
+
 /// A node's head as [`Decoder::read_node_open`] decodes it, its children left
 /// in the input.
 pub(crate) struct NodeOpen<'a> {
@@ -174,8 +180,8 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_jid_pair(&mut self) -> Result<JidRef<'a>> {
-        let user = self.read_value_as_string()?.unwrap_or_default();
-        let server_str = self.read_value_as_string()?.unwrap_or_default();
+        let user = self.read_plain_string()?.unwrap_or_default();
+        let server_str = self.read_plain_string()?.unwrap_or_default();
         let server = crate::jid::Server::try_from(server_str.as_ref()).map_err(|_| {
             BinaryError::AttrParse(format!(
                 "JID_PAIR unknown server ({} bytes)",
@@ -194,7 +200,7 @@ impl<'a> Decoder<'a> {
     fn read_ad_jid(&mut self) -> Result<JidRef<'a>> {
         let agent = self.read_u8()?;
         let device = self.read_u8()? as u16;
-        let Some(user) = self.read_value_as_string()? else {
+        let Some(user) = self.read_plain_string()? else {
             return Err(BinaryError::InvalidNode);
         };
 
@@ -229,12 +235,12 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_interop_jid(&mut self) -> Result<JidRef<'a>> {
-        let Some(user) = self.read_value_as_string()? else {
+        let Some(user) = self.read_plain_string()? else {
             return Err(BinaryError::InvalidNode);
         };
         let device = self.read_u16_be()?;
         let integrator = self.read_u16_be()?;
-        let server_str = self.read_value_as_string()?.unwrap_or_default();
+        let server_str = self.read_plain_string()?.unwrap_or_default();
         if server_str.as_ref() != crate::jid::INTEROP_SERVER {
             return Err(BinaryError::InvalidNode);
         }
@@ -248,11 +254,11 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_fb_jid(&mut self) -> Result<JidRef<'a>> {
-        let Some(user) = self.read_value_as_string()? else {
+        let Some(user) = self.read_plain_string()? else {
             return Err(BinaryError::InvalidNode);
         };
         let device = self.read_u16_be()?;
-        let server_str = self.read_value_as_string()?.unwrap_or_default();
+        let server_str = self.read_plain_string()?.unwrap_or_default();
         if server_str.as_ref() != crate::jid::MESSENGER_SERVER {
             return Err(BinaryError::InvalidNode);
         }
@@ -270,8 +276,18 @@ impl<'a> Decoder<'a> {
         self.read_value_as_string_from_tag(tag)
     }
 
+    /// Decode a plain string token; JID tokens are not accepted here (use
+    /// `read_value_as_string` for those). It is used to read the components
+    /// (user, server) of a JID, so a JID token nested inside a JID is rejected
+    /// with `InvalidToken` rather than followed. That keeps scalar decoding
+    /// non-recursive and leaves `MAX_NODE_DEPTH` as the only nesting bound.
+    fn read_plain_string(&mut self) -> Result<Option<NodeStr<'a>>> {
+        let tag = self.read_u8()?;
+        self.read_plain_string_from_tag(tag)
+    }
+
     #[inline(always)]
-    fn read_value_as_string_from_tag(&mut self, tag: u8) -> Result<Option<NodeStr<'a>>> {
+    fn read_plain_string_from_tag(&mut self, tag: u8) -> Result<Option<NodeStr<'a>>> {
         match tag {
             token::LIST_EMPTY => Ok(None),
             token::BINARY_8 => {
@@ -286,18 +302,9 @@ impl<'a> Decoder<'a> {
                 let size = self.read_u32_be()? as usize;
                 self.read_string(size).map(Some)
             }
-            token::JID_PAIR => self
-                .read_jid_pair()
-                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
-            token::AD_JID => self
-                .read_ad_jid()
-                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
-            token::INTEROP_JID => self
-                .read_interop_jid()
-                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
-            token::FB_JID => self
-                .read_fb_jid()
-                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::JID_PAIR | token::AD_JID | token::INTEROP_JID | token::FB_JID => {
+                Err(BinaryError::InvalidToken(tag))
+            }
             token::NIBBLE_8 | token::HEX_8 => {
                 self.read_packed(tag).map(|s| Some(NodeStr::Owned(s)))
             }
@@ -315,40 +322,35 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline(always)]
+    fn read_value_as_string_from_tag(&mut self, tag: u8) -> Result<Option<NodeStr<'a>>> {
+        match tag {
+            token::JID_PAIR => self
+                .read_jid_pair()
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::AD_JID => self
+                .read_ad_jid()
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::INTEROP_JID => self
+                .read_interop_jid()
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::FB_JID => self
+                .read_fb_jid()
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            _ => self.read_plain_string_from_tag(tag),
+        }
+    }
+
     fn read_value(&mut self) -> Result<Option<ValueRef<'a>>> {
         let tag = self.read_u8()?;
         match tag {
-            token::LIST_EMPTY => Ok(None),
-            token::BINARY_8 => {
-                let size = self.read_u8()? as usize;
-                self.read_string(size).map(|s| Some(ValueRef::String(s)))
-            }
-            token::BINARY_20 => {
-                let size = self.read_u20_be()? as usize;
-                self.read_string(size).map(|s| Some(ValueRef::String(s)))
-            }
-            token::BINARY_32 => {
-                let size = self.read_u32_be()? as usize;
-                self.read_string(size).map(|s| Some(ValueRef::String(s)))
-            }
             token::JID_PAIR => self.read_jid_pair().map(|j| Some(ValueRef::Jid(j))),
             token::AD_JID => self.read_ad_jid().map(|j| Some(ValueRef::Jid(j))),
             token::INTEROP_JID => self.read_interop_jid().map(|j| Some(ValueRef::Jid(j))),
             token::FB_JID => self.read_fb_jid().map(|j| Some(ValueRef::Jid(j))),
-            token::NIBBLE_8 | token::HEX_8 => self
-                .read_packed(tag)
-                .map(|s| Some(ValueRef::String(NodeStr::Owned(s)))),
-            tag @ token::DICTIONARY_0..=token::DICTIONARY_3 => {
-                let index = self.read_u8()?;
-                match token::get_double_token(tag - token::DICTIONARY_0, index) {
-                    Some(s) => Ok(Some(ValueRef::String(NodeStr::Borrowed(s)))),
-                    None => Err(BinaryError::InvalidToken(tag)),
-                }
-            }
-            _ => match token::get_single_token(tag) {
-                Some(s) => Ok(Some(ValueRef::String(NodeStr::Borrowed(s)))),
-                None => Err(BinaryError::InvalidToken(tag)),
-            },
+            _ => self
+                .read_plain_string_from_tag(tag)
+                .map(|s| s.map(ValueRef::String)),
         }
     }
 
@@ -464,7 +466,9 @@ impl<'a> Decoder<'a> {
         if size == 0 {
             return Ok(AttrsRef::Empty);
         }
-        let mut v = Vec::with_capacity(size);
+        // Bound pre-allocation by the maximum number of attributes the remaining
+        // wire bytes can hold so a truncated LIST_16 cannot reserve megabytes.
+        let mut v = Vec::with_capacity(size.min(self.bytes_left() / MIN_ATTR_WIRE_BYTES));
         for _ in 0..size {
             let Some(key) = self.read_value_as_string()? else {
                 return Err(BinaryError::NonStringKey);
@@ -489,7 +493,8 @@ impl<'a> Decoder<'a> {
 
             token::LIST_8 | token::LIST_16 => {
                 let size = self.read_list_size(tag)?;
-                let mut nodes = Vec::with_capacity(size);
+                let mut nodes =
+                    Vec::with_capacity(size.min(self.bytes_left() / MIN_CHILD_NODE_WIRE_BYTES));
                 for _ in 0..size {
                     nodes.push(self.read_node_ref_at(depth + 1)?);
                 }
@@ -724,7 +729,11 @@ impl<'a> Decoder<'a> {
             OpenContent::None => None,
             OpenContent::Scalar(scalar) => Some(scalar),
             OpenContent::Children(count) => {
-                let mut nodes = Vec::with_capacity(count);
+                // Bound pre-allocation by the maximum number of child nodes the
+                // remaining wire bytes can hold so a truncated LIST_16 cannot
+                // reserve megabytes up front.
+                let mut nodes =
+                    Vec::with_capacity(count.min(self.bytes_left() / MIN_CHILD_NODE_WIRE_BYTES));
                 for _ in 0..count {
                     nodes.push(self.read_node_ref_at(depth + 1)?);
                 }
@@ -744,6 +753,7 @@ impl<'a> Decoder<'a> {
 mod tests {
     use super::*;
     use crate::node::{Attrs, Node};
+    use crate::stream::NodeStream;
 
     type TestResult = Result<()>;
 
@@ -1204,5 +1214,165 @@ mod tests {
     #[test]
     fn deeply_nested_far_past_cap_is_rejected() {
         assert!(is_max_depth_err(&encode_nested(MAX_NODE_DEPTH * 3)));
+    }
+
+    fn bin8(s: &str) -> Vec<u8> {
+        let mut v = vec![token::BINARY_8, s.len() as u8];
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
+    /// A one-element list node whose tag is the given raw bytes.
+    fn node_with_tag_bytes(tag_bytes: &[u8]) -> Vec<u8> {
+        let mut v = vec![token::LIST_8, 1];
+        v.extend_from_slice(tag_bytes);
+        v
+    }
+
+    fn assert_invalid_token(frame: &[u8], expected: u8, what: &str) {
+        assert!(
+            matches!(
+                Decoder::new(frame).read_node_ref(),
+                Err(BinaryError::InvalidToken(t)) if t == expected
+            ),
+            "read_node_ref: {what}"
+        );
+        assert!(
+            matches!(
+                Decoder::new(frame).skip_node_at(0),
+                Err(BinaryError::InvalidToken(t)) if t == expected
+            ),
+            "skip_node_at: {what}"
+        );
+        assert!(
+            matches!(
+                NodeStream::from_node_bytes(frame).open(),
+                Err(BinaryError::InvalidToken(t)) if t == expected
+            ),
+            "NodeStream: {what}"
+        );
+    }
+
+    #[test]
+    fn nested_jid_tokens_are_rejected() {
+        let user = bin8("u");
+        let cases: Vec<(&str, Vec<u8>, u8)> = vec![
+            (
+                "JID_PAIR in user",
+                [vec![token::JID_PAIR, token::JID_PAIR]].concat(),
+                token::JID_PAIR,
+            ),
+            (
+                "JID_PAIR in server",
+                [vec![token::JID_PAIR], user.clone(), vec![token::JID_PAIR]].concat(),
+                token::JID_PAIR,
+            ),
+            (
+                "AD_JID in user",
+                vec![token::JID_PAIR, token::AD_JID],
+                token::AD_JID,
+            ),
+            (
+                "AD_JID user inside AD_JID",
+                vec![token::AD_JID, 0, 0, token::AD_JID],
+                token::AD_JID,
+            ),
+            (
+                "INTEROP_JID in user",
+                vec![token::INTEROP_JID, token::INTEROP_JID],
+                token::INTEROP_JID,
+            ),
+            (
+                "INTEROP_JID in server",
+                [
+                    vec![token::INTEROP_JID],
+                    user.clone(),
+                    vec![0, 0, 0, 0, token::INTEROP_JID],
+                ]
+                .concat(),
+                token::INTEROP_JID,
+            ),
+            (
+                "FB_JID in user",
+                vec![token::FB_JID, token::FB_JID],
+                token::FB_JID,
+            ),
+            (
+                "FB_JID in server",
+                [vec![token::FB_JID], user.clone(), vec![0, 0, token::FB_JID]].concat(),
+                token::FB_JID,
+            ),
+        ];
+        for (what, tag_bytes, expected) in cases {
+            assert_invalid_token(&node_with_tag_bytes(&tag_bytes), expected, what);
+        }
+    }
+
+    #[test]
+    fn plain_string_reader_rejects_jid_tags() {
+        for tag in [
+            token::JID_PAIR,
+            token::AD_JID,
+            token::INTEROP_JID,
+            token::FB_JID,
+        ] {
+            assert!(matches!(
+                Decoder::new(&[]).read_plain_string_from_tag(tag),
+                Err(BinaryError::InvalidToken(t)) if t == tag
+            ));
+        }
+    }
+
+    #[test]
+    fn plain_jid_still_decodes() -> TestResult {
+        let mut bytes = vec![token::JID_PAIR];
+        bytes.extend(bin8("123"));
+        bytes.extend(bin8("s.whatsapp.net"));
+        let value = Decoder::new(&bytes).read_value_as_string()?;
+        assert_eq!(value.as_deref(), Some("123@s.whatsapp.net"));
+        Ok(())
+    }
+
+    /// Repeated JID tokens must error at the second one, not recurse once per
+    /// token until the stack is gone.
+    #[test]
+    fn deeply_repeated_jid_tokens_do_not_overflow() {
+        const REPEATS: usize = 20_000;
+        for jid_token in [
+            token::JID_PAIR,
+            token::AD_JID,
+            token::INTEROP_JID,
+            token::FB_JID,
+        ] {
+            let mut tag_bytes = Vec::new();
+            for _ in 0..REPEATS {
+                tag_bytes.push(jid_token);
+                if jid_token == token::AD_JID {
+                    tag_bytes.extend_from_slice(&[0, 0]);
+                }
+            }
+            let frame = node_with_tag_bytes(&tag_bytes);
+            assert_invalid_token(&frame, jid_token, "repeated tokens");
+
+            // Attribute value: tag + key + repeated JID value.
+            let mut value_frame = vec![token::LIST_8, 3];
+            value_frame.extend(bin8("t"));
+            value_frame.extend(bin8("k"));
+            value_frame.extend_from_slice(&tag_bytes);
+            assert_invalid_token(&value_frame, jid_token, "repeated tokens in attr value");
+
+            // Attribute key: tag + repeated JID key + value.
+            let mut key_frame = vec![token::LIST_8, 3];
+            key_frame.extend(bin8("t"));
+            key_frame.extend_from_slice(&tag_bytes);
+            key_frame.extend(bin8("v"));
+            assert_invalid_token(&key_frame, jid_token, "repeated tokens in attr key");
+
+            // Scalar content: tag + repeated JID content.
+            let mut content_frame = vec![token::LIST_8, 2];
+            content_frame.extend(bin8("t"));
+            content_frame.extend_from_slice(&tag_bytes);
+            assert_invalid_token(&content_frame, jid_token, "repeated tokens in content");
+        }
     }
 }

@@ -36,13 +36,11 @@ pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeR
             // start a session with this device.
             Some("count" | "pq_count") => {
                 if nr.get_optional_child("count").is_some() {
+                    // The classic upload resets the PQ migration, so it is
+                    // followed by the full Kyber upload, not a replenish.
                     handle_prekey_low(client).await;
                 } else {
-                    // PQ-only: this client uploads no Kyber prekeys, so there
-                    // is nothing to refill. The stanza is still acked by the
-                    // router, which is what WA Web does when its own PQ gate
-                    // is off.
-                    debug!("encrypt notification carried only <pq_count>; no PQ prekeys to upload");
+                    handle_pq_prekey_low(client);
                 }
             }
             Some("digest") => handle_digest_key(client),
@@ -51,7 +49,27 @@ pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeR
     }
 }
 
-pub(crate) async fn handle_account_sync_notification(client: &Arc<Client>, nr: &NodeRef<'_>) {
+pub(crate) async fn handle_account_sync_notification(
+    client: &Arc<Client>,
+    nr: &NodeRef<'_>,
+    shutdown: &wacore::runtime::ShutdownSignal,
+    generation: u64,
+) {
+    // Captured before any await in this handler and only when a
+    // privacy child is present, from the dispatcher's own generation
+    // and shutdown signal. Pushname and device waits below therefore
+    // cannot rebind the refresh to a successor connection or account.
+    // The snapshot Arc is borrowed through validation and admission
+    // and dropped by the scheduler once admission has validated the
+    // identity, so no JID clones are made on this path.
+    let privacy_capture = if nr.get_optional_child("privacy").is_some() {
+        Some((
+            crate::client::OwnedBoundConnection::capture(client, generation, shutdown.clone()),
+            client.persistence_manager.get_device_snapshot(),
+        ))
+    } else {
+        None
+    };
     if let Some(new_push_name) = nr.attrs().optional_string("pushname") {
         client
             .clone()
@@ -95,6 +113,56 @@ pub(crate) async fn handle_account_sync_notification(client: &Arc<Client>, nr: &
             super::groups::handle_disappearing_mode_notification(client, nr);
         }
     }
+    // WA Web maps a `<privacy>` child to a background settings refresh
+    // (`forceUpdatePrivacySettings`). The child carries no values, so
+    // the work is only to schedule that refresh off the dispatch lane.
+    if let Some((bound, snapshot)) = privacy_capture {
+        handle_account_sync_privacy(client, nr, bound, snapshot);
+    }
+}
+
+/// Schedule a privacy refresh for an own-account `<privacy>` child.
+/// Sender validation is strict, matching Web's device-JID `from` parse:
+/// a valid own PN or LID in its correct address family is required,
+/// with device-qualified forms allowed. A missing or malformed `from`,
+/// an unrelated namespace, or an unknown own identity never schedules.
+fn handle_account_sync_privacy(
+    client: &Arc<Client>,
+    nr: &NodeRef<'_>,
+    bound: Option<crate::client::OwnedBoundConnection>,
+    snapshot: Arc<crate::store::Device>,
+) {
+    let Some(bound) = bound else {
+        debug!(target: "Client/AccountSync", "account_sync privacy without a bound connection");
+        return;
+    };
+    let Some(from_jid) = nr.attrs().optional_jid("from") else {
+        debug!(target: "Client/AccountSync", "account_sync privacy without a valid from");
+        return;
+    };
+    let is_own_account = if from_jid.server.is_pn_family() {
+        snapshot
+            .pn
+            .as_ref()
+            .is_some_and(|pn| pn.user == from_jid.user)
+    } else if from_jid.server.is_lid_family() {
+        snapshot
+            .lid
+            .as_ref()
+            .is_some_and(|lid| lid.user == from_jid.user)
+    } else {
+        false
+    };
+    if !is_own_account {
+        warn!(
+            target: "Client/AccountSync",
+            "Received account_sync privacy for another account: {}",
+            from_jid.observe()
+        );
+        return;
+    }
+
+    client.schedule_account_sync_refresh(bound, snapshot);
 }
 
 /// Handle encrypt/count notification (PreKey Low).
@@ -123,27 +191,58 @@ pub(crate) async fn handle_prekey_low(client: &Arc<Client>) {
                 return;
             }
 
-            let _guard = client_clone.prekey_upload_lock.lock().await;
-
-            // Dedup: check persisted flag in case another task already uploaded
-            if client_clone
-                .persistence_manager
-                .get_device_snapshot()
-                .server_has_prekeys
             {
-                debug!("Pre-key upload already completed by another task, skipping");
-                return;
+                let _guard = client_clone.prekey_upload_lock.lock().await;
+
+                // Dedup: check persisted flag in case another task already uploaded
+                if client_clone
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .server_has_prekeys
+                {
+                    debug!("Pre-key upload already completed by another task, skipping");
+                    return;
+                }
+
+                // WA Web's handlePreKeyLow uploads unconditionally (no server-count query).
+                // Force past the count guard: the server only emits prekey-low after crossing
+                // its own (higher) threshold, so re-querying and skipping when count >= 5 lets
+                // the pool keep draining.
+                if let Err(e) = client_clone.upload_pre_keys_with_retry(true).await {
+                    warn!(
+                        "Failed to upload pre-keys after prekey_low notification: {:?}",
+                        e
+                    );
+                    return;
+                }
             }
 
-            // WA Web's handlePreKeyLow uploads unconditionally (no server-count query).
-            // Force past the count guard: the server only emits prekey-low after crossing
-            // its own (higher) threshold, so re-querying and skipping when count >= 5 lets
-            // the pool keep draining.
-            if let Err(e) = client_clone.upload_pre_keys_with_retry(true).await {
-                warn!(
-                    "Failed to upload pre-keys after prekey_low notification: {:?}",
-                    e
-                );
+            // WA Web follows a successful classic upload with the Kyber one
+            // when `pq_keys_upload` is on. It runs outside the classic lock:
+            // its batches take several round trips.
+            if let Err(e) = client_clone.upload_pq_pre_keys().await {
+                warn!("Failed to upload Kyber prekeys after prekey_low notification: {e}");
+            }
+        }))
+        .detach();
+}
+
+/// Handle a `<pq_count>` low-key notification: add one batch of Kyber
+/// prekeys once the device is PQ-migrated (`WAWebHandlePreKeyLow`).
+pub(crate) fn handle_pq_prekey_low(client: &Arc<Client>) {
+    let client_clone = client.clone();
+    client
+        .runtime
+        .spawn(Box::pin(async move {
+            // A passive task, like the classic prekey-low upload: it waits
+            // for the offline backlog and needs a live connection.
+            client_clone.wait_for_offline_delivery_end().await;
+            if !client_clone.is_logged_in() {
+                debug!("Kyber prekey replenish skipped: disconnected during offline delivery wait");
+                return;
+            }
+            if let Err(e) = client_clone.replenish_pq_pre_keys().await {
+                warn!("Failed to replenish Kyber prekeys: {e}");
             }
         }))
         .detach();
@@ -295,7 +394,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
 
     let status_addrs: Vec<_> = reset_addrs
         .iter()
-        .filter_map(wacore::types::jid::status_session_address)
+        .flat_map(wacore::types::jid::scoped_session_addresses)
         .collect();
     reset_addrs.extend(status_addrs);
 
@@ -551,6 +650,10 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
         .active
         .load(std::sync::atomic::Ordering::Acquire);
     let jid = Jid::new(lid.as_ref(), wacore_binary::Server::Lid);
+    // The resolved contact is the one whose verdicts this update
+    // invalidates. Stamp it before enqueueing the refresh so a late
+    // identity answer sampled before the update cannot record over it.
+    client.record_hashed_device_update(&jid).await;
     client.schedule_unknown_device_sync(jid, is_offline).await;
 }
 
@@ -586,6 +689,21 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
             .await
     {
         warn!("Failed to add LID-PN mapping from device notification: {e}");
+    }
+
+    // A patch can be a no-op for a contact with no record, so drop any
+    // remembered verdict explicitly: the next resolve must see this
+    // notification instead of serving the short-lived miss. A hash-only
+    // update names its contact by hash instead, so it forgets only that
+    // resolved contact (inside `sync_hashed_contact`), never the sender.
+    let hash_only_update = matches!(
+        notification.operation.operation_type,
+        wacore::stanza::devices::DeviceNotificationType::Update
+    ) && notification.operation.devices.is_empty();
+    if !hash_only_update {
+        client
+            .forget_group_identity_misses_for(&notification.from, notification.lid_user.as_ref())
+            .await;
     }
 
     // Process the single operation (per WhatsApp Web: one operation per notification).
@@ -634,9 +752,12 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
                 sync_hashed_contact(client, op.contact_hash.as_deref()).await;
             } else {
                 for device in &op.devices {
-                    client
+                    if !client
                         .patch_device_update(notification.user(), device)
-                        .await;
+                        .await
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -767,11 +888,29 @@ pub(crate) async fn handle_account_sync_devices(
         .map(|v| v as i64)
         .unwrap_or_else(|| client.runtime.wall_time_secs());
 
-    // Preserve existing raw_id so account_sync doesn't erase it
-    let existing_raw_id = client
-        .load_device_record(&from_jid.user)
-        .await
-        .and_then(|r| r.raw_id);
+    // Preserve existing raw_id so account_sync doesn't erase it.
+    let existing = client.load_device_record(&from_jid.user).await;
+    let existing_raw_id = existing.as_ref().and_then(|r| r.raw_id);
+    // A verified signed bound on the stored row is monotonic
+    // evidence this unverified notification cannot erase: keep the
+    // bound timestamp and re-stamp the marker over the sanitized
+    // dhash, so a later stale signed refresh still fails its check.
+    // The notification timestamp itself is never marked signed.
+    let signed_bound = existing
+        .as_ref()
+        .and_then(crate::usync::signed_timestamp_bound);
+    let (timestamp, phash) = match signed_bound {
+        Some(bound) => (
+            bound,
+            Some(crate::usync::mark_signed_phash(
+                crate::usync::sanitize_wire_phash(dhash.as_deref()).as_deref(),
+            )),
+        ),
+        None => (
+            timestamp,
+            crate::usync::sanitize_wire_phash(dhash.as_deref()),
+        ),
+    };
 
     // Build DeviceListRecord for storage
     // Note: update_device_list() will automatically store under LID if mapping is known
@@ -784,7 +923,7 @@ pub(crate) async fn handle_account_sync_devices(
             })
             .collect(),
         timestamp,
-        phash: dhash.map(Box::<str>::from),
+        phash,
         raw_id: existing_raw_id,
     };
 

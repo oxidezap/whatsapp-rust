@@ -953,7 +953,7 @@ mod tests {
         let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
         let dial_count = Arc::new(AtomicUsize::new(0));
         let (client, _receiver) = Client::builder()
-            .with_runtime_arc(Arc::new(crate::ClockedRuntime::new(
+            .with_runtime_arc(Arc::new(crate::ClockedRuntime::new_erased(
                 Arc::new(crate::TokioRuntime),
                 clock,
             )))

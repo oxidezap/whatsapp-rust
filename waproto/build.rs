@@ -105,6 +105,10 @@ fn main() -> io::Result<()> {
     let tags = retained::tags(&descriptors);
     drop(descriptors);
     let unoptimized = std::env::var("OPT_LEVEL").as_deref() == Ok("0");
+    println!("cargo:rustc-check-cfg=cfg(waproto_unoptimized)");
+    if unoptimized {
+        println!("cargo:rustc-cfg=waproto_unoptimized");
+    }
     raw::write_whatsapp(
         &schema,
         "crate::protobuf::generated::whatsapp",

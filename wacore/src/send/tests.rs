@@ -1855,6 +1855,7 @@ mod group_retry {
                         account: Some(&account),
                         edit: None,
                         pre_encoded: pre_encoded.then_some(bytes.as_slice()),
+                        pq_session: false,
                     },
                 )
                 .await
@@ -1930,6 +1931,7 @@ mod group_retry {
                     account: Some(&account),
                     edit: Some(crate::types::message::EditAttribute::AdminRevoke),
                     pre_encoded: None,
+                    pq_session: false,
                 },
             )
             .await
@@ -1998,6 +2000,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2067,6 +2070,7 @@ mod group_retry {
                 account: None,
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await;
@@ -2117,6 +2121,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2168,6 +2173,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2231,6 +2237,7 @@ mod group_retry {
                 account: Some(&acc),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2271,6 +2278,7 @@ mod group_retry {
                 account: Some(&acc),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2316,6 +2324,7 @@ mod group_retry {
                 account: Some(&wa::ADVSignedDeviceIdentity::default()),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2353,6 +2362,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: Some(crate::types::message::EditAttribute::AdminRevoke),
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2380,6 +2390,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: Some(crate::types::message::EditAttribute::MessageEdit),
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2418,6 +2429,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2449,7 +2461,7 @@ mod group_retry {
     async fn invalid_retry_identity_is_rejected_before_ratchet_advance() {
         let cases = [
             ("", 1, "message ID"),
-            ("retry-count-zero", 0, "retry count"),
+            ("retry-count-over-max", 255, "retry count"),
             (
                 "retry-count-max",
                 crate::protocol::retry::MAX_RETRY_COUNT,
@@ -2482,6 +2494,7 @@ mod group_retry {
                     account: Some(&pkmsg_account_proto()),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             )
             .await;
@@ -2576,6 +2589,7 @@ mod group_retry {
                     account: Some(&pkmsg_account_proto()),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             )
             .await;
@@ -2619,6 +2633,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: Some(&encoded),
+                pq_session: false,
             },
         )
         .await
@@ -2953,6 +2968,7 @@ mod group_retry {
                 account: None,
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await;
@@ -4245,6 +4261,146 @@ mod mark_full_distribution_list {
         );
     }
 
+    /// A warm send's expected-chain check runs under the chain lock: a chain
+    /// retired (or replaced) after the caller computed subset targets must
+    /// fail as `NoSenderKeyState` without recreating a chain for the subset,
+    /// while the matching chain and the no-expectation path keep working.
+    #[tokio::test]
+    async fn expected_chain_mismatch_fails_without_recreating_for_subset() {
+        use crate::libsignal::protocol::{KeyPair, SenderKeyRecord, SignalProtocolError};
+
+        let group_jid: Jid = "120363000000000099@g.us".parse().unwrap();
+        let own_pn: Jid = "12025550120@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let requester: Jid = "100000000000001:11@lid".parse().unwrap();
+        let name = make_sender_key_name_for_jid(&group_jid, &own_pn);
+        let record_with = |distribution_id: u32, seed: &[u8; 32]| {
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let key = KeyPair::generate(&mut rng);
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(
+                    3,
+                    distribution_id,
+                    0,
+                    seed,
+                    key.public_key,
+                    Some(key.private_key),
+                )
+                .unwrap();
+            record
+        };
+        let (mut sessions, mut identities) = established_stores(&requester).await;
+        let mut sender_keys = MemSenderKeyStore::default();
+        sender_keys
+            .records
+            .insert(name.clone(), record_with(3, &[7; 32]));
+        // The expectation comes from the stored chain, the one prepare sees.
+        let expected_a = {
+            let stored = sender_keys.records.get(&name).unwrap();
+            SenderChainIdentity::from_record(stored).unwrap()
+        };
+
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        let group = GroupRoutingInfo::new(vec![requester.to_non_ad()], AddressingMode::Pn);
+        let resolver = MockSendContextResolver::new();
+        // Each phase builds and drops its own stores so the test can mutate
+        // the sender-key store between prepares.
+        macro_rules! prepare {
+            ($targets:expr) => {{
+                let mut prekeys = UnusedPreKeyStore;
+                let signed_prekeys = UnusedSignedPreKeyStore;
+                let mut stores = SignalStores {
+                    sender_key_store: &mut sender_keys,
+                    session_store: &mut sessions,
+                    identity_store: &mut identities,
+                    prekey_store: &mut prekeys,
+                    signed_prekey_store: &signed_prekeys,
+                };
+                prepare_group_stanza_with_expected_chain(
+                    &TokioTestRuntime,
+                    &mut stores,
+                    &resolver,
+                    GroupStanzaRequest {
+                        group: &group,
+                        own_jid: &own_pn,
+                        own_lid: &own_lid,
+                        account: None,
+                        to: &group_jid,
+                        message: &message,
+                        message_id: "EXPECTED-CHAIN-1",
+                        force_distribution: false,
+                        distribution_targets: Some($targets),
+                        distribution_policy: SenderKeyDistributionPolicy::BestEffort,
+                        phash_devices: None,
+                        edit: None,
+                        extra_nodes: &[],
+                        pre_encoded: None,
+                    },
+                    Some(expected_a),
+                )
+                .await
+            }};
+        }
+
+        // Matching chain: the warm send encrypts under it.
+        prepare!(vec![requester.clone()]).expect("matching chain prepares");
+
+        // Retired chain: no partial recreation for the subset target.
+        sender_keys.records.remove(&name);
+        let err = prepare!(vec![requester.clone()])
+            .err()
+            .expect("retired chain must not be recreated for a subset");
+        assert!(
+            matches!(
+                err.signal_error(),
+                Some(SignalProtocolError::NoSenderKeyState(_))
+            ),
+            "mismatch must surface as NoSenderKeyState for caller recovery, got: {err:#}"
+        );
+        assert!(
+            !sender_keys.records.contains_key(&name),
+            "the failed warm send must leave no recreated chain behind"
+        );
+
+        // Replaced chain: a different generation is also a mismatch, and the
+        // stored replacement is left untouched.
+        let replacement = record_with(4, &[9; 32]);
+        let replacement_bytes = replacement.serialize().unwrap();
+        sender_keys.records.insert(name.clone(), replacement);
+        let err = prepare!(vec![requester.clone()])
+            .err()
+            .expect("replaced chain must not serve the old warm targets");
+        assert!(matches!(
+            err.signal_error(),
+            Some(SignalProtocolError::NoSenderKeyState(_))
+        ));
+        assert_eq!(
+            sender_keys.records.get(&name).unwrap().serialize().unwrap(),
+            replacement_bytes,
+            "the mismatch must not touch the stored chain"
+        );
+
+        // No distribution targets: the encrypt-side check is the only guard,
+        // and it must still refuse the replaced chain.
+        let err = prepare!(Vec::new())
+            .err()
+            .expect("replaced chain must not encrypt a fully-warm send");
+        assert!(matches!(
+            err.signal_error(),
+            Some(SignalProtocolError::NoSenderKeyState(_))
+        ));
+        assert_eq!(
+            sender_keys.records.get(&name).unwrap().serialize().unwrap(),
+            replacement_bytes,
+            "the encrypt mismatch must not touch the stored chain"
+        );
+    }
+
     // Outgoing group encryption never consumes our own prekeys, and device B
     // has no bundle (so no session is established for it) — these are never
     // called; present only to satisfy the generic bounds.
@@ -4279,6 +4435,11 @@ mod mark_full_distribution_list {
     struct TokioTestRuntime;
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())
@@ -4350,6 +4511,134 @@ mod mark_full_distribution_list {
             .unwrap();
         }
         (ss, is)
+    }
+
+    /// A frozen `(wire PN, verified LID)` pair binds cold planning to the
+    /// verified account: with only a PN session stored (which a remap may
+    /// have made another account's) and no LID session, planning must not
+    /// reuse the PN session, and the cold bundle fetch must name the frozen
+    /// LID — the resolver only answers a bundle under that identity, so a
+    /// fetch by wire PN would come back empty. The installed identity and
+    /// session land under the frozen LID, the wire device stays the
+    /// reported recipient, and a second, warm plan keeps the binding even
+    /// though the phone now maps to a newer LID.
+    #[tokio::test]
+    async fn frozen_device_never_reuses_wire_session_and_fetches_by_frozen_lid() {
+        let wire: Jid = "5511000099998:0@s.whatsapp.net".parse().unwrap();
+        let lold: Jid = "200000000000099:0@lid".parse().unwrap();
+        let lnew: Jid = "200000000000100:0@lid".parse().unwrap();
+        // Only the wire PN has a session; the verified LID is cold.
+        let (mut sessions, mut identities) = established_stores(&wire).await;
+        let wire_session_before = sessions
+            .0
+            .lock()
+            .unwrap()
+            .get(&wire.to_protocol_address())
+            .cloned()
+            .expect("seeded wire session");
+        let bundle = signed_prekey_bundle();
+        let bundle_identity = *bundle.identity_key().expect("bundle identity");
+        let resolver = MockSendContextResolver::new().with_bundle(lold.clone(), bundle);
+        let frozen = [(wire.clone(), lold.clone())];
+        let devices = [wire.clone()];
+
+        // Shared handles cloned before `stores` borrows both stores, so
+        // the assertions below can inspect them between plans.
+        let sessions_map = sessions.0.clone();
+        let known_identities = identities.known.clone();
+        let mut sender_keys = MemSenderKeyStore::default();
+        let mut prekeys = UnusedPreKeyStore;
+        let signed_prekeys = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sender_keys,
+            session_store: &mut sessions,
+            identity_store: &mut identities,
+            prekey_store: &mut prekeys,
+            signed_prekey_store: &signed_prekeys,
+        };
+        let plan = ensure_sessions_for_devices_guarded(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            &devices,
+            SessionSignalAddressing::Frozen(&frozen),
+            crate::client::context::SessionLockGuard::none(),
+        )
+        .await
+        .expect("cold frozen planning");
+        assert!(
+            resolver.captured_unkeyable().is_empty(),
+            "the frozen device was keyed, not dropped: {:?}",
+            resolver.captured_unkeyable()
+        );
+        assert_eq!(
+            known_identities
+                .lock()
+                .unwrap()
+                .get(&lold.to_protocol_address()),
+            Some(&bundle_identity),
+            "the fetched identity is installed under the frozen LID"
+        );
+        let raw = encrypt_for_devices_with_sessions_raw(
+            &TokioTestRuntime,
+            &mut stores,
+            &devices,
+            b"payload",
+            plan,
+        )
+        .await;
+        assert_eq!(raw.devices.len(), 1, "the frozen device encrypts");
+        assert_eq!(raw.devices[0].device_jid, wire, "wire addressing is kept");
+        {
+            let stored = sessions_map.lock().unwrap();
+            assert_eq!(
+                stored.get(&wire.to_protocol_address()),
+                Some(&wire_session_before),
+                "the wire PN session must not be reused for the frozen member"
+            );
+            assert!(
+                stored.contains_key(&lold.to_protocol_address()),
+                "a session was established under the frozen LID"
+            );
+            assert!(
+                !stored.contains_key(&lnew.to_protocol_address()),
+                "no session under the remapped LID"
+            );
+        }
+
+        // Second plan, now warm under the frozen LID, with the phone mapping
+        // pointing at the newer LID and no bundle on offer: the binding
+        // holds and nothing is fetched or rebound.
+        let resolver = MockSendContextResolver::new().with_phone_to_lid(&wire.user, &lnew.user);
+        let plan = ensure_sessions_for_devices_guarded(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            &devices,
+            SessionSignalAddressing::Frozen(&frozen),
+            crate::client::context::SessionLockGuard::none(),
+        )
+        .await
+        .expect("warm frozen planning");
+        let raw = encrypt_for_devices_with_sessions_raw(
+            &TokioTestRuntime,
+            &mut stores,
+            &devices,
+            b"payload",
+            plan,
+        )
+        .await;
+        assert_eq!(raw.devices.len(), 1, "the warm frozen device encrypts");
+        let stored = sessions_map.lock().unwrap();
+        assert_eq!(
+            stored.get(&wire.to_protocol_address()),
+            Some(&wire_session_before),
+            "the wire PN session stays untouched on the warm plan too"
+        );
+        assert!(
+            !stored.contains_key(&lnew.to_protocol_address()),
+            "the remap never acquires a session for this member"
+        );
     }
 
     #[tokio::test]
@@ -4842,6 +5131,744 @@ mod mark_full_distribution_list {
             marked.contains(&b_companion.to_string()),
             "the companion keeps the markHasSenderKey(x, M) rule; only the primary \
              is held back, mirroring getKeyDistributionMsg's isPrimaryDevice gate"
+        );
+    }
+
+    /// The send-level half of the primary gate: a primary that cannot
+    /// receive its SKDM fails the whole prepare, typed, instead of the
+    /// stanza going out undecipherable for that user — and it keeps failing
+    /// on the next attempt rather than being quietly treated as warm.
+    #[tokio::test]
+    async fn primary_required_fails_the_send_when_a_primary_gets_no_skdm() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        for attempt in 0..2 {
+            let result = prepare_group_stanza(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                GroupStanzaRequest {
+                    group: &group_info,
+                    own_jid: &own_jid,
+                    own_lid: &own_lid,
+                    account: None,
+                    to: &group,
+                    message: &msg,
+                    message_id: "PRIMARYREQUIRED",
+                    force_distribution: false,
+                    distribution_targets: Some(vec![
+                        a.clone(),
+                        b_primary.clone(),
+                        b_companion.clone(),
+                    ]),
+                    distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                    phash_devices: None,
+                    edit: None,
+                    extra_nodes: &[],
+                    pre_encoded: None,
+                },
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("attempt {attempt}: an unkeyed primary must fail the send");
+            };
+            let GroupStanzaError::RequiredDistribution(failure) = &error else {
+                panic!("attempt {attempt}: the failure stays typed for stale-user repair: {error}");
+            };
+            assert!(
+                matches!(
+                    failure.cause(),
+                    RequiredDistributionCause::PrimaryIncomplete {
+                        encrypted: 1,
+                        required: 2
+                    }
+                ),
+                "attempt {attempt}: the cause names the primary shortfall: {}",
+                failure.cause()
+            );
+        }
+    }
+
+    /// The other half: a companion's failure alone does not fail the send,
+    /// and the companion keeps its markHasSenderKey marking.
+    #[tokio::test]
+    async fn primary_required_lets_a_failed_companion_through() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores_for(&[&a, &b_primary]).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let prepared = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "COMPANIONONLY",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone(), b_companion.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("a companion failure alone must not fail the send");
+
+        let marked: HashSet<String> = prepared
+            .skdm_devices
+            .iter()
+            .map(|j| j.to_string())
+            .collect();
+        assert!(marked.contains(&b_primary.to_string()));
+        assert!(
+            marked.contains(&b_companion.to_string()),
+            "the failed companion keeps its marking, as in WA Web"
+        );
+    }
+
+    fn find_device_error(error: &GroupStanzaError) -> Option<&DeviceEncryptionError> {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = current {
+            if let Some(found) = err.downcast_ref::<DeviceEncryptionError>() {
+                return Some(found);
+            }
+            current = err.source();
+        }
+        None
+    }
+
+    fn find_signal_error(
+        error: &GroupStanzaError,
+    ) -> Option<&crate::libsignal::protocol::SignalProtocolError> {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = current {
+            if let Some(found) =
+                err.downcast_ref::<crate::libsignal::protocol::SignalProtocolError>()
+            {
+                return Some(found);
+            }
+            current = err.source();
+        }
+        None
+    }
+
+    /// Under `PrimaryRequired` the typed failure must keep the concrete
+    /// encrypt failure of the primary it names, so a caller can tell a
+    /// missing session (crypto) from a server refusal (406) without guessing.
+    /// The counts alone made those two indistinguishable.
+    #[tokio::test]
+    async fn primary_required_preserves_the_primary_encrypt_failure() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let result = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "PRIMARYCAUSE",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone(), b_companion.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert!(
+            failure.stale_device_users().is_empty(),
+            "no 406 was involved, so no user is stale: {:?}",
+            failure.stale_device_users()
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            None,
+            "no rejection was named, so no server code is fabricated: {error:#}"
+        );
+        let device_error = find_device_error(&error)
+            .expect("the primary encrypt failure stays in the source chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's own encrypt error, got {device_error}"
+        );
+        assert!(
+            find_signal_error(&error).is_some(),
+            "the Signal failure under the device error stays reachable"
+        );
+    }
+
+    /// One `PrimaryRequired` prepare over fresh in-memory stores. `garbled`
+    /// names a device whose stored session record is replaced with bytes
+    /// that no longer load. The store still answers `has_session` for it, so
+    /// session setup leaves it alone and its encrypt fails in the fan-out.
+    async fn prepare_primary_required(
+        established: &[&Jid],
+        garbled: Option<&Jid>,
+        targets: Vec<Jid>,
+        resolver: &MockSendContextResolver,
+        to: &Jid,
+    ) -> Result<PreparedGroupStanza, GroupStanzaError> {
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let (mut ss, mut is) = established_stores_for(established).await;
+        if let Some(device) = garbled {
+            ss.0.lock()
+                .unwrap()
+                .insert(device.to_protocol_address(), vec![0xFF; 8]);
+        }
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let mut participants: Vec<Jid> = targets.iter().map(|target| target.to_non_ad()).collect();
+        crate::types::jid::sort_dedup_by_user(&mut participants);
+        participants.push(own_jid.to_non_ad());
+        let group_info = GroupRoutingInfo::new(participants, AddressingMode::Pn);
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to,
+                message: &msg,
+                message_id: "PRIMARYREQUIRED",
+                force_distribution: false,
+                distribution_targets: Some(targets),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+    }
+
+    /// The companion is encrypted first and fails first, so it owns the
+    /// fan-out's first error. The primary fails after it. The typed failure
+    /// must carry the primary's own concrete failure, not the companion's
+    /// and not nothing.
+    #[tokio::test]
+    async fn primary_required_preserves_the_primary_failure_behind_a_companion_failure() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let result = prepare_primary_required(
+            &[&a],
+            None,
+            vec![a.clone(), b_companion.clone(), b_primary.clone()],
+            &MockSendContextResolver::new(),
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        let device_error =
+            find_device_error(&error).expect("the primary's own failure stays in the source chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's, not the earlier companion's, got {device_error}"
+        );
+        assert!(
+            find_signal_error(&error).is_some(),
+            "the Signal failure under the device error stays reachable"
+        );
+    }
+
+    /// The prekey fetch batch holds only the companion, because the primary
+    /// still has a stored session record. The batch refusal is recorded
+    /// first and belongs to no primary. The primary's record no longer
+    /// loads, so its encrypt fails later, and that later failure is the one
+    /// the typed refusal carries.
+    #[tokio::test]
+    async fn primary_required_keeps_the_primary_failure_behind_a_companion_only_batch_refusal() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let result = prepare_primary_required(
+            &[&a, &b_primary],
+            Some(&b_primary),
+            vec![a.clone(), b_companion.clone(), b_primary.clone()],
+            &MockSendContextResolver::new().with_prekey_error(406),
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert_eq!(
+            failure.stale_device_users(),
+            [b_primary.user.as_str()],
+            "the batch refusal still names the unkeyed user as stale"
+        );
+        let device_error =
+            find_device_error(&error).expect("the primary's own failure stays in the source chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's encrypt failure, not the batch refusal, got {device_error}"
+        );
+        assert!(
+            find_signal_error(&error).is_some(),
+            "the Signal failure under the device error stays reachable"
+        );
+    }
+
+    /// A 406 on the prekey fetch is the concrete cause when the primary
+    /// needing a bundle is the device it refuses. That holds for a
+    /// batch-wide refusal and for a named per-device rejection. In the
+    /// named case the secondary encrypt failure must not mask the 406. The
+    /// refusal stays in the chain as the server code, and the primary's
+    /// user is the stale one.
+    #[tokio::test]
+    async fn primary_required_preserves_a_406_for_a_primary() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+
+        for (label, resolver) in [
+            (
+                "batch",
+                MockSendContextResolver::new().with_prekey_error(406),
+            ),
+            (
+                "named",
+                MockSendContextResolver::new().with_rejected_device(b_primary.clone(), 406),
+            ),
+        ] {
+            let result = prepare_primary_required(
+                &[&a],
+                None,
+                vec![a.clone(), b_primary.clone()],
+                &resolver,
+                &group,
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("{label}: an unkeyed primary must fail the send");
+            };
+            let GroupStanzaError::RequiredDistribution(failure) = &error else {
+                panic!("{label}: the failure stays typed: {error}");
+            };
+            assert!(
+                matches!(
+                    failure.cause(),
+                    RequiredDistributionCause::PrimaryIncomplete {
+                        encrypted: 1,
+                        required: 2
+                    }
+                ),
+                "{label}: the cause names the primary shortfall"
+            );
+            assert_eq!(
+                failure.stale_device_users(),
+                [b_primary.user.as_str()],
+                "{label}: the refused primary is the stale user"
+            );
+            assert_eq!(
+                crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+                Some(406),
+                "{label}: the refusal stays classified as 406: {error:#}"
+            );
+            assert!(
+                matches!(
+                    find_device_error(&error),
+                    Some(DeviceEncryptionError::Resolver(_))
+                ),
+                "{label}: the refusal is the preserved device failure: {error:#}"
+            );
+        }
+    }
+
+    /// A named 406 for a companion is recorded first overall, but it is not
+    /// the primary's cause. The primary's later encrypt failure is the one
+    /// the typed refusal carries, and no 406 is attached to it.
+    #[tokio::test]
+    async fn primary_required_keeps_the_primary_failure_behind_a_named_companion_rejection() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let c_companion: Jid = "559955556666:12@s.whatsapp.net".parse().unwrap();
+
+        let result = prepare_primary_required(
+            &[&a],
+            None,
+            vec![a.clone(), c_companion.clone(), b_primary.clone()],
+            &MockSendContextResolver::new().with_rejected_device(c_companion.clone(), 406),
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert_eq!(
+            failure.stale_device_users(),
+            [c_companion.user.as_str()],
+            "the named companion is the stale user"
+        );
+        let device_error =
+            find_device_error(&error).expect("the primary's own failure stays in the chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's encrypt error, got {device_error}"
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            None,
+            "the companion's 406 is not attached to the primary: {error:#}"
+        );
+    }
+
+    /// A rejection naming a device that was not requested attributes
+    /// nothing. The primary keeps its own encrypt failure.
+    #[tokio::test]
+    async fn primary_required_ignores_a_rejection_for_a_device_that_was_not_requested() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let unrelated: Jid = "559977778888:0@s.whatsapp.net".parse().unwrap();
+
+        let result = prepare_primary_required(
+            &[&a],
+            None,
+            vec![a.clone(), b_primary.clone()],
+            &MockSendContextResolver::new().with_rejected_device(unrelated, 406),
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let device_error =
+            find_device_error(&error).expect("the primary's own failure stays in the chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's encrypt error, got {device_error}"
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            None,
+            "an unrequested rejection fabricates no server code: {error:#}"
+        );
+    }
+
+    /// A rejection entry beside a delivered bundle attributes nothing. The
+    /// bundled device installs its session and encrypts, so a later primary
+    /// failure keeps its own encrypt error instead of the bundled device's
+    /// rejection.
+    #[tokio::test]
+    async fn primary_required_does_not_blame_a_bundled_devices_rejection_for_another_primary() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let d_primary: Jid = "559966667777:0@s.whatsapp.net".parse().unwrap();
+
+        let resolver = MockSendContextResolver::new()
+            .with_bundle(b_primary.clone(), signed_prekey_bundle())
+            .with_rejected_device(b_primary.clone(), 406);
+        let result = prepare_primary_required(
+            &[&a],
+            None,
+            vec![a.clone(), b_primary.clone(), d_primary.clone()],
+            &resolver,
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("the unkeyed third primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 2,
+                    required: 3
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        let device_error =
+            find_device_error(&error).expect("the failing primary's error stays in the chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &d_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the unkeyed primary's, got {device_error}"
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            None,
+            "the bundled device's rejection is not attached here: {error:#}"
+        );
+    }
+
+    /// A non-406 prekey fetch failure aborts session setup batch-wide. Under
+    /// `PrimaryRequired` that stays the `SessionSetup` cause, with its
+    /// server code reachable, rather than being reclassified.
+    #[tokio::test]
+    async fn primary_required_keeps_the_session_setup_cause_for_a_batch_failure() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new().with_prekey_error(503);
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let result = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "PRIMARYSETUP",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("a batch setup failure must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(failure.cause(), RequiredDistributionCause::SessionSetup(_)),
+            "the cause stays session setup: {}",
+            failure.cause()
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            Some(503),
+            "the server code stays reachable: {error:#}"
         );
     }
 
@@ -6010,6 +7037,11 @@ mod local_identity_change_on_send {
     struct TokioTestRuntime;
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())
@@ -6374,6 +7406,7 @@ mod local_identity_change_on_send {
                 None,
                 nodes,
                 None,
+                false,
             )
             .await
             .expect("fan-out into the caller's buffer")
@@ -6475,6 +7508,7 @@ mod local_identity_change_on_send {
                 None,
                 &mut nodes,
                 None,
+                false,
             )
             .await
             .expect("one bad device must not abort the fan-out");
@@ -6681,6 +7715,7 @@ mod local_identity_change_on_send {
                         extra_nodes: &[],
                         devices: &devices,
                         pre_encoded: None,
+                        pq_fanout: false,
                     },
                 )
                 .await;
@@ -6768,6 +7803,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
+                    pq_fanout: false,
                 },
             )
             .await
@@ -6803,6 +7839,436 @@ mod local_identity_change_on_send {
                 own,
                 [own_companion.to_string()],
                 "the own-device half lands after the recipient half, in one list"
+            );
+        }
+
+        #[tokio::test]
+        async fn recipient_plaintext_override_encrypts_distinct_copies_for_bot_and_companion() {
+            use crate::libsignal::protocol::{
+                PreKeySignalMessage, PreKeyStore, SignedPreKeyStore, UsePQRatchet,
+                message_decrypt_prekey, process_prekey_bundle,
+            };
+
+            struct PeerPreKeyStore(HashMap<PreKeyId, PreKeyRecord>);
+            #[async_trait::async_trait]
+            impl PreKeyStore for PeerPreKeyStore {
+                async fn get_pre_key(&self, id: PreKeyId) -> SigResult<PreKeyRecord> {
+                    self.0
+                        .get(&id)
+                        .cloned()
+                        .ok_or(crate::libsignal::protocol::SignalProtocolError::InvalidPreKeyId)
+                }
+                async fn save_pre_key(&mut self, id: PreKeyId, r: &PreKeyRecord) -> SigResult<()> {
+                    self.0.insert(id, r.clone());
+                    Ok(())
+                }
+                async fn remove_pre_key(&mut self, id: PreKeyId) -> SigResult<()> {
+                    self.0.remove(&id);
+                    Ok(())
+                }
+            }
+
+            struct PeerSignedPreKeyStore(HashMap<SignedPreKeyId, SignedPreKeyRecord>);
+            #[async_trait::async_trait]
+            impl SignedPreKeyStore for PeerSignedPreKeyStore {
+                async fn get_signed_pre_key(
+                    &self,
+                    id: SignedPreKeyId,
+                ) -> SigResult<SignedPreKeyRecord> {
+                    self.0.get(&id).cloned().ok_or(
+                        crate::libsignal::protocol::SignalProtocolError::InvalidSignedPreKeyId,
+                    )
+                }
+                async fn save_signed_pre_key(
+                    &mut self,
+                    id: SignedPreKeyId,
+                    r: &SignedPreKeyRecord,
+                ) -> SigResult<()> {
+                    self.0.insert(id, r.clone());
+                    Ok(())
+                }
+            }
+
+            struct PeerStores {
+                sessions: MemSessionStore,
+                identities: MemIdentityStore,
+                prekeys: PeerPreKeyStore,
+                signed_prekeys: PeerSignedPreKeyStore,
+            }
+
+            async fn make_peer(
+                rng: &mut rand::rngs::StdRng,
+                device: &Jid,
+                sender_sessions: &mut MemSessionStore,
+                sender_identities: &mut MemIdentityStore,
+            ) -> PeerStores {
+                let identity = IdentityKeyPair::generate(rng);
+                let spk = KeyPair::generate(rng);
+                let opk = KeyPair::generate(rng);
+                let sig = identity
+                    .private_key()
+                    .calculate_signature(&spk.public_key.serialize(), rng)
+                    .unwrap();
+                let bundle = PreKeyBundle::new(
+                    1,
+                    1u32.into(),
+                    Some((1u32.into(), opk.public_key)),
+                    1u32.into(),
+                    spk.public_key,
+                    sig.to_vec(),
+                    *identity.identity_key(),
+                )
+                .unwrap();
+                process_prekey_bundle(
+                    &device.to_protocol_address(),
+                    sender_sessions,
+                    sender_identities,
+                    &bundle,
+                    rng,
+                    UsePQRatchet::No,
+                )
+                .await
+                .unwrap();
+
+                let mut prekeys = HashMap::new();
+                prekeys.insert(1u32.into(), PreKeyRecord::new(1u32.into(), &opk));
+                let mut signed_prekeys = HashMap::new();
+                signed_prekeys.insert(
+                    1u32.into(),
+                    SignedPreKeyRecord::new(1u32.into(), 0u64, &spk, &sig).unwrap(),
+                );
+                PeerStores {
+                    sessions: MemSessionStore::default(),
+                    identities: MemIdentityStore {
+                        pair: identity,
+                        known: HashMap::new(),
+                    },
+                    prekeys: PeerPreKeyStore(prekeys),
+                    signed_prekeys: PeerSignedPreKeyStore(signed_prekeys),
+                }
+            }
+
+            async fn decrypt_pkmsg(
+                peer: &mut PeerStores,
+                sender_addr: &ProtocolAddress,
+                enc_bytes: &[u8],
+                rng: &mut rand::rngs::StdRng,
+            ) -> Vec<u8> {
+                let pk = PreKeySignalMessage::try_from(enc_bytes).unwrap();
+                message_decrypt_prekey(
+                    &pk,
+                    sender_addr,
+                    &mut peer.sessions,
+                    &mut peer.identities,
+                    &mut peer.prekeys,
+                    &peer.signed_prekeys,
+                    rng,
+                    UsePQRatchet::No,
+                )
+                .await
+                .unwrap()
+                .plaintext
+            }
+
+            let own_jid: Jid = "100000010:0@lid".parse().unwrap();
+            let bot_dev: Jid = "1807000000000001:0@bot".parse().unwrap();
+            let own_companion: Jid = "100000010:2@lid".parse().unwrap();
+            let to = bot_dev.to_non_ad();
+            let sender_addr = own_jid.to_protocol_address();
+
+            let mut original_msg = wa::Message::default();
+            original_msg.conversation = Some("hi muse".into());
+            let pre_encoded_bytes = waproto::codec::message_to_vec(&original_msg);
+
+            let mut override_msg = wa::Message::default();
+            override_msg.conversation = Some("wasa-wrapped-secret".into());
+            let override_encoded = waproto::codec::message_to_vec(&override_msg);
+
+            // Case 1: With companion device + pre_encoded (without caller message_secret -> returned secret is None).
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let mut sender_sessions = MemSessionStore::default();
+            let mut sender_identities = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer = make_peer(
+                &mut rng,
+                &bot_dev,
+                &mut sender_sessions,
+                &mut sender_identities,
+            )
+            .await;
+            let mut companion_peer = make_peer(
+                &mut rng,
+                &own_companion,
+                &mut sender_sessions,
+                &mut sender_identities,
+            )
+            .await;
+
+            let mut prekey_store = UnusedPreKeyStore;
+            let signed_prekey_store = UnusedSignedPreKeyStore;
+            let mut sender_key_store = MemSenderKeyStore::default();
+            let mut stores = raw_fanout_stores(
+                &mut sender_key_store,
+                &mut sender_sessions,
+                &mut sender_identities,
+                &mut prekey_store,
+                &signed_prekey_store,
+            );
+            let resolver = MockSendContextResolver::new();
+            let devices = ResolvedDmDevices::new(
+                vec![bot_dev.clone(), own_companion.clone(), own_jid.clone()],
+                &own_jid,
+                Some(&own_jid),
+            );
+            let prepared = prepare_dm_stanza_with_recipient_plaintext(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &original_msg,
+                    message_id: "WASA_OVERRIDE_1",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &devices,
+                    pre_encoded: Some(&pre_encoded_bytes),
+                    pq_fanout: false,
+                },
+                Some(override_encoded.clone()),
+            )
+            .await
+            .expect("override with companion");
+            assert!(
+                prepared.message_secret.is_none(),
+                "unshared reporting secret must not be returned when caller supplied none"
+            );
+
+            let participants = prepared.node.get_optional_child("participants").unwrap();
+            let children = participants.children().unwrap();
+            assert_eq!(children.len(), 2);
+
+            let bot_enc = match &children[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected bot enc content: {other:?}"),
+            };
+            let comp_enc = match &children[1].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected companion enc content: {other:?}"),
+            };
+
+            let bot_plain = decrypt_pkmsg(&mut bot_peer, &sender_addr, &bot_enc, &mut rng).await;
+            assert_eq!(
+                MessageUtils::unpad_message_ref(&bot_plain, 2).unwrap(),
+                override_encoded
+            );
+
+            let comp_plain =
+                decrypt_pkmsg(&mut companion_peer, &sender_addr, &comp_enc, &mut rng).await;
+            let comp_unpadded = MessageUtils::unpad_message_ref(&comp_plain, 2).unwrap();
+            let comp_decoded = waproto::codec::message_decode(comp_unpadded).unwrap();
+            let dsm = comp_decoded
+                .device_sent_message
+                .as_option()
+                .expect("own companion must receive DeviceSentMessage");
+            assert_eq!(
+                dsm.destination_jid.as_deref(),
+                Some(to.to_string().as_str())
+            );
+            assert_eq!(
+                dsm.message
+                    .as_option()
+                    .and_then(|m| m.conversation.as_deref()),
+                Some("hi muse")
+            );
+
+            // Case 2: No companion devices + pre_encoded=None + caller-set message_secret -> secret preserved.
+            let caller_secret = [0x42u8; 32];
+            let mut msg_with_mci = original_msg.clone();
+            let mci = msg_with_mci.message_context_info.get_or_insert_default();
+            mci.message_secret = Some(caller_secret.to_vec());
+
+            let mut s2 = MemSessionStore::default();
+            let mut i2 = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer_solo = make_peer(&mut rng, &bot_dev, &mut s2, &mut i2).await;
+            let mut pk2 = UnusedPreKeyStore;
+            let spk2 = UnusedSignedPreKeyStore;
+            let mut sk2 = MemSenderKeyStore::default();
+            let mut stores2 = raw_fanout_stores(&mut sk2, &mut s2, &mut i2, &mut pk2, &spk2);
+            let solo_devices =
+                ResolvedDmDevices::new(vec![bot_dev.clone(), own_jid.clone()], &own_jid, None);
+            let prepared_solo = prepare_dm_stanza_with_recipient_plaintext(
+                &TokioTestRuntime,
+                &mut stores2,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &msg_with_mci,
+                    message_id: "WASA_OVERRIDE_2",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &solo_devices,
+                    pre_encoded: None,
+                    pq_fanout: false,
+                },
+                Some(override_encoded.clone()),
+            )
+            .await
+            .expect("override without companion");
+            assert_eq!(prepared_solo.message_secret, Some(caller_secret));
+            let solo_children = prepared_solo
+                .node
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(solo_children.len(), 1);
+            let solo_enc = match &solo_children[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected solo bot enc: {other:?}"),
+            };
+            let solo_plain =
+                decrypt_pkmsg(&mut bot_peer_solo, &sender_addr, &solo_enc, &mut rng).await;
+            assert_eq!(
+                MessageUtils::unpad_message_ref(&solo_plain, 2).unwrap(),
+                override_encoded
+            );
+
+            // Case 3: With companion device + pre_encoded=None + caller-set message_secret.
+            let mut s3 = MemSessionStore::default();
+            let mut i3 = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer_3 = make_peer(&mut rng, &bot_dev, &mut s3, &mut i3).await;
+            let mut comp_peer_3 = make_peer(&mut rng, &own_companion, &mut s3, &mut i3).await;
+            let mut pk3 = UnusedPreKeyStore;
+            let spk3 = UnusedSignedPreKeyStore;
+            let mut sk3 = MemSenderKeyStore::default();
+            let mut stores3 = raw_fanout_stores(&mut sk3, &mut s3, &mut i3, &mut pk3, &spk3);
+            let prepared_3 = prepare_dm_stanza_with_recipient_plaintext(
+                &TokioTestRuntime,
+                &mut stores3,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &msg_with_mci,
+                    message_id: "WASA_OVERRIDE_3",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &devices,
+                    pre_encoded: None,
+                    pq_fanout: false,
+                },
+                Some(override_encoded.clone()),
+            )
+            .await
+            .expect("override with companion and pre_encoded=None");
+            assert_eq!(prepared_3.message_secret, Some(caller_secret));
+            let c3 = prepared_3
+                .node
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(c3.len(), 2);
+            let bot_enc_3 = match &c3[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected bot enc 3: {other:?}"),
+            };
+            let comp_enc_3 = match &c3[1].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected companion enc 3: {other:?}"),
+            };
+            assert_eq!(
+                MessageUtils::unpad_message_ref(
+                    &decrypt_pkmsg(&mut bot_peer_3, &sender_addr, &bot_enc_3, &mut rng).await,
+                    2
+                )
+                .unwrap(),
+                override_encoded
+            );
+            let comp_plain_3 =
+                decrypt_pkmsg(&mut comp_peer_3, &sender_addr, &comp_enc_3, &mut rng).await;
+            let comp_unpadded_3 = MessageUtils::unpad_message_ref(&comp_plain_3, 2).unwrap();
+            let comp_decoded_3 = waproto::codec::message_decode(comp_unpadded_3).unwrap();
+            assert_eq!(
+                comp_decoded_3
+                    .device_sent_message
+                    .as_option()
+                    .and_then(|d| d.message.as_option())
+                    .and_then(|m| m.conversation.as_deref()),
+                Some("hi muse")
+            );
+
+            // Case 4: No companion devices + pre_encoded=Some(...) + no caller secret.
+            let mut s4 = MemSessionStore::default();
+            let mut i4 = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer_4 = make_peer(&mut rng, &bot_dev, &mut s4, &mut i4).await;
+            let mut pk4 = UnusedPreKeyStore;
+            let spk4 = UnusedSignedPreKeyStore;
+            let mut sk4 = MemSenderKeyStore::default();
+            let mut stores4 = raw_fanout_stores(&mut sk4, &mut s4, &mut i4, &mut pk4, &spk4);
+            let prepared_4 = prepare_dm_stanza_with_recipient_plaintext(
+                &TokioTestRuntime,
+                &mut stores4,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &original_msg,
+                    message_id: "WASA_OVERRIDE_4",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &solo_devices,
+                    pre_encoded: Some(&pre_encoded_bytes),
+                    pq_fanout: false,
+                },
+                Some(override_encoded.clone()),
+            )
+            .await
+            .expect("override without companion and with pre_encoded");
+            assert!(prepared_4.message_secret.is_none());
+            let c4 = prepared_4
+                .node
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(c4.len(), 1);
+            let bot_enc_4 = match &c4[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected bot enc 4: {other:?}"),
+            };
+            assert_eq!(
+                MessageUtils::unpad_message_ref(
+                    &decrypt_pkmsg(&mut bot_peer_4, &sender_addr, &bot_enc_4, &mut rng).await,
+                    2
+                )
+                .unwrap(),
+                override_encoded
             );
         }
 
@@ -6854,6 +8320,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices,
                     pre_encoded: None,
+                    pq_fanout: false,
                 },
             )
             .await
@@ -6884,6 +8351,102 @@ mod local_identity_change_on_send {
                 err.to_string().contains("encryption failed for all"),
                 "unexpected error: {err}"
             );
+        }
+
+        /// A named 406 on the shared DM fan-out keeps the published DM
+        /// classification. The group primary slot must not leak into the DM
+        /// first error, so the failure stays the secondary encrypt error
+        /// and carries no server code, while the rejection is counted once.
+        #[tokio::test]
+        async fn a_dm_named_406_keeps_published_first_error_and_counters() {
+            let own_jid: Jid = "5511900000020:0@s.whatsapp.net".parse().unwrap();
+            let recipient: Jid = "5511900000021:0@s.whatsapp.net".parse().unwrap();
+
+            let devices =
+                ResolvedDmDevices::new(vec![recipient.clone(), own_jid.clone()], &own_jid, None);
+            let (mut session_store, mut identity_store) = stores_with_sessions(&[]).await;
+            let mut prekey_store = UnusedPreKeyStore;
+            let signed_prekey_store = UnusedSignedPreKeyStore;
+            let mut sender_key_store = MemSenderKeyStore::default();
+            let mut stores = raw_fanout_stores(
+                &mut sender_key_store,
+                &mut session_store,
+                &mut identity_store,
+                &mut prekey_store,
+                &signed_prekey_store,
+            );
+            let resolver =
+                MockSendContextResolver::new().with_rejected_device(recipient.clone(), 406);
+            let message = {
+                let mut proto = wa::Message::default();
+                proto.conversation = Some("hi".into());
+                proto
+            };
+
+            let result = prepare_dm_stanza(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: None,
+                    account: None,
+                    to: &recipient.to_non_ad(),
+                    peer_recipient_pn: None,
+                    message: &message,
+                    message_id: "DM_NAMED_406",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &devices,
+                    pre_encoded: None,
+                    pq_fanout: false,
+                },
+            )
+            .await;
+            let err = result
+                .err()
+                .expect("zero recipient ciphertexts must fail the DM");
+            let DmStanzaError::NoRecipient(typed) = &err else {
+                panic!("the caller must be able to match on this: {err}");
+            };
+            assert!(
+                matches!(
+                    typed,
+                    NoRecipientDeviceError::EncryptionFailed { attempted: 1, .. }
+                ),
+                "unexpected variant: {typed:?}"
+            );
+            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+            let mut device_error = None;
+            while let Some(source) = current {
+                if let Some(found) = source.downcast_ref::<DeviceEncryptionError>() {
+                    device_error = Some(found);
+                    break;
+                }
+                current = source.source();
+            }
+            let device_error = device_error.expect("the first device failure stays reachable");
+            assert!(
+                matches!(
+                    device_error,
+                    DeviceEncryptionError::Encrypt { address, .. }
+                        if address == &recipient.to_protocol_address().to_string()
+                ),
+                "DM keeps its published secondary encrypt failure, got {device_error}"
+            );
+            assert_eq!(
+                crate::request::ServerErrorCode::find(&err).map(|server| server.code),
+                None,
+                "DM classification gains no server code from the named rejection: {err:#}"
+            );
+            let rejections = resolver
+                .captured_unkeyable()
+                .iter()
+                .filter(|(reason, _)| {
+                    matches!(reason, crate::stats::UnkeyableDevice::Rejected(406))
+                })
+                .count();
+            assert_eq!(rejections, 1, "the named rejection is counted exactly once");
         }
 
         /// Regression (issue #1298): the recipient's devices and our own
@@ -7483,6 +9046,46 @@ mod local_identity_change_on_send {
             );
         }
 
+        #[tokio::test]
+        async fn chunked_ciphertexts_keep_their_wire_jids_after_a_failed_encrypt() {
+            use crate::libsignal::protocol::PreKeySignalMessage;
+
+            // Uneven chunks, with a missing session immediately before a LID upgrade.
+            let devices: Vec<_> = (0..35)
+                .map(|i| Jid::pn_device(format!("1555000{i:04}"), 0))
+                .collect();
+            let lid = Jid::lid_device("100000000000001", 0);
+            let resolver =
+                MockSendContextResolver::new().with_phone_to_lid(&devices[1].user, &lid.user);
+            let mut sessions = devices[1..].to_vec();
+            sessions[0] = lid;
+            let (mut store, mut identity) = stores_with_sessions(&sessions).await;
+            let mut expected = HashMap::new();
+            for (device, session) in devices[1..].iter().zip(&sessions) {
+                let record = store
+                    .load_session(&session.to_protocol_address())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                expected.insert(device, record.alice_base_key().unwrap());
+            }
+
+            let raw = fan_out_one_plan(&devices, &resolver, &mut store, &mut identity, None).await;
+
+            assert_eq!(
+                raw.unkeyed_at_encrypt, 0,
+                "setup already counted the missing session"
+            );
+            for one in raw.devices {
+                let message = PreKeySignalMessage::try_from(one.ciphertext.as_slice()).unwrap();
+                assert_eq!(
+                    expected.remove(&one.device_jid).unwrap(),
+                    message.base_key().serialize()
+                );
+            }
+            assert!(expected.is_empty());
+        }
+
         /// An empty device list has nothing to name: the plan still carries a
         /// buffer and neither branch may touch it.
         #[tokio::test]
@@ -7637,6 +9240,11 @@ mod warm_group_send_encoding_scale {
     struct TestRuntime;
     #[async_trait::async_trait]
     impl Runtime for TestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

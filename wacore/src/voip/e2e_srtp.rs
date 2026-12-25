@@ -142,6 +142,9 @@ pub const SRTCP_AUTH_TAG_LEN: usize = 10;
 /// First 8 bytes of an RTCP packet (V/P/RC, PT, length, sender SSRC) are left in the clear; only the
 /// body is encrypted (RFC 3711 §3.4).
 const RTCP_HEADER_LEN: usize = 8;
+/// RFC 3711 §3.4: MSB of the 32-bit SRTCP trailer word marks an encrypted body.
+const SRTCP_E_FLAG: u32 = 0x8000_0000;
+const SRTCP_INDEX_MASK: u32 = 0x7fff_ffff;
 
 fn hmac_sha1_20(key: &[u8], data: &[u8]) -> [u8; 20] {
     use hmac::{Hmac, KeyInit, Mac};
@@ -187,6 +190,7 @@ pub fn derive_srtcp_keys_from_raw(raw_epoch: &[u8], participant_lid: &str) -> Op
 /// own SSRC (bytes 4..8) and `index` the per-SSRC SRTCP counter.
 pub fn protect_srtcp(keys: &E2eSrtpKeys, sender_ssrc: u32, index: u32, rtcp: &[u8]) -> Vec<u8> {
     let split = rtcp.len().min(RTCP_HEADER_LEN);
+    let index = index & SRTCP_INDEX_MASK;
     let iv = build_e2e_rtp_iv(
         &keys.salt,
         sender_ssrc,
@@ -197,14 +201,15 @@ pub fn protect_srtcp(keys: &E2eSrtpKeys, sender_ssrc: u32, index: u32, rtcp: &[u
     out.extend_from_slice(rtcp);
     let mut cipher = AesCtr::new_from_slices(&keys.cipher_key, &iv).expect("16-byte key/iv");
     cipher.apply_keystream(&mut out[split..]);
-    out.extend_from_slice(&(0x8000_0000u32 | (index & 0x7fff_ffff)).to_be_bytes());
+    out.extend_from_slice(&(SRTCP_E_FLAG | index).to_be_bytes());
     let tag = hmac_sha1_20(&keys.auth_key, &out);
     out.extend_from_slice(&tag[..SRTCP_AUTH_TAG_LEN]);
     out
 }
 
-/// Inverse of [`protect_srtcp`]: verify the tag, then decrypt the body and return its authenticated
-/// 31-bit index. `None` on a bad tag or a too-short packet.
+/// Inverse of [`protect_srtcp`]: verify the tag, decrypt the body when the E-flag is set
+/// (RFC 3711 §3.4), and return the RTCP bytes and authenticated 31-bit index. `None` on a bad tag
+/// or a too-short packet.
 pub fn unprotect_srtcp(
     keys: &E2eSrtpKeys,
     sender_ssrc: u32,
@@ -222,16 +227,20 @@ pub fn unprotect_srtcp(
         return None;
     }
     let idx_start = tag_start - 4;
-    let index = u32::from_be_bytes(packet[idx_start..tag_start].try_into().ok()?) & 0x7fff_ffff;
-    let iv = build_e2e_rtp_iv(
-        &keys.salt,
-        sender_ssrc,
-        index >> 16,
-        (index & 0xffff) as u16,
-    );
+    let index_word = u32::from_be_bytes(packet[idx_start..tag_start].try_into().ok()?);
+    let encrypted = (index_word & SRTCP_E_FLAG) != 0;
+    let index = index_word & SRTCP_INDEX_MASK;
     let mut out = packet[..idx_start].to_vec();
-    let mut cipher = AesCtr::new_from_slices(&keys.cipher_key, &iv).expect("16-byte key/iv");
-    cipher.apply_keystream(&mut out[RTCP_HEADER_LEN..]);
+    if encrypted {
+        let iv = build_e2e_rtp_iv(
+            &keys.salt,
+            sender_ssrc,
+            index >> 16,
+            (index & 0xffff) as u16,
+        );
+        let mut cipher = AesCtr::new_from_slices(&keys.cipher_key, &iv).expect("16-byte key/iv");
+        cipher.apply_keystream(&mut out[RTCP_HEADER_LEN..]);
+    }
     Some((out, index))
 }
 
@@ -401,6 +410,60 @@ mod tests {
         let (plain, index) = unprotect_srtcp(&srtcp, ssrc, &p1).unwrap();
         assert_eq!(plain, sr);
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn srtcp_unprotect_honors_clear_e_flag() {
+        let call_key: Vec<u8> = (0u8..40).collect();
+        let srtcp = derive_srtcp_keys(&call_key, "12345:0@lid").unwrap();
+
+        let ssrc: u32 = 0x0a0b_0c0d;
+        let mut sr = vec![0x80, 200, 0x00, 0x06];
+        sr.extend_from_slice(&ssrc.to_be_bytes());
+        sr.extend_from_slice(&[0x22; 20]);
+
+        // RFC 3711 §3.4: E=0 indicates an authenticated-only (unencrypted) SRTCP packet.
+        let index: u32 = 42;
+        let mut packet = Vec::with_capacity(sr.len() + 4 + SRTCP_AUTH_TAG_LEN);
+        packet.extend_from_slice(&sr);
+        packet.extend_from_slice(&index.to_be_bytes());
+        let tag = hmac_sha1_20(&srtcp.auth_key, &packet);
+        packet.extend_from_slice(&tag[..SRTCP_AUTH_TAG_LEN]);
+
+        let (plain, got_index) = unprotect_srtcp(&srtcp, ssrc, &packet).unwrap();
+        assert_eq!(plain, sr, "E=0 SRTCP body must not be decrypted");
+        assert_eq!(got_index, index);
+
+        // Authentication still covers the E-flag and body.
+        let mut tampered_e = packet.clone();
+        tampered_e[sr.len()] |= 0x80;
+        assert_eq!(unprotect_srtcp(&srtcp, ssrc, &tampered_e), None);
+
+        let mut tampered_body = packet;
+        tampered_body[RTCP_HEADER_LEN] ^= 0x01;
+        assert_eq!(unprotect_srtcp(&srtcp, ssrc, &tampered_body), None);
+    }
+
+    #[test]
+    fn srtcp_protect_masks_31_bit_index_for_iv() {
+        let call_key: Vec<u8> = (0u8..40).collect();
+        let srtcp = derive_srtcp_keys(&call_key, "12345:0@lid").unwrap();
+
+        let ssrc: u32 = 0x0a0b_0c0d;
+        let mut sr = vec![0x80, 200, 0x00, 0x06];
+        sr.extend_from_slice(&ssrc.to_be_bytes());
+        sr.extend_from_slice(&[0x33; 20]);
+
+        let wrapped = protect_srtcp(&srtcp, ssrc, 0x8000_0005, &sr);
+        let masked = protect_srtcp(&srtcp, ssrc, 5, &sr);
+        assert_eq!(
+            wrapped, masked,
+            "bit 31 of the SRTCP index must not leak into the IV"
+        );
+
+        let (plain, got_index) = unprotect_srtcp(&srtcp, ssrc, &wrapped).unwrap();
+        assert_eq!(plain, sr);
+        assert_eq!(got_index, 5);
     }
 
     #[test]

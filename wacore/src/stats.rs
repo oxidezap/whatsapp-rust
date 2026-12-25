@@ -315,11 +315,27 @@ impl SessionStats {
         frames: u32,
         now: impl FnOnce() -> Instant,
     ) {
+        self.record_recv_batch_authenticated_with(wire_bytes, frames, true, now);
+    }
+
+    /// [`Self::record_recv_batch_with`] for a batch whose frames may all have
+    /// failed AEAD authentication. Unauthenticated bytes are counted, but
+    /// they must not refresh the receive timestamp: a desynced stream would
+    /// otherwise keep resetting the dead-socket watchdog with frames nobody
+    /// can read, and stay "connected" forever.
+    #[inline]
+    pub fn record_recv_batch_authenticated_with(
+        &self,
+        wire_bytes: usize,
+        frames: u32,
+        authenticated: bool,
+        now: impl FnOnce() -> Instant,
+    ) {
         self.bytes_received
             .fetch_add(wire_bytes as u64, Ordering::Relaxed);
         self.frames_received
             .fetch_add(frames as u64, Ordering::Relaxed);
-        if frames > 1 {
+        if frames > 1 && authenticated {
             self.last_data_received.store(now());
             // A receive cancels the dead-socket deadline; the next send re-arms it.
             self.first_send_since_recv.clear();
@@ -1043,6 +1059,16 @@ impl Runtime for InstrumentedRuntime {
         )));
     }
 
+    fn try_spawn_detached(
+        &self,
+        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> bool {
+        self.inner.try_spawn_detached(Box::pin(MeteredFuture::new(
+            future,
+            self.instrument.clone(),
+        )))
+    }
+
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         self.inner.sleep(duration)
     }
@@ -1095,6 +1121,13 @@ impl Runtime for InstrumentedRuntime {
             future,
             self.instrument.clone(),
         )));
+    }
+
+    fn try_spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> bool {
+        self.inner.try_spawn_detached(Box::pin(MeteredFuture::new(
+            future,
+            self.instrument.clone(),
+        )))
     }
 
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
@@ -1405,6 +1438,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for RecordingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.spawns.fetch_add(1, Ordering::Relaxed);
             Self::drive(future);

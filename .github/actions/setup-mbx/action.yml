@@ -1,0 +1,55 @@
+name: Set up Mr. Boxington
+description: Install the pinned mbx release and configure the Cargo cache
+inputs:
+  cache-generation:
+    description: Cache namespace for this workload
+    required: true
+  toolchain:
+    description: Toolchain used when a job selects a different compiler
+    default: ''
+  backend:
+    description: GitHub Actions cache or local storage
+    default: github
+  incremental:
+    description: Carry workspace incremental state in the target cache
+    default: 'true'
+  save-on-pull-request:
+    description: Save from same-repository pull requests
+    default: 'false'
+  save-on-workflow-dispatch:
+    description: Save the cache from trusted manual runs
+    default: 'false'
+  wrap-cargo:
+    description: Put the Cargo shim on PATH for Linux tools that spawn Cargo
+    default: 'false'
+  github-cache-mode:
+    description: GitHub cache payload, "target" (default) or "objects"
+    default: target
+runs:
+  using: composite
+  steps:
+    # Target archives preserve permissions, including read-only compiler metadata.
+    - if: inputs.backend == 'github'
+      shell: bash
+      run: printf '%s\n' 'MBX_STORE_HARDLINK=0' 'MBX_RESTORE_HARDLINK=0' >> "$GITHUB_ENV"
+    - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      with:
+        version: '2.5.1'
+        backend: ${{ inputs.backend }}
+        cache-generation: ${{ inputs.cache-generation }}-writable
+        toolchain: ${{ inputs.toolchain }}
+        incremental: ${{ inputs.incremental }}
+        github-cache-mode: ${{ inputs.github-cache-mode }}
+        empty-volume-fallback: 'false'
+        save-on-pull-request: ${{ inputs.save-on-pull-request }}
+        save-on-workflow-dispatch: ${{ inputs.save-on-workflow-dispatch }}
+    - if: inputs.backend == 'local'
+      shell: bash
+      run: printf '%s\n' 'MBX_TARGET_VIEWS=0' >> "$GITHUB_ENV"
+    - if: inputs.wrap-cargo == 'true'
+      shell: bash
+      run: |
+        mbx setup --yes
+        shim_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin"
+        test -x "$shim_dir/cargo"
+        printf '%s\n' "$shim_dir" >> "$GITHUB_PATH"

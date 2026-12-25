@@ -799,6 +799,21 @@ async fn secret_edit_request_uses_captured_creator_and_preserves_borrowed_id_sta
             .unwrap();
         assert_eq!(created.creator(), &fixture.own_sending.to_non_ad());
         let original = created.send_result();
+        // The record is written only on the agreeing ack; drive it
+        // and wait for the gated writer before reading.
+        let stanza = fixture.stanza(0).await;
+        let phash = attr_value(&stanza, "phash").expect("group stanza carries a phash");
+        assert!(
+            fixture
+                .deliver_ack(original.message_id.as_str(), Some(phash.as_str()))
+                .await
+        );
+        assert!(
+            fixture
+                .client
+                .wait_for_audience_commit(&fixture.group, original.message_id.as_str())
+                .await
+        );
         let before = fixture
             .client
             .recent_message_bytes(&fixture.group, original.message_id.as_str())

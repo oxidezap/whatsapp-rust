@@ -15,6 +15,8 @@ use wacore::sync_engine::history::{
 };
 use wacore_binary::{Jid, JidExt as _};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::HistorySyncKey;
 use crate::client::Client;
 use crate::types::history_sync_admission::{HistorySyncDecision, HistorySyncMetadata};
@@ -76,6 +78,11 @@ type HistoryBlockingJob = Box<dyn FnOnce() + Send + 'static>;
 type HistoryBlockingJob = Box<dyn FnOnce() + 'static>;
 
 impl wacore::runtime::Runtime for HistoryDownloadRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn crypto_provider(
         &self,
     ) -> Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>> {
@@ -118,18 +125,44 @@ fn encode_history_sync_notification(
     notification: DetachedHistorySyncNotification,
     wire: Vec<Bytes>,
     tracker: crate::sync_task::HistorySyncTaskTracker,
+    mut hasher: Option<Sha256>,
 ) -> (
     DetachedHistorySyncNotification,
     Vec<u8>,
     crate::sync_task::HistorySyncTaskTracker,
+    Option<[u8; 32]>,
 ) {
     // Generated models discard unknown fields. Retain the original wire,
     // merging repeated singular submessages by concatenation, not re-encoding.
     let mut encoded = Vec::with_capacity(wire.iter().map(Bytes::len).sum());
     for fragment in wire {
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&fragment);
+        }
         encoded.extend_from_slice(&fragment);
     }
-    (notification, encoded, tracker)
+    let digest = hasher.map(|hasher| hasher.finalize().into());
+    (notification, encoded, tracker, digest)
+}
+
+/// Frees the outbound on-demand slot a live notification answers, if this
+/// client has one pending for that session. Intake only: durable replay
+/// reaches the inner processor without passing either live entry point, so
+/// it never frees a slot here, and nothing about how the notification
+/// itself is admitted or processed changes.
+pub(crate) fn complete_on_demand_history_slot(
+    client: &Client,
+    notification: &DetachedHistorySyncNotification,
+) {
+    if notification.notification.sync_type
+        == Some(waproto::whatsapp::message::HistorySyncType::ON_DEMAND)
+        && let Some(session_id) = notification
+            .notification
+            .peer_data_request_session_id
+            .as_deref()
+    {
+        client.complete_on_demand_history_request(session_id);
+    }
 }
 
 fn history_sync_metadata<'a>(
@@ -372,7 +405,37 @@ impl HistoryMsgSecretRecordVisitor for &mut HistorySecretSeedCollector {
     }
 }
 
+/// Outcome of one inner history run. Replay treats both processed outcomes
+/// as success, keeping ancillary writes best-effort there. Only `Processed`
+/// makes a live copy eligible for duplicate coalescing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryTaskOutcome {
+    Processed,
+    ProcessedWithAncillaryFailure,
+    Failed,
+}
+
 impl Client {
+    pub(crate) fn history_sync_durability_hook(
+        &self,
+    ) -> Option<&Arc<dyn crate::HistorySyncDurabilityHook>> {
+        self.history_sync_durability_registration
+            .get()
+            .map(|registration| registration.hook())
+    }
+
+    pub(crate) fn completed_on_demand_contains(&self, digest: &[u8; 32]) -> bool {
+        self.history_sync_durability_registration
+            .get()
+            .is_some_and(|registration| registration.completed_on_demand_contains(digest))
+    }
+
+    pub(crate) fn record_completed_on_demand(&self, digest: [u8; 32]) {
+        if let Some(registration) = self.history_sync_durability_registration.get() {
+            registration.record_completed_on_demand(digest);
+        }
+    }
+
     /// Replay a host-retained notification for this Client's own account.
     ///
     /// `notification` is exactly the encoded protobuf supplied to
@@ -388,7 +451,7 @@ impl Client {
         key: &HistorySyncKey,
         notification: &[u8],
     ) -> Result<(), HistorySyncError> {
-        if self.history_sync_durability_hook.get().is_none() {
+        if self.history_sync_durability_hook().is_none() {
             return Err(HistorySyncError::DurabilityHookNotRegistered);
         }
         let chat: Jid = key.chat.parse()?;
@@ -459,15 +522,16 @@ impl Client {
             tracker.set_payload_bytes(notification.inline_payload.as_ref().map_or(0, Bytes::len));
             notification
         };
-        let Some((notification, mut tracker)) = self
+        let Some((notification, mut tracker, _digest)) = self
             .capture_history_sync_notification(key, notification, vec![retained_wire], tracker)
             .await?
         else {
             return Ok(());
         };
-        if !self
+        if self
             .process_history_sync_task_inner(key.id.clone(), notification, &mut tracker, Some(key))
             .await
+            == HistoryTaskOutcome::Failed
         {
             return Err(HistorySyncError::ProcessingIncomplete);
         }
@@ -480,7 +544,7 @@ impl Client {
         info: &crate::types::message::MessageInfo,
         carrier: Bytes,
     ) -> Result<(), HistorySyncError> {
-        if self.history_sync_durability_hook.get().is_none()
+        if self.history_sync_durability_hook().is_none()
             || !info.source.is_from_me
             || info.source.sender.device != 0
         {
@@ -497,11 +561,11 @@ impl Client {
             let tracker = self.begin_history_sync_task(
                 notification.inline_payload.as_ref().map_or(0, Bytes::len),
             );
-            if let Some((notification, mut tracker)) = self
+            if let Some((notification, mut tracker, digest)) = self
                 .capture_history_sync_notification(&key, notification, wire, tracker)
                 .await?
             {
-                tracker.set_durable_key(key);
+                tracker.set_durable_context(key, digest);
                 let task = crate::sync_task::MajorSyncTask::HistorySync {
                     message_id: info.id.to_string(),
                     notification: Box::new(notification),
@@ -528,6 +592,7 @@ impl Client {
         Option<(
             DetachedHistorySyncNotification,
             crate::sync_task::HistorySyncTaskTracker,
+            Option<[u8; 32]>,
         )>,
         HistorySyncError,
     > {
@@ -551,13 +616,33 @@ impl Client {
             return Ok(None);
         }
         let hook = self
-            .history_sync_durability_hook
-            .get()
+            .history_sync_durability_hook()
             .ok_or(HistorySyncError::DurabilityHookNotRegistered)?;
+        // Only an `ON_DEMAND` copy gets a digest, seeded with length-delimited
+        // account and key identity. The wire fragments extend it during the
+        // encode pass below, so the complete original bytes are covered
+        // without a second pass or copy.
+        let digest_hasher = (notification.notification.sync_type
+            == Some(waproto::whatsapp::message::HistorySyncType::ON_DEMAND))
+        .then(|| {
+            let snapshot = self.persistence_manager.get_device_snapshot();
+            let mut hasher = Sha256::new();
+            for part in [
+                snapshot.pn.as_ref().map_or("", |jid| jid.user.as_str()),
+                snapshot.lid.as_ref().map_or("", |jid| jid.user.as_str()),
+                key.chat.as_str(),
+                key.sender.as_str(),
+                key.id.as_str(),
+            ] {
+                hasher.update((part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+            hasher
+        });
         // Large wire copies must not stall receive's
         // executor. The tracker follows the blocking work even if its caller
         // is cancelled, then follows the hook and queued/running processing.
-        let (notification, encoded, tracker) = if wire.iter().map(Bytes::len).sum::<usize>()
+        let (notification, encoded, tracker, digest) = if wire.iter().map(Bytes::len).sum::<usize>()
             >= INLINE_NOTIFICATION_ENCODING_THRESHOLD
         {
             // Intake must not start a third large CPU job while replay and the
@@ -579,19 +664,20 @@ impl Client {
                         notification,
                         wire,
                         tracker,
+                        digest_hasher,
                     ));
                 }))
                 .await;
-            let (notification, encoded, mut tracker) =
+            let (notification, encoded, mut tracker, digest) =
                 rx.await.map_err(|_| HistorySyncError::EncodingIncomplete)?;
             // Only intake borrows a slot for encoding. Release it before the
             // hook/queue; the worker acquires its own slot when it dequeues.
             if encoding_permit {
                 tracker.clear_processing_permits();
             }
-            (notification, encoded, tracker)
+            (notification, encoded, tracker, digest)
         } else {
-            encode_history_sync_notification(notification, wire, tracker)
+            encode_history_sync_notification(notification, wire, tracker, digest_hasher)
         };
         let metadata = history_sync_metadata(&notification);
         hook.on_notification(key, &metadata, &encoded)
@@ -600,7 +686,7 @@ impl Client {
         if self.is_permanently_stopped() {
             return Err(HistorySyncError::ShuttingDown);
         }
-        Ok(Some((notification, tracker)))
+        Ok(Some((notification, tracker, digest)))
     }
 
     pub(crate) async fn acquire_history_sync_permit(
@@ -664,6 +750,8 @@ impl Client {
         }
 
         // Enqueue a MajorSyncTask for the dedicated sync worker to consume.
+        // This route has no complete wire or sender identity, so it never
+        // coalesces. The durable route carries a digest instead.
         let payload_bytes = notification.inline_payload.as_ref().map_or(0, Bytes::len);
         let tracker = self.begin_history_sync_task(payload_bytes);
         let task = crate::sync_task::MajorSyncTask::HistorySync {
@@ -717,9 +805,45 @@ impl Client {
         permit: async_lock::SemaphoreGuardArc,
     ) {
         tracker.set_processing_permits(permit, None);
-        let key = tracker.take_durable_key();
-        self.process_history_sync_task_inner(message_id, notification, tracker, key.as_deref())
-            .await;
+        let (key, on_demand_digest) = match tracker.take_durable_context() {
+            Some(context) => {
+                let context = *context;
+                (Some(context.key), context.on_demand_digest)
+            }
+            None => (None, None),
+        };
+        // A digest reaches this worker only after admission and the durability
+        // hook accepted this delivery, and only an exact completed copy
+        // matches. Skip the download and reprocessing, but still attempt the
+        // completion receipt for this delivery. The carrier ack is separate
+        // and already handled upstream. Terminal shutdown stops the receipt
+        // attempt, mirroring the durable recovery check in the inner run.
+        // Transient shutdown does not, matching durable reconnect policy.
+        if let Some(digest) = on_demand_digest
+            && self.completed_on_demand_contains(&digest)
+        {
+            if !self.is_permanently_stopped() {
+                self.send_protocol_receipt(
+                    message_id,
+                    crate::types::presence::ReceiptType::HistorySync,
+                )
+                .await;
+            }
+            return;
+        }
+        // Only a fully successful run has also persisted its ancillary
+        // writes. A failed, stopped, or cancelled run, and a run whose
+        // secret or tc-token write failed, leaves no record, so a redelivered
+        // copy can retry. Recording here happens before this tracker drops
+        // and signals idle.
+        if self
+            .process_history_sync_task_inner(message_id, notification, tracker, key.as_ref())
+            .await
+            == HistoryTaskOutcome::Processed
+            && let Some(digest) = on_demand_digest
+        {
+            self.record_completed_on_demand(digest);
+        }
     }
 
     async fn process_history_sync_task_inner(
@@ -728,7 +852,7 @@ impl Client {
         notification: DetachedHistorySyncNotification,
         tracker: &mut crate::sync_task::HistorySyncTaskTracker,
         durable_key: Option<&HistorySyncKey>,
-    ) -> bool {
+    ) -> HistoryTaskOutcome {
         let recovery = if durable_key.is_some() {
             HistoryRecovery::Durable
         } else {
@@ -736,7 +860,7 @@ impl Client {
         };
         if recovery.stopped(|| self.is_shutting_down(), || self.is_permanently_stopped()) {
             log::debug!("Aborting history sync {} before processing", message_id);
-            return false;
+            return HistoryTaskOutcome::Failed;
         }
 
         let inline_payload_len = notification.inline_payload.as_ref().map(Bytes::len);
@@ -775,7 +899,7 @@ impl Client {
                 message_id,
                 publication.receipt_at(HistoryReceiptPoint::BeforePayload)
             );
-            return false;
+            return HistoryTaskOutcome::Failed;
         }
 
         // Use take() to avoid cloning large payloads - moves ownership instead
@@ -795,7 +919,7 @@ impl Client {
                     "Aborting history sync {} before blob download: client disconnected",
                     message_id
                 );
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
             // The native in-memory downloader streams decryption and safely
             // pre-sizes its fresh retry buffer from the declared file length.
@@ -828,15 +952,15 @@ impl Client {
                     } else {
                         log::error!("Failed to download history sync blob: {:?}", e);
                     }
-                    return false;
+                    return HistoryTaskOutcome::Failed;
                 }
             }
         };
         tracker.set_payload_bytes(payload_bytes);
 
         if let Some(key) = durable_key {
-            let Some(hook) = self.history_sync_durability_hook.get() else {
-                return false;
+            let Some(hook) = self.history_sync_durability_hook() else {
+                return HistoryTaskOutcome::Failed;
             };
             let metadata = HistorySyncMetadata {
                 sync_type: notification.sync_type.map(|kind| kind as i32),
@@ -851,7 +975,7 @@ impl Client {
                 .await
             {
                 log::warn!("History sync chunk was not durable; withholding receipt: {error:?}");
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
         }
 
@@ -870,7 +994,7 @@ impl Client {
                     message_id,
                     e
                 );
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
             if publication.receipt_at(HistoryReceiptPoint::Captured) {
                 self.send_protocol_receipt(
@@ -919,9 +1043,12 @@ impl Client {
                 "Aborting history sync {} after parse during shutdown",
                 message_id
             );
-            return false;
+            return HistoryTaskOutcome::Failed;
         }
 
+        let stopped =
+            || publication.stopped(|| self.is_shutting_down(), || self.is_permanently_stopped());
+        let outcome;
         match parse_result {
             Some((Ok(sync_result), secret_entries)) => {
                 if publication.receipt_at(HistoryReceiptPoint::Parsed) {
@@ -935,6 +1062,19 @@ impl Client {
                     "Successfully processed HistorySync (message {message_id}); {} conversations",
                     sync_result.conversations_processed
                 );
+
+                // Exercise shutdown between parse and the ancillary writes
+                // without relying on scheduler timing in the regression test.
+                #[cfg(test)]
+                if tests::SHUTDOWN_AFTER_PARSE.with(|requested| requested.replace(false)) {
+                    self.signal_shutdown_sync();
+                }
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before ancillary writes during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
+                }
 
                 // Update own push name if found
                 if let Some(new_name) = sync_result.own_pushname {
@@ -954,6 +1094,13 @@ impl Client {
                             wacore::store::commands::DeviceCommand::SetNctSaltFromHistorySync(salt),
                         )
                         .await;
+                }
+
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before identity seeding during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
                 }
 
                 // Learn the identity pairs BEFORE storing tc tokens. A token is
@@ -990,13 +1137,46 @@ impl Client {
                     .await;
                 }
 
-                // Store tctokens extracted during streaming (move to avoid cloning)
+                // Store tctokens extracted during streaming (move to avoid cloning).
+                // A failed write does not stop later candidates or the secret
+                // batch below. It only keeps this copy eligible for redelivery.
+                let mut ancillary_ok = true;
                 for candidate in sync_result.tc_token_candidates {
-                    self.store_tc_token_candidate(candidate).await;
+                    if stopped() {
+                        log::debug!(
+                            "Aborting history sync {message_id} during tc token storage during shutdown"
+                        );
+                        return HistoryTaskOutcome::Failed;
+                    }
+                    if !self.store_tc_token_candidate(candidate).await {
+                        ancillary_ok = false;
+                    }
                 }
 
-                self.store_history_sync_msg_secret_entries(secret_entries, secret_seed_config)
-                    .await;
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before secret seeding during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
+                }
+                if !self
+                    .store_history_sync_msg_secret_entries(secret_entries, secret_seed_config)
+                    .await
+                {
+                    ancillary_ok = false;
+                }
+
+                if stopped() {
+                    log::debug!(
+                        "Aborting history sync {message_id} before dispatch during shutdown"
+                    );
+                    return HistoryTaskOutcome::Failed;
+                }
+                outcome = if ancillary_ok {
+                    HistoryTaskOutcome::Processed
+                } else {
+                    HistoryTaskOutcome::ProcessedWithAncillaryFailure
+                };
 
                 // One canonical identity snapshot for the entire chunk, before
                 // any host callback can change it. This is the same predicate
@@ -1004,6 +1184,8 @@ impl Client {
                 let identity = self.persistence_manager.get_device_snapshot();
                 let identity_known = identity.pn.is_some() || identity.lid.is_some();
 
+                let mut section = self.core.event_bus.begin_guaranteed_section();
+                let mut drain_failed = false;
                 // No interest pre-check: dispatch() evaluates handler interest
                 // against a single bus snapshot (and skips materializing the
                 // Arc when nobody listens), so deferring to it removes the
@@ -1025,10 +1207,18 @@ impl Client {
                         .dispatch(Event::HistorySync(Box::new(lazy_hs)));
                 }
 
-                // Preserve the legacy chunk's place in bounded/drop-newest
-                // mailboxes before the new burst consumes their capacity. This
-                // adds no reliability guarantee for an already-full mailbox.
-                for record in sync_result.call_log_records {
+                for (index, record) in sync_result.call_log_records.into_iter().enumerate() {
+                    // A handler may request shutdown during inline dispatch;
+                    // stop the remaining callbacks and report the existing
+                    // Failed outcome.
+                    if publication
+                        .stopped(|| self.is_shutting_down(), || self.is_permanently_stopped())
+                    {
+                        log::debug!(
+                            "Aborting history sync {message_id} call-log dispatch during shutdown"
+                        );
+                        return HistoryTaskOutcome::Failed;
+                    }
                     let call_creator_jid = record
                         .call_creator_jid
                         .as_deref()
@@ -1054,18 +1244,27 @@ impl Client {
                             .maybe_chunk_order(notification.chunk_order)
                             .build(),
                     ));
+                    if (index + 1).is_multiple_of(256) {
+                        if !self.drain_guaranteed_section_until(section, &stopped).await {
+                            drain_failed = true;
+                        }
+                        section = self.core.event_bus.begin_guaranteed_section();
+                    }
+                }
+                if !self.drain_guaranteed_section_until(section, &stopped).await || drain_failed {
+                    return HistoryTaskOutcome::Failed;
                 }
             }
             Some((Err(e), _)) => {
                 log::error!("Failed to process HistorySync data: {:?}", e);
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
             None => {
                 log::error!("History sync blocking task was cancelled");
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
         }
-        true
+        outcome
     }
 
     #[cfg_attr(
@@ -1081,14 +1280,14 @@ impl Client {
         &self,
         entries: Vec<MsgSecretEntry>,
         seed_config: HistorySecretSeedConfig,
-    ) -> usize {
+    ) -> bool {
         if !seed_config.enabled {
             // Opt-out of the pairing-time seed; live capture still runs.
             log::debug!(
                 target: "Client/MsgSecret",
                 "Skipping history-sync msg_secret seed (seed_msg_secrets_from_history = false)"
             );
-            return 0;
+            return true;
         }
         if !seed_config.policy.persists() {
             // Disabled: rely on the resolver / app store, seed nothing.
@@ -1097,11 +1296,11 @@ impl Client {
                 "Skipping history-sync msg_secret seed (policy = {:?})",
                 seed_config.policy
             );
-            return 0;
+            return true;
         }
 
         if entries.is_empty() {
-            return 0;
+            return true;
         }
 
         // This is already the final owned batch. Routing it through the live
@@ -1114,10 +1313,10 @@ impl Client {
             .put_msg_secrets(entries)
             .await
         {
-            Ok(stored) => stored,
+            Ok(_) => true,
             Err(e) => {
                 log::warn!("failed to persist history-sync messageSecrets: {e:?}");
-                0
+                false
             }
         }
     }
@@ -1153,10 +1352,12 @@ impl Client {
     }
 
     /// Store a tctoken candidate extracted during history sync streaming.
-    async fn store_tc_token_candidate(&self, candidate: TcTokenCandidate) {
+    /// An unparseable candidate id is ignored without failing the copy. Only
+    /// a failed persistence attempt reports false.
+    async fn store_tc_token_candidate(&self, candidate: TcTokenCandidate) -> bool {
         let jid: Jid = match candidate.id.parse() {
             Ok(j) => j,
-            Err(_) => return,
+            Err(_) => return true,
         };
 
         if let Err(e) = self
@@ -1174,9 +1375,10 @@ impl Client {
             .await
         {
             log::warn!(target: "Client/TcToken", "Failed to store history sync tctoken for {}: {e}", jid.observe());
-            return;
+            return false;
         }
         log::debug!(target: "Client/TcToken", "Stored tctoken from history sync for {} (t={})", jid.observe(), candidate.tc_token_timestamp);
+        true
     }
 }
 
@@ -1263,6 +1465,8 @@ mod tests {
     std::thread_local! {
         pub(super) static SHUTDOWN_BEFORE_PAYLOAD: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        pub(super) static SHUTDOWN_AFTER_PARSE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
 
     struct RecordingAdmission {
@@ -1298,6 +1502,69 @@ mod tests {
             proto_addition
         }
         .into()
+    }
+
+    #[tokio::test]
+    async fn queued_tiny_inline_payload_does_not_retain_large_plaintext() {
+        let mut notification = HistorySyncNotification::default();
+        notification.file_length = Some(16);
+        notification.sync_type = Some(wa::message::HistorySyncType::INITIAL_BOOTSTRAP);
+        notification.initial_hist_bootstrap_inline_payload = Some(vec![0xA5; 16]);
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.history_sync_notification = waproto::protobuf::MessageField::some(notification);
+        let mut message = wa::Message::default();
+        message.conversation = Some("x".repeat(1024 * 1024));
+        message.protocol_message = waproto::protobuf::MessageField::some(protocol);
+        let original: Arc<[u8]> = Arc::from(message.encode_to_vec().into_boxed_slice());
+        let parent = Arc::downgrade(&original);
+        let source = Bytes::from_owner(original);
+        // The journal carrier clone held until the commit batch finishes.
+        let carrier = source.clone();
+        let (decoded, detached) = wacore::messages::decode_unpadded_detached_history_sync(source)
+            .expect("history notification decodes");
+        drop(decoded);
+
+        let admission = Arc::new(RecordingAdmission::new(HistorySyncDecision::Accept));
+        let (client, receiver) =
+            crate::test_utils::create_test_client_with_sync_receiver_and_admission(admission).await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        client
+            .handle_history_sync(
+                "synthetic".to_string(),
+                detached.expect("history notification detached"),
+            )
+            .await;
+
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 1);
+        assert!(
+            parent.upgrade().is_some(),
+            "the carrier sibling keeps the parent alive through the enqueue"
+        );
+        // Admission ran inside handle_history_sync and the send completed, so
+        // the task is already queued when the sibling is released.
+        drop(carrier);
+        assert!(
+            parent.upgrade().is_none(),
+            "a queued tiny payload must not retain the whole plaintext buffer"
+        );
+        let task = receiver.try_recv().expect("queued history-sync task");
+        let crate::sync_task::MajorSyncTask::HistorySync {
+            notification,
+            tracker,
+            ..
+        } = task
+        else {
+            panic!("expected a history sync task");
+        };
+        drop(tracker);
+        assert_eq!(
+            notification.inline_payload.as_deref(),
+            Some(&[0xA5; 16][..])
+        );
+        drop(notification);
+        assert!(parent.upgrade().is_none());
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        client.signal_shutdown_sync();
     }
 
     async fn client_with_receipt_waiter(
@@ -1403,6 +1670,245 @@ mod tests {
         assert_eq!(client.history_sync_activity.snapshot().tasks, 1);
     }
 
+    fn live_history_notification(
+        sync_type: wa::message::HistorySyncType,
+        chunk_order: u32,
+        history_msg_id: &str,
+        text: &str,
+    ) -> DetachedHistorySyncNotification {
+        let chat = "15550000002@s.whatsapp.net";
+        let history_sync = {
+            let mut proto_value = wa::HistorySync::default();
+            proto_value.sync_type = match sync_type {
+                wa::message::HistorySyncType::ON_DEMAND => {
+                    wa::history_sync::HistorySyncType::ON_DEMAND
+                }
+                wa::message::HistorySyncType::RECENT => wa::history_sync::HistorySyncType::RECENT,
+                _ => wa::history_sync::HistorySyncType::ON_DEMAND,
+            };
+            proto_value.conversations = vec![{
+                let mut proto_value = wa::Conversation::default();
+                proto_value.id = chat.into();
+                proto_value.messages = vec![{
+                    let mut proto_value = wa::HistorySyncMsg::default();
+                    proto_value.message = waproto::protobuf::MessageField::some({
+                        let mut proto_value = wa::WebMessageInfo::default();
+                        proto_value.key = waproto::protobuf::MessageField::some({
+                            let mut proto_value = wa::MessageKey::default();
+                            proto_value.remote_jid = Some(chat.to_string());
+                            proto_value.from_me = Some(false);
+                            proto_value.id = Some(history_msg_id.to_string());
+                            proto_value
+                        });
+                        proto_value.message = waproto::protobuf::MessageField::some({
+                            let mut proto_value = wa::Message::default();
+                            proto_value.conversation = Some(text.to_string());
+                            proto_value
+                        });
+                        proto_value
+                    });
+                    proto_value.msg_order_id = Some(1);
+                    proto_value
+                }];
+                proto_value
+            }];
+            proto_value
+        };
+        let compressed = compress_history_sync(&history_sync);
+        {
+            let mut proto_addition = HistorySyncNotification::default();
+            proto_addition.sync_type = Some(sync_type);
+            proto_addition.file_length = Some(compressed.len() as u64);
+            proto_addition.chunk_order = Some(chunk_order);
+            proto_addition.progress = Some(50);
+            proto_addition.peer_data_request_session_id =
+                Some("synthetic-ondemand-session".to_string());
+            proto_addition.initial_hist_bootstrap_inline_payload = Some(compressed);
+            proto_addition
+        }
+        .into()
+    }
+
+    async fn live_intake_client(
+        fail_capture: bool,
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Arc<HistoryCaptureHook>,
+        Arc<CallHistoryRecorder>,
+        Arc<RecordingAdmission>,
+        wacore::types::events::Subscription,
+    ) {
+        use crate::transport::mock::CapturingMockTransportFactory;
+        use wacore::handshake::NoiseCipher;
+        let admission = Arc::new(RecordingAdmission::new(HistorySyncDecision::Accept));
+        let (client, receiver) =
+            crate::test_utils::create_test_client_with_sync_receiver_and_admission(
+                admission.clone(),
+            )
+            .await;
+        let transport = CapturingMockTransportFactory::new().transport();
+        *client.noise_socket.lock().unwrap() =
+            Some(Arc::new(crate::socket::NoiseSocket::with_observers(
+                client.runtime.clone(),
+                transport.clone(),
+                NoiseCipher::new(&[0; 32]).unwrap(),
+                NoiseCipher::new(&[0; 32]).unwrap(),
+                crate::socket::noise_socket::SendObservers::with_stats(client.stats.clone())
+                    .with_sent_frames(client.sent_frame_tap.clone()),
+            )));
+        client.set_connected_for_test(true);
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "5511000000001:0@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        let hook = Arc::new(HistoryCaptureHook {
+            transport: transport.clone(),
+            fail: fail_capture,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(1),
+            captured: std::sync::Mutex::new(Vec::new()),
+        });
+        hook.release.add_permits(8);
+        client
+            .history_sync_capture_hook
+            .set(hook.clone())
+            .ok()
+            .unwrap();
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        let subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        client.start_sync_task_worker(receiver);
+        (client, transport, hook, recorder, admission, subscription)
+    }
+
+    async fn history_worker_idle(client: &Client) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let listen = client.history_sync_activity.listen();
+                if client.history_sync_activity.tasks() == 0 {
+                    break;
+                }
+                listen.await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn history_sync_event_count(recorder: &CallHistoryRecorder) -> usize {
+        recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&***e, Event::HistorySync(_)))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn on_demand_duplicate_without_durable_capture_still_processes_at_intake() {
+        let (client, transport, hook, recorder, admission, _subscription) =
+            live_intake_client(false).await;
+        let notification = || {
+            live_history_notification(
+                wa::message::HistorySyncType::ON_DEMAND,
+                0,
+                "HISTMSG1",
+                "one",
+            )
+        };
+        client
+            .handle_history_sync("ONDEMAND-LIVE".to_string(), notification())
+            .await;
+        history_worker_idle(&client).await;
+        assert_eq!(hook.captured.lock().unwrap().len(), 1);
+        assert_eq!(history_sync_event_count(&recorder), 1);
+        assert_eq!(history_receipts(&transport, "ONDEMAND-LIVE").await, 1);
+
+        client
+            .handle_history_sync("ONDEMAND-LIVE".to_string(), notification())
+            .await;
+        history_worker_idle(&client).await;
+        // This route never sees the complete wire or the sender identity, so
+        // it fails open and processes the copy again. Coalescing lives on the
+        // durable route, after capture.
+        assert_eq!(hook.captured.lock().unwrap().len(), 2);
+        assert_eq!(history_sync_event_count(&recorder), 2);
+        assert_eq!(history_receipts(&transport, "ONDEMAND-LIVE").await, 2);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        assert_eq!(admission.calls.load(Ordering::Relaxed), 2);
+
+        // A second distinct chunk under the same session is not a duplicate.
+        client
+            .handle_history_sync(
+                "ONDEMAND-CHUNK2".to_string(),
+                live_history_notification(
+                    wa::message::HistorySyncType::ON_DEMAND,
+                    1,
+                    "HISTMSG2",
+                    "two",
+                ),
+            )
+            .await;
+        history_worker_idle(&client).await;
+        assert_eq!(hook.captured.lock().unwrap().len(), 3);
+        assert_eq!(history_sync_event_count(&recorder), 3);
+        assert_eq!(history_receipts(&transport, "ONDEMAND-CHUNK2").await, 1);
+    }
+
+    #[tokio::test]
+    async fn on_demand_duplicate_retries_after_capture_failure() {
+        let (client, transport, hook, recorder, _admission, _subscription) =
+            live_intake_client(true).await;
+        for _ in 0..2 {
+            client
+                .handle_history_sync(
+                    "ONDEMAND-RETRY".to_string(),
+                    live_history_notification(
+                        wa::message::HistorySyncType::ON_DEMAND,
+                        0,
+                        "HISTMSG1",
+                        "one",
+                    ),
+                )
+                .await;
+            history_worker_idle(&client).await;
+        }
+        assert_eq!(
+            hook.captured.lock().unwrap().len(),
+            2,
+            "a copy whose capture was rejected must stay retryable"
+        );
+        assert_eq!(history_sync_event_count(&recorder), 0);
+        assert_eq!(history_receipts(&transport, "ONDEMAND-RETRY").await, 0);
+    }
+
+    #[tokio::test]
+    async fn recent_exact_duplicate_still_processes_at_intake() {
+        let (client, transport, hook, recorder, _admission, _subscription) =
+            live_intake_client(false).await;
+        for _ in 0..2 {
+            client
+                .handle_history_sync(
+                    "RECENT-LIVE".to_string(),
+                    live_history_notification(
+                        wa::message::HistorySyncType::RECENT,
+                        0,
+                        "HISTMSG1",
+                        "one",
+                    ),
+                )
+                .await;
+            history_worker_idle(&client).await;
+        }
+        assert_eq!(hook.captured.lock().unwrap().len(), 2);
+        assert_eq!(history_sync_event_count(&recorder), 2);
+        assert_eq!(history_receipts(&transport, "RECENT-LIVE").await, 2);
+    }
+
     fn compress_history_sync(history_sync: &wa::HistorySync) -> Vec<u8> {
         let raw = history_sync.encode_to_vec();
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -1423,6 +1929,42 @@ mod tests {
         }
     }
 
+    struct PushNameCounter {
+        count: AtomicUsize,
+    }
+
+    impl wacore::types::events::EventHandler for PushNameCounter {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::SelfPushNameUpdated(_)) {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            use wacore::types::events::{EventInterest, EventKind};
+            EventInterest::of(&[EventKind::SelfPushNameUpdated])
+        }
+    }
+
+    fn push_name_chunk_notification() -> HistorySyncNotification {
+        let compressed = compress_history_sync(&{
+            let mut proto_value = wa::HistorySync::default();
+            proto_value.sync_type = wa::history_sync::HistorySyncType::RECENT;
+            proto_value.pushnames = vec![{
+                let mut entry = wa::Pushname::default();
+                entry.id = Some("5511000000001@s.whatsapp.net".into());
+                entry.pushname = Some("Synthetic Name".into());
+                entry
+            }];
+            proto_value
+        });
+        let mut notification = HistorySyncNotification::default();
+        notification.file_length = Some(compressed.len() as u64);
+        notification.sync_type = Some(wa::message::HistorySyncType::RECENT);
+        notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+        notification
+    }
+
     struct HarvestBeforeCallRecorder {
         client: std::sync::Weak<Client>,
         recorder: Arc<CallHistoryRecorder>,
@@ -1438,6 +1980,45 @@ mod tests {
                 assert_eq!(snapshot.nct_salt.as_deref(), Some(&[17; 32][..]));
             }
             wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            wacore::types::events::EventHandler::interest(self.recorder.as_ref())
+        }
+    }
+
+    struct ShutdownOnHistorySync {
+        client: std::sync::Weak<Client>,
+        recorder: Arc<CallHistoryRecorder>,
+    }
+
+    impl wacore::types::events::EventHandler for ShutdownOnHistorySync {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::HistorySync(_))
+                && let Some(client) = self.client.upgrade()
+            {
+                client.signal_shutdown_sync();
+            }
+            wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            wacore::types::events::EventHandler::interest(self.recorder.as_ref())
+        }
+    }
+
+    struct ShutdownAfterFirstCallLog {
+        client: std::sync::Weak<Client>,
+        recorder: Arc<CallHistoryRecorder>,
+    }
+
+    impl wacore::types::events::EventHandler for ShutdownAfterFirstCallLog {
+        fn handle_event(&self, event: Arc<Event>) {
+            let is_call_log = matches!(&*event, Event::CallLogHistory(_));
+            wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+            if is_call_log && let Some(client) = self.client.upgrade() {
+                client.signal_shutdown_sync();
+            }
         }
 
         fn interest(&self) -> wacore::types::events::EventInterest {
@@ -1594,6 +2175,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handler_requested_shutdown_stops_remaining_call_log_dispatch() {
+        let client = crate::test_utils::create_test_client_with_name("call_history_shutdown").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(ShutdownOnHistorySync {
+                client: Arc::downgrade(&client),
+                recorder: recorder.clone(),
+            }))
+            .detach();
+
+        let records = vec![
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            },
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("received".into());
+                proto_value
+            },
+        ];
+        process_call_history_chunk(&client, records, 7).await;
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::HistorySync(_)))
+                .count(),
+            1,
+            "the HistorySync event reaches the handler that requests shutdown"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::CallLogHistory(_)))
+                .count(),
+            0,
+            "no further inline callbacks dispatch after handler-requested shutdown"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_first_call_log_stops_remaining_dispatch() {
+        let client =
+            crate::test_utils::create_test_client_with_name("call_history_shutdown_mid").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(ShutdownAfterFirstCallLog {
+                client: Arc::downgrade(&client),
+                recorder: recorder.clone(),
+            }))
+            .detach();
+
+        let records = vec![
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            },
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("received".into());
+                proto_value
+            },
+        ];
+        process_call_history_chunk(&client, records, 7).await;
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::CallLogHistory(_)))
+                .count(),
+            1,
+            "only the first call-log callback dispatches before shutdown stops the rest"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn transient_shutdown_releases_history_workers_waiting_on_a_full_mailbox() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        let client =
+            crate::test_utils::create_test_client_with_name("call_history_transient_stop").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        // One mailbox slot: the first chunk's HistorySync event fills
+        // it, and both chunks then wait in their section drains
+        // holding every processing permit.
+        let (channel, _receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let records = || {
+            vec![{
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            }]
+        };
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                let records = records();
+                tokio::spawn(async move {
+                    process_call_history_chunk(&client, records, 7).await;
+                })
+            })
+            .collect();
+        crate::test_utils::poll_until("both history workers waiting on the mailbox", || {
+            client.core.event_bus.captured_pending() > 0
+                && client
+                    .history_sync_activity
+                    .processing_permits
+                    .try_acquire_arc()
+                    .is_none()
+        })
+        .await;
+        // A pause/reconnect retires session work without firing the
+        // terminal shutdown signal.
+        client.expect_session_disconnect();
+        client.notify_session_state();
+        for worker in workers {
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+                .await
+                .expect("session worker stops instead of holding its permit")
+                .unwrap();
+        }
+        let permits: Vec<_> = (0..2)
+            .map(|_| {
+                client
+                    .history_sync_activity
+                    .processing_permits
+                    .try_acquire_arc()
+                    .expect("processing permit released for the next connection")
+            })
+            .collect();
+        assert_eq!(permits.len(), 2);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
     async fn call_history_aliases_unknown_fields_and_replayed_chunk_boundaries() {
         let client = crate::test_utils::create_test_client_with_name("call_history_aliases").await;
         client.set_driver_running_for_test(true, Ordering::Relaxed);
@@ -1739,7 +2469,10 @@ mod tests {
             .event_bus
             .subscribe_handler(handler.clone())
             .detach();
-        process_call_history_chunk(
+        // 301 events into the 256-slot default mailbox: the chunk
+        // backpressures instead of dropping, so consume concurrently and
+        // expect every record, in order, with nothing dropped.
+        let process = process_call_history_chunk(
             &client,
             (0..300)
                 .map(|n| {
@@ -1749,12 +2482,19 @@ mod tests {
                 })
                 .collect(),
             4,
-        )
-        .await;
+        );
+        let collect = async {
+            let mut events = Vec::new();
+            while events.len() < 301 {
+                events.push(receiver.recv().await.expect("mailbox open"));
+            }
+            events
+        };
+        let (_, events) = tokio::join!(process, collect);
         let mut calls = Vec::new();
         let mut saw_history = false;
-        while let Ok(event) = receiver.try_recv() {
-            match &*event {
+        for event in &events {
+            match &**event {
                 Event::HistorySync(lazy) => {
                     assert!(calls.is_empty());
                     assert_eq!(lazy.get().unwrap().call_log_records.len(), 300);
@@ -1768,11 +2508,11 @@ mod tests {
             }
         }
         assert!(saw_history);
-        assert!(!calls.is_empty());
+        assert_eq!(calls.len(), 300);
         for (n, id) in calls.iter().enumerate() {
             assert_eq!(id, &format!("call-{n}"));
         }
-        assert!(handler.stats().dropped_full > 0);
+        assert_eq!(handler.stats().dropped_full, 0);
     }
 
     #[tokio::test]
@@ -2683,6 +3423,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_sync_shutdown_after_parse_withholds_dispatch_live_client_delivers_once() {
+        // Aborted run: shutdown lands after parse, before ancillary writes.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let (_, notification) = recent_history_chunk();
+        SHUTDOWN_AFTER_PARSE.with(|requested| requested.set(true));
+        client
+            .process_history_sync_task("HIST_SHUTDOWN_AFTER_PARSE".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            history_sync_event_count(&recorder),
+            0,
+            "shutdown after parse must withhold dispatch"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        assert_eq!(client.history_sync_activity.snapshot().payload_bytes, 0);
+
+        // The same shutdown session still withholds a redelivery: no event,
+        // no duplicate from the aborted run.
+        let (_, notification) = recent_history_chunk();
+        client
+            .process_history_sync_task("HIST_SHUTDOWN_AFTER_PARSE".to_owned(), notification.into())
+            .await;
+        assert_eq!(history_sync_event_count(&recorder), 0);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        drop(_subscription);
+
+        // A live client without shutdown delivers the inert fixture once.
+        // This is a separate delivery on a separate client, not a replay of
+        // the aborted delivery against retained state.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let (_, notification) = recent_history_chunk();
+        client
+            .process_history_sync_task("HIST_RESUMED".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            history_sync_event_count(&recorder),
+            1,
+            "a live run dispatches exactly one event"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        assert_eq!(client.history_sync_activity.snapshot().payload_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_parse_withholds_push_name_update_and_callback() {
+        // Positive control: a live run updates the push name and notifies once.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(PushNameCounter {
+            count: AtomicUsize::new(0),
+        });
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let notification = push_name_chunk_notification();
+        client
+            .process_history_sync_task("HIST_PUSHNAME_LIVE".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            recorder.count.load(Ordering::SeqCst),
+            1,
+            "a live run notifies the push-name update once"
+        );
+        assert_eq!(client.push_name(), "Synthetic Name");
+        drop(_subscription);
+
+        // Shutdown lands after parse, before ancillary writes: no update,
+        // no callback.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(PushNameCounter {
+            count: AtomicUsize::new(0),
+        });
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let notification = push_name_chunk_notification();
+        let initial_push_name = client.push_name();
+        assert_ne!(initial_push_name, "Synthetic Name");
+        SHUTDOWN_AFTER_PARSE.with(|requested| requested.set(true));
+        client
+            .process_history_sync_task("HIST_PUSHNAME_SHUTDOWN".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            recorder.count.load(Ordering::SeqCst),
+            0,
+            "shutdown after parse must withhold the push-name update and its callback"
+        );
+        assert_eq!(client.push_name(), initial_push_name);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
     async fn process_history_sync_task_stores_message_secrets_without_handlers() {
         let client = crate::test_utils::create_test_client_with_name("history_msg_secret").await;
         client
@@ -3429,6 +4260,70 @@ mod tests {
         let stored = backend.get_tc_token("555000998").await.unwrap().unwrap();
         assert_eq!(stored.token, vec![0x01]);
         assert_eq!(stored.sender_timestamp, Some(1500));
+    }
+
+    #[tokio::test]
+    async fn history_secret_store_noop_paths_report_success() {
+        use crate::cache_config::MsgSecretPolicy;
+        let client = seeded_client("seed_noop_success", MsgSecretPolicy::Full).await;
+        let enabled = HistorySecretSeedConfig {
+            enabled: true,
+            policy: MsgSecretPolicy::Full,
+            retention: MsgSecretRetention::default(),
+            now: 0,
+        };
+        assert!(
+            client
+                .store_history_sync_msg_secret_entries(Vec::new(), enabled)
+                .await,
+            "an empty seed batch writes nothing and succeeds"
+        );
+        let entry = MsgSecretEntry {
+            chat: "5511777776666@s.whatsapp.net".into(),
+            sender: "5511777776666@s.whatsapp.net".into(),
+            msg_id: "M".into(),
+            secret: [0x44; 32],
+            expires_at: 0,
+            message_ts: 0,
+        };
+        let seed_disabled = HistorySecretSeedConfig {
+            enabled: false,
+            ..enabled
+        };
+        assert!(
+            client
+                .store_history_sync_msg_secret_entries(vec![entry.clone()], seed_disabled)
+                .await,
+            "the opt-out seed path writes nothing and succeeds"
+        );
+        let policy_disabled = HistorySecretSeedConfig {
+            enabled: true,
+            policy: MsgSecretPolicy::Disabled,
+            ..enabled
+        };
+        assert!(
+            client
+                .store_history_sync_msg_secret_entries(vec![entry], policy_disabled)
+                .await,
+            "a non-persisting policy writes nothing and succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_candidate_with_unparseable_id_does_not_block_completion() {
+        let client =
+            crate::test_utils::create_test_client_with_name("history_tctoken_bad_id").await;
+        assert!(
+            client
+                .store_tc_token_candidate(TcTokenCandidate {
+                    id: "not a jid".into(),
+                    tc_token: smallvec::smallvec![0x01],
+                    tc_token_timestamp: 1000,
+                    tc_token_sender_timestamp: None,
+                })
+                .await,
+            "an ignored candidate must not make the copy look incomplete"
+        );
     }
 }
 

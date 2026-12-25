@@ -10,7 +10,9 @@ use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeRef};
 
 use crate::time::from_secs;
-use crate::types::call::{CallAction, CallActionTag, CallAudioCodec, IncomingCall, VideoState};
+use crate::types::call::{
+    CallAction, CallActionTag, CallAudioCodec, ElsewhereOutcome, IncomingCall, VideoState,
+};
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -47,6 +49,8 @@ pub enum CallParseError {
     MissingCallCreator { node: String },
     #[error("<video> missing or non-numeric 'state'")]
     InvalidVideoState,
+    #[error("<mute_v2> missing or invalid 'mute-state'")]
+    InvalidMuteState,
     #[error("{0}")]
     Group(#[source] crate::error::BoxedErrorSource<super::group_call::GroupCallParseError>),
 }
@@ -111,8 +115,15 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         return Err(CallParseError::MissingTimestamp);
     };
     // Server-set presence flag marking an offline-queue replay (WA Web `hasAttr("offline")`), the
-    // same idiom we already use for messages/receipts. NOT the `e` attr, which is an offer timestamp.
+    // same idiom we already use for messages/receipts. Informational: WA Web does not gate ringing
+    // on it.
     let offline = attrs.optional_string("offline").is_some();
+    // Seconds spent in the offline queue (WA Web `maybeAttrTime("e")`, kept as `queuedMs`).
+    // Read leniently: it only decides whether a replayed offer still rings, so a malformed value
+    // is treated as absent (WA Web's default of 0) instead of failing the whole stanza.
+    let queued_secs = attrs
+        .optional_string("e")
+        .and_then(|secs| secs.parse::<u64>().ok());
 
     attrs
         .finish()
@@ -122,6 +133,25 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         })?;
 
     let is_offer = action_tag == CallActionTag::Offer;
+    // WA Web's offer parser reads `is_call_ended` and its route marks such an offer stale, so it
+    // never rings (`WAWebVoipCallOfferStanzaParser`, `WAWebVoipIncomingOfferRoute`). The same
+    // parser keeps the `terminate_reason` that says how the call ended -- on the <offer> itself,
+    // or on its <terminate_hint> child when one is present -- and WA Web's stale-offer call log
+    // maps `accepted_elsewhere` / `rejected_elsewhere` to those outcomes rather than missed
+    // (`WAWebVoipStaleOfferMissedCallFieldstats`). Dropping it would report a call another of
+    // this account's devices answered as missed, which the live <terminate> form avoids.
+    let call_ended = is_offer
+        && child
+            .attrs()
+            .optional_string("is_call_ended")
+            .is_some_and(|value| value == "1");
+    let terminate_reason = call_ended
+        .then(|| match child.get_optional_child("terminate_hint") {
+            Some(hint) => hint.attrs().optional_string("terminate_reason"),
+            None => child.attrs().optional_string("terminate_reason"),
+        })
+        .flatten()
+        .map(|reason| reason.into_owned());
     let caller_username = if is_offer {
         child
             .attrs()
@@ -172,6 +202,9 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_recipient(recipient)
         .maybe_timestamp(timestamp)
         .offline(offline)
+        .call_ended(call_ended)
+        .maybe_terminate_reason(terminate_reason)
+        .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
         .maybe_caller_username(caller_username)
@@ -470,6 +503,19 @@ fn parse_action(
                 transport_message_type,
             }
         }
+        CallActionTag::MuteV2 => {
+            let muted = match attrs.optional_string("mute-state").as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => return Err(CallParseError::InvalidMuteState),
+            };
+            finish_call_attrs(&mut attrs, "mute_v2")?;
+            CallAction::MuteV2 {
+                call_id,
+                call_creator,
+                muted,
+            }
+        }
         CallActionTag::RelayLatency => {
             finish_call_attrs(&mut attrs, "relaylatency")?;
             CallAction::RelayLatency {
@@ -747,6 +793,17 @@ pub const TERMINATE_REASON_ACCEPTED_ELSEWHERE: &str = "accepted_elsewhere";
 pub const TERMINATE_REASON_REJECTED_ELSEWHERE: &str = "rejected_elsewhere";
 pub const TERMINATE_REASON_TIMEOUT: &str = "timeout";
 pub const TERMINATE_REASON_GROUP_CALL_ENDED: &str = "group_call_ended";
+
+/// The elsewhere outcome a terminate reason names, if any. One table for both wire forms of the
+/// same fact -- a live `<terminate reason=...>` dismissing a ringing device and an already-ended
+/// offer's `terminate_reason` -- so the two can never drift into different call-log outcomes.
+pub fn elsewhere_outcome(reason: Option<&str>) -> Option<ElsewhereOutcome> {
+    match reason {
+        Some(TERMINATE_REASON_ACCEPTED_ELSEWHERE) => Some(ElsewhereOutcome::Accepted),
+        Some(TERMINATE_REASON_REJECTED_ELSEWHERE) => Some(ElsewhereOutcome::Rejected),
+        _ => None,
+    }
+}
 
 /// `<reject reason>` wire token for a device that cannot take the call - already in a call, or a
 /// companion that does not do voice at all. It is a statement about ONE DEVICE, not the callee's
@@ -2597,21 +2654,126 @@ mod tests {
                 .offline
         );
 
-        // A live offer has no `offline` attr. The `e` attr (an offer timestamp) must NOT be mistaken
+        // A live offer has no `offline` attr. The `e` attr (seconds queued) must NOT be mistaken
         // for the offline flag -- regression guard against the old `optional_string("e")` bug.
         let online_node = NodeBuilder::new("call")
             .attr("from", fake_caller_lid())
             .attr("id", "S")
             .attr("t", "1766847151")
-            .attr("e", "1766847151")
+            .attr("e", "4")
             .children([offer_builder_base().build()])
             .build();
-        assert!(
-            !parse_call_stanza(&as_ref(&online_node))
-                .unwrap()
-                .unwrap()
-                .offline
+        let online = parse_call_stanza(&as_ref(&online_node)).unwrap().unwrap();
+        assert!(!online.offline);
+        assert_eq!(online.queued_secs, Some(4));
+    }
+
+    #[test]
+    fn offer_freshness_follows_queued_seconds_not_offline_flag() {
+        // WA Web: `e` is seconds queued (`queuedMs` in WAWebVoipCallOfferStanzaParser) and an
+        // offer is fresh iff e < 30 s (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer). The
+        // `offline` flag is parsed but does not gate ringing.
+        let offer = |offline: bool, e: Option<&str>| {
+            let mut call = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "S")
+                .attr("t", "1766847151");
+            if offline {
+                call = call.attr("offline", "0");
+            }
+            if let Some(e) = e {
+                call = call.attr("e", e);
+            }
+            let node = call.children([offer_builder_base().build()]).build();
+            parse_call_stanza(&as_ref(&node)).unwrap().unwrap()
+        };
+        assert!(!offer(true, Some("3")).queued_too_long());
+        assert!(!offer(true, None).queued_too_long());
+        assert!(!offer(false, Some("29")).queued_too_long());
+        assert!(offer(true, Some("30")).queued_too_long());
+        assert!(offer(false, Some("600")).queued_too_long());
+        // A malformed `e` reads as absent instead of failing the stanza.
+        let malformed = offer(true, Some("soon"));
+        assert_eq!(malformed.queued_secs, None);
+        assert!(!malformed.queued_too_long());
+        assert_eq!(offer(false, Some("-5")).queued_secs, None);
+    }
+
+    #[test]
+    fn ended_offer_flag() {
+        // An offer marked `is_call_ended="1"` is the record of a call that already ended. WA Web's
+        // offer parser reads the flag and its route never rings such an offer; it also keeps the
+        // `terminate_reason`, from the <offer> or its <terminate_hint> child, so ingress can tell
+        // a call another device answered from a missed one.
+        let parse = |offer: NodeBuilder| {
+            let node = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "S")
+                .attr("t", "1766847151")
+                .children([offer.build()])
+                .build();
+            parse_call_stanza(&as_ref(&node)).unwrap().unwrap()
+        };
+
+        let ended = parse(
+            offer_builder_base()
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "accepted_elsewhere"),
         );
+        assert!(ended.call_ended);
+        assert_eq!(
+            ended.terminate_reason.as_deref(),
+            Some("accepted_elsewhere")
+        );
+
+        // WA Web reads the reason off <terminate_hint> when one is present, over the offer attr.
+        let hinted = parse(
+            offer_builder_base()
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "timeout")
+                .children([NodeBuilder::new("terminate_hint")
+                    .attr("terminate_reason", "rejected_elsewhere")
+                    .build()]),
+        );
+        assert_eq!(
+            hinted.terminate_reason.as_deref(),
+            Some("rejected_elsewhere")
+        );
+
+        let reasonless = parse(offer_builder_base().attr("is_call_ended", "1"));
+        assert!(reasonless.call_ended);
+        assert_eq!(reasonless.terminate_reason, None);
+
+        // A live offer carries no terminate reason, whatever attrs it happens to bear.
+        let live = parse(offer_builder_base().attr("terminate_reason", "accepted_elsewhere"));
+        assert!(!live.call_ended);
+        assert_eq!(live.terminate_reason, None);
+    }
+
+    #[test]
+    fn mute_v2_round_trips_through_the_parser() {
+        for muted in [true, false] {
+            let node = build_mute_v2("CID", &fake_caller_lid(), &fake_caller_lid(), "W", muted);
+            let mut node = node;
+            node.attrs.insert("from", fake_caller_lid());
+            node.attrs.insert("t", "1766847151");
+            let call = parse_call_stanza(&as_ref(&node)).unwrap().unwrap();
+            assert!(matches!(
+                call.action,
+                CallAction::MuteV2 { muted: parsed, .. } if parsed == muted
+            ));
+        }
+        let bad = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "S")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("mute_v2")
+                .attr("call-id", "CID")
+                .attr("call-creator", fake_caller_lid())
+                .attr("mute-state", "2")
+                .build()])
+            .build();
+        assert!(parse_call_stanza(&as_ref(&bad)).is_err());
     }
 
     #[test]

@@ -45,6 +45,7 @@ fn x3dh_initiator(b: divan::Bencher, one_time: bool) {
             .sign(&remote_identity.private, &signed, &mut Fixed)
             .expect("signed fixture prekey"),
         remote_one_time_pre_key: one_time.then(|| (4, key_pair(6).public)),
+        remote_kyber_pre_key: None,
         base_key: key_pair(2),
     };
     b.bench_local(|| {

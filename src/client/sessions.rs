@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use wacore::libsignal::protocol::{
-    IdentityChange, PreKeyBundle, SignalProtocolError, UsePQRatchet, process_prekey_bundle,
+    IdentityChange, PreKeyBundle, ProtocolAddress, SignalProtocolError, UsePQRatchet,
+    process_prekey_bundle,
 };
 use wacore::libsignal::store::SessionStore;
 use wacore::stats::UnkeyableDevice;
@@ -36,7 +37,8 @@ pub enum StartupSyncError {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum SessionEnsureError {
+#[non_exhaustive]
+pub enum SessionEnsureError {
     #[error("{0}")]
     PreKeyFetch(#[from] crate::prekeys::PreKeyFetchError),
     #[error("{0}")]
@@ -76,19 +78,50 @@ struct EnsureSlot {
 
 /// Which addresses are currently having a session established, keyed by
 /// protocol address. See [`Client::ensure_inflight`] for why this exists.
+type EnsureSlots = std::collections::HashMap<Box<str>, EnsureSlot>;
+
+#[derive(Clone, Copy)]
+enum EnsureScope {
+    Classic,
+    Pq,
+}
+
+impl EnsureScope {
+    fn address(self, jid: &Jid) -> Option<ProtocolAddress> {
+        let ordinary = jid.to_protocol_address();
+        match self {
+            Self::Classic => Some(ordinary),
+            Self::Pq => wacore::types::jid::pq_session_address(&ordinary),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EnsureRegistry {
-    inflight: std::sync::Mutex<std::collections::HashMap<Box<str>, EnsureSlot>>,
+    inflight: std::sync::Mutex<EnsureSlots>,
 }
 
 /// How one `ensure` pass split its input against what was already in flight.
-struct EnsureReservation {
+pub(crate) struct EnsureReservation {
     /// Claimed by this caller: probed and, if needed, fetched here.
-    owned: Vec<Jid>,
+    pub(crate) owned: Vec<Jid>,
     /// Left to another caller's in-flight ensure, with the slot to wait on.
     deferred: Vec<(Jid, EnsureSlot)>,
     /// `None` when nothing was claimed.
     lease: Option<EnsureLease>,
+}
+
+impl EnsureReservation {
+    pub(crate) fn complete(&mut self, jids: &[Jid]) {
+        if let Some(lease) = &mut self.lease {
+            lease.mark_completed(jids);
+        }
+    }
+
+    pub(crate) async fn wait(self) -> Vec<Jid> {
+        drop(self.lease);
+        await_leaders(self.deferred).await
+    }
 }
 
 /// One address this caller claimed.
@@ -111,6 +144,7 @@ struct EnsureClaim {
 /// its first await and cannot leave a claim behind.
 struct EnsureLease {
     registry: Arc<EnsureRegistry>,
+    scope: EnsureScope,
     claims: Vec<EnsureClaim>,
 }
 
@@ -120,11 +154,11 @@ impl EnsureLease {
     fn mark_completed(&mut self, jids: &[Jid]) {
         let mut finished = Vec::with_capacity(jids.len());
         for jid in jids {
-            let address = jid.to_protocol_address_string();
-            if let Some(claim) = self
-                .claims
-                .iter()
-                .find(|claim| claim.address.as_ref() == address)
+            if let Some(address) = self.scope.address(jid)
+                && let Some(claim) = self
+                    .claims
+                    .iter()
+                    .find(|claim| claim.address.as_ref() == address.as_str())
             {
                 finished.push(claim.address.clone());
             }
@@ -137,7 +171,7 @@ impl EnsureLease {
         //
         // Retired here rather than at the lease's drop for the same reason: a
         // claim that outlives its work is a claim a later caller joins.
-        self.registry.complete_and_retire(&finished, &self.claims);
+        self.registry.retire(&finished, &self.claims, true);
 
         for address in &finished {
             if let Some(claim) = self
@@ -159,7 +193,7 @@ impl Drop for EnsureLease {
             .filter(|claim| claim.release.is_some())
             .map(|claim| claim.address.clone())
             .collect();
-        self.registry.retire(&outstanding, &self.claims);
+        self.registry.retire(&outstanding, &self.claims, false);
     }
 }
 
@@ -170,8 +204,14 @@ impl EnsureRegistry {
     /// Synchronous and taken in one lock, so two callers racing over the same
     /// address cannot both come away as leader.
     fn reserve(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
-        use wacore::types::jid::JidExt;
+        self.reserve_in(EnsureScope::Classic, jids)
+    }
 
+    pub(crate) fn reserve_pq(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
+        self.reserve_in(EnsureScope::Pq, jids)
+    }
+
+    fn reserve_in(self: &Arc<Self>, scope: EnsureScope, jids: &[Jid]) -> EnsureReservation {
         let mut owned = Vec::with_capacity(jids.len());
         let mut claims = Vec::with_capacity(jids.len());
         let mut deferred = Vec::new();
@@ -179,8 +219,11 @@ impl EnsureRegistry {
         {
             let mut inflight = self.map();
             for jid in jids {
-                let address = jid.to_protocol_address_string().into_boxed_str();
-                match inflight.entry(address) {
+                let Some(address) = scope.address(jid) else {
+                    owned.push(jid.clone());
+                    continue;
+                };
+                match inflight.entry(address.as_str().into()) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         deferred.push((jid.clone(), entry.get().clone()));
                     }
@@ -204,6 +247,7 @@ impl EnsureRegistry {
 
         let lease = (!claims.is_empty()).then(|| EnsureLease {
             registry: self.clone(),
+            scope,
             claims,
         });
         EnsureReservation {
@@ -219,7 +263,7 @@ impl EnsureRegistry {
     /// lookups and removals on already-owned values — so a poisoned lock would
     /// mean a panic from elsewhere, and honouring it would strand every address
     /// registered at that moment with no way to ever re-claim them.
-    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Box<str>, EnsureSlot>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, EnsureSlots> {
         self.inflight
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -232,16 +276,7 @@ impl EnsureRegistry {
     /// which leaves the lease's later drop running against a map another caller
     /// may have re-entered. Removing by address alone would evict that
     /// caller's live claim and let a third one fetch alongside it.
-    fn retire(&self, addresses: &[Box<str>], claims: &[EnsureClaim]) {
-        self.retire_inner(addresses, claims, false);
-    }
-
-    /// [`retire`](Self::retire), publishing completion under the same lock.
-    fn complete_and_retire(&self, addresses: &[Box<str>], claims: &[EnsureClaim]) {
-        self.retire_inner(addresses, claims, true);
-    }
-
-    fn retire_inner(&self, addresses: &[Box<str>], claims: &[EnsureClaim], complete: bool) {
+    fn retire(&self, addresses: &[Box<str>], claims: &[EnsureClaim], complete: bool) {
         if addresses.is_empty() {
             return;
         }
@@ -250,11 +285,11 @@ impl EnsureRegistry {
             let Some(claim) = claims.iter().find(|claim| &claim.address == address) else {
                 continue;
             };
-            if let std::collections::hash_map::Entry::Occupied(entry) =
-                inflight.entry(address.clone())
-                && Arc::ptr_eq(&entry.get().completed, &claim.completed)
+            if inflight
+                .get(address.as_ref())
+                .is_some_and(|slot| Arc::ptr_eq(&slot.completed, &claim.completed))
             {
-                entry.remove();
+                inflight.remove(address.as_ref());
             }
             if complete {
                 claim.completed.store(true, Ordering::Release);
@@ -281,6 +316,22 @@ impl EnsureRegistry {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn pq_completion_does_not_satisfy_classic_waiters() {
+    let registry = Arc::new(EnsureRegistry::default());
+    let peers = [Jid::lid("100000000000089")];
+    let classic = registry.reserve(&peers);
+    let classic_waiter = registry.reserve(&peers);
+    let mut pq = registry.reserve_pq(&peers);
+    assert_eq!(pq.owned.as_slice(), &peers);
+    let pq_waiter = registry.reserve_pq(&peers);
+    pq.complete(&peers);
+    assert!(pq_waiter.wait().await.is_empty());
+    drop(classic);
+    assert_eq!(classic_waiter.wait().await.as_slice(), &peers);
+}
+
 /// Wait for every leader we deferred to, and report back the addresses whose
 /// leader died without doing the work. A closed channel is the only outcome
 /// there is: leaders never send, they drop.
@@ -293,6 +344,13 @@ async fn await_leaders(deferred: Vec<(Jid, EnsureSlot)>) -> Vec<Jid> {
         }
     }
     abandoned
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionInstallMode {
+    IfMissing,
+    Replace,
+    ReplacePqAndInvalidateClassic,
 }
 
 impl Client {
@@ -343,15 +401,95 @@ impl Client {
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut StdRng,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let signal_address = jid.to_protocol_address();
-        let _account_guard = self.lock_companion_account(jid).await;
+        self.install_classic_prekey_bundle(jid, bundle, adapter, rng, SessionInstallMode::Replace)
+            .await
+    }
+
+    pub(crate) async fn install_classic_prekey_bundle(
+        &self,
+        jid: &Jid,
+        bundle: &PreKeyBundle,
+        adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+        rng: &mut StdRng,
+        mode: SessionInstallMode,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let classic;
+        let bundle = if bundle.has_kyber_pre_key() {
+            classic = bundle.clone().without_kyber_pre_key();
+            &classic
+        } else {
+            bundle
+        };
+        self.install_prekey_bundle_at(jid, &jid.to_protocol_address(), bundle, adapter, rng, mode)
+            .await
+    }
+
+    /// [`Self::install_prekey_bundle_cached`] at a scoped session address,
+    /// such as the PQ session of `jid`. In `IfMissing` mode, a session that
+    /// another task installed first is kept: concurrent first sends then
+    /// share one session instead of replacing each other's.
+    pub(crate) async fn install_prekey_bundle_at(
+        &self,
+        jid: &Jid,
+        signal_address: &ProtocolAddress,
+        bundle: &PreKeyBundle,
+        adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+        rng: &mut StdRng,
+        mode: SessionInstallMode,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        // `check_prekey_account_identity` reads the account anchor, which
+        // recovery replaces under the ordinary primary lock. A companion takes
+        // that lock here; a primary installed at a scoped (PQ) address takes
+        // it too, before its own lock, as PQ locks always come after classic
+        // ones.
+        let ordinary = jid.to_protocol_address();
+        let scoped = signal_address.as_str() != ordinary.as_str();
+        let invalidate_classic =
+            scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
+        let _account_guard = if jid.device == 0 && scoped {
+            Some(
+                self.session_lock_for(ordinary.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            )
+        } else {
+            self.lock_companion_account(jid).await
+        };
+        let classic_guard = if scoped
+            && jid.device != 0
+            && (invalidate_classic || mode == SessionInstallMode::IfMissing)
+        {
+            Some(
+                self.session_lock_for(ordinary.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            )
+        } else {
+            None
+        };
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
+
+        if mode == SessionInstallMode::IfMissing {
+            let backend = self.persistence_manager.backend_ref();
+            for address in std::iter::once(signal_address).chain(scoped.then_some(&ordinary)) {
+                if self
+                    .signal_cache
+                    .has_session(address, backend)
+                    .await
+                    .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+                {
+                    return Ok(IdentityChange::NewOrUnchanged);
+                }
+            }
+        }
 
         self.check_prekey_account_identity(jid, bundle).await?;
 
         let identity_change = process_prekey_bundle(
-            &signal_address,
+            signal_address,
             &mut adapter.session_store,
             &mut adapter.identity_store,
             bundle,
@@ -360,7 +498,13 @@ impl Client {
         )
         .await?;
 
+        // The classic ratchet can still carry the retired registration or identity.
+        if invalidate_classic || (scoped && jid.device == 0 && identity_change.is_changed()) {
+            self.signal_cache.delete_session(&ordinary).await;
+        }
+
         drop(session_guard);
+        drop(classic_guard);
         if identity_change.is_changed() {
             self.react_to_local_identity_change(jid, identity_change);
         }
@@ -530,7 +674,7 @@ impl Client {
             );
             self.clear_offline_receipt_buffer();
         }
-        self.core.event_bus.dispatch(Event::OfflineSyncCompleted(
+        self.dispatch_guaranteed_detached(Event::OfflineSyncCompleted(
             OfflineSyncCompleted::builder().count(count).build(),
         ));
         // Notified last, so a waiter that wakes on it can already see the
@@ -655,10 +799,16 @@ impl Client {
         // which on a reconnect-heavy month is a task per reconnect sitting on a
         // connection that no longer exists.
         //
-        // The shutdown arm deliberately does NOT complete the sync: completion
-        // is a claim about a live connection's backlog, and the timeout path
-        // below is the only place entitled to make it (behind the same
-        // generation guard it always had).
+        // Neither arm completes the sync: completion is a claim about a live
+        // connection's backlog, and only the end marker or the inactivity
+        // watchdog (`offline_resume`) is entitled to make it. This wait is a
+        // total-duration bound for its callers, not the drain's own deadline —
+        // WA Web's `OFFLINE_STANZA_TIMEOUT_MS` is an inactivity `ShiftTimer`
+        // that every offline stanza shifts, so a healthy drain of a large
+        // backlog runs well past 60s of wall time. Completing here used to
+        // truncate exactly that drain: aggregate receipts went out, further
+        // `offline_batch` continuations were refused, and the rest of the
+        // backlog stayed on the server until a future reconnect.
         let waited = wacore::runtime::timeout(&*self.runtime, timeout, async {
             futures::select! {
                 _ = offline_fut.fuse() => Wake::Sync,
@@ -668,7 +818,7 @@ impl Client {
         .await;
 
         match waited {
-            Ok(Wake::Sync) => return,
+            Ok(Wake::Sync) => {}
             Ok(Wake::ConnectionEnded) => {
                 log::debug!(
                     target: "Client/OfflineSync",
@@ -676,72 +826,27 @@ impl Client {
                     wait_generation,
                     self.connection_generation.load(Ordering::Acquire),
                 );
-                return;
             }
-            Err(_) => {}
-        }
-
-        // Guard: don't complete sync for a stale connection generation.
-        // A reconnect may have happened while we were waiting, making this
-        // timeout belong to the old connection.
-        if self.connection_generation.load(Ordering::Acquire) != wait_generation
-            || self.expected_session_disconnect(Ordering::Relaxed)
-        {
-            log::debug!(
-                target: "Client/OfflineSync",
-                "Offline sync timeout ignored: connection generation changed or disconnected",
-            );
-            return;
-        }
-
-        let processed = self
-            .offline_sync_metrics
-            .processed_messages
-            .load(Ordering::Acquire);
-        let expected = self
-            .offline_sync_metrics
-            .total_messages
-            .load(Ordering::Acquire);
-        log::warn!(
-            target: "Client/OfflineSync",
-            "Offline sync timed out after {:?} (processed {} of {} items); marking sync complete",
-            timeout,
-            processed,
-            expected,
-        );
-        self.complete_offline_sync_for_generation(
-            i32::try_from(processed).unwrap_or(i32::MAX),
-            wait_generation,
-        )
-        .await;
-        // The finisher runs as a spawned task; keep this helper's contract
-        // that live state is in place when it returns (callers start
-        // session/send work right after). Ticked so a reconnect or
-        // shutdown mid-commit cannot strand this waiter, and bounded by a
-        // second `timeout` window: when the marker-triggered finisher was
-        // ALREADY running and its tail commit/hook is stuck, the
-        // complete_offline_sync above started nothing, and an unbounded
-        // wait here would defeat this helper's whole point — callers
-        // proceed and the finisher keeps running in the background.
-        let deadline = self.runtime.monotonic_time() + timeout;
-        loop {
-            let listener = self.offline_sync_notifier.listen();
-            if self.offline_sync_completed.load(Ordering::Acquire)
-                || self.connection_generation.load(Ordering::Acquire) != wait_generation
-                || self.expected_session_disconnect(Ordering::Relaxed)
-            {
-                return;
-            }
-            if self.runtime.monotonic_time() >= deadline {
+            Err(_) => {
+                // Give up waiting, not on the drain: the end marker or the
+                // inactivity watchdog completes the sync whenever it settles,
+                // and continuations stay allowed meanwhile.
+                let processed = self
+                    .offline_sync_metrics
+                    .processed_messages
+                    .load(Ordering::Acquire);
+                let expected = self
+                    .offline_sync_metrics
+                    .total_messages
+                    .load(Ordering::Acquire);
                 log::warn!(
                     target: "Client/OfflineSync",
-                    "Drain finisher still running {:?} after the offline sync timeout; proceeding without it",
+                    "Offline sync still draining after {:?} (processed {} of {} items); proceeding without marking it complete",
                     timeout,
+                    processed,
+                    expected,
                 );
-                return;
             }
-            let _ =
-                wacore::runtime::timeout(&*self.runtime, Duration::from_secs(1), listener).await;
         }
     }
 
@@ -1165,11 +1270,12 @@ impl Client {
 
         for jid in jids {
             if let Some(bundle) = prekey_bundles.bundles.get(jid) {
-                match Box::pin(self.install_prekey_bundle_cached(
+                match Box::pin(self.install_classic_prekey_bundle(
                     jid,
                     bundle,
                     &mut adapter,
                     &mut rng,
+                    SessionInstallMode::IfMissing,
                 ))
                 .await
                 {
@@ -1427,6 +1533,34 @@ mod tests {
             ],
         )
         .await;
+
+        // The refused primary spends cold identity recovery (single bundle,
+        // then the identity query) before the fetch verdict lands. Refuse
+        // both so the recovery verdict is the same drop.
+        for index in [1, 2] {
+            let query = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let query_id = query
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            let code = if index == 1 { "406" } else { "404" };
+            let response = NodeBuilder::new("iq")
+                .attr("id", query_id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", NodeValue::Jid(primary.clone()))
+                        .children([NodeBuilder::new("error")
+                            .attr("code", code)
+                            .attr("text", "item-not-found")
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &query_id, &response).await;
+        }
 
         let err = fetch
             .await

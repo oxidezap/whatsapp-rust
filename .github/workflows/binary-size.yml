@@ -12,7 +12,7 @@ on:
         description: Pinned Rust version for a main baseline; alternate compilers do not publish graphs
         required: false
         type: string
-        default: 1.100.0
+        default: 1.100.1
 
 concurrency:
   # head_ref alone could collide across forks; the PR number is unique.
@@ -20,17 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUSTUP_TOOLCHAIN: 1.100.0
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: "3.25.3"
-  SCCACHE_VERSION: "v0.19.0"
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
-  # The target dir is restored fresh each run (Swatinem cache), so incremental
-  # state is always cold and only bloats artifacts; worse, sccache refuses to
-  # cache incremental compilations, so leaving it on excludes the workspace
-  # crates from caching entirely.
-  CARGO_INCREMENTAL: "0"
   CARGO_BLOAT_VERSION: "0.12.1"
   CARGO_LLVM_LINES_VERSION: "0.4.46"
 
@@ -52,40 +43,41 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          export-toolchain: 'true'
 
       - name: Install tools (protoc, cargo-binstall)
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-binstall
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ${{ runner.os }}-cargo-binary-size
-          cache-targets: "true"
+          cache-generation: rust-ci-binary-size
+          incremental: 'false'
+          wrap-cargo: 'true'
 
       # Keep the bootstrap executable when switching to an older PR tree.
       - name: Build size workflow tooling
         run: |
-          cargo build --locked -p whatsapp-xtask
+          mbx build --locked -p whatsapp-xtask
           install -m 755 target/debug/whatsapp-xtask "$RUNNER_TEMP/size-xtask"
 
       # measure_binary_size builds an example, which pulls the cpal dev-dependency (alsa-sys).
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev unzip
-      - name: Measure frozen stacked base
-        if: github.event.pull_request.base.ref != 'main'
+      - name: Download validated PR base measurement
+        id: baseline
+        if: github.event.pull_request.base.ref == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline --out-dir "$RUNNER_TEMP/size-base"'
+      # A main push can still be queued. Build the exact base first so
+      # failure diagnostics always inspect the PR binary left by the next build.
+      - name: Measure frozen PR base
+        if: steps.baseline.outputs.available != 'true'
         env:
           HEAD_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -95,15 +87,11 @@ jobs:
       - name: Prepare frozen PR comparison
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-prepare'
       - name: Measure binary size
+        id: measure
         run: |
           "$RUNNER_TEMP/size-xtask" ci measure-binary-size --gate-only --out-dir size-out --event-head "$HEAD_SHA"
           git diff --exit-code
 
-      - name: Download validated PR base measurement
-        if: github.event.pull_request.base.ref == 'main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline --out-dir "$RUNNER_TEMP/size-base"'
       # Informational (job summary); the real gate is the report script below.
       # Tolerates the window before the first push run creates the series.
       - name: Compare against gh-pages series
@@ -136,14 +124,14 @@ jobs:
         run: |
           "$RUNNER_TEMP/size-xtask" ci binary-size-report --head size-out --out-dir size-out
           "$RUNNER_TEMP/size-xtask" ci workflow append-summary size-out/report.md
-      # This probe selects diagnostics; the unconditional final enforcement
-      # below still fails the job on the canonical size-out/gate.txt result.
+      # The probe selects diagnostics. The final step enforces the same gate
+      # even if a later upload, comment or diagnostic step fails.
       - name: Check whether size diagnostics are needed
         id: budget
         continue-on-error: true
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
       - name: Upload size artifacts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: size-metrics
@@ -159,8 +147,6 @@ jobs:
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-comment'
       - name: Install cargo-bloat and cargo-llvm-lines for a failed budget
         if: ${{ !cancelled() && steps.budget.outcome == 'failure' }}
-        env:
-          RUSTC_WRAPPER: ""
         run: >
           cargo binstall --no-confirm
           cargo-bloat@${{ env.CARGO_BLOAT_VERSION }}
@@ -179,7 +165,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Enforce size budget
-        if: ${{ always() && !cancelled() }}
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
   binary-size-push:
     # Dispatch only publishes from main so stray branches can't pollute the series.
@@ -193,21 +179,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          export-toolchain: 'true'
 
       - name: Validate measurement toolchain
         id: compiler
         env:
           REQUESTED_TOOLCHAIN: ${{ inputs.toolchain }}
           DEFAULT_SIZE_TOOLCHAIN: ${{ env.RUSTUP_TOOLCHAIN }}
-          RUSTC_WRAPPER: ""
         run: cargo run --locked --quiet -p whatsapp-xtask -- ci workflow size-toolchain
 
       - name: Install measurement toolchain
         if: steps.compiler.outputs.toolchain != env.RUSTUP_TOOLCHAIN
-        uses: dtolnay/rust-toolchain@master
+        uses: ./.github/actions/rust-toolchain
         with:
           toolchain: ${{ steps.compiler.outputs.toolchain }}
 
@@ -217,27 +202,18 @@ jobs:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-binstall
 
       - name: Install cargo-bloat and cargo-llvm-lines
-        env:
-          # binstall can fall back to compilation before sccache is installed.
-          RUSTC_WRAPPER: ""
         run: >
           cargo binstall --no-confirm
           cargo-bloat@${{ env.CARGO_BLOAT_VERSION }}
           cargo-llvm-lines@${{ env.CARGO_LLVM_LINES_VERSION }}
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ${{ runner.os }}-cargo-binary-size
-          cache-targets: "true"
+          cache-generation: rust-ci-binary-size
+          toolchain: ${{ steps.compiler.outputs.toolchain }}
+          incremental: 'false'
+          wrap-cargo: 'true'
 
       # measure_binary_size builds an example, which pulls the cpal dev-dependency (alsa-sys).
       - name: Install ALSA dev headers

@@ -220,6 +220,34 @@ impl TestClient {
     }
 
     async fn connect_inner(prefix: &str, push_name: Option<String>) -> anyhow::Result<Self> {
+        Self::connect_with_http(prefix, push_name, UreqHttpClient::new()).await
+    }
+
+    /// Pair a fresh client with cold HTTP connections for the startup benchmark.
+    pub async fn connect_unpooled(prefix: &str) -> anyhow::Result<Self> {
+        // Concurrent downloads can reuse a socket only if another request
+        // has already finished, varying TLS work even for identical fixtures.
+        let agent = ureq::Agent::config_builder()
+            .input_buffer_size(16 * 1024)
+            .output_buffer_size(16 * 1024)
+            .max_idle_connections(0)
+            .timeout_connect(Some(tokio::time::Duration::from_secs(10)))
+            .tls_config(UreqHttpClient::tls_config_builder().build())
+            .build()
+            .new_agent();
+        Self::connect_with_http(
+            prefix,
+            Some(unique_push_name(prefix)),
+            UreqHttpClient::with_agent(agent),
+        )
+        .await
+    }
+
+    async fn connect_with_http(
+        prefix: &str,
+        push_name: Option<String>,
+        http: UreqHttpClient,
+    ) -> anyhow::Result<Self> {
         let transport_factory = TokioWebSocketTransportFactory::new().with_url(mock_server_url());
         let (event_handler, event_rx) = ChannelEventHandler::new();
 
@@ -227,7 +255,7 @@ impl TestClient {
         let mut builder = Bot::builder()
             .with_backend_arc(backend.clone())
             .with_transport_factory(transport_factory)
-            .with_http_client(UreqHttpClient::new())
+            .with_http_client(http)
             .with_runtime(whatsapp_rust::TokioRuntime)
             // The mock server cannot sign its chain; scope the bypass to
             // these test clients instead of a global feature.

@@ -42,11 +42,12 @@ diesel::table! {
     device_registry (user_id, device_id) {
         user_id -> Text,
         devices_json -> Text,
-        timestamp -> Integer,
+        timestamp -> BigInt,
         phash -> Nullable<Text>,
         device_id -> Integer,
         updated_at -> Integer,
         raw_id -> Nullable<Integer>,
+        adv_account_type -> Nullable<Integer>,
     }
 }
 
@@ -71,6 +72,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    link_preview_settings (device_id) {
+        device_id -> Integer,
+        disabled -> Nullable<Bool>,
+        disabled_at_ms -> BigInt,
+        flags -> Integer,
+        flags_at_ms -> BigInt,
+    }
+}
+
+diesel::table! {
     identities (address, device_id) {
         address -> Text,
         key -> Binary,
@@ -86,6 +97,28 @@ diesel::table! {
         learning_source -> Text,
         updated_at -> BigInt,
         device_id -> Integer,
+    }
+}
+
+diesel::table! {
+    kyber_prekeys (id, device_id) {
+        id -> Integer,
+        record -> Binary,
+        last_resort -> Bool,
+        uploaded -> Bool,
+        created_at -> BigInt,
+        device_id -> Integer,
+    }
+}
+
+diesel::table! {
+    kyber_state (device_id) {
+        device_id -> Integer,
+        next_key_id -> Integer,
+        migrated -> Bool,
+        set_start -> Nullable<Integer>,
+        set_max_keys -> Nullable<Integer>,
+        set_batch -> Nullable<Integer>,
     }
 }
 
@@ -176,6 +209,18 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    wasa_active_roots (device_id, bot_jid) {
+        device_id -> Integer,
+        bot_jid -> Text,
+        root_id -> Nullable<Text>,
+        sender_jid -> Nullable<Text>,
+        epoch -> Nullable<BigInt>,
+        live_ts -> Nullable<BigInt>,
+        root_history -> Text,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
     app_state_keys,
     app_state_mutation_macs,
@@ -185,7 +230,10 @@ diesel::allow_tables_to_appear_in_same_query!(
     device_registry,
     group_metadata,
     identities,
+    kyber_prekeys,
+    kyber_state,
     lid_pn_mapping,
+    link_preview_settings,
     msg_secrets,
     pending_inbound_messages,
     prekeys,
@@ -195,4 +243,5 @@ diesel::allow_tables_to_appear_in_same_query!(
     sessions,
     signed_prekeys,
     tc_tokens,
+    wasa_active_roots,
 );

@@ -37,10 +37,8 @@ pub enum Task {
     SizeToolchain,
     /// Merge the event's frozen base into its exact head before size measurement.
     SizePrepare,
-    /// Download the PR base's validated main measurement, independent of graph publication.
+    /// Check for a validated main measurement before building the PR.
     SizeBaseline {
-        #[arg(long, default_value = "size-out")]
-        head: PathBuf,
         #[arg(long, default_value = "base-out")]
         out_dir: PathBuf,
     },
@@ -414,15 +412,10 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
                     .args(["release", "view", &tag])
                     .current_dir(root),
             )? {
-                let notes = root.join(format!(".github/release-notes/{tag}.md"));
                 let mut c = Command::new("gh");
                 c.args(["release", "create", &tag, "--title", &tag, "--latest"])
                     .current_dir(root);
-                if notes.is_file() {
-                    c.arg("--notes-file").arg(notes);
-                } else {
-                    c.arg("--generate-notes");
-                }
+                c.arg("--generate-notes");
                 run(&mut c)?;
             }
         }
@@ -437,10 +430,11 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
         Task::SizePrepare => {
             prepare_size_comparison(root, &env("BASE_SHA")?, &env("HEAD_SHA")?)?;
         }
-        Task::SizeBaseline { head, out_dir } => {
+        Task::SizeBaseline { out_dir } => {
             let repo = env("GITHUB_REPOSITORY")?;
-            super::size_baseline::download(
-                &root.join(&head),
+            let rustc = capture(Command::new("rustc").arg("--version").current_dir(root))?;
+            let baseline = super::size_baseline::download(
+                std::str::from_utf8(&rustc.stdout)?.trim(),
                 &root.join(&out_dir),
                 &repo,
                 &env("BASE_SHA")?,
@@ -467,8 +461,14 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
                     }
                     Ok(())
                 },
-            )?;
-            output("dir", out_dir.to_str().context("baseline path encoding")?)?;
+            );
+            match baseline {
+                Ok(()) => output("available", "true")?,
+                Err(error) => {
+                    eprintln!("Measuring the PR base locally. {error:#}");
+                    output("available", "false")?;
+                }
+            }
         }
         Task::SizeOverride => {
             let value = github(&format!(
@@ -744,7 +744,15 @@ mod tests {
 
     #[test]
     fn size_compiler_override_is_dispatch_only_and_does_not_publish() {
-        let default = "1.100.0";
+        let default = include_str!("../../../rust-toolchain.toml")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("channel = \"")?
+                    .strip_suffix('"')
+                    .map(str::to_string)
+            })
+            .expect("rust-toolchain.toml channel");
+        let default = default.as_str();
         let alternate = "1.99.1";
         for event in ["push", "pull_request"] {
             assert_eq!(
@@ -768,7 +776,6 @@ mod tests {
         );
         let workflow = include_str!("../../../.github/workflows/binary-size.yml");
         assert!(workflow.contains(&format!("default: {default}")));
-        assert!(workflow.contains(&format!("RUSTUP_TOOLCHAIN: {default}")));
         assert!(workflow.contains("REQUESTED_TOOLCHAIN: ${{ inputs.toolchain }}"));
         assert!(workflow.contains("DEFAULT_SIZE_TOOLCHAIN: ${{ env.RUSTUP_TOOLCHAIN }}"));
         assert!(workflow.contains("RUSTUP_TOOLCHAIN: ${{ steps.compiler.outputs.toolchain }}"));

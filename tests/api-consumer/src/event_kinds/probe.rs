@@ -45,6 +45,7 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | LabelEditUpdate
         | LabelAssociationUpdate
         | LabelSublistUpdate
+        | FullHistorySyncOnDemandResponse
         | HistorySync
         | OfflineSyncPreview
         | OfflineSyncCompleted
@@ -84,7 +85,16 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | FavoritesUpdate
         | StatusPrivacyUpdate
         | ReachoutTimelockUpdate
-        | UnarchiveChatsSettingUpdate => Some(false),
+        | UnarchiveChatsSettingUpdate
+        | ScheduledMessageRevealed
+        | ScheduledMessagePosted
+        | ChatThemeUpdate
+        | NoteEditUpdate
+        | DeviceAgentUpdate
+        | ChatAssignmentUpdate
+        | UsernameSet
+        | UsernameDelete
+        | OwnUsernameUpdate => Some(false),
         _ => None,
     }
 }

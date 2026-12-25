@@ -122,6 +122,15 @@ pub(crate) fn unwrap_message(mut msg: &wa::Message) -> &wa::Message {
     }
 }
 
+/// The phone sends a shared chat theme as `type="media"` with
+/// `mediatype="chat_theme"`; any other envelope is accepted by the server and
+/// never applied by the members.
+fn is_chat_theme_setting(msg: &wa::Message) -> bool {
+    msg.protocol_message
+        .as_option()
+        .is_some_and(|p| p.r#type == Some(wa::message::protocol_message::Type::ChatThemeSetting))
+}
+
 /// Matches WAWebE2EProtoUtils.typeAttributeFromProtobuf.
 pub fn stanza_type_from_message(msg: &wa::Message) -> &'static str {
     let msg = unwrap_message(msg);
@@ -150,6 +159,9 @@ pub fn stanza_type_from_message(msg: &wa::Message) -> &'static str {
         || msg.poll_update_message.is_set()
     {
         return stanza::MSG_TYPE_POLL;
+    }
+    if is_chat_theme_setting(msg) {
+        return stanza::MSG_TYPE_MEDIA;
     }
     if msg.conversation.is_some()
         || msg.protocol_message.is_set()
@@ -361,6 +373,9 @@ pub fn media_type_from_message(msg: &wa::Message) -> Option<&'static str> {
 
     let msg = unwrap_message(msg);
 
+    if is_chat_theme_setting(msg) {
+        return Some("chat_theme");
+    }
     if msg.image_message.is_set() {
         return Some("image");
     }
@@ -461,6 +476,22 @@ pub fn should_hide_decrypt_fail_for_send(
     }) || should_hide_decrypt_fail(msg)
 }
 
+/// Whether `msg` is a `RequestWelcomeMessage` (either directly or wrapped in
+/// `bot_invoke_message`, matching WA Web `MsgSubtype.BotRequestWelcome`).
+pub fn is_bot_request_welcome_message(msg: &wa::Message) -> bool {
+    let msg = unwrap_message(msg);
+    use wa::message::protocol_message::Type as ProtocolType;
+    msg.bot_invoke_message
+        .as_option()
+        .and_then(|b| b.message.as_option())
+        .and_then(|m| m.protocol_message.as_option())
+        .is_some_and(|p| p.r#type == Some(ProtocolType::RequestWelcomeMessage))
+        || msg
+            .protocol_message
+            .as_option()
+            .is_some_and(|p| p.r#type == Some(ProtocolType::RequestWelcomeMessage))
+}
+
 /// Infrastructure messages get decrypt-fail="hide" so recipients don't see
 /// "waiting for this message" placeholders for things like reactions or pin changes.
 pub fn should_hide_decrypt_fail(msg: &wa::Message) -> bool {
@@ -491,18 +522,14 @@ pub fn should_hide_decrypt_fail(msg: &wa::Message) -> bool {
                 )
             )
         })
-        || msg
-            .bot_invoke_message
-            .as_option()
-            .and_then(|b| b.message.as_option())
-            .and_then(|m| m.protocol_message.as_option())
-            .is_some_and(|p| p.r#type == Some(ProtocolType::RequestWelcomeMessage))
+        || is_bot_request_welcome_message(msg)
         || msg.protocol_message.as_option().is_some_and(|p| {
             matches!(
                 p.r#type,
                 Some(t) if t == ProtocolType::EphemeralSyncResponse
-                    || t == ProtocolType::RequestWelcomeMessage
                     || t == ProtocolType::GroupMemberLabelChange
+                    || t == ProtocolType::ChatThemeSetting
+                    || t == ProtocolType::MessageUnschedule
             ) || p.edited_message.is_set()
         })
 }

@@ -8,6 +8,5 @@ mod macros;
 pub(crate) mod message;
 pub(crate) mod notification;
 pub(crate) mod presence;
-pub(crate) mod receipt;
 pub(crate) mod router;
 pub(crate) mod traits;

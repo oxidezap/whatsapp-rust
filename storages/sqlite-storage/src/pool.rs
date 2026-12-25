@@ -32,6 +32,7 @@ mod native {
 
     pub(crate) type Pool = diesel::r2d2::Pool<ConnectionManager<SqliteConnection>>;
     pub(crate) type Builder = diesel::r2d2::Builder<ConnectionManager<SqliteConnection>>;
+    pub(crate) type PoolError = diesel::r2d2::PoolError;
 
     /// r2d2's own builder, with the management pool resolved.
     ///

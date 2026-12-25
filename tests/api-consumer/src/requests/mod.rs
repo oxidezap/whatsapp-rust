@@ -1,6 +1,6 @@
 //! A genuinely separate downstream crate; operations compile but do not send.
 use std::{future::Future, pin::Pin};
-use wacore::iq::{IqResponseError, groups::GroupNodeError, passive::PassiveModeError};
+use wacore::iq::prekeys::{PreKeyFetchReason, PreKeyFetchSpec};
 use whatsapp_rust::prelude::MessageBuilderExt;
 use whatsapp_rust::{
     Client, EditOptions, EditRequest, Jid, MessageId, MessageRef, MessageSecret, SendError,
@@ -8,7 +8,18 @@ use whatsapp_rust::{
 };
 
 #[test]
+fn client_reexports_match_their_core_types() {
+    let _: wacore::types::LearningSource = whatsapp_rust::lid_pn_cache::LearningSource::Usync;
+    let _: fn(&wacore::iq::mex::MexResponse) -> bool = whatsapp_rust::MexResponse::has_data;
+    let _: wacore::types::SpamFlow = whatsapp_rust::SpamFlow::ContactInfo;
+    let _: fn(&whatsapp_rust::SpamReportRequest) -> wacore_binary::Node =
+        whatsapp_rust::spam_report::build_spam_list_node;
+}
+
+#[test]
 fn contextual_iq_errors_expose_typed_causes() {
+    use wacore::iq::{IqResponseError, groups::GroupNodeError, passive::PassiveModeError};
+
     let cause = IqResponseError::MissingAttribute { name: "from" };
     let passive = PassiveModeError::from(cause.clone());
     let group = GroupNodeError::from(cause);
@@ -156,6 +167,20 @@ pub fn generated_id_requests(client: &Client, chat: &Jid) -> whatsapp_rust::Mess
     )
 }
 
+/// A pre-key fetch built through the typed constructors, not a literal.
+/// The caller decides the reason and whether Kyber keys are requested.
+pub fn prekey_fetch_spec(
+    jids: Vec<Jid>,
+    reason: Option<PreKeyFetchReason>,
+    pq_support: bool,
+) -> PreKeyFetchSpec {
+    let spec = match reason {
+        Some(reason) => PreKeyFetchSpec::with_reason(jids, reason),
+        None => PreKeyFetchSpec::new(jids),
+    };
+    spec.with_pq_support(pq_support)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +191,7 @@ mod tests {
         assert_host::<Client>();
         let _ = boxed;
         let _ = result_ids;
+        let _ = prekey_fetch_spec;
     }
 
     #[test]

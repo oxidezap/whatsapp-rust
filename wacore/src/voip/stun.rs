@@ -122,13 +122,7 @@ pub fn create_native_sender_subscription(ssrc: u32) -> [u8; 5] {
 
 /// XOR-encoded IPv4:port (6 bytes) for the WASM relay endpoint attr.
 pub fn encode_xor_relay_endpoint(ipv4: &str, port: u16) -> Option<[u8; 6]> {
-    let octets: Vec<u8> = ipv4
-        .split('.')
-        .filter_map(|n| n.parse::<u8>().ok())
-        .collect();
-    if octets.len() != 4 {
-        return None;
-    }
+    let octets = ipv4.parse::<std::net::Ipv4Addr>().ok()?.octets();
     let xor_port = port ^ STUN_XOR_PORT;
     let mut buf = [0u8; 6];
     buf[0..2].copy_from_slice(&xor_port.to_be_bytes());
@@ -414,6 +408,10 @@ fn is_complete_stun(data: &[u8]) -> bool {
     body_len.is_multiple_of(4) && data.len() >= 20 + body_len
 }
 
+pub fn is_binding_request(data: &[u8]) -> bool {
+    is_complete_stun(data) && stun_message_type(data) == Some(MSG_BINDING_REQUEST)
+}
+
 pub fn is_allocate_or_binding_success(data: &[u8]) -> bool {
     is_complete_stun(data)
         && matches!(
@@ -427,7 +425,7 @@ pub fn is_allocate_error(data: &[u8]) -> bool {
 }
 
 pub fn is_whatsapp_pong(data: &[u8], transaction_id: Option<&[u8]>) -> bool {
-    if !is_stun_packet(data) || stun_message_type(data) != Some(MSG_WHATSAPP_PONG) {
+    if !is_complete_stun(data) || stun_message_type(data) != Some(MSG_WHATSAPP_PONG) {
         return false;
     }
     match transaction_id {
@@ -455,26 +453,25 @@ struct StunAttrHeader {
 
 /// Parse the STUN attributes after the 20-byte header, borrowing each value.
 pub fn parse_stun_attributes(data: &[u8]) -> Vec<StunAttribute<'_>> {
-    if !is_stun_packet(data) || data.len() < 20 {
+    if !is_complete_stun(data) {
         return Vec::new();
     }
+    let body_len = ((data[2] as usize) << 8) | data[3] as usize;
+    let body = &data[20..20 + body_len];
     let mut attrs = Vec::new();
-    let mut off = 20;
-    // `data.get(off..)` not `&data[off..]`: a truncated final padding can push
-    // `off` past the end, and a bare slice there panics on an untrusted packet.
-    while let Some(rest) = data.get(off..)
-        && let Ok((hdr, _)) = zerocopy::Ref::<_, StunAttrHeader>::from_prefix(rest)
+    let mut off = 0;
+    while let Some(rest) = body.get(off..)
+        && let Ok((hdr, after_hdr)) = zerocopy::Ref::<_, StunAttrHeader>::from_prefix(rest)
     {
         let len = hdr.length.get() as usize;
-        off += 4;
-        if off + len > data.len() {
+        let Some(value) = after_hdr.get(..len) else {
             break;
-        }
+        };
         attrs.push(StunAttribute {
             attr_type: hdr.attr_type.get(),
-            value: &data[off..off + len],
+            value,
         });
-        off += len + pad4(len);
+        off += 4 + len + pad4(len);
     }
     attrs
 }
@@ -498,10 +495,15 @@ pub fn parse_stun_error_code(data: &[u8]) -> Option<u16> {
         let len = ((data[off + 2] as usize) << 8) | data[off + 3] as usize;
         // Bound the class/number read to the DECLARED body (`end`), not `data.len()`: an ERROR-CODE
         // whose header sits in-body but whose value bytes fall in trailing padding must not be trusted.
-        if attr_type == ATTR_ERROR_CODE && len >= 4 && off + 8 <= end {
-            let class = data[off + 6] as u16;
-            let number = data[off + 7] as u16;
-            return Some(class * 100 + number);
+        // `off <= end <= 20 + 65535` and `len <= 65535`, so the sum cannot overflow even on 32-bit.
+        if attr_type == ATTR_ERROR_CODE && len >= 4 && off + 4 + len <= end {
+            // RFC 5389 §15.6: only the low 3 bits of byte 2 are the class; the rest is reserved.
+            let class = u16::from(data[off + 6] & 0x07);
+            let number = u16::from(data[off + 7]);
+            if (3..=6).contains(&class) && number <= 99 {
+                return Some(class * 100 + number);
+            }
+            return None;
         }
         off += 4 + len + pad4(len);
     }
@@ -606,6 +608,95 @@ pub fn build_android_stun_allocate_request(
 mod tests {
     use super::*;
     use crate::voip::testkat::{hexd, kats};
+
+    #[test]
+    fn encode_xor_relay_endpoint_rejects_malformed_ipv4() {
+        for bad in [
+            "1.2.bad.3.4",
+            "1.2.256.3.4",
+            "1.2..3.4",
+            ".1.2.3.4",
+            "1.2.3.4.",
+            "1.2.3",
+            "1.2.3.4.5",
+            "010.1.1.1",
+            "",
+            "::1",
+        ] {
+            assert!(encode_xor_relay_endpoint(bad, 3478).is_none(), "{bad:?}");
+        }
+        assert!(encode_xor_relay_endpoint("1.2.3.4", 3478).is_some());
+    }
+
+    /// Wrap already-encoded attributes in a Binding error response.
+    fn error_packet_with_attrs(attrs: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&MSG_BINDING_ERROR.to_be_bytes());
+        p.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        p.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        p.extend_from_slice(&[0u8; 12]);
+        p.extend_from_slice(attrs);
+        p
+    }
+
+    fn error_packet(b2: u8, b3: u8, declared_len: u16, value_bytes: usize) -> Vec<u8> {
+        let mut attr = vec![0x00, 0x09];
+        attr.extend_from_slice(&declared_len.to_be_bytes());
+        attr.extend_from_slice(&[0, 0, b2, b3]);
+        attr.resize(4 + value_bytes.max(4), 0);
+        error_packet_with_attrs(&attr)
+    }
+
+    #[test]
+    fn parse_stun_error_code_validates_fields() {
+        assert_eq!(parse_stun_error_code(&error_packet(4, 1, 4, 4)), Some(401));
+        // Reserved bits in byte 2 are ignored.
+        assert_eq!(
+            parse_stun_error_code(&error_packet(0x84, 1, 4, 4)),
+            Some(401)
+        );
+        for class in [0, 2, 7] {
+            assert_eq!(parse_stun_error_code(&error_packet(class, 1, 4, 4)), None);
+        }
+        for number in [100, 255] {
+            assert_eq!(parse_stun_error_code(&error_packet(4, number, 4, 4)), None);
+        }
+        // Declared length extends past the body.
+        assert_eq!(parse_stun_error_code(&error_packet(4, 1, 8, 4)), None);
+    }
+
+    #[test]
+    fn parse_stun_error_code_accepts_range_boundaries() {
+        assert_eq!(parse_stun_error_code(&error_packet(3, 0, 4, 4)), Some(300));
+        assert_eq!(parse_stun_error_code(&error_packet(6, 99, 4, 4)), Some(699));
+    }
+
+    #[test]
+    fn parse_stun_error_code_with_unaligned_reason_phrase() {
+        // A reason phrase whose length is not a multiple of 4 is followed by padding, which the
+        // declared body length includes.
+        for reason in [&b"Unauthorized"[..], b"Stale Nonce", b"No"] {
+            let mut value = vec![0, 0, 4, 1];
+            value.extend_from_slice(reason);
+            let attrs = stun_attr(ATTR_ERROR_CODE, &value);
+            assert_eq!(
+                parse_stun_error_code(&error_packet_with_attrs(&attrs)),
+                Some(401),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_stun_error_code_after_padded_attribute() {
+        // 5-byte value => 3 bytes of padding before the ERROR-CODE header.
+        let mut attrs = stun_attr(0x8022, b"hello");
+        attrs.extend_from_slice(&stun_attr(ATTR_ERROR_CODE, &[0, 0, 4, 38]));
+        assert_eq!(
+            parse_stun_error_code(&error_packet_with_attrs(&attrs)),
+            Some(438)
+        );
+    }
 
     fn tx12(k: &serde_json::Value) -> [u8; 12] {
         let mut tx = [0u8; 12];
@@ -913,19 +1004,70 @@ mod tests {
     }
 
     /// A truncated final padding pushes the cursor past the packet end; the walk
-    /// must stop, not panic slicing `data[off..]` on an untrusted relay packet.
+    /// must reject malformed framing without panicking on an untrusted relay packet.
     #[test]
     fn parse_attributes_truncated_padding_does_not_panic() {
-        // 20-byte STUN header + one attribute: type, length=1, one value byte,
-        // and no padding bytes at all. Consuming it advances off to 28 with only
-        // 25 bytes present.
+        // Missing magic cookie and unaligned trailing attribute with no padding.
         let mut p = vec![0u8; 20];
-        p[0] = 0x00; // STUN-looking first byte
+        p[0] = 0x00;
         p.extend_from_slice(&[0x40, 0x00, 0x00, 0x01, 0xAB]);
         assert_eq!(p.len(), 25);
-        let attrs = parse_stun_attributes(&p);
+        assert!(parse_stun_attributes(&p).is_empty());
+
+        // Valid magic cookie and 8-byte declared body, but buffer truncated to 25 bytes.
+        let mut truncated = vec![0u8; 20];
+        truncated[2..4].copy_from_slice(&8u16.to_be_bytes());
+        truncated[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+        truncated.extend_from_slice(&[0x40, 0x00, 0x00, 0x01, 0xAB]);
+        assert_eq!(truncated.len(), 25);
+        assert!(parse_stun_attributes(&truncated).is_empty());
+    }
+
+    #[test]
+    fn parse_attributes_validates_stun_framing_and_body_bounds() {
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&MSG_ALLOCATE_SUCCESS.to_be_bytes());
+        valid.extend_from_slice(&8u16.to_be_bytes());
+        valid.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        valid.extend_from_slice(&[0x11u8; 12]);
+        valid.extend_from_slice(&[0x40, 0x00, 0x00, 0x02, 0xAA, 0xBB, 0x00, 0x00]);
+
+        let attrs = parse_stun_attributes(&valid);
         assert_eq!(attrs.len(), 1);
-        assert_eq!(attrs[0].value, [0xAB]);
+        assert_eq!(attrs[0].attr_type, ATTR_RELAY_TOKEN);
+        assert_eq!(attrs[0].value, &[0xAA, 0xBB]);
+
+        // Trailing bytes after the declared STUN body must not be parsed as attributes.
+        let mut with_trailing = valid.clone();
+        with_trailing.extend_from_slice(&[0x00, 0x09, 0x00, 0x04, 0x00, 0x00, 0x04, 0x01]);
+        let attrs = parse_stun_attributes(&with_trailing);
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].attr_type, ATTR_RELAY_TOKEN);
+
+        // Wrong magic cookie is rejected.
+        let mut bad_magic = valid.clone();
+        bad_magic[4] ^= 0xff;
+        assert!(parse_stun_attributes(&bad_magic).is_empty());
+
+        // Non-4-byte-aligned body length is rejected.
+        let mut unaligned = valid.clone();
+        unaligned[2..4].copy_from_slice(&6u16.to_be_bytes());
+        assert!(parse_stun_attributes(&unaligned).is_empty());
+
+        // Truncated body (declared length > actual bytes) is rejected.
+        let mut truncated = valid.clone();
+        truncated[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert!(parse_stun_attributes(&truncated).is_empty());
+
+        // Attribute whose value extends past the declared body into trailing bytes is ignored.
+        let mut spilling = Vec::new();
+        spilling.extend_from_slice(&MSG_ALLOCATE_SUCCESS.to_be_bytes());
+        spilling.extend_from_slice(&8u16.to_be_bytes());
+        spilling.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        spilling.extend_from_slice(&[0x22u8; 12]);
+        // 4-byte header + 8-byte value = 12 bytes, spilling past the 8-byte declared body.
+        spilling.extend_from_slice(&[0x40, 0x00, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(parse_stun_attributes(&spilling).is_empty());
     }
 
     #[test]
@@ -983,5 +1125,82 @@ mod tests {
         assert!(is_whatsapp_pong(&pong, None));
         let wrong_tx = [0u8; 12];
         assert!(!is_whatsapp_pong(&pong, Some(&wrong_tx)));
+    }
+
+    #[test]
+    fn pong_rejects_malformed_stun_framing() {
+        let tx = [0x42u8; 12];
+        let mut valid_pong = build_whatsapp_ping(&tx).to_vec();
+        valid_pong[0..2].copy_from_slice(&MSG_WHATSAPP_PONG.to_be_bytes());
+
+        // Truncated packet (only message type, no full 20-byte header).
+        assert!(!is_whatsapp_pong(&valid_pong[..2], None));
+        assert!(!is_whatsapp_pong(&valid_pong[..2], Some(&[])));
+
+        // Wrong STUN magic cookie must fail even when transaction ID matches.
+        let mut bad_cookie = valid_pong.clone();
+        bad_cookie[4] ^= 0xff;
+        assert!(!is_whatsapp_pong(&bad_cookie, Some(&tx)));
+        assert!(!is_whatsapp_pong(&bad_cookie, None));
+
+        // Declared body length exceeding available bytes (truncated body).
+        let mut truncated_body = valid_pong.clone();
+        truncated_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+        assert!(!is_whatsapp_pong(&truncated_body, Some(&tx)));
+        assert!(!is_whatsapp_pong(&truncated_body, None));
+
+        // Declared body length not aligned to 4 bytes.
+        let mut unaligned_body = valid_pong.clone();
+        unaligned_body[2..4].copy_from_slice(&1u16.to_be_bytes());
+        unaligned_body.push(0xaa);
+        assert!(!is_whatsapp_pong(&unaligned_body, Some(&tx)));
+        assert!(!is_whatsapp_pong(&unaligned_body, None));
+
+        // Valid pong with 4-byte-aligned body still matches.
+        let mut with_body = valid_pong;
+        with_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+        with_body.extend_from_slice(&[0u8; 4]);
+        assert!(is_whatsapp_pong(&with_body, Some(&tx)));
+        assert!(is_whatsapp_pong(&with_body, None));
+    }
+
+    #[test]
+    fn binding_request_rejects_malformed_stun_framing() {
+        let tx = [0x11u8; 12];
+        let valid = encode_stun_request(MSG_BINDING_REQUEST, &tx, &[], None, false);
+        assert!(is_binding_request(&valid));
+
+        // Short headers.
+        assert!(!is_binding_request(&valid[..2]));
+        assert!(!is_binding_request(&valid[..19]));
+
+        // Non-STUN prefix (top two bits non-zero).
+        let mut non_stun_prefix = valid.clone();
+        non_stun_prefix[0] |= 0x40;
+        assert!(!is_binding_request(&non_stun_prefix));
+
+        // Wrong STUN magic cookie.
+        let mut bad_cookie = valid.clone();
+        bad_cookie[4] ^= 0xff;
+        assert!(!is_binding_request(&bad_cookie));
+
+        // Declared body length exceeding available bytes (truncated body).
+        let mut truncated_body = valid.clone();
+        truncated_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+        assert!(!is_binding_request(&truncated_body));
+
+        // Declared body length not aligned to 4 bytes.
+        let mut unaligned_body = valid.clone();
+        unaligned_body[2..4].copy_from_slice(&1u16.to_be_bytes());
+        unaligned_body.push(0xaa);
+        assert!(!is_binding_request(&unaligned_body));
+
+        // Different STUN message type.
+        let success = encode_stun_request(MSG_BINDING_SUCCESS, &tx, &[], None, false);
+        assert!(!is_binding_request(&success));
+
+        // Valid binding request with 4-byte-aligned body.
+        let with_body = encode_stun_request(MSG_BINDING_REQUEST, &tx, &[], None, true);
+        assert!(is_binding_request(&with_body));
     }
 }

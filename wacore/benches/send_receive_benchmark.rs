@@ -105,6 +105,11 @@ struct BenchRuntime;
 
 #[async_trait]
 impl Runtime for BenchRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         mut future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -972,6 +977,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             extra_nodes: &[],
             devices: &d.devices,
             pre_encoded: None,
+            pq_fanout: false,
         },
     ))
     .unwrap();
@@ -1023,6 +1029,7 @@ fn bench_pairwise_retry(bencher: divan::Bencher, view_once: bool) {
                     account: Some(&data.account),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             ))
             .expect("synthetic acknowledged session must prepare a retry stanza");

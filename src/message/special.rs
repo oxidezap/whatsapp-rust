@@ -14,19 +14,27 @@ impl Client {
     /// Newsletters are not E2E encrypted and use the <plaintext> tag directly.
     /// They never carry a `secret_encrypted_message`, so no messageSecret is
     /// stored or retained for newsletter chats (no newsletter retention class).
+    ///
+    /// Returns whether the stanza reached a terminal outcome the caller
+    /// should transport-ack. Decoded messages ack only once dispatch reports
+    /// durable acceptance; a buffered, deferred or failed dispatch withholds
+    /// the ack so the stanza stays recoverable. Missing or undecodable
+    /// plaintext is terminal for this stanza and acks, as the enqueue ack
+    /// did before this owner moved into the lane.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.newsletter", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
     pub(crate) async fn handle_newsletter_message(
         self: &Arc<Self>,
         node: &NodeRef<'_>,
         info: &Arc<MessageInfo>,
-    ) {
+        lane_shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
         let Some(plaintext_node) = node.get_optional_child_by_tag(&["plaintext"]) else {
             log::warn!(
                 "[msg:{}] Received newsletter message without <plaintext> child: {}",
                 info.id,
                 node.tag
             );
-            return;
+            return true;
         };
 
         if let Some(bytes) = plaintext_node.content_bytes() {
@@ -37,13 +45,25 @@ impl Client {
                         info.id,
                         info.source.chat.observe()
                     );
-                    self.dispatch_parsed_message(msg, info, false).await;
+                    matches!(
+                        self.dispatch_shared_message_with_carrier(
+                            Arc::new(msg),
+                            info,
+                            false,
+                            None,
+                            None,
+                            (None, None, Some(lane_shutdown)),
+                        )
+                        .await,
+                        InboundCommitState::Durable
+                    )
                 }
                 Err(e) => {
                     log::warn!(
                         "[msg:{}] Failed to decode newsletter plaintext: {e}",
                         info.id
                     );
+                    true
                 }
             }
         } else {
@@ -52,6 +72,7 @@ impl Client {
                 info.id,
                 info.source.chat.observe()
             );
+            true
         }
     }
 
@@ -432,5 +453,33 @@ mod tests {
 
         let non_transport = std::io::Error::other("pre-wire failure");
         assert!(!app_state_key_share_requires_reconnect(&non_transport));
+    }
+}
+
+#[cfg(test)]
+mod enc_padding_version_tests {
+    use super::*;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn out_of_range_enc_padding_version_does_not_alias_version_3() {
+        // 259 narrows to 3 as a u8, and version 3 skips PKCS unpadding.
+        for (version, expected) in [
+            (None, 2u8),
+            (Some("3"), 3),
+            (Some("255"), 255),
+            (Some("256"), 2),
+            (Some("259"), 2),
+        ] {
+            let mut builder = NodeBuilder::new("enc")
+                .attr("type", "msg")
+                .bytes(vec![1, 2, 3]);
+            if let Some(version) = version {
+                builder = builder.attr("v", version);
+            }
+            let node = builder.build();
+            let payload = EncPayload::from_node_ref(&node.as_node_ref(), 0).expect("enc payload");
+            assert_eq!(payload.padding_version, expected, "v={version:?}");
+        }
     }
 }

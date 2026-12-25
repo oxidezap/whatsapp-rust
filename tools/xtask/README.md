@@ -21,6 +21,8 @@ runtime libraries do not depend on this crate.
 | `cargo xt ci test-waproto-features` | Run both serde variants, retaining the first failure |
 | `cargo xt ci test-feature-packages PACKAGES...` | Test native feature sets for each package |
 | `cargo xt ci sync-bartender-image --check` | Check canonical service image pins (`--write` updates) |
+| `cargo xt ci sealed-contracts` | Verify sealed parcel contracts in `contracts.json` (`--seal` rewrites inventory, fixture hashes and a raised test floor) |
+| `cargo xt ci file-size` | Verify the 800-line Rust file-size ratchet in `file-size-baseline.json` (`--update` only shrinks the baseline) |
 | `cargo xt ci measure-binary-size --out-dir DIR` | Measure release binary and attribution |
 | `cargo xt ci measure-binary-size --gate-only --out-dir DIR` | Measure the same release binary and dependency count without bloat/llvm-lines |
 | `cargo xt ci binary-size-report --head DIR --base DIR --out-dir DIR` | Render report and absolute-budget gate |
@@ -38,6 +40,18 @@ and canonical CBOR/zstd. Capture transport comes from whatspec's commit-pinned
 `oracle-core`, both dependencies and all recipes remain host-only workspace
 tools outside `default-members`.
 
+A sealed parcel (`contracts.json`) pins one slice of the tree: every file
+under its roots is inventoried and classified (`core`/`shell`/`test`/
+`fixture`/`bench`/`meta`), fixture bytes are hash-pinned, the test count
+has a ratchet floor, and every ignored test is declared with a reason at
+its exact count. Refactoring inside the parcel is free; deleting tests,
+editing a fixture, skipping a test or adding an unclassified file fails
+until the contract is resealed in the same diff. `--seal` rewrites only
+the mechanical parts (inventory, hashes, a raised floor) — lowering the
+floor, changing the ignore budget and classifying new files are manual,
+reviewed edits. The check is static and runs in the format job; it does
+not replace running the parcel's tests.
+
 Metadata commands write only machine-readable results to stdout. Timed tests
 require `NEXTEST_PROFILE` and `TEST_TIMINGS_DIR`. GitHub workflow tasks use the
 same scoped environment inputs as their previous inline implementations.
@@ -54,13 +68,15 @@ in `tests/api-consumer`; `--lane msrv --toolchain 1.95.0` and `--lane wasm`
 select the other gates. The single lock is mandatory. Directed negatives share
 one validator for error code, message and primary source. There is no staging
 exemption for missing fixtures. Add new contracts to an existing domain module.
+The Wasm SDK profile links all SDK probes. The typed-requests profile links
+the requests probe, which exercises the fixture's alternate send and edit calls.
 
 `cargo xt ci compatibility` runs declared profiles and checkout consumers by
 default. During preparation, main pushes and pull requests targeting main can
 delegate native/MSRV checkout consumers with `--preparing-consumers api-hosts`.
 The task verifies the event, exact head, compiler and unfiltered owner workflow
-before delegating. After package and mutation checks, Supply Chain verifies the
-matching API host job and successful consumer step for this exact head and latest
+before delegating. After building packaged consumers, Supply Chain verifies
+the matching API host job and successful consumer step for this exact head and latest
 workflow attempt. GitHub records the reusable host workflow revision independently
 of the checked-out source. The verifier reads the owner configuration and compiler
 pin at that execution revision, including pull-request merge revisions. The
@@ -69,5 +85,6 @@ and after the full suite. Failed, cancelled, skipped, missing or ambiguous evide
 the job; pending evidence has a bounded wait. Delegation makes no local execution
 claim and needs only read access to Actions. Scheduled, dispatched and local
 runs keep the full default. Frozen baseline and release qualification always run
-their original consumers. Packaged artifacts and mutation controls still run in
-Supply Chain, and WASM keeps both maintained compiler qualifications.
+their original consumers. Mutation controls run with the contract checks, and
+packaged consumers run in parallel on independent runners for the same lanes.
+WASM keeps both maintained compiler qualifications.

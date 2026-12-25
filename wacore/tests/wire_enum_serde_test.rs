@@ -937,3 +937,205 @@ fn derived_protocol_node_reports_typed_parse_failures() {
         Err(ProtocolNodeError::UnknownWireValue(error)) if error.value == "future"
     ));
 }
+
+#[test]
+fn derived_protocol_node_children_and_custom_errors() {
+    use wacore::protocol::{ProtocolNode, ProtocolNodeError, ProtocolNodeErrorFactory};
+    use wacore_binary::NodeContent;
+
+    #[derive(Debug)]
+    #[non_exhaustive]
+    enum CustomError {
+        Missing {
+            tag: &'static str,
+            attribute: &'static str,
+        },
+        WrongTag {
+            actual: String,
+        },
+        Node(ProtocolNodeError),
+    }
+
+    impl std::fmt::Display for CustomError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Missing { tag, attribute } => {
+                    write!(f, "missing {attribute} on <{tag}>")
+                }
+                Self::WrongTag { actual } => write!(f, "wrong tag <{actual}>"),
+                Self::Node(error) => write!(f, "{error}"),
+            }
+        }
+    }
+
+    impl std::error::Error for CustomError {}
+
+    impl From<ProtocolNodeError> for CustomError {
+        fn from(error: ProtocolNodeError) -> Self {
+            Self::Node(error)
+        }
+    }
+
+    impl ProtocolNodeErrorFactory for CustomError {
+        fn from_node_error(tag: &'static str, error: ProtocolNodeError) -> Self {
+            match error {
+                ProtocolNodeError::MissingAttribute { name } => Self::Missing {
+                    tag,
+                    attribute: name,
+                },
+                ProtocolNodeError::UnexpectedTag { actual, .. } => Self::WrongTag { actual },
+                other => Self::Node(other),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, wacore::ProtocolNode)]
+    #[protocol(tag = "leaf")]
+    struct Leaf {
+        #[attr(name = "id")]
+        id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, wacore::ProtocolNode)]
+    #[protocol(tag = "item")]
+    struct Item {
+        #[attr(name = "id")]
+        id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, wacore::ProtocolNode)]
+    #[protocol(tag = "root", error = "CustomError")]
+    struct Root {
+        #[attr(name = "name")]
+        name: String,
+        #[child(name = "leaf")]
+        leaf: Option<Leaf>,
+        #[child(name = "item")]
+        leaves: Vec<Item>,
+        #[child(name = "note", text)]
+        note: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, wacore::ProtocolNode)]
+    #[protocol(tag = "marker", error = "CustomError", empty_children)]
+    struct Marker;
+
+    let node = NodeBuilder::new("root")
+        .attr("name", "r")
+        .children([
+            NodeBuilder::new("leaf").attr("id", "one").build(),
+            NodeBuilder::new("item").attr("id", "two").build(),
+            NodeBuilder::new("item").attr("id", "three").build(),
+            NodeBuilder::new("note").string_content("hello").build(),
+        ])
+        .build();
+    let root = Root::try_from_node(&node).expect("root parses");
+    // OptionalSingle takes the first matching child; Many takes every match.
+    assert_eq!(root.leaf.as_ref().map(|leaf| leaf.id.as_str()), Some("one"));
+    assert_eq!(root.leaves.len(), 2);
+    assert_eq!(root.note.as_deref(), Some("hello"));
+    assert_eq!(root.clone().into_node(), node);
+
+    let missing = NodeBuilder::new("root").build();
+    assert!(matches!(
+        Root::try_from_node_ref(&missing.as_node_ref()),
+        Err(CustomError::Missing {
+            tag: "root",
+            attribute: "name"
+        })
+    ));
+
+    let wrong_marker = NodeBuilder::new("other").build();
+    assert!(matches!(
+        Marker::try_from_node_ref(&wrong_marker.as_node_ref()),
+        Err(CustomError::WrongTag { actual }) if actual == "other"
+    ));
+    assert_eq!(
+        Marker.into_node().content,
+        Some(NodeContent::Nodes(Vec::new()))
+    );
+}
+
+#[test]
+fn derived_protocol_node_validate_hook_and_numeric_defaults() {
+    use wacore::protocol::{ProtocolNode, ProtocolNodeError};
+
+    #[derive(Debug, PartialEq, wacore::ProtocolNode)]
+    #[protocol(tag = "bounded", validate = "check_bounds")]
+    struct Bounded {
+        #[attr(name = "count", u64, default = "7")]
+        count: u64,
+        #[attr(name = "level", u32, default = "3")]
+        level: u32,
+    }
+
+    impl Bounded {
+        fn check_bounds(&self) -> Result<(), ProtocolNodeError> {
+            if self.count > 10 {
+                return Err(ProtocolNodeError::AttributeOverflow { name: "count" });
+            }
+            Ok(())
+        }
+    }
+
+    // Missing and unparsable numeric attributes read the declared default.
+    let missing = NodeBuilder::new("bounded").build();
+    assert_eq!(
+        Bounded::try_from_node(&missing).expect("defaults apply"),
+        Bounded { count: 7, level: 3 }
+    );
+    let bad = NodeBuilder::new("bounded")
+        .attr("count", "bogus")
+        .attr("level", "bogus")
+        .build();
+    assert_eq!(
+        Bounded::try_from_node(&bad).expect("defaults apply"),
+        Bounded { count: 7, level: 3 }
+    );
+    assert_eq!(
+        Bounded::default(),
+        Bounded { count: 7, level: 3 },
+        "the generated Default uses the same defaults"
+    );
+
+    // Present values win over the default, and validation runs after parsing.
+    let present = NodeBuilder::new("bounded").attr("count", "10").build();
+    assert_eq!(
+        Bounded::try_from_node(&present).expect("in bounds"),
+        Bounded {
+            count: 10,
+            level: 3
+        }
+    );
+    let out_of_bounds = NodeBuilder::new("bounded").attr("count", "11").build();
+    assert!(matches!(
+        Bounded::try_from_node_ref(&out_of_bounds.as_node_ref()),
+        Err(ProtocolNodeError::AttributeOverflow { name: "count" })
+    ));
+
+    // Validation is a parse rule. Building a node from a value the rule would
+    // reject still works, so a caller can round-trip through the wire type.
+    let built = Bounded {
+        count: 11,
+        level: 3,
+    }
+    .into_node();
+    assert!(built.attrs.get("count").is_some_and(|v| v == "11"));
+
+    #[derive(Debug, wacore::ProtocolNode)]
+    #[protocol(tag = "sealed", validate = "check")]
+    struct Sealed;
+
+    impl Sealed {
+        fn check(&self) -> Result<(), ProtocolNodeError> {
+            Err(ProtocolNodeError::MissingAttribute { name: "sealed" })
+        }
+    }
+
+    let sealed = NodeBuilder::new("sealed").build();
+    assert!(matches!(
+        Sealed::try_from_node_ref(&sealed.as_node_ref()),
+        Err(ProtocolNodeError::MissingAttribute { name: "sealed" })
+    ));
+    assert_eq!(Sealed.into_node().tag.as_ref(), "sealed");
+}

@@ -528,8 +528,15 @@ fn dtls_config(
 ) -> Result<rtc_dtls::config::HandshakeConfig> {
     let provider = rtc_dtls::crypto_provider::default_provider()
         .map_err(|error| NativeRelayError::DtlsProvider(Box::new(error)))?;
-    let cert = Certificate::generate_self_signed(vec!["wa-voip".to_owned()], provider.crypto())
-        .map_err(|error| NativeRelayError::DtlsCertificate(Box::new(error)))?;
+    // Name the algorithm: rcgen's default key pair is P-384, which rtc-dtls
+    // cannot import as a signing key, so the plain self-signed helper fails
+    // before the handshake starts. P-256 is what it imported before.
+    let cert = Certificate::generate_self_signed_with_alg(
+        vec!["wa-voip".to_owned()],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        provider.crypto(),
+    )
+    .map_err(|error| NativeRelayError::DtlsCertificate(Box::new(error)))?;
     DtlsConfigBuilder::default()
         .with_crypto_provider(provider)
         .with_certificates(vec![cert])

@@ -163,6 +163,18 @@ pub trait MessageBuilderExt {
     /// Text carrying a [`wa::ContextInfo`] (quote, mentions). WA Web switches
     /// from `conversation` to `extendedTextMessage` once context is attached.
     fn text_with_context(text: impl Into<String>, context: wa::ContextInfo) -> wa::Message;
+
+    /// Text carrying a link preview. With no preview this is plain
+    /// [`Self::text`]. An HQ thumbnail that arrived incomplete is left off
+    /// the message and the small inline thumbnail stands alone. The
+    /// default impl attaches nothing, for types that do not support
+    /// previews.
+    fn text_with_link_preview(
+        text: impl Into<String>,
+        _preview: Option<crate::types::link_preview::LinkPreview>,
+    ) -> wa::Message {
+        Self::text(text)
+    }
 }
 
 impl MessageBuilderExt for wa::Message {
@@ -185,6 +197,37 @@ impl MessageBuilderExt for wa::Message {
             });
             proto
         }
+    }
+
+    fn text_with_link_preview(
+        text: impl Into<String>,
+        preview: Option<crate::types::link_preview::LinkPreview>,
+    ) -> wa::Message {
+        let Some(preview) = preview else {
+            return Self::text(text);
+        };
+        let mut proto = wa::Message::default();
+        proto.extended_text_message = waproto::protobuf::MessageField::some({
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(text.into());
+            ext.matched_text = Some(preview.matched_text.unwrap_or(preview.url));
+            ext.title = preview.title;
+            ext.description = preview.description;
+            ext.jpeg_thumbnail = preview.jpeg_thumbnail;
+            ext.preview_type = Some(preview.preview_type.to_proto());
+            ext.do_not_play_inline = Some(true);
+            if let Some(hq) = preview.hq_thumbnail.filter(|hq| hq.is_complete()) {
+                ext.thumbnail_direct_path = hq.direct_path;
+                ext.thumbnail_sha256 = hq.thumb_hash;
+                ext.thumbnail_enc_sha256 = hq.enc_thumb_hash;
+                ext.media_key = hq.media_key;
+                ext.media_key_timestamp = hq.media_key_timestamp_ms;
+                ext.thumbnail_width = hq.width;
+                ext.thumbnail_height = hq.height;
+            }
+            ext
+        });
+        proto
     }
 }
 
@@ -1082,6 +1125,112 @@ mod tests {
                 .media_with_caption("ignored")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn text_with_link_preview_none_is_plain_conversation() {
+        let msg = wa::Message::text_with_link_preview("hello", None);
+        assert_eq!(msg.conversation.as_deref(), Some("hello"));
+        assert!(msg.extended_text_message.is_unset());
+    }
+
+    #[test]
+    fn text_with_link_preview_attaches_fields_and_defaults_matched_text_to_url() {
+        use crate::types::link_preview::{LinkPreview, LinkPreviewType};
+
+        let preview = LinkPreview::builder()
+            .url("https://example.com/a")
+            .title("Title")
+            .jpeg_thumbnail(vec![0xFF, 0xD8])
+            .preview_type(LinkPreviewType::Video)
+            .build();
+        let msg = wa::Message::text_with_link_preview("see https://example.com/a", Some(preview));
+        let ext = msg
+            .extended_text_message
+            .as_option()
+            .expect("extended text");
+        assert_eq!(ext.text.as_deref(), Some("see https://example.com/a"));
+        assert_eq!(ext.matched_text.as_deref(), Some("https://example.com/a"));
+        assert_eq!(ext.title.as_deref(), Some("Title"));
+        assert_eq!(ext.jpeg_thumbnail.as_deref(), Some([0xFF, 0xD8].as_slice()));
+        assert_eq!(
+            ext.preview_type,
+            Some(wa::message::extended_text_message::PreviewType::VIDEO)
+        );
+        assert_eq!(ext.do_not_play_inline, Some(true));
+    }
+
+    #[test]
+    fn text_with_link_preview_keeps_explicit_matched_text() {
+        use crate::types::link_preview::LinkPreview;
+
+        let preview = LinkPreview::builder()
+            .url("https://example.com/final")
+            .matched_text("example.com/a")
+            .build();
+        let msg = wa::Message::text_with_link_preview("go to example.com/a now", Some(preview));
+        let ext = msg
+            .extended_text_message
+            .as_option()
+            .expect("extended text");
+        assert_eq!(ext.matched_text.as_deref(), Some("example.com/a"));
+    }
+
+    #[test]
+    fn text_with_link_preview_attaches_complete_hq_and_drops_incomplete() {
+        use crate::types::link_preview::{HqThumbnail, LinkPreview};
+
+        let complete = HqThumbnail::builder()
+            .direct_path("/v/t62.1")
+            .thumb_hash(vec![1u8; 32])
+            .enc_thumb_hash(vec![2u8; 32])
+            .media_key(vec![3u8; 32])
+            .media_key_timestamp_ms(1_700_000_000_000i64)
+            .width(800u32)
+            .height(600u32)
+            .build();
+        let preview = LinkPreview::builder()
+            .url("https://example.com/a")
+            .jpeg_thumbnail(vec![0xFF])
+            .hq_thumbnail(complete)
+            .build();
+        let msg = wa::Message::text_with_link_preview("x https://example.com/a", Some(preview));
+        let ext = msg
+            .extended_text_message
+            .as_option()
+            .expect("extended text");
+        assert_eq!(ext.thumbnail_direct_path.as_deref(), Some("/v/t62.1"));
+        assert_eq!(ext.thumbnail_sha256.as_deref(), Some([1u8; 32].as_slice()));
+        assert_eq!(
+            ext.thumbnail_enc_sha256.as_deref(),
+            Some([2u8; 32].as_slice())
+        );
+        assert_eq!(ext.media_key.as_deref(), Some([3u8; 32].as_slice()));
+        assert_eq!(ext.media_key_timestamp, Some(1_700_000_000_000));
+        assert_eq!(ext.thumbnail_width, Some(800));
+
+        let incomplete = HqThumbnail::builder()
+            .direct_path("/v/t62.1")
+            .thumb_hash(vec![1u8; 32])
+            .build();
+        let preview = LinkPreview::builder()
+            .url("https://example.com/a")
+            .jpeg_thumbnail(vec![0xFF])
+            .hq_thumbnail(incomplete)
+            .hq_thumbnail_bytes(vec![9u8; 4])
+            .build();
+        let msg = wa::Message::text_with_link_preview("x https://example.com/a", Some(preview));
+        let ext = msg
+            .extended_text_message
+            .as_option()
+            .expect("extended text");
+        assert_eq!(ext.jpeg_thumbnail.as_deref(), Some([0xFF].as_slice()));
+        assert!(
+            ext.thumbnail_direct_path.is_none(),
+            "incomplete HQ is dropped whole"
+        );
+        assert!(ext.thumbnail_sha256.is_none());
+        assert!(ext.media_key.is_none());
     }
 
     #[test]

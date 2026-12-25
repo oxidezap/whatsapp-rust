@@ -38,22 +38,48 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Audit jobs install their toolchain from the external action, never the
+      # local one: setup code from the revision being audited would have
+      # executable authority inside its own audit. The pin tracks
+      # rust-toolchain.toml and the ownership test guards the drift.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
       # No build here: cargo-deny resolves the graph from Cargo.lock, so it
-      # needs neither protoc nor ALSA nor a warm target dir.
+      # needs neither protoc nor ALSA nor a warm target dir. Advisories stay
+      # on cargo-deny in full: its default policy fails unsound and
+      # unmaintained advisories on direct workspace dependencies only, and
+      # forge audit has no equivalent scope (`--deny-warnings` would also
+      # fail transitive warnings such as rustix RUSTSEC-2026-0486, which
+      # cargo-deny accepts today).
       - name: Run cargo-deny
         run: cargo deny --locked --all-features check
+      # Host tooling is unpublished internal tooling, not part of the shipped
+      # library graph, so its audit is warning-only and runs here under the
+      # setup this job already paid for. A fresh RustSec advisory against a
+      # pinned oracle dependency therefore cannot turn main red or block an
+      # unrelated merge or release, while the shipped audit above still
+      # fails hard.
       - name: Audit host tooling dependencies
-        run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features check
+        id: host-tools-audit
+        continue-on-error: true
+        run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features --config tools/oracle-task/deny.toml check
+      - name: Report host tooling audit result
+        if: steps.host-tools-audit.outcome == 'failure'
+        run: |
+          echo "::warning title=Host tooling audit failed::cargo deny reported problems in the internal oracle tooling graph (advisories, licenses, bans or sources). This is warning-only by design. The shipped library audit above still fails hard on any of those checks."
+          {
+            echo "## Host tooling audit"
+            echo ""
+            echo "cargo deny reported problems in the internal oracle tooling graph (tools/oracle-task): advisories, licenses, bans or sources. This audit is warning-only. See the audit step output above and tools/oracle-task/deny.toml."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   compatibility:
-    name: Compatibility and packages (${{ matrix.lane }})
+    name: ${{ matrix.validation == 'contracts' && 'Compatibility contracts' || 'Packaged consumers' }} (${{ matrix.lane }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -70,25 +96,172 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        lane: [native, msrv, wasm]
+        validation: [contracts, packages]
         include:
           - lane: native
-            toolchain: 1.100.0
+            toolchain: 1.100.1
           - lane: msrv
             toolchain: 1.95.0
           - lane: wasm
             toolchain: 1.95.0
+        exclude:
+          - lane: native
+            validation: contracts
+          - lane: wasm
+            validation: contracts
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ matrix.validation == 'packages' && 1 || 0 }}
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-toolchain
+        if: matrix.lane != 'native'
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install cargo-semver-checks
+        if: matrix.validation == 'contracts' && matrix.lane == 'native'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Install WASM consumer test runner
+        if: matrix.lane == 'wasm'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-${{ matrix.lane }}${{ matrix.validation == 'packages' && '-packages' || '' }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+          backend: ${{ inputs.release-check && 'local' || 'github' }}
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate contracts before release
+        if: matrix.validation == 'contracts' && inputs.release-check
+        run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Validate candidate or frozen contracts
+        if: ${{ matrix.validation == 'contracts' && !inputs.release-check }}
+        run: >
+          target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
+          --preparing-consumers "$PREPARING_CONSUMERS"
+          ${{ matrix.lane == 'wasm' && '--checkout-build-jobs 2' || '' }}
+      - name: Reclaim completed consumer build artifacts
+        if: matrix.validation == 'contracts'
+        # Mutation controls build in a separate archive.
+        run: |
+          rm -rf -- target/consumers
+          df -h .
+      - name: Qualify distributed artifacts outside the checkout
+        if: matrix.validation == 'packages'
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: target/debug/whatsapp-xtask ci package-consumers --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Prove SDK and host breaks fail downstream compilation
+        if: matrix.validation == 'contracts' && matrix.lane != 'msrv'
+        run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Verify delegated checkout consumer result
+        if: matrix.validation == 'packages' && matrix.lane != 'wasm'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: target/debug/whatsapp-xtask ci compatibility-owner-result --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
+      - name: Record exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  # Native contracts without the semver-checks phase. The shard jobs below
+  # run that phase in parallel, and compatibility-native-status carries the
+  # exact required status name. Release runs keep the integral phase here:
+  # --skip-semver is only passed when release-check is false, and the xtask
+  # rejects phase flags together with --release.
+  compatibility-native:
+    name: Compatibility profiles (native)
+    runs-on: ubuntu-latest
+    env:
+      LANE: native
+      TOOLCHAIN: 1.100.1
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: 1.100.0
           targets: wasm32-unknown-unknown
-      - uses: dtolnay/rust-toolchain@1.95.0
-        if: matrix.lane != 'native'
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install cargo-semver-checks for the release phase
+        if: inputs.release-check
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-native
+          incremental: 'false'
+          wrap-cargo: 'true'
+          backend: ${{ inputs.release-check && 'local' || 'github' }}
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate native contracts before release
+        if: inputs.release-check
+        run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Validate native candidate profiles and frozen consumers
+        if: ${{ !inputs.release-check }}
+        run: >
+          target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
+          --preparing-consumers "$PREPARING_CONSUMERS" --skip-semver
+      - name: Reclaim native consumer build artifacts
+        run: |
+          rm -rf -- target/consumers
+          df -h .
+      - name: Prove native SDK and host breaks fail downstream compilation
+        run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Record native exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  compatibility-semver:
+    name: Compatibility semver (native) ${{ matrix.shard }}/2
+    if: ${{ !inputs.release-check }}
+    runs-on: ubuntu-latest
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            index: 0
+          - shard: 2
+            index: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
       - name: Install protoc
@@ -99,42 +272,175 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
-      - name: Install WASM consumer test runner
-        if: matrix.lane == 'wasm'
-        uses: taiki-e/install-action@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          tool: wasm-bindgen-cli@0.2.129
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
-          # MSRV and WASM use the same driver toolchain and otherwise write
-          # one immutable cache key. Keep both lanes' build artifacts.
-          key: compatibility-${{ matrix.lane }}
+          cache-generation: rust-ci-qualification-native-semver-${{ matrix.shard }}
+          incremental: 'false'
+          wrap-cargo: 'true'
       - name: Build the qualification driver
-        run: cargo +1.100.0 build --locked -p whatsapp-xtask
-      - name: Validate contracts before release
-        if: inputs.release-check
-        run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
-      - name: Validate candidate or frozen contracts
-        if: ${{ !inputs.release-check }}
-        run: target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
-      - name: Reclaim completed consumer build artifacts
-        # Package consumers use an independent temporary target directory.
-        # The completed checkout consumers are not reused by the remaining checks.
-        run: |
-          rm -rf -- target/consumers
-          df -h .
-      - name: Qualify distributed artifacts outside the checkout
-        run: target/debug/whatsapp-xtask ci package-consumers --lane "$LANE" --toolchain "$TOOLCHAIN"
-      - name: Prove SDK and host breaks fail downstream compilation
-        if: matrix.lane != 'msrv'
-        run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
-      - name: Verify delegated checkout consumer result
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: target/debug/whatsapp-xtask ci compatibility-owner-result --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
-      - name: Record exact source commit
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate native semver shard
+        run: target/debug/whatsapp-xtask ci compatibility --lane native --toolchain 1.100.1 --semver-shard-index ${{ matrix.index }} --semver-shard-count 2
+      - name: Record native semver exact source commit
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  # Carries the exact required status name. always() so a failed, cancelled
+  # or skipped part fails here instead of reporting a skipped success.
+  compatibility-native-status:
+    name: Compatibility contracts (native)
+    needs: [compatibility-native, compatibility-semver]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every native compatibility part
+        env:
+          RELEASE_CHECK: ${{ inputs.release-check }}
+          PROFILES_RESULT: ${{ needs.compatibility-native.result }}
+          SEMVER_RESULT: ${{ needs.compatibility-semver.result }}
+        run: |
+          if [ "$PROFILES_RESULT" != "success" ]; then
+            echo "::error::Compatibility profiles (native) finished with result ${PROFILES_RESULT}"
+            exit 1
+          fi
+          if [ "$RELEASE_CHECK" != "true" ] && [ "$SEMVER_RESULT" != "success" ]; then
+            echo "::error::a native semver shard finished with result ${SEMVER_RESULT}"
+            exit 1
+          fi
+  # Wasm contracts without the frozen-consumers phase. The consumer shard
+  # jobs below run that phase in parallel, and compatibility-wasm-status
+  # carries the exact required status name. Release runs keep the integral
+  # phase here: --skip-consumers is only passed when release-check is
+  # false, and the xtask rejects phase flags together with --release.
+  compatibility-wasm:
+    name: Compatibility profiles (wasm)
+    runs-on: ubuntu-latest
+    env:
+      LANE: wasm
+      TOOLCHAIN: 1.95.0
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PREPARING_CONSUMERS: local
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install WASM consumer test runner
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-wasm
+          incremental: 'false'
+          wrap-cargo: 'true'
+          backend: ${{ inputs.release-check && 'local' || 'github' }}
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate wasm contracts before release
+        if: inputs.release-check
+        run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Validate wasm candidate profiles
+        if: ${{ !inputs.release-check }}
+        run: >
+          target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
+          --preparing-consumers "$PREPARING_CONSUMERS" --skip-consumers
+      - name: Reclaim wasm consumer build artifacts
+        run: |
+          rm -rf -- target/consumers
+          df -h .
+      - name: Prove wasm SDK and host breaks fail downstream compilation
+        run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Record wasm exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  compatibility-wasm-consumers:
+    name: Compatibility consumers (wasm) ${{ matrix.shard }}/2
+    if: ${{ !inputs.release-check }}
+    runs-on: ubuntu-latest
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            index: 0
+          - shard: 2
+            index: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install WASM consumer test runner
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-wasm-consumers-${{ matrix.shard }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate wasm frozen consumer shard
+        run: target/debug/whatsapp-xtask ci compatibility --lane wasm --toolchain 1.95.0 --consumer-shard-index ${{ matrix.index }} --consumer-shard-count 2
+      - name: Record wasm consumer exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  # Carries the exact required status name. always() so a failed, cancelled
+  # or skipped part fails here instead of reporting a skipped success.
+  compatibility-wasm-status:
+    name: Compatibility contracts (wasm)
+    needs: [compatibility-wasm, compatibility-wasm-consumers]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every wasm compatibility part
+        env:
+          RELEASE_CHECK: ${{ inputs.release-check }}
+          PROFILES_RESULT: ${{ needs.compatibility-wasm.result }}
+          CONSUMERS_RESULT: ${{ needs.compatibility-wasm-consumers.result }}
+        run: |
+          if [ "$PROFILES_RESULT" != "success" ]; then
+            echo "::error::Compatibility profiles (wasm) finished with result ${PROFILES_RESULT}"
+            exit 1
+          fi
+          if [ "$RELEASE_CHECK" != "true" ] && [ "$CONSUMERS_RESULT" != "success" ]; then
+            echo "::error::a wasm consumer shard finished with result ${CONSUMERS_RESULT}"
+            exit 1
+          fi

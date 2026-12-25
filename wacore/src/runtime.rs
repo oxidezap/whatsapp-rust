@@ -48,6 +48,27 @@ pub trait Runtime: MaybeSendSync + 'static {
     fn spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
         self.spawn(future).detach();
     }
+
+    /// Best-effort [`Self::spawn_detached`] for synchronous callers that
+    /// may run outside the executor's context: returns `false` instead
+    /// of panicking when no executor is reachable from this thread, and
+    /// the future is dropped unspawned.
+    ///
+    /// Only the runtime knows whether spawning is safe from the
+    /// calling thread, so the default refuses: guessing either
+    /// panics outside the executor (an adapter delegating to an
+    /// executor-bound runtime; unrecoverable under
+    /// `panic = "abort"`) or never spawns inside it. Adapters
+    /// forward to the wrapped runtime and a runtime whose spawn is
+    /// safe from any thread spawns and returns `true`; without an
+    /// override, opportunistic spawns are skipped and callers retry
+    /// from a later call instead of panicking.
+    fn try_spawn_detached(
+        &self,
+        _future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> bool {
+        false
+    }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn spawn_blocking(
         &self,
@@ -100,6 +121,13 @@ pub trait Runtime: MaybeSendSync + 'static {
     /// See the native variant: skips building an [`AbortHandle`] nobody keeps.
     fn spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) {
         self.spawn(future).detach();
+    }
+
+    /// See the native variant: best-effort spawn that reports instead
+    /// of panicking when no executor is reachable from this thread.
+    fn try_spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> bool {
+        self.spawn_detached(future);
+        true
     }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>>;
     fn spawn_blocking(&self, f: Box<dyn FnOnce() + 'static>) -> Pin<Box<dyn Future<Output = ()>>>;
@@ -355,6 +383,27 @@ impl ShutdownSignal {
     }
 }
 
+enum ShutdownWait {
+    Fired,
+    Listening(event_listener::EventListener),
+    Never,
+}
+
+impl Future for ShutdownWait {
+    type Output = ();
+
+    // Share the listener poll across the different cancellation races.
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        use std::task::Poll;
+        match self.get_mut() {
+            Self::Fired => Poll::Ready(()),
+            Self::Listening(listener) => Pin::new(listener).poll(cx),
+            Self::Never => Poll::Pending,
+        }
+    }
+}
+
 /// Wait for shutdown, resolving when `ShutdownNotifier::notify` has been
 /// called. Stays `Pending` for signals built via [`ShutdownSignal::never`];
 /// pair with another exit condition in `futures::select!`.
@@ -363,26 +412,16 @@ impl ShutdownSignal {
 /// races the subscription either sets the flag we then observe or wakes the
 /// listener we just registered. Call this directly inside the select arm, not
 /// earlier in the function, to keep the race window closed.
+#[inline(never)]
 pub fn wait_for_shutdown(signal: &ShutdownSignal) -> impl Future<Output = ()> + use<> {
-    let (fired, listener) = match signal.inner.as_ref() {
-        Some(inner) => {
-            let listener = inner.event.listen();
-            // Load AFTER listen so a notify that happens between the two
-            // paths is caught — either the listener wakes or we read the
-            // flag set by the publisher.
-            let fired = inner.fired.load(std::sync::atomic::Ordering::SeqCst);
-            (fired, Some(listener))
-        }
-        None => (false, None),
+    let Some(inner) = &signal.inner else {
+        return ShutdownWait::Never;
     };
-    async move {
-        if fired {
-            return;
-        }
-        match listener {
-            Some(l) => l.await,
-            None => std::future::pending::<()>().await,
-        }
+    let listener = inner.event.listen();
+    if inner.fired.load(std::sync::atomic::Ordering::SeqCst) {
+        ShutdownWait::Fired
+    } else {
+        ShutdownWait::Listening(listener)
     }
 }
 
@@ -522,6 +561,11 @@ mod tokio_runtime_tests {
 
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

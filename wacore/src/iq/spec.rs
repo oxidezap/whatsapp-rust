@@ -118,7 +118,7 @@ pub enum ContextualRejection {
 /// Preserve the existing public IQ error classification after the generated
 /// contract admitted its particular code/text pair and payload.
 pub(super) fn contextual_rejection(response: &wacore_binary::NodeRef<'_>) -> ContextualRejection {
-    match crate::request::RequestUtils::new(String::new()).parse_iq_response(response) {
+    match crate::request::RequestUtils::parse_iq_response_node(response) {
         Err(error) => error.into(),
         Ok(()) => ContextualRejection::NotErrorStanza,
     }

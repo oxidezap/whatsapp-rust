@@ -3,6 +3,7 @@
 use crate::WireEnum;
 use crate::iq::node::optional_attr;
 use crate::iq::spec::IqSpec;
+use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::node::Node;
@@ -85,14 +86,19 @@ pub struct BusinessHours {
     pub business_config: Option<Vec<BusinessHoursConfig>>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, crate::ProtocolNode)]
+#[protocol(tag = "business_hours_config", no_default)]
 #[non_exhaustive]
 pub struct BusinessHoursConfig {
+    #[attr(name = "day_of_week", string_enum)]
     pub day_of_week: DayOfWeek,
+    #[attr(name = "mode", string_enum)]
     pub mode: BusinessHourMode,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[attr(name = "open_time", u32, lenient)]
     pub open_time: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[attr(name = "close_time", u32, lenient)]
     pub close_time: Option<u32>,
 }
 
@@ -208,18 +214,7 @@ impl IqSpec for BusinessProfileSpec {
                 let timezone = optional_attr(bh_node, "timezone").map(|s| s.into_owned());
                 let configs: Vec<BusinessHoursConfig> = bh_node
                     .get_children_by_tag("business_hours_config")
-                    .filter_map(|c| {
-                        let day = optional_attr(c, "day_of_week")?;
-                        let mode_str = optional_attr(c, "mode")?;
-                        Some(BusinessHoursConfig {
-                            day_of_week: DayOfWeek::from(day.as_ref()),
-                            mode: BusinessHourMode::from(mode_str.as_ref()),
-                            open_time: optional_attr(c, "open_time")
-                                .and_then(|s| s.parse::<u32>().ok()),
-                            close_time: optional_attr(c, "close_time")
-                                .and_then(|s| s.parse::<u32>().ok()),
-                        })
-                    })
+                    .filter_map(|c| BusinessHoursConfig::try_from_node_ref(c).ok())
                     .collect();
 
                 BusinessHours {
@@ -505,20 +500,15 @@ impl BusinessProfileUpdate {
                         .build(),
                 );
             }
-            for config in &hours.config {
-                let mut builder = NodeBuilder::new("business_hours_config")
-                    .attr("day_of_week", config.day_of_week.as_str())
-                    .attr("mode", config.mode.as_str());
-                // Absent times are dropped attributes, not zeros: `open_time=0`
-                // is a valid midnight opening.
-                if let Some(open_time) = config.open_time {
-                    builder = builder.attr("open_time", open_time.to_string());
-                }
-                if let Some(close_time) = config.close_time {
-                    builder = builder.attr("close_time", close_time.to_string());
-                }
-                children.push(builder.build());
-            }
+            // Absent times are dropped attributes, not zeros: `open_time=0`
+            // is a valid midnight opening.
+            children.extend(
+                hours
+                    .config
+                    .iter()
+                    .cloned()
+                    .map(BusinessHoursConfig::into_node),
+            );
 
             let mut builder = NodeBuilder::new("business_hours");
             if let Some(timezone) = &hours.timezone {

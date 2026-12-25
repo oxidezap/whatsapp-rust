@@ -76,11 +76,13 @@ fn default_transport_factory() -> Option<Arc<dyn crate::transport::TransportFact
 }
 
 #[cfg(feature = "ureq-client")]
-fn default_http_client() -> Option<Arc<dyn crate::http::HttpClient>> {
-    Some(Arc::new(crate::http::UreqHttpClient::new()))
+fn default_http_client() -> Option<crate::http::AnyHttpClient> {
+    Some(crate::http::AnyHttpClient::ureq(
+        crate::http::UreqHttpClient::new(),
+    ))
 }
 #[cfg(not(feature = "ureq-client"))]
-fn default_http_client() -> Option<Arc<dyn crate::http::HttpClient>> {
+fn default_http_client() -> Option<crate::http::AnyHttpClient> {
     None
 }
 
@@ -796,7 +798,7 @@ impl BotBuilder<MissingBackend, DefaultTransportState, DefaultHttpState, Default
             client_builder = client_builder.with_transport_factory_arc(factory);
         }
         if let Some(http) = default_http_client() {
-            client_builder = client_builder.with_http_client_arc(http);
+            client_builder = client_builder.with_typed_http_client(http);
         }
         if let Some(runtime) = default_runtime() {
             client_builder = client_builder.with_runtime_arc(runtime);
@@ -1008,9 +1010,10 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///   default agent retains 3 idle connections and 2 per host, which one bot
     ///   fills and a fleet contends over: 8 concurrent workers sharing the
     ///   default agent reused 79% of their connections where a client each
-    ///   reused 95%. Size the pool for the fleet — build a `ureq::Agent` with
-    ///   **both** `max_idle_connections` and `max_idle_connections_per_host` at
-    ///   the intended concurrency, and pass `UreqHttpClient::with_agent(agent)`.
+    ///   reused 95%. Set both `max_idle_connections` and
+    ///   `max_idle_connections_per_host` for the intended concurrency. Use
+    ///   `UreqHttpClient::tls_config_builder()` for the agent's TLS settings,
+    ///   then pass it to `UreqHttpClient::with_agent`.
     ///   Both, because a fleet's media requests converge on the same CDN
     ///   authority, so the per-host cap binds first and raising only the global
     ///   one changes nothing. Sized that way the reuse rate comes back to 95%
@@ -1041,6 +1044,17 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         client: Arc<dyn crate::http::HttpClient>,
     ) -> BotBuilder<B, T, Provided, R> {
         self.client_builder = self.client_builder.with_http_client_arc(client);
+        self.cast()
+    }
+
+    /// [`BotBuilder::with_http_client`] for an already-closed-dispatch
+    /// [`AnyHttpClient`](crate::http::AnyHttpClient). This is the setter the
+    /// per-bot default uses.
+    pub fn with_typed_http_client(
+        mut self,
+        client: crate::http::AnyHttpClient,
+    ) -> BotBuilder<B, T, Provided, R> {
+        self.client_builder = self.client_builder.with_typed_http_client(client);
         self.cast()
     }
 
@@ -1389,9 +1403,11 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
 
     /// Register an inbound durability hook for at-least-once delivery.
     ///
-    /// By default the client acks a message as soon as it is decrypted
-    /// (at-most-once): a crash or failed commit before the consumer persists it
-    /// loses the message. With a hook registered, the ack is deferred until the
+    /// By default the client acks a message once every consumer mailbox has
+    /// accepted its event (at-most-once): a crash before the consumer
+    /// persists it loses the message, but a full mailbox backpressures the
+    /// ack instead of dropping the event. With a hook registered, the ack is
+    /// deferred until the
     /// hook commits the message; on failure the message is redelivered on the
     /// next connect. The hook must be idempotent (dedupe by `(chat, sender, id)`,
     /// since stanza ids are only unique within a chat/sender). See
@@ -1636,7 +1652,8 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     }
 
     /// A/B props the application wants to read with
-    /// [`Client::ab_prop_enabled`](crate::Client::ab_prop_enabled); see
+    /// [`Client::ab_prop_enabled`](crate::Client::ab_prop_enabled) or
+    /// [`Client::ab_prop_str`](crate::Client::ab_prop_str); see
     /// [`ClientBuilder::with_watched_ab_props`](crate::client::ClientBuilder::with_watched_ab_props).
     pub fn with_watched_ab_props(
         mut self,
@@ -1681,8 +1698,9 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// Outbound retry resends to a chat are bounded by a token bucket: `burst`
     /// is the instantaneous allowance, `refill_per_min` the sustained ceiling
     /// per chat. This caps the aggregate resend rate WhatsApp's anti-abuse
-    /// penalizes during a PN to LID migration fan-out, while throttled devices
-    /// still recover via the fresh-SKDM mark. A `burst` of 0 disables it.
+    /// penalizes during a PN to LID migration fan-out. A throttled receipt is dropped without repair; recovery needs
+    /// another eligible receipt (count below the cap) while the message is
+    /// still cached — refill alone repairs nothing. A `burst` of 0 disables it.
     ///
     /// Defaults are conservative (burst 20, refill 10/min) and apply without
     /// calling this. Can also be retuned live via
@@ -1691,6 +1709,12 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.client_builder = self
             .client_builder
             .with_resend_rate_limit(burst, refill_per_min);
+        self
+    }
+
+    /// Size the deferred transport ACK queue. See [`crate::AckQueueLimits`].
+    pub fn with_ack_queue_limits(mut self, items: usize, bytes: usize) -> Self {
+        self.client_builder = self.client_builder.with_ack_queue_limits(items, bytes);
         self
     }
 
@@ -2352,12 +2376,9 @@ mod tests {
         }
 
         assert!(
-            Arc::ptr_eq(&clients[0].http_client, &clients[1].http_client),
-            "both bots must hold the same HTTP client, not a copy each"
-        );
-        assert!(
-            Arc::ptr_eq(&clients[0].http_client, &http),
-            "the client the bots hold must be the one the caller passed in"
+            matches!(&clients[0].http_client, crate::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http))
+                && matches!(&clients[1].http_client, crate::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http)),
+            "both bots must hold the one HTTP client the caller passed in, not a copy each"
         );
     }
 
@@ -2380,8 +2401,13 @@ mod tests {
             );
         }
 
+        let (crate::http::AnyHttpClient::Erased(first), crate::http::AnyHttpClient::Erased(second)) =
+            (&clients[0].http_client, &clients[1].http_client)
+        else {
+            panic!("by-value clients must be held on the erased arm");
+        };
         assert!(
-            !Arc::ptr_eq(&clients[0].http_client, &clients[1].http_client),
+            !Arc::ptr_eq(first, second),
             "with_http_client must keep giving each bot its own client"
         );
     }

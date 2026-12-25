@@ -193,9 +193,7 @@ impl SenderKeyDeviceMap {
         self.devices.is_empty()
     }
 
-    /// Single (user, device) lookup. Retained for tests that cross-check the
-    /// warm gate; production resolves both lookups via `device_and_primary_warm`.
-    #[cfg(test)]
+    /// A known cold device is distinct from an untracked device on retry.
     pub fn device_has_key(&self, user: &str, device: u16) -> Option<bool> {
         Some(
             device_state(self.devices.get(user)?.as_slice(), device)?
@@ -255,6 +253,7 @@ impl SenderKeyDeviceMap {
     /// that pins the per-device bound — a second copy would let the report and
     /// the bound drift apart, and the bound is the only thing standing between
     /// a layout change and a silent regression.
+    #[inline(never)]
     pub(crate) fn retained_bytes(&self) -> usize {
         // The one table left goes through `hash_table_bytes`, which accounts
         // for the buckets hashbrown really owns rather than the entries that
@@ -268,6 +267,437 @@ impl SenderKeyDeviceMap {
             .iter()
             .map(|(user, states)| user.len() + states.heap_bytes())
             .sum::<usize>()
+    }
+}
+
+/// One rollback owed a completion signal once its cleanup settles.
+/// The signal fires only while its connection generation is still
+/// current; a stale-generation waiter is dropped (closing its
+/// channel) when the generation retires, at the next pend or confirm
+/// touch for its group, so error-only state cannot accumulate in
+/// this registry forever.
+struct PendingWaiter {
+    generation: u64,
+    counter: Arc<AtomicU64>,
+    devices: Vec<Jid>,
+    notify: futures::channel::oneshot::Sender<()>,
+}
+
+/// Why one device is pending. The two debts settle differently, so
+/// they are separate flags rather than one state: a device can owe a
+/// cold write from a rejected publish while a newer marking pass is
+/// also reconciling it, and neither settlement may clear the other.
+struct PendingDevice {
+    jid: Jid,
+    /// A confirmed cold write is owed: storage still calls the
+    /// device warm for a stanza the server rejected, so the next
+    /// send retries the write and redistributes meanwhile. Settled
+    /// by that cold write landing, or by a replacement delivery the
+    /// server acked — never by an optimistic warm mark, which a
+    /// later nack can still undo.
+    owed: bool,
+    /// A warm marking write for this device is in flight and its
+    /// topology reconciliation has not decided yet. Warm reads
+    /// treat the device as cold until the pass settles, so a
+    /// replacement companion registering at a removed device's id
+    /// cannot inherit the in-flight mark. Settled only by that
+    /// pass (or by a cold write serialized after it).
+    reconciling: bool,
+    /// The sending chain the debt belongs to. A rotation clears
+    /// every mark and redistributes under a new chain, which makes
+    /// an older debt moot and its cold retry actively wrong (it
+    /// would erase the new chain's legitimate marks), so the retry
+    /// drops debts whose chain is no longer current. `None` when
+    /// the chain could not be read; those retry unconditionally.
+    chain: Option<wacore::send::SenderChainIdentity>,
+    /// Sequence of the pend that (re)asserted this owed debt. A
+    /// delivery settles only debt pended before that delivery was
+    /// sent: a forget requested after the send must survive its
+    /// ack, however late the ack's warm write lands.
+    owed_seq: u64,
+}
+
+#[derive(Default)]
+struct PendingColdGroup {
+    // Deduplicated on pend. Rollback device lists are one group's
+    // failed targets, touched only on the error path, so a vec scan
+    // beats hashing machinery here too.
+    devices: Vec<PendingDevice>,
+    waiters: Vec<PendingWaiter>,
+}
+
+/// Which settlement a confirm carries; each clears only the debt
+/// it actually proves gone.
+#[derive(Clone, Copy)]
+pub(crate) enum PendingSettle {
+    /// A cold write landed: both debts are gone.
+    ColdWrite,
+    /// The server acked a replacement delivery under this chain:
+    /// owed cleanup stamped with the same chain (or unstamped) is
+    /// moot; another chain's debt and in-flight reconciliation
+    /// are not settled by it.
+    Delivery(Option<wacore::send::SenderChainIdentity>, u64),
+    /// The marking pass reconciled cleanly: only its own debt.
+    Reconciled,
+}
+
+/// Per-client registry of sender-key marks that are not yet proven
+/// truthful. A rollback whose targeted cold write failed registers
+/// its devices as owed so the next send for the group retries the
+/// write and treats the devices as cold meanwhile, instead of the
+/// warm storage rows skipping their SKDM forever. A marking pass
+/// registers its devices as reconciling before its warm write, so
+/// no concurrent send reads the not-yet-reconciled mark as warm.
+/// Hosted lazily on `DeviceTopology` (see there) so idle clients
+/// allocate nothing for it and this inline cache type keeps its
+/// exact size. In-memory only, like the undeleted-blob quarantine:
+/// a restart loses the entries, and the surviving warm rows then
+/// need the ordinary rediscovery paths.
+pub(crate) struct PendingColdState {
+    // Groups with pended cleanups are rare and few, and the vec is
+    // absent on the ordinary path. A linear scan over that short vec
+    // keeps hashing machinery for this registry out of the binary.
+    groups: std::sync::Mutex<Option<Vec<(String, PendingColdGroup)>>>,
+    /// Pend sequence source, global across groups and never reset
+    /// when a group entry empties: a send's captured sequence must
+    /// stay older than every debt pended after it, even one that
+    /// recreates a removed entry.
+    next_seq: AtomicU64,
+}
+
+impl PendingColdState {
+    pub(crate) fn new() -> Self {
+        Self {
+            groups: std::sync::Mutex::new(None),
+            next_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn group_entry<'a>(
+        groups: &'a mut Vec<(String, PendingColdGroup)>,
+        group_jid: &str,
+    ) -> &'a mut PendingColdGroup {
+        let pos = match groups.iter().position(|(group, _)| group == group_jid) {
+            Some(pos) => pos,
+            None => {
+                groups.push((group_jid.to_string(), PendingColdGroup::default()));
+                groups.len() - 1
+            }
+        };
+        &mut groups[pos].1
+    }
+
+    fn pend_devices(
+        entry: &mut PendingColdGroup,
+        devices: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+        owed: bool,
+        seq: u64,
+    ) {
+        for device in devices {
+            match entry
+                .devices
+                .iter_mut()
+                .find(|pending| &pending.jid == device)
+            {
+                Some(pending) => {
+                    if owed {
+                        // Owed is the stronger debt; its cold flip
+                        // already covers the reconciling read gate.
+                        pending.owed = true;
+                        pending.reconciling = false;
+                        pending.owed_seq = seq;
+                    } else {
+                        pending.reconciling = true;
+                    }
+                    if chain.is_some() && (owed || !pending.owed) {
+                        pending.chain = chain;
+                    }
+                }
+                None => entry.devices.push(PendingDevice {
+                    jid: device.clone(),
+                    owed,
+                    reconciling: !owed,
+                    chain,
+                    owed_seq: seq,
+                }),
+            }
+        }
+    }
+
+    /// Register `devices` as owing a confirmed cold write for the
+    /// group. `notify`, when present, fires once none of the
+    /// waiter's devices remain owed under its generation.
+    #[inline(never)]
+    pub(crate) fn pend(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        generation: u64,
+        counter: Arc<AtomicU64>,
+        notify: Option<futures::channel::oneshot::Sender<()>>,
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = Self::group_entry(groups.get_or_insert_default(), group_jid);
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Self::pend_devices(entry, devices, chain, true, seq);
+        entry
+            .waiters
+            .retain(|waiter| waiter.counter.load(Ordering::Acquire) == waiter.generation);
+        // A reconnect may have retired this generation after the
+        // caller checked it and before this lock: registering the
+        // sender then would strand the settler on a channel no
+        // retirement scan will revisit. The debt itself is kept.
+        if let Some(notify) = notify
+            && counter.load(Ordering::Acquire) == generation
+        {
+            entry.waiters.push(PendingWaiter {
+                generation,
+                counter,
+                devices: devices.to_vec(),
+                notify,
+            });
+        }
+    }
+
+    /// Register `devices` as reconciling for one marking pass. No
+    /// waiter rides this debt; the pass itself settles it.
+    #[inline(never)]
+    pub(crate) fn pend_reconciling(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = Self::group_entry(groups.get_or_insert_default(), group_jid);
+        Self::pend_devices(entry, devices, chain, false, 0);
+    }
+
+    /// Devices of this group still owing a confirmed cold write.
+    /// Empty (and unallocated) when nothing is owed.
+    #[cfg(test)]
+    pub(crate) fn pending_devices(&self, group_jid: &str) -> Vec<Jid> {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+            .map(|(_, entry)| {
+                entry
+                    .devices
+                    .iter()
+                    .filter(|pending| pending.owed)
+                    .map(|pending| pending.jid.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Owed devices with the chain each debt belongs to, for the
+    /// retry that must not clear a successor chain's marks.
+    #[inline(never)]
+    pub(crate) fn owed_devices(
+        &self,
+        group_jid: &str,
+    ) -> Vec<(Jid, Option<wacore::send::SenderChainIdentity>)> {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+            .map(|(_, entry)| {
+                entry
+                    .devices
+                    .iter()
+                    .filter(|pending| pending.owed)
+                    .map(|pending| (pending.jid.clone(), pending.chain))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[inline(never)]
+    pub(crate) fn has_pending(&self, group_jid: &str) -> bool {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+            .is_some_and(|(_, entry)| entry.devices.iter().any(|pending| pending.owed))
+    }
+
+    /// Current global pend sequence: a delivery sent now
+    /// settles owed debt through this sequence and no newer.
+    #[inline(never)]
+    pub(crate) fn global_pending_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
+    }
+
+    /// Settle `done` devices per `settle`. Waiters whose devices
+    /// are no longer owed under their generation fire after the
+    /// lock drops; stale waiters are dropped instead of retained.
+    #[inline(never)]
+    pub(crate) fn confirm(&self, group_jid: &str, done: &[Jid], settle: PendingSettle) {
+        let fired: Vec<futures::channel::oneshot::Sender<()>> = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entries) = groups.as_mut() else {
+                return;
+            };
+            let Some(pos) = entries.iter().position(|(group, _)| group == group_jid) else {
+                return;
+            };
+            let entry = &mut entries[pos].1;
+            // The pending subset is usually a handful of devices, so
+            // the linear scan wins; only a group-sized settle pays
+            // for a set instead of a quadratic scan under the lock.
+            let done_set = (done.len() > 32 && entry.devices.len() > 32)
+                .then(|| done.iter().collect::<std::collections::HashSet<_>>());
+            for pending in &mut entry.devices {
+                if done_set.as_ref().map_or_else(
+                    || done.contains(&pending.jid),
+                    |set| set.contains(&pending.jid),
+                ) {
+                    match settle {
+                        PendingSettle::ColdWrite => {
+                            pending.owed = false;
+                            pending.reconciling = false;
+                        }
+                        PendingSettle::Delivery(chain, through_seq) => {
+                            if (pending.chain.is_none() || pending.chain == chain)
+                                && pending.owed_seq <= through_seq
+                            {
+                                pending.owed = false;
+                            }
+                        }
+                        PendingSettle::Reconciled => pending.reconciling = false,
+                    }
+                }
+            }
+            entry
+                .devices
+                .retain(|pending| pending.owed || pending.reconciling);
+            let mut fired = Vec::new();
+            let mut remaining = Vec::new();
+            for waiter in std::mem::take(&mut entry.waiters) {
+                if waiter.counter.load(Ordering::Acquire) != waiter.generation {
+                    continue;
+                }
+                if waiter.devices.iter().any(|device| {
+                    entry
+                        .devices
+                        .iter()
+                        .any(|pending| pending.owed && &pending.jid == device)
+                }) {
+                    remaining.push(waiter);
+                } else {
+                    fired.push(waiter.notify);
+                }
+            }
+            entry.waiters = remaining;
+            if entry.devices.is_empty() && entry.waiters.is_empty() {
+                entries.remove(pos);
+            }
+            if entries.is_empty() {
+                *groups = None;
+            }
+            fired
+        };
+        for tx in fired {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Drop every waiter whose connection generation has retired,
+    /// closing its channel so the settler stops retaining the wire
+    /// it was holding for a confirmation that can no longer fire.
+    /// The owed devices stay: the cleanup debt survives reconnects.
+    #[inline(never)]
+    pub(crate) fn retire_stale_waiters(&self) {
+        let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entries) = groups.as_mut() else {
+            return;
+        };
+        for (_, entry) in entries.iter_mut() {
+            entry
+                .waiters
+                .retain(|waiter| waiter.counter.load(Ordering::Acquire) == waiter.generation);
+        }
+        entries.retain(|(_, entry)| !entry.devices.is_empty() || !entry.waiters.is_empty());
+        if entries.is_empty() {
+            *groups = None;
+        }
+    }
+
+    /// Flip this group's pending devices cold in a freshly loaded
+    /// map, so a reload from still-warm storage rows cannot
+    /// resurrect a distribution the pending cleanup already owes
+    /// or a mark whose reconciliation has not decided. No-op when
+    /// nothing pends for the group.
+    #[inline(never)]
+    pub(crate) fn apply_pending(&self, group_jid: &str, map: &SenderKeyDeviceMap) {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+        {
+            flip_devices_cold(map, &mut entry.1.devices.iter().map(|pending| &pending.jid));
+        }
+    }
+
+    /// Retained bytes of the pending devices and waiters, for the
+    /// memory report. Zero when nothing pends.
+    #[inline(never)]
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(groups) = groups.as_ref() else {
+            return 0;
+        };
+        let mut bytes = (groups.capacity() * size_of::<(String, PendingColdGroup)>()) as u64;
+        // Heap bytes only: an inline CompactString user already sits
+        // inside the Jid counted by the capacity terms above.
+        fn user_heap_bytes(jid: &Jid) -> u64 {
+            if jid.user.is_heap_allocated() {
+                jid.user.capacity() as u64
+            } else {
+                0
+            }
+        }
+        for (group, entry) in groups {
+            bytes += group.capacity() as u64;
+            bytes += (entry.devices.capacity() * size_of::<PendingDevice>()) as u64;
+            bytes += entry
+                .devices
+                .iter()
+                .map(|pending| user_heap_bytes(&pending.jid))
+                .sum::<u64>();
+            bytes += (entry.waiters.capacity() * size_of::<PendingWaiter>()) as u64;
+            for waiter in &entry.waiters {
+                bytes += waiter.devices.capacity() as u64 * size_of::<Jid>() as u64;
+                bytes += waiter.devices.iter().map(user_heap_bytes).sum::<u64>();
+            }
+        }
+        bytes
+    }
+}
+
+/// Flip devices cold in place, advancing the map generation once iff
+/// at least one device actually transitioned. A device already cold
+/// must not advance the generation, or a retry storm would churn the
+/// warm memo with no-op misses.
+#[inline(never)]
+fn flip_devices_cold(map: &SenderKeyDeviceMap, devices: &mut dyn Iterator<Item = &Jid>) {
+    let mut changed = false;
+    for jid in devices {
+        if let Some(states) = map.devices.get(jid.user.as_str())
+            && let Some(state) = device_state(states.as_slice(), jid.device)
+            && state.has_key.swap(false, Ordering::Relaxed)
+        {
+            changed = true;
+        }
+    }
+    if changed {
+        // Release publishes the flip(s); the memo's Acquire load of the
+        // generation then also observes the cold state.
+        map.generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -286,10 +716,9 @@ impl SenderKeyDeviceCache {
         config: &CacheEntryConfig,
         runtime: &Arc<dyn wacore::runtime::Runtime>,
     ) -> Self {
-        let Self { inner } = Self::new(config);
-        Self {
-            inner: inner.on_runtime(runtime),
-        }
+        let mut cache = Self::new(config);
+        cache.inner = cache.inner.on_runtime(runtime);
+        cache
     }
 
     /// Atomically get-or-init: returns cached value or runs `init` once per key.
@@ -313,31 +742,16 @@ impl SenderKeyDeviceCache {
     /// cold, so it is skipped. The DB write is the source of truth; this only
     /// keeps a live cache entry consistent with it. On a cache miss the next
     /// send rebuilds from the DB, which already carries the write.
+    #[inline(never)]
     pub(crate) async fn mark_forgotten<'a>(
         &self,
         group_jid: &str,
-        devices: impl Iterator<Item = &'a Jid> + Send,
+        mut devices: impl Iterator<Item = &'a Jid> + Send,
     ) {
         let Some(map) = self.inner.get(group_jid).await else {
             return;
         };
-        let mut changed = false;
-        for jid in devices {
-            if let Some(states) = map.devices.get(jid.user.as_str())
-                && let Some(state) = device_state(states.as_slice(), jid.device)
-                && state.has_key.swap(false, Ordering::Relaxed)
-            {
-                // Only a real high→low transition is a warm-state change; a
-                // device already cold must not advance the generation, or a
-                // retry storm would churn the warm memo with no-op misses.
-                changed = true;
-            }
-        }
-        if changed {
-            // Release publishes the flip(s); the memo's Acquire load of the
-            // generation then also observes the cold state.
-            map.generation.fetch_add(1, Ordering::Release);
-        }
+        flip_devices_cold(&map, &mut devices);
     }
 
     /// Drop cache entries whose map indexes the given (user, device_id). Needed
@@ -683,6 +1097,174 @@ mod tests {
             per_device <= 36,
             "a warm 1024-user sender-key map must stay within 36 B per device, got {per_device}"
         );
+    }
+
+    /// The two pending debts settle independently: an acked
+    /// delivery clears owed cleanup but not an in-flight
+    /// reconciliation, a clean reconciliation clears only itself,
+    /// and a cold write clears both. The waiter fires exactly when
+    /// its owed debt clears.
+    #[test]
+    fn reconciling_does_not_relabel_owed_cleanup() {
+        use wacore::libsignal::protocol::{KeyPair, SenderKeyRecord};
+        fn chain(id: u32) -> wacore::send::SenderChainIdentity {
+            let pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(
+                    3,
+                    id,
+                    0,
+                    &[7u8; 32],
+                    pair.public_key,
+                    Some(pair.private_key),
+                )
+                .unwrap();
+            wacore::send::SenderChainIdentity::from_record(&record).unwrap()
+        }
+        let state = PendingColdState::new();
+        let group = "120363000000000001@g.us";
+        let device: Jid = "111:5@lid".parse().unwrap();
+        let old = chain(1);
+        let current = chain(2);
+        state.pend(
+            group,
+            std::slice::from_ref(&device),
+            1,
+            Arc::new(AtomicU64::new(1)),
+            None,
+            Some(old),
+        );
+        state.pend_reconciling(group, std::slice::from_ref(&device), Some(current));
+        assert_eq!(state.owed_devices(group), vec![(device, Some(old))]);
+    }
+
+    #[test]
+    fn pending_debts_settle_independently() {
+        let state = PendingColdState::new();
+        let group = "120363000000000001@g.us";
+        let dev: Jid = "111:5@lid".parse().unwrap();
+        let counter = Arc::new(AtomicU64::new(3));
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        state.pend(
+            group,
+            std::slice::from_ref(&dev),
+            3,
+            Arc::clone(&counter),
+            Some(tx),
+            None,
+        );
+        state.pend_reconciling(group, std::slice::from_ref(&dev), None);
+        assert!(state.has_pending(group));
+
+        // Reconciliation alone does not settle the owed cleanup.
+        state.confirm(group, std::slice::from_ref(&dev), PendingSettle::Reconciled);
+        assert!(state.has_pending(group));
+        assert!(matches!(rx.try_recv(), Ok(None)));
+
+        // Re-pend the reconciliation; delivery settles owed only,
+        // so the device still flips cold on map load.
+        state.pend_reconciling(group, std::slice::from_ref(&dev), None);
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, u64::MAX),
+        );
+        assert!(!state.has_pending(group));
+        assert!(matches!(rx.try_recv(), Ok(Some(()))));
+        let map = SenderKeyDeviceMap::from_db_rows(&[("111:5@lid".to_string(), true)]);
+        state.apply_pending(group, &map);
+        assert_eq!(
+            map.device_has_key("111", 5),
+            Some(false),
+            "a reconciling mark still reads cold after delivery settles owed"
+        );
+
+        state.confirm(group, std::slice::from_ref(&dev), PendingSettle::ColdWrite);
+        let map = SenderKeyDeviceMap::from_db_rows(&[("111:5@lid".to_string(), true)]);
+        state.apply_pending(group, &map);
+        assert_eq!(map.device_has_key("111", 5), Some(true));
+        assert_eq!(state.retained_bytes(), 0);
+    }
+
+    /// A delivery sent before a forget was pended must not settle
+    /// that newer debt when its ack lands; a delivery sent after
+    /// the pend settles it.
+    #[test]
+    fn delivery_settles_only_debt_pended_before_it() {
+        let state = PendingColdState::new();
+        let group = "120363000000000001@g.us";
+        let dev: Jid = "111:5@lid".parse().unwrap();
+        let counter = Arc::new(AtomicU64::new(3));
+        let sent_before_forget = state.global_pending_seq();
+        state.pend(
+            group,
+            std::slice::from_ref(&dev),
+            3,
+            Arc::clone(&counter),
+            None,
+            None,
+        );
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, sent_before_forget),
+        );
+        assert!(state.has_pending(group), "older ack cleared newer forget");
+        let sent_after_forget = state.global_pending_seq();
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, sent_after_forget),
+        );
+        assert!(!state.has_pending(group));
+
+        // The entry emptied and was removed; a recreated entry must
+        // not reuse the sequence the older delivery captured.
+        state.pend(
+            group,
+            std::slice::from_ref(&dev),
+            3,
+            Arc::clone(&counter),
+            None,
+            None,
+        );
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, sent_after_forget),
+        );
+        assert!(
+            state.has_pending(group),
+            "recreated entry reused a settled sequence"
+        );
+    }
+
+    /// Retiring a generation drops its waiters (closing their
+    /// channels) without discarding the owed devices.
+    #[test]
+    fn retire_stale_waiters_keeps_owed_devices() {
+        let state = PendingColdState::new();
+        let group = "120363000000000001@g.us";
+        let dev: Jid = "111:5@lid".parse().unwrap();
+        let counter = Arc::new(AtomicU64::new(3));
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        state.pend(
+            group,
+            std::slice::from_ref(&dev),
+            3,
+            Arc::clone(&counter),
+            Some(tx),
+            None,
+        );
+        counter.store(4, Ordering::Release);
+        state.retire_stale_waiters();
+        assert!(
+            rx.try_recv().is_err(),
+            "the retired waiter's channel closes"
+        );
+        assert_eq!(state.pending_devices(group), vec![dev]);
+        assert!(state.has_pending(group));
     }
 
     #[tokio::test]

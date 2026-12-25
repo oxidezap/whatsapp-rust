@@ -18,7 +18,7 @@ pub use wacore::iq::usync::{
     IsOnWhatsAppResult, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UserInfo, UsernameLookup,
     UsernameLookupError, UsernameLookupUser, UsyncSubprotocolError,
 };
-pub use wacore::stanza::business::VerifiedName;
+pub use wacore::stanza::business::{VerifiedLevel, VerifiedName};
 
 /// Error returned by contact-information operations (existence checks,
 /// profile pictures, user info).

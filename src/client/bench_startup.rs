@@ -18,6 +18,11 @@ impl StartupTasks {
         self.begin_phase(true)
     }
 
+    #[cfg(feature = "bench-harness")]
+    pub(crate) fn begin_background(self: &Arc<Self>) -> StartupTask {
+        self.begin_phase(false)
+    }
+
     fn begin_phase(self: &Arc<Self>, before_offline: bool) -> StartupTask {
         self.pending.fetch_add(1, Ordering::AcqRel);
         if before_offline {

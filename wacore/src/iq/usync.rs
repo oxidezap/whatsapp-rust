@@ -1216,6 +1216,11 @@ fn lid_query(spec: &LidQuerySpec) -> UsyncQuery {
 #[non_exhaustive]
 pub struct LidQueryResponse {
     pub lid_mappings: Vec<UsyncLidMapping>,
+    /// Queried users whose `<lid>` result carried an error. An errored user
+    /// is not an answered-empty mapping: the server did not say whether a
+    /// LID exists, so callers must not read the absence of a mapping for
+    /// these jids as a final answer.
+    pub errored_jids: Vec<Jid>,
 }
 
 impl IqSpec for LidQuerySpec {
@@ -1231,6 +1236,7 @@ impl IqSpec for LidQuerySpec {
         reject_result_errors(&response, LEGACY_RESULT_PROTOCOLS)?;
 
         let mut lid_mappings = Vec::with_capacity(response.users.len());
+        let mut errored_jids = Vec::new();
         for user in response.users {
             let Some(user_jid) = user.id.as_ref() else {
                 continue;
@@ -1242,6 +1248,7 @@ impl IqSpec for LidQuerySpec {
                         "{} for {user_jid}; skipping user",
                         usync_subprotocol_error_message("lid", error)
                     );
+                    errored_jids.push(user_jid.clone());
                 }
                 _ => {
                     if let Some(mapping) = project_lid_mapping(&user) {
@@ -1250,7 +1257,10 @@ impl IqSpec for LidQuerySpec {
                 }
             }
         }
-        Ok(LidQueryResponse { lid_mappings })
+        Ok(LidQueryResponse {
+            lid_mappings,
+            errored_jids,
+        })
     }
 }
 
@@ -2445,6 +2455,88 @@ mod tests {
         assert_eq!(
             parse(real).expect("real name").name.as_deref(),
             Some("Acme")
+        );
+    }
+
+    #[test]
+    fn user_info_surfaces_the_verified_level() {
+        use crate::stanza::business::VerifiedLevel;
+
+        // The real business answer shape, synthetically: the tier rides as
+        // an attribute of `<verified_name>`, next to the certificate bytes.
+        let info = |verified_name: Node| {
+            let jid = Jid::pn("1234567890");
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list")
+                        .children([NodeBuilder::new("user")
+                            .attr("jid", jid.clone())
+                            .children([NodeBuilder::new("business")
+                                .children([verified_name])
+                                .build()])
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            let spec = UserInfoSpec::new(vec![jid.clone()], "test-sid");
+            let parsed = spec.parse_response(&response.as_node_ref()).unwrap();
+            parsed.get(&jid).expect("the queried user").clone()
+        };
+
+        for (wire, want) in [
+            ("high", VerifiedLevel::High),
+            ("low", VerifiedLevel::Low),
+            ("unknown", VerifiedLevel::Unknown),
+        ] {
+            let user = info(
+                NodeBuilder::new("verified_name")
+                    .attr("verified_level", wire)
+                    .bytes(vec![1, 2, 3])
+                    .build(),
+            );
+            assert!(user.is_business, "level {wire}");
+            assert_eq!(
+                user.verified_name.and_then(|name| name.verified_level),
+                Some(want),
+                "level {wire}"
+            );
+        }
+
+        // A level this build does not model is preserved verbatim, so a
+        // caller matching only the known tiers never reads it as one.
+        let future = info(
+            NodeBuilder::new("verified_name")
+                .attr("verified_level", "premium")
+                .bytes(vec![1, 2, 3])
+                .build(),
+        );
+        assert_eq!(
+            future.verified_name.and_then(|name| name.verified_level),
+            Some(VerifiedLevel::Other("premium".to_owned()))
+        );
+
+        // No level attribute at all stays absent, and a bare level with no
+        // name or certificate still counts as a verified name answer.
+        let unlevelled = info(
+            NodeBuilder::new("verified_name")
+                .attr("name", "Acme")
+                .build(),
+        );
+        assert_eq!(
+            unlevelled
+                .verified_name
+                .and_then(|name| name.verified_level),
+            None
+        );
+        let bare = info(
+            NodeBuilder::new("verified_name")
+                .attr("verified_level", "high")
+                .build(),
+        );
+        assert_eq!(
+            bare.verified_name.and_then(|name| name.verified_level),
+            Some(VerifiedLevel::High)
         );
     }
 

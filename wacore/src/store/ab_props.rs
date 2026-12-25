@@ -26,7 +26,36 @@ pub struct AbPropsCache {
     // per-client heap storage. Materialize the complete set only for a fetch.
     extra_interest: RwLock<HashSet<u32>>,
     seeded: AtomicBool,
+    /// Retain the PQ gates' props too. Off by default so a classic-only
+    /// client never materializes them; the PQ policy setter flips it.
+    pq_interest: AtomicBool,
+    /// Packed PQ gate state: admitted gate reads in the low 16 bits and
+    /// the interest revision in the high 16. A concurrent policy flip must
+    /// not revoke an admitted read's watched eligibility mid-read (the
+    /// debug assertion below would panic), and a fetch captured under an
+    /// older interest revision must not satisfy the seed. One word keeps
+    /// both out of the struct's padding budget.
+    pq_reads: std::sync::atomic::AtomicU32,
 }
+
+/// Marks one admitted PQ gate read. Dropping it ends the admission.
+pub struct PqReadGuard<'a>(&'a AbPropsCache);
+
+impl Drop for PqReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .pq_reads
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Codes of the PQ gate props, retained only under `pq_interest`.
+const PQ_CODES: [u32; 4] = [
+    crate::iq::abprops::web::PQ_KEYS_UPLOAD.code,
+    crate::iq::abprops::web::PQ_1ON1_MESSAGE_ENABLED.code,
+    crate::iq::abprops::web::PQ_BATCH_UPLOAD_SIZE.code,
+    crate::iq::abprops::web::PQ_MAX_KEYS_ON_SERVER.code,
+];
 
 #[derive(Default)]
 struct PropsState {
@@ -115,7 +144,41 @@ impl AbPropsCache {
             state: RwLock::new(PropsState::default()),
             extra_interest: RwLock::new(HashSet::new()),
             seeded: AtomicBool::new(false),
+            pq_interest: AtomicBool::new(false),
+            pq_reads: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    pub fn set_pq_interest(&self, on: bool) {
+        self.pq_interest
+            .store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Admit one PQ gate read already authorized by the policy check. The
+    /// guard keeps the PQ codes watch-eligible in debug builds until the
+    /// read finishes, even if the policy flips back meanwhile.
+    pub fn admit_pq_read(&self) -> PqReadGuard<'_> {
+        self.pq_reads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        PqReadGuard(self)
+    }
+
+    /// Forget that a full response seeded the cache, so the next fetch is
+    /// a full one. The PQ setter uses this when interest turns on after
+    /// props were already fetched without the PQ codes: a delta would
+    /// never re-send the unchanged values the seed discarded.
+    pub fn invalidate_seed(&self) {
+        self.seeded
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.pq_reads
+            .fetch_add(1 << 16, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The interest revision a fetch must capture before snapshotting the
+    /// interest set. A response fetched under an older revision does not
+    /// seed the cache after an invalidation overtakes it.
+    pub fn interest_revision(&self) -> u32 {
+        self.pq_reads.load(std::sync::atomic::Ordering::Acquire) >> 16
     }
 
     /// Serialize catalog fetches without holding the cache's state lock.
@@ -157,11 +220,15 @@ impl AbPropsCache {
     /// holding the lock across the read loop.
     pub async fn interest(&self) -> HashSet<u32> {
         let extra = self.extra_interest.read().await;
-        WATCHED
+        let mut codes: HashSet<u32> = WATCHED
             .iter()
             .map(|prop| prop.code)
             .chain(extra.iter().copied())
-            .collect()
+            .collect();
+        if self.pq_interest.load(std::sync::atomic::Ordering::Acquire) {
+            codes.extend(PQ_CODES);
+        }
+        codes
     }
 
     fn is_builtin(code: u32) -> bool {
@@ -195,7 +262,8 @@ impl AbPropsCache {
     ) {
         let interest = self.extra_interest.read().await;
         let mut state = self.state.write().await;
-        self.apply_props_locked(delta_update, props, &interest, &mut state);
+        let revision = self.interest_revision();
+        self.apply_props_locked(delta_update, props, &interest, &mut state, revision);
         state.applied_in_generation = true;
     }
 
@@ -207,6 +275,7 @@ impl AbPropsCache {
     pub async fn apply_props_for_generation(
         &self,
         generation: u64,
+        interest_revision: u32,
         delta_update: bool,
         props: impl Iterator<Item = (u32, CompactString)>,
     ) -> Option<AbPropsSnapshot> {
@@ -215,7 +284,13 @@ impl AbPropsCache {
         if state.generation != generation {
             return None;
         }
-        self.apply_props_locked(delta_update, props, &interest, &mut state);
+        self.apply_props_locked(
+            delta_update,
+            props,
+            &interest,
+            &mut state,
+            interest_revision,
+        );
         state.applied_in_generation = true;
         Some(Self::snapshot_locked(&state))
     }
@@ -226,16 +301,21 @@ impl AbPropsCache {
         props: impl Iterator<Item = (u32, CompactString)>,
         interest: &HashSet<u32>,
         state: &mut PropsState,
+        interest_revision: u32,
     ) {
         if !delta_update {
             state.props.clear();
         }
         for (code, value) in props {
-            if Self::is_builtin(code) || interest.contains(&code) {
+            if Self::is_builtin(code)
+                || interest.contains(&code)
+                || (self.pq_interest.load(std::sync::atomic::Ordering::Acquire)
+                    && PQ_CODES.contains(&code))
+            {
                 state.props.insert(code, value);
             }
         }
-        if !delta_update {
+        if !delta_update && interest_revision == self.interest_revision() {
             state.seeded = true;
             self.seeded
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -257,7 +337,11 @@ impl AbPropsCache {
     #[cfg(debug_assertions)]
     async fn debug_assert_watched(&self, prop: AbProp) {
         assert!(
-            Self::is_builtin(prop.code) || self.extra_interest.read().await.contains(&prop.code),
+            Self::is_builtin(prop.code)
+                || self.extra_interest.read().await.contains(&prop.code)
+                || (PQ_CODES.contains(&prop.code)
+                    && (self.pq_interest.load(std::sync::atomic::Ordering::Acquire)
+                        || self.pq_reads.load(std::sync::atomic::Ordering::Acquire) & 0xFFFF > 0)),
             "AB prop {:?} (code {}) was read but is not watched, so the server's \
              value is discarded and this read always yields the registry default. \
              Add it to `WATCHED` in wacore/src/iq/props.rs, or call `watch()` \
@@ -421,16 +505,23 @@ mod tests {
             cache
                 .apply_props_for_generation(
                     0,
+                    cache.interest_revision(),
                     false,
                     [(100, CompactString::from("0"))].into_iter(),
                 )
-                .await.is_none(),
+                .await
+                .is_none(),
             "a late full response from the retired connection must be discarded"
         );
         assert!(!cache.snapshot().await.applied_in_generation());
         assert!(
             cache
-                .apply_props_for_generation(1, true, [(100, CompactString::from("0"))].into_iter(),)
+                .apply_props_for_generation(
+                    1,
+                    cache.interest_revision(),
+                    true,
+                    [(100, CompactString::from("0"))].into_iter(),
+                )
                 .await
                 .is_some()
         );
@@ -531,6 +622,7 @@ mod tests {
         cache
             .apply_props_for_generation(
                 1,
+                cache.interest_revision(),
                 false,
                 interest
                     .iter()
@@ -541,6 +633,7 @@ mod tests {
         cache
             .apply_props_for_generation(
                 1,
+                cache.interest_revision(),
                 true,
                 [
                     (first.code, CompactString::from("2")),

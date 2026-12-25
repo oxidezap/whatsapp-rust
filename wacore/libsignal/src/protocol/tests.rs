@@ -1130,6 +1130,51 @@ fn sender_distribution_and_counter_reservations_raise_host_gate() {
     })
 }
 #[test]
+fn record_selects_current_and_archived_sessions_by_equivalent_base_key() {
+    let mut canonical = [0; 32];
+    canonical[0] = 9;
+    let mut equivalent = [0xff; 32];
+    equivalent[0] = 0xf6;
+    equivalent[31] = 0x7f;
+    let canonical = PublicKey::from_djb_public_key_bytes(&canonical).unwrap();
+    let equivalent = PublicKey::from_djb_public_key_bytes(&equivalent).unwrap();
+    assert_ne!(canonical, equivalent);
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+    let local = IdentityKeyPair::generate(&mut rng);
+    let remote = IdentityKeyPair::generate(&mut rng);
+    let unrelated = KeyPair::generate(&mut rng);
+    let state = |base| {
+        SessionState::new(
+            3,
+            local.identity_key(),
+            remote.identity_key(),
+            &RootKey::new([4; 32]),
+            base,
+        )
+    };
+    let mut record = SessionRecord::new(state(&canonical));
+    assert!(matches!(
+        record.matching_session(&equivalent).unwrap(),
+        Some(SessionMatch::Current)
+    ));
+    assert!(
+        record
+            .matching_session(&unrelated.public_key)
+            .unwrap()
+            .is_none()
+    );
+
+    record.archive_current_state().unwrap();
+    record.set_session_state(state(&unrelated.public_key));
+    let loaded = SessionRecord::deserialize(&record.serialize().unwrap()).unwrap();
+    assert!(matches!(
+        loaded.matching_session(&equivalent).unwrap(),
+        Some(SessionMatch::Archived { index: 0, .. })
+    ));
+}
+
+#[test]
 fn raw_base_key_storage_encoding_is_preserved_for_retry_side_table() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(21);
     let local = IdentityKeyPair::generate(&mut rng);
@@ -2203,6 +2248,35 @@ fn sending_repairs_missing_and_stale_identity_rows() {
         }
     })
 }
+#[test]
+fn rejected_send_guard_leaves_the_sender_chain_unchanged() {
+    run(async {
+        let mut f = established_signal_fixture(1203).await;
+        let before = f.a_sessions.0[&f.ba].serialize().unwrap();
+        let saves = f.a.save_calls;
+        let expired = || {
+            Err(SignalProtocolError::InvalidState(
+                "test guard",
+                "expired".into(),
+            ))
+        };
+        let result = message_encrypt_serialized_guarded(
+            b"expired payload",
+            &f.ba,
+            &mut f.a_sessions,
+            &mut f.a,
+            Some(&expired),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SignalProtocolError::InvalidState("test guard", _))
+        ));
+        assert_eq!(f.a.save_calls, saves + 1);
+        assert_eq!(f.a_sessions.0[&f.ba].serialize().unwrap(), before);
+    });
+}
+
 #[test]
 fn sending_identity_save_failure_and_cancellation_restore_owned_checkout() {
     run(async {

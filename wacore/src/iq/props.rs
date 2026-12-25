@@ -66,6 +66,21 @@ pub enum PropsParseError {
 
 debug_as_display!(PropsParseError);
 
+impl crate::protocol::ProtocolNodeErrorFactory for PropsParseError {
+    fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        use crate::protocol::ProtocolNodeError as NodeError;
+        match error {
+            NodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            NodeError::MissingAttribute { name } => Self::MissingAttribute(name),
+            NodeError::InvalidInteger { source, .. } => Self::Integer(source),
+            NodeError::Binary(error) => Self::Binary(error),
+            other => Self::Binary(wacore_binary::BinaryError::AttrParse(other.to_string())),
+        }
+    }
+}
+
 /// IQ namespace for A/B props.
 pub const PROPS_NAMESPACE: &str = "abt";
 
@@ -721,6 +736,10 @@ pub mod stale {
 pub const WATCHED: &[abprops::AbProp] = &[
     abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT,
     abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED,
+    abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED,
+    abprops::web::SCHEDULED_MESSAGES_PHOTO_VIDEO_SENDER_ENABLED,
+    abprops::web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS,
+    abprops::web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS,
     abprops::web::PRIVACY_TOKEN_SENDING_ON_ALL_1_ON_1_MESSAGES,
     abprops::web::PRIVACY_TOKEN_SENDING_ON_GROUP_CREATE,
     abprops::web::PRIVACY_TOKEN_SENDING_ON_GROUP_PARTICIPANT_ADD,
@@ -741,7 +760,18 @@ pub const WATCHED: &[abprops::AbProp] = &[
     abprops::web::ENABLE_CALLING_PHONE_NUMBER_PRIVACY,
     abprops::web::GROUP_HISTORY_MESSAGE_COUNT_LIMIT,
     abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS,
+    abprops::web::GROUP_HISTORY_NEW_USER_THRESHOLD_SECS,
     abprops::web::GROUP_HISTORY_SEND,
+    abprops::web::PQ_KEYS_UPLOAD,
+    abprops::web::PQ_1ON1_MESSAGE_ENABLED,
+    abprops::web::PQ_BATCH_UPLOAD_SIZE,
+    abprops::web::PQ_MAX_KEYS_ON_SERVER,
+    abprops::web::GROUP_HISTORY_SEND_AFTER_JOIN,
+    abprops::web::HISTORY_SYNC_ON_DEMAND_TIMEOUT_MS,
+    abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS,
+    abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+    abprops::web::AI_HATCH_INTEGRATION_BOT_PROFILE,
+    abprops::web::LINK_PREVIEW_WAIT_TIME,
     stale::PRIVACY_TOKEN_ONLY_CHECK_LID,
     stale::PROFILE_PIC_PRIVACY_TOKEN,
 ];
@@ -750,115 +780,50 @@ pub const WATCHED: &[abprops::AbProp] = &[
 pub const PROPS_PROTOCOL_VERSION: &str = "1";
 
 /// A/B experiment property returned from the server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "prop", error = "PropsParseError", validate = "validate")]
 pub struct AbProp {
     /// The config code (property identifier).
+    #[attr(name = "config_code", u32, strict)]
     pub config_code: u32,
     /// The config value. CompactString inlines values <=24 bytes (covers most props).
+    #[attr(name = "config_value")]
     pub config_value: CompactString,
     /// Optional experiment exposure key.
+    #[attr(name = "config_expo_key", u32, lenient)]
     pub config_expo_key: Option<u32>,
 }
 
-impl ProtocolNode for AbProp {
-    type Error = PropsParseError;
-
-    fn tag(&self) -> &'static str {
-        "prop"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("prop")
-            .attr("config_code", self.config_code)
-            .attr("config_value", &*self.config_value);
-
-        if let Some(expo_key) = self.config_expo_key {
-            builder = builder.attr("config_expo_key", expo_key);
-        }
-
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use crate::iq::node::optional_attr;
-
-        if node.tag != "prop" {
-            return Err(PropsParseError::UnexpectedTag {
-                expected: "prop",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let config_code: u32 = optional_attr(node, "config_code")
-            .ok_or(PropsParseError::MissingAttribute("config_code"))?
-            .parse()?;
-        if config_code == 0 {
+impl AbProp {
+    fn validate(&self) -> Result<(), PropsParseError> {
+        if self.config_code == 0 {
             return Err(PropsParseError::ZeroCode("config_code"));
         }
-        let config_value = optional_attr(node, "config_value")
-            .ok_or(PropsParseError::MissingAttribute("config_value"))?;
-        let config_value = CompactString::from(config_value.as_ref());
-        let config_expo_key = optional_attr(node, "config_expo_key").and_then(|s| s.parse().ok());
-
-        Ok(Self {
-            config_code,
-            config_value,
-            config_expo_key,
-        })
+        Ok(())
     }
 }
 
 /// A/B sampling property returned from the server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "prop", error = "PropsParseError", validate = "validate")]
 pub struct SamplingProp {
     /// The event code (sampling identifier).
+    #[attr(name = "event_code", u32, strict)]
     pub event_code: u32,
     /// The sampling weight (typically -10000..=10000).
+    #[attr(name = "sampling_weight", i32, strict)]
     pub sampling_weight: i32,
 }
 
-impl ProtocolNode for SamplingProp {
-    type Error = PropsParseError;
-
-    fn tag(&self) -> &'static str {
-        "prop"
-    }
-
-    fn into_node(self) -> Node {
-        NodeBuilder::new("prop")
-            .attr("event_code", self.event_code)
-            .attr("sampling_weight", self.sampling_weight)
-            .build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use crate::iq::node::optional_attr;
-
-        if node.tag != "prop" {
-            return Err(PropsParseError::UnexpectedTag {
-                expected: "prop",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let event_code: u32 = optional_attr(node, "event_code")
-            .ok_or(PropsParseError::MissingAttribute("event_code"))?
-            .parse()?;
-        if event_code == 0 {
+impl SamplingProp {
+    fn validate(&self) -> Result<(), PropsParseError> {
+        if self.event_code == 0 {
             return Err(PropsParseError::ZeroCode("event_code"));
         }
-
-        let sampling_weight: i32 = optional_attr(node, "sampling_weight")
-            .ok_or(PropsParseError::MissingAttribute("sampling_weight"))?
-            .parse()?;
-        if !(-10000..=10000).contains(&sampling_weight) {
-            return Err(PropsParseError::SamplingWeight(sampling_weight));
+        if !(-10000..=10000).contains(&self.sampling_weight) {
+            return Err(PropsParseError::SamplingWeight(self.sampling_weight));
         }
-
-        Ok(Self {
-            event_code,
-            sampling_weight,
-        })
+        Ok(())
     }
 }
 

@@ -197,61 +197,69 @@ enum LifecycleCallback {
     Shutdown,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum QueueShutdown {
+    #[default]
+    Open,
+    Requested,
+    Compacted,
+    Enqueued,
+}
+
 #[derive(Default)]
 struct CallbackQueue {
     pending: VecDeque<LifecycleCallback>,
-    shutdown_requested: bool,
-    shutdown_enqueued: bool,
+    shutdown: QueueShutdown,
     drain_scheduled: bool,
     overflowed: bool,
 }
 
 impl CallbackQueue {
     fn push_with_pressure_policy(&mut self, callback: LifecycleCallback) -> Vec<LifecycleCallback> {
-        if self.pending.len() < CALLBACK_QUEUE_TARGET_CAPACITY && !self.overflowed {
-            self.pending.push_back(callback);
-            return Vec::new();
-        }
-
         self.overflowed |= self.pending.len() >= CALLBACK_QUEUE_TARGET_CAPACITY;
-        match callback {
-            callback @ LifecycleCallback::Ready { .. } => {
-                let mut dropped = Vec::new();
-                let mut retained = VecDeque::with_capacity(self.pending.len());
-                for pending in self.pending.drain(..) {
-                    if matches!(pending, LifecycleCallback::Ready { .. }) {
-                        dropped.push(pending);
-                    } else {
-                        retained.push_back(pending);
-                    }
-                }
-                self.pending = retained;
-                self.pending.push_back(callback);
-                dropped
-            }
-            callback => {
-                // Closures are lossless, so the target remains soft under backlog.
-                self.pending.push_back(callback);
-                Vec::new()
-            }
-        }
+        let dropped = if self.overflowed && matches!(callback, LifecycleCallback::Ready { .. }) {
+            self.take_ready()
+        } else {
+            Vec::new()
+        };
+        self.pending.push_back(callback);
+        dropped
     }
 
-    fn compact_for_shutdown(&mut self) -> Vec<LifecycleCallback> {
-        if !self.overflowed {
-            return Vec::new();
-        }
-
+    // Keep every closure in order. Drop the removed callbacks outside the lock.
+    fn take_ready(&mut self) -> Vec<LifecycleCallback> {
         let mut retained = VecDeque::with_capacity(self.pending.len());
         let mut dropped = Vec::new();
         for callback in self.pending.drain(..) {
             match callback {
-                callback @ LifecycleCallback::Closed(_) => retained.push_back(callback),
-                callback => dropped.push(callback),
+                ready @ LifecycleCallback::Ready { .. } => dropped.push(ready),
+                other => retained.push_back(other),
             }
         }
         self.pending = retained;
         dropped
+    }
+
+    fn finish_transition(&mut self, no_open_scopes: bool) -> (bool, Vec<LifecycleCallback>) {
+        let dropped = if self.shutdown == QueueShutdown::Requested && self.overflowed {
+            // Only Closed callbacks can arrive after a shutdown request.
+            self.shutdown = QueueShutdown::Compacted;
+            self.take_ready()
+        } else {
+            Vec::new()
+        };
+        if no_open_scopes
+            && matches!(
+                self.shutdown,
+                QueueShutdown::Requested | QueueShutdown::Compacted
+            )
+        {
+            self.shutdown = QueueShutdown::Enqueued;
+            self.pending.push_back(LifecycleCallback::Shutdown);
+        }
+        let should_spawn = !self.pending.is_empty() && !self.drain_scheduled;
+        self.drain_scheduled |= should_spawn;
+        (should_spawn, dropped)
     }
 }
 
@@ -535,20 +543,8 @@ impl LifecycleRegistration {
             // shutdown cannot overtake the final on_closed callback.
             let no_open_scopes = scopes.active.is_none() && scopes.retired.is_empty();
             let mut queue = self.callback_queue();
-            let mut dropped = Vec::new();
-            if queue.shutdown_requested {
-                dropped.extend(queue.push_with_pressure_policy(LifecycleCallback::Closed(scope)));
-                dropped.extend(queue.compact_for_shutdown());
-                if no_open_scopes && !queue.shutdown_enqueued {
-                    queue.shutdown_enqueued = true;
-                    queue.pending.push_back(LifecycleCallback::Shutdown);
-                }
-            } else {
-                dropped.extend(queue.push_with_pressure_policy(LifecycleCallback::Closed(scope)));
-            }
-            let should_spawn = !queue.pending.is_empty() && !queue.drain_scheduled;
-            queue.drain_scheduled |= should_spawn;
-            (should_spawn, dropped)
+            queue.push_with_pressure_policy(LifecycleCallback::Closed(scope));
+            queue.finish_transition(no_open_scopes)
         };
 
         warn_dropped_callbacks(dropped);
@@ -571,11 +567,17 @@ impl LifecycleRegistration {
 
     pub(super) fn request_shutdown(self: &Arc<Self>) {
         self.signal_shutdown_sync();
-        {
+        let (should_spawn, dropped) = {
+            let scopes = self.scopes();
+            let no_open_scopes = scopes.active.is_none() && scopes.retired.is_empty();
             let mut queue = self.callback_queue();
-            queue.shutdown_requested = true;
-        }
-        self.enqueue_shutdown_if_ready();
+            if queue.shutdown == QueueShutdown::Open {
+                queue.shutdown = QueueShutdown::Requested;
+            }
+            queue.finish_transition(no_open_scopes)
+        };
+        warn_dropped_callbacks(dropped);
+        self.spawn_callback_driver(should_spawn);
     }
 
     pub(super) fn signal_shutdown_sync(&self) {
@@ -606,7 +608,7 @@ impl LifecycleRegistration {
     fn enqueue_callback(self: &Arc<Self>, callback: LifecycleCallback) {
         let (should_spawn, dropped) = {
             let mut queue = self.callback_queue();
-            if queue.shutdown_requested || self.terminal.load(Ordering::Acquire) {
+            if queue.shutdown != QueueShutdown::Open || self.terminal.load(Ordering::Acquire) {
                 (false, vec![callback])
             } else {
                 let dropped = queue.push_with_pressure_policy(callback);
@@ -614,29 +616,6 @@ impl LifecycleRegistration {
                 queue.drain_scheduled = true;
                 (should_spawn, dropped)
             }
-        };
-        warn_dropped_callbacks(dropped);
-        self.spawn_callback_driver(should_spawn);
-    }
-
-    fn enqueue_shutdown_if_ready(self: &Arc<Self>) {
-        let no_open_scopes = {
-            let scopes = self.scopes();
-            scopes.active.is_none() && scopes.retired.is_empty()
-        };
-        let (should_spawn, dropped) = {
-            let mut queue = self.callback_queue();
-            if !queue.shutdown_requested || queue.shutdown_enqueued {
-                return;
-            }
-            let dropped = queue.compact_for_shutdown();
-            if no_open_scopes {
-                queue.shutdown_enqueued = true;
-                queue.pending.push_back(LifecycleCallback::Shutdown);
-            }
-            let should_spawn = !queue.pending.is_empty() && !queue.drain_scheduled;
-            queue.drain_scheduled |= should_spawn;
-            (should_spawn, dropped)
         };
         warn_dropped_callbacks(dropped);
         self.spawn_callback_driver(should_spawn);
@@ -1914,6 +1893,56 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn repeated_shutdown_does_not_rebuild_a_compacted_backlog() {
+        let registration = Arc::new(LifecycleRegistration::new(
+            Arc::new(RecordingLifecycle::default()),
+            Arc::new(TokioRuntime),
+        ));
+        let last = CALLBACK_QUEUE_TARGET_CAPACITY as u64 + 1;
+        assert!(registration.begin_scope_if_current(last, || true));
+        // Hold the driver at an in-flight callback while the queue overflows.
+        registration.callback_queue().drain_scheduled = true;
+        let (done, receiver) = async_channel::bounded(1);
+        registration.enqueue_callback(LifecycleCallback::Ready {
+            scope: ConnectionScope::new(0),
+            done,
+        });
+        for generation in 1..last {
+            registration
+                .enqueue_callback(LifecycleCallback::Closed(ConnectionScope::new(generation)));
+        }
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    start.wait();
+                    registration.request_shutdown();
+                });
+            }
+        });
+        assert!(receiver.is_closed());
+        let (sample, ()) = crate::test_alloc::heap_sample(|| {
+            for _ in 0..16 {
+                registration.request_shutdown();
+            }
+        });
+        assert_eq!(sample.allocations, 0, "{sample:?}");
+        registration.close_scope(last);
+        registration.request_shutdown();
+        let queue = registration.callback_queue();
+        assert_eq!(queue.pending.len(), last as usize + 1);
+        for (generation, item) in (1..=last).zip(&queue.pending) {
+            assert!(
+                matches!(item, LifecycleCallback::Closed(scope) if scope.generation() == generation)
+            );
+        }
+        assert!(matches!(
+            queue.pending.back(),
+            Some(LifecycleCallback::Shutdown)
+        ));
+    }
+
     #[tokio::test]
     async fn callback_queue_preserves_every_scope_closure_before_shutdown() {
         let (ready_started_tx, ready_started_rx) = async_channel::bounded(1);
@@ -1965,7 +1994,7 @@ mod tests {
             loop {
                 let compacted = {
                     let queue = registration.callback_queue();
-                    if queue.shutdown_enqueued {
+                    if queue.shutdown == QueueShutdown::Enqueued {
                         assert_eq!(
                             queue.pending.len(),
                             usize::try_from(closed_callbacks + 1)

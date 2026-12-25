@@ -32,6 +32,9 @@ compile_error!(
 );
 
 pub mod audio;
+pub(crate) mod call_ingress;
+pub(crate) mod call_link;
+pub(crate) mod call_link_pending;
 pub mod direct;
 mod direct_client;
 pub(crate) mod direct_control;
@@ -41,6 +44,7 @@ mod direct_tests;
 pub mod driver;
 mod events;
 pub mod facade;
+pub(crate) mod group_control;
 pub mod registry;
 pub mod session;
 mod state;
@@ -56,9 +60,10 @@ pub use audio::{AudioSink, AudioSource, EncodedAudioSink, EncodedAudioSource};
 pub use events::CallEvents;
 pub use facade::{
     AcceptCall, CallHandle, CallLinkCall, CallTermination, GroupBoundCall, OutgoingCall,
-    OutgoingGroupCall, VIDEO_UPGRADE_TIMEOUT,
+    OutgoingGroupCall, ReadyAcceptCall, ReadyCallLinkCall, ReadyGroupBoundCall, ReadyOutgoingCall,
+    ReadyOutgoingGroupCall, VIDEO_UPGRADE_TIMEOUT,
 };
-pub use video::{TimedVideoFrame, VideoFrame, VideoSink, VideoSource};
+pub use video::{TimedVideoFrame, VideoFrame, VideoOrientation, VideoSink, VideoSource};
 // Surface core types carried by the facade next to the builders and handle that expose them.
 // The audio format types and the encoded payload live in the neutral contract now; the engine-only
 // aliases come from `wacore::voip` and are gated with it.

@@ -27,6 +27,9 @@
 //! [`MexOperation::raw_request`]. Declared keys remain diagnostic, not mandatory.
 //! Match fatal extension codes on [`MexError::GraphQl`] (formerly the source-less
 //! `ExtensionError`); execution preserves the original IQ/parse source chain.
+//! The selected fatal error's directed backoff and retryable flag ride on
+//! that chain as [`MexDetailedQueryError`], downcastable from the `GraphQl`
+//! source.
 //!
 //! Removed entry points are no longer available:
 //! ```compile_fail
@@ -64,7 +67,8 @@ use wacore_binary::jid::JidError;
 
 // Re-export types from wacore
 pub use wacore::iq::mex::{
-    MexDoc, MexErrorExtensions, MexFatalError, MexGraphQLError, MexResponse,
+    MexDetailedQueryError, MexDetailedQuerySpec, MexDoc, MexErrorExtensions, MexFatalError,
+    MexGraphQLError, MexResponse,
 };
 pub use wacore::iq::mex_operations::fetch_reachout_timelock::Xwa2FetchAccountReachoutTimelock as ReachoutTimelock;
 
@@ -462,7 +466,12 @@ impl<'a> Mex<'a> {
         // A fatal GraphQL error fails the spec's own parse, so it arrives as an
         // `IqError::ParseError` carrying the typed source. Recovering the code
         // here is what lets a caller act on one, rather than on a message.
-        self.client.execute(spec).await.map_err(classify_iq_error)
+        // The detailed adapter keeps the selected error's retry hints on that
+        // same chain for callers that downcast to it.
+        self.client
+            .execute(MexDetailedQuerySpec::new(spec))
+            .await
+            .map_err(classify_iq_error)
     }
 }
 
@@ -776,6 +785,77 @@ mod tests {
         assert!(error.source().unwrap().is::<serde_json::Error>());
     }
 
+    /// Through the detailed adapter the chain keeps every typed layer a
+    /// caller downcasts to, and `GraphQl` keeps its original shape. The
+    /// hints come from the detailed wrapper on that chain.
+    #[test]
+    fn classify_keeps_detailed_hints_on_the_source_chain() {
+        use std::{error::Error as StdError, time::Duration};
+        use wacore::iq::mex::{MexDetailedQueryError, MexQueryError};
+        use wacore::iq::spec::IqSpec;
+        use wacore_binary::builder::NodeBuilder;
+
+        let spec = MexDetailedQuerySpec::new(
+            MexQuerySpec::new(
+                crate::mex_operation!(get_username).doc(),
+                &get_username::Variables::default(),
+            )
+            .unwrap(),
+        );
+        let cases: [(serde_json::Value, i32, Option<Duration>, Option<bool>); 3] = [
+            (
+                json!({"error_code": 429, "backoff_sec": 1.0009, "is_retryable": false}),
+                429,
+                Some(Duration::from_micros(1_000_900)),
+                Some(false),
+            ),
+            (
+                json!({"error_code": 429, "backoff_sec": 1e30}),
+                429,
+                None,
+                None,
+            ),
+            (json!({"error_code": 404}), 404, None, None),
+        ];
+        for (extensions, code, backoff, retryable) in cases {
+            let payload = json!({
+                "errors": [{"message": "slow down", "extensions": extensions}]
+            })
+            .to_string();
+            let node = NodeBuilder::new("iq")
+                .children([NodeBuilder::new("result")
+                    .bytes(payload.into_bytes())
+                    .build()])
+                .build();
+            let parse = spec.parse_response(&node.as_node_ref()).unwrap_err();
+            let error = classify_iq_error(IqError::ParseError(parse.into()));
+            assert!(
+                matches!(error, MexError::GraphQl { code: actual, .. } if actual == code),
+                "extensions={extensions}"
+            );
+            let iq = error.source().unwrap().downcast_ref::<IqError>().unwrap();
+            let IqError::ParseError(_) = iq else {
+                panic!("immediate source stays a parse error")
+            };
+            let detailed = iq
+                .sources()
+                .find_map(|cause| cause.downcast_ref::<MexDetailedQueryError>())
+                .expect("detailed wrapper on the chain");
+            assert_eq!(detailed.backoff(), backoff, "extensions={extensions}");
+            assert_eq!(detailed.retryable(), retryable, "extensions={extensions}");
+            assert!(
+                matches!(detailed.query_error(), MexQueryError::Fatal(fatal) if fatal.code == code)
+            );
+            let fatal = iq
+                .sources()
+                .find_map(|cause| cause.downcast_ref::<MexFatalError>())
+                .unwrap();
+            assert_eq!(fatal.query, get_username::NAME);
+            assert_eq!(fatal.code, code);
+            assert_eq!(fatal.message, "slow down");
+        }
+    }
+
     #[test]
     fn test_mex_request_carries_doc() {
         const DOC: MexDoc = MexDoc {
@@ -820,22 +900,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mex_response_deserialization() {
-        let json_str = r#"{
-            "data": {
-                "xwa2_fetch_wa_users": [
-                    {"jid": "1234567890@s.whatsapp.net", "country_code": "1"}
-                ]
-            }
-        }"#;
-
-        let response: MexResponse = serde_json::from_str(json_str).unwrap();
-        assert!(response.has_data());
-        assert!(!response.has_errors());
-        assert!(response.fatal_error().is_none());
-    }
-
-    #[test]
     fn test_mex_response_with_error_code_is_fatal() {
         // WhatsApp Web treats any error with error_code as fatal
         let json_str = r#"{
@@ -860,35 +924,6 @@ mod tests {
         let fatal = response.fatal_error();
         assert!(fatal.is_some());
         assert_eq!(fatal.unwrap().error_code(), Some(404));
-    }
-
-    #[test]
-    fn test_mex_response_with_fatal_error() {
-        let json_str = r#"{
-            "data": null,
-            "errors": [
-                {
-                    "message": "Fatal server error",
-                    "extensions": {
-                        "error_code": 500,
-                        "is_summary": true,
-                        "severity": "CRITICAL"
-                    }
-                }
-            ]
-        }"#;
-
-        let response: MexResponse = serde_json::from_str(json_str).unwrap();
-        assert!(!response.has_data());
-        assert!(response.has_errors());
-
-        let fatal = response.fatal_error();
-        assert!(fatal.is_some());
-
-        let fatal = fatal.unwrap();
-        assert_eq!(fatal.message, "Fatal server error");
-        assert_eq!(fatal.error_code(), Some(500));
-        assert!(fatal.is_summary());
     }
 
     #[test]

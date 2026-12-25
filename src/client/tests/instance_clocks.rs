@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Clock, ClockedRuntime, VirtualClock};
 use wacore::time::Instant;
+use wacore::types::jid::JidExt as _;
 
 struct CountedClock {
     inner: Arc<VirtualClock>,
@@ -43,6 +44,9 @@ async fn receive_burst_compaction_uses_the_instance_clock() {
     let active = bytes::Bytes::from(wacore::framing::encode_frame(b"active", None).unwrap());
     let active_pointer = active.as_ptr();
     client.feed_received_data(&mut decoder, active);
+    // The fixture feeds raw frames, so stamp the activity an authenticated
+    // frame would have stamped in production.
+    client.stats.mark_recv_activity_at(Instant::ZERO);
     let frame = decoder.decode_frame().unwrap();
     assert_ne!(frame.as_ptr(), active_pointer.wrapping_add(3));
     assert!(large_range.contains(&(frame.as_ptr() as usize)));
@@ -62,7 +66,7 @@ async fn client_with_http(
 ) -> Arc<Client> {
     let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
     let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
-    let runtime = ClockedRuntime::new(Arc::new(crate::TokioRuntime), clock);
+    let runtime = ClockedRuntime::new_erased(Arc::new(crate::TokioRuntime), clock);
     Client::builder()
         .with_runtime(runtime)
         .with_persistence_manager(pm)
@@ -104,17 +108,17 @@ async fn client_cache_expiry_follows_its_instance_clock() {
     let b = Arc::new(VirtualClock::new(1_800_000_000_000, Instant::ZERO).unwrap());
     let ca = client(a.clone()).await;
     let cb = client(b.clone()).await;
-    let jid: Jid = "15550000101@s.whatsapp.net".parse().unwrap();
+    let address = Jid::pn("15550000101").to_protocol_address();
     ca.session_recreate_history
-        .insert(jid.clone(), Instant::ZERO)
+        .insert(address.clone(), Instant::ZERO)
         .await;
     cb.session_recreate_history
-        .insert(jid.clone(), Instant::ZERO)
+        .insert(address.clone(), Instant::ZERO)
         .await;
     a.advance(Duration::from_secs(7200)).unwrap();
-    assert_eq!(ca.session_recreate_history.get(&jid).await, None);
+    assert_eq!(ca.session_recreate_history.get(&address).await, None);
     assert_eq!(
-        cb.session_recreate_history.get(&jid).await,
+        cb.session_recreate_history.get(&address).await,
         Some(Instant::ZERO)
     );
 }
@@ -221,7 +225,7 @@ async fn instrumented_client_retains_its_instance_clock() {
     let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
     let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
     let client = Client::builder()
-        .with_runtime(ClockedRuntime::new(
+        .with_runtime(ClockedRuntime::new_erased(
             Arc::new(crate::TokioRuntime),
             clock.clone(),
         ))
@@ -448,4 +452,205 @@ async fn expired_status_is_dropped_on_the_receive_path_using_its_instance_clock(
         }
         client.signal_shutdown_sync();
     }
+}
+
+#[tokio::test]
+async fn offline_preview_accumulates_however_late_it_lands() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
+    let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+    let runtime: Arc<dyn Runtime> = Arc::new(ClockedRuntime::new(
+        Arc::new(crate::TokioRuntime),
+        clock.clone(),
+    ));
+    let (client, _transport) =
+        crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(
+            1_000,
+        )))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    // Stand in for processed arrivals without a continuation changing the
+    // bookings under assertion.
+    client
+        .offline_sync_metrics
+        .processed_messages
+        .store(1, Ordering::Release);
+
+    clock.advance(Duration::from_millis(999)).unwrap();
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200]);
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        1_400,
+        "an early repeat adds its count"
+    );
+    assert_eq!(
+        client.offline_batch.announced_total(),
+        1_400,
+        "and the pacing keeps the same announcement"
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1,
+        "processed work is not reset"
+    );
+
+    // Well past any accumulation window a repeat could have fallen out of.
+    clock.advance(Duration::from_secs(60)).unwrap();
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200]);
+    assert_eq!(
+        client.offline_batch.announced_total(),
+        1_800,
+        "a late repeat still adds its count"
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        1_800
+    );
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        200,
+        "and books nothing new by itself"
+    );
+}
+
+/// An initial booking of two spends its continuation election on the first
+/// arrival. A late preview then adds 400 more. The added backlog must pull
+/// through continuations, with no second first batch and no reset of
+/// processed work. Frame polls govern the debounced continuations.
+#[tokio::test]
+async fn an_added_backlog_revives_an_exhausted_continuation() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
+    let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+    let runtime: Arc<dyn Runtime> = Arc::new(ClockedRuntime::new(
+        Arc::new(crate::TokioRuntime),
+        clock.clone(),
+    ));
+    let (client, _transport) =
+        crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000054@g.us".parse().unwrap();
+
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(2)))
+        .await;
+    crate::test_utils::poll_until("the first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    assert_eq!(client.offline_batch.outstanding(), 2);
+
+    // Both announced stanzas arrive. The first elects a continuation whose
+    // reserve finds the booking exhausted.
+    client.process_node(offline_receipt(&chat, 0)).await;
+    client.process_node(offline_receipt(&chat, 1)).await;
+    crate::test_utils::poll_until("the exhausted drain to settle", || {
+        client.offline_batch.outstanding() == 0
+    })
+    .await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        2
+    );
+
+    // Let the elected debounce wake and find nothing to book. Its election
+    // is spent before the repeat preview arrives.
+    clock.advance(Duration::from_millis(100)).unwrap();
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        offline_batch_requests(&recorder).len(),
+        1,
+        "the exhausted debounce sent nothing"
+    );
+
+    // Long after the first preview, a repeat adds the backlog the exhausted
+    // election could not reach.
+    clock.advance(Duration::from_secs(30)).unwrap();
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
+        .await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        402
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        2,
+        "processed work is not rebooked"
+    );
+
+    // Exactly one continuation batch follows for the added backlog. It is
+    // booked once, not as a second first batch on top of a rebooked total.
+    // Its debounce also runs on the virtual clock.
+    for _ in 0..40 {
+        if offline_batch_requests(&recorder).len() == 2 {
+            break;
+        }
+        clock.advance(Duration::from_millis(25)).unwrap();
+        tokio::task::yield_now().await;
+    }
+    crate::test_utils::poll_until("the revived continuation request", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    assert_eq!(client.offline_batch.outstanding(), 200);
+    assert_eq!(client.offline_batch.unbooked(), 200);
+
+    // The revived batch reopens the election for its own first arrival.
+    // Its debounce runs on the virtual clock, so advance past the debounce.
+    client.process_node(offline_receipt(&chat, 2)).await;
+    // The debounce task creates its virtual sleep when first polled, so
+    // advance in steps with yields between. That keeps every deadline
+    // reachable however the scheduler interleaves the spawned task.
+    for _ in 0..40 {
+        if offline_batch_requests(&recorder).len() == 3 {
+            break;
+        }
+        clock.advance(Duration::from_millis(25)).unwrap();
+        tokio::task::yield_now().await;
+    }
+    crate::test_utils::poll_until("the next continuation request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200, 200, 200]);
 }

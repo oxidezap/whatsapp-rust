@@ -21,7 +21,7 @@ use wacore::store::traits::Backend;
 use wacore::types::events::{Event, EventHandler, Subscription};
 use wacore::types::jid::{JidExt, make_sender_key_name};
 use wacore_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
-use wacore_binary::{Jid, Node, NodeRef, OwnedNodeRef, Server, builder::NodeBuilder, marshal};
+use wacore_binary::{Jid, Node, NodeRef, Server, builder::NodeBuilder, marshal};
 
 use crate::Client;
 use crate::client::ClientBuilder;
@@ -140,6 +140,21 @@ pub const HISTORY_MESSAGES: usize = 256;
 /// Fixture-only sender-key/signature randomness, never for a shipping client.
 pub const WORKLOAD_SEED: u64 = 0x434f_4e4e_4543_5431;
 const DEADLINE: Duration = Duration::from_secs(30);
+
+/// After readiness, join the finite post-login tasks on the same connection.
+/// Empty IQ waiters alone miss work awaiting storage or not yet polled.
+pub async fn wait_for_startup_tasks(client: &Client) -> Result<()> {
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    tokio::time::timeout(DEADLINE, client.bench_startup.wait())
+        .await
+        .context("finite startup tasks did not finish")?;
+    ensure!(
+        client.is_session_ready()
+            && client.connection_generation.load(Ordering::Acquire) == generation,
+        "connection ended while waiting for startup tasks"
+    );
+    Ok(())
+}
 
 #[derive(Default)]
 struct Counts {
@@ -679,12 +694,7 @@ impl Session {
             .await?;
         self.client.wait_for_startup_sync(DEADLINE).await?;
         self.client.wait_for_session_ready(DEADLINE).await?;
-        // Connected/empty IQ waiters do not fence startup tasks awaiting storage
-        // or not yet polled. Join their finite descendants before measurement.
-        tokio::time::timeout(DEADLINE, self.client.bench_startup.wait())
-            .await
-            .context("finite startup tasks did not finish")?;
-        Ok(())
+        wait_for_startup_tasks(&self.client).await
     }
 
     async fn settle(&self) -> Result<()> {
@@ -1195,7 +1205,7 @@ impl Wire {
         }
     }
 
-    fn frame(&self, body: &[u8]) -> Result<(Option<Bytes>, Option<OwnedNodeRef>, bool)> {
+    fn frame(&self, body: &[u8]) -> Result<(Option<Bytes>, Option<Bytes>, bool)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match std::mem::replace(&mut *state, State::Closed) {
             State::Hello => {
@@ -1282,8 +1292,10 @@ impl Wire {
             } => {
                 let mut plain = BytesMut::from(body);
                 read.decrypt_in_place_with_counter(received, &mut plain)?;
-                let unpacked = wacore_binary::util::unpack(&plain)?;
-                let node = OwnedNodeRef::new(unpacked.into_owned())?;
+                // Borrowed decode over the decrypted buffer. The caller keeps
+                // this storage alive for one iteration, so the frame needs no
+                // second copy to hand the node an owned home.
+                let storage = wacore_binary::util::unpack_bytes(plain)?;
                 *state = State::Established {
                     read,
                     write,
@@ -1292,7 +1304,7 @@ impl Wire {
                         .context("receive counter exhausted")?,
                     sent,
                 };
-                Ok((None, Some(node), false))
+                Ok((None, Some(storage), false))
             }
             State::Closed => bail!("fixture connection closed"),
         }
@@ -1339,9 +1351,10 @@ impl Wire {
             if remaining.len() < 3 + length {
                 return Err(std::io::Error::other("truncated fixture frame").into());
             }
-            let (response, node, logged_in) = self.frame(&remaining[3..3 + length])?;
-            if let Some(node) = &node {
-                self.observe_delivery_receipt(node.get());
+            let (response, storage, logged_in) = self.frame(&remaining[3..3 + length])?;
+            let decoded = storage.as_deref().map(marshal::unmarshal_ref).transpose()?;
+            if let Some(node) = &decoded {
+                self.observe_delivery_receipt(node);
             }
             remaining = &remaining[3 + length..];
             if let Some(response) = response {
@@ -1357,8 +1370,7 @@ impl Wire {
                 )
                 .await?;
             }
-            let Some(node) = node else { continue };
-            let node = node.get();
+            let Some(node) = &decoded else { continue };
             if let Some(capture) = &self.outgoing_capture
                 && capture.accepts(node)
             {
@@ -1418,6 +1430,27 @@ pub mod ping_pong;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_client_waits_for_late_startup_children_before_teardown() -> Result<()> {
+        let backend = BackendFixture::memory();
+        let session = Session::connect(backend.backend()).await?;
+        session.finish_offline(0).await?;
+        {
+            let parent = session.client.bench_startup.begin();
+            let mut settled = Box::pin(wait_for_startup_tasks(&session.client));
+            ensure!(session.client.is_session_ready());
+            ensure!(futures::poll!(settled.as_mut()).is_pending());
+            let child = parent.child();
+            drop(parent);
+            ensure!(futures::poll!(settled.as_mut()).is_pending());
+            drop(child);
+            settled.await?;
+        }
+        session.shutdown().await?;
+        backend.cleanup()?;
+        Ok(())
+    }
 
     #[cfg(feature = "sqlite-storage")]
     #[tokio::test(start_paused = true)]

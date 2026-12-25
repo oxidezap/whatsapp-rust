@@ -196,8 +196,8 @@ pub trait Message: DefaultInstance + Clone + PartialEq + Send + Sync {
         input: &mut impl Buf,
         context: DecodeContext<'_>,
     ) -> Result<(), DecodeError> {
-        // The condition folds per message type; wide dispatches share the larger path.
-        if size_of::<Self>() <= 2 * size_of::<usize>() {
+        // At opt-level 0 the merge already stays out of line for every message type.
+        if cfg!(waproto_unoptimized) || size_of::<Self>() <= 2 * size_of::<usize>() {
             merge_length_delimited_impl(self, input, context)
         } else {
             merge_length_delimited_outlined(self, input, context)
@@ -421,5 +421,39 @@ mod tests {
             Record::decode_from_slice(&[18, 1, 8, 1]),
             Err(DecodeError::UnexpectedEof)
         );
+    }
+
+    #[test]
+    fn nested_merge_preserves_the_tail_across_buffer_splits() {
+        let wire = [0x82, 0, 8, 7, 8, 9];
+        let budget = std::cell::Cell::new(0);
+        for split in 0..=wire.len() {
+            let mut input = wire[..split].chain(&wire[split..]);
+            let mut record = Record::default();
+            record
+                .merge_length_delimited(&mut input, DecodeContext::new(1, &budget))
+                .unwrap();
+            assert_eq!(record.value, Some(7));
+            assert_eq!(input.remaining(), 2);
+            assert_eq!(input.get_u16(), 0x0809);
+        }
+    }
+
+    #[test]
+    fn nested_merge_checks_depth_then_size_then_available_input() {
+        let budget = std::cell::Cell::new(0);
+        let mut input = [0x80, 0x80, 0x80, 0x80, 8, 3, 8, 7].as_slice();
+        let mut record = Record::default();
+        for (depth, error, remaining) in [
+            (0, DecodeError::RecursionLimitExceeded, 8),
+            (1, DecodeError::MessageTooLarge, 3),
+            (1, DecodeError::UnexpectedEof, 2),
+        ] {
+            assert_eq!(
+                record.merge_length_delimited(&mut input, DecodeContext::new(depth, &budget)),
+                Err(error)
+            );
+            assert_eq!(input.len(), remaining);
+        }
     }
 }

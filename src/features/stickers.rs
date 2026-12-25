@@ -12,9 +12,9 @@
 
 use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
+use crate::features::chat_actions::{IndexedSetClaim, claim_indexed_set_mutation};
 use wacore::appstate::schemas;
 use wacore::types::events::{Event, FavoriteStickerUpdate, RemoveRecentStickerUpdate};
-use waproto::whatsapp as wa;
 
 /// Dispatch inbound sticker mutations synced from a linked device, returning
 /// the [`crate::client::AppStateDispatchOutcome`] for the semantic
@@ -22,7 +22,7 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_sticker_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_sticker_mutation_outcome_with_clock(
@@ -36,46 +36,48 @@ pub(crate) fn dispatch_sticker_mutation_outcome(
 pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
-    if m.operation != wa::syncd_mutation::SyncdOperation::Set {
-        return AppStateDispatchOutcome::Unclaimed;
-    }
-    let command = m.index.first().map(String::as_str);
-    let is_favorite = command == Some(schemas::FAVORITE_STICKER.name);
-    if !is_favorite && command != Some(schemas::REMOVE_RECENT_STICKER.name) {
-        return AppStateDispatchOutcome::Unclaimed;
-    }
-
     // The filehash is the sticker's identity; without one (or with an empty
     // one, which WA Web's favorite handler also rejects) nothing is addressed.
-    let Some(filehash) = m.index.get(1).filter(|h| !h.is_empty()).cloned() else {
-        log::warn!("Skipping sticker mutation: missing filehash in index");
-        return AppStateDispatchOutcome::Skipped("missing-filehash");
+    let (command, filehash, time, action_timestamp) = match claim_indexed_set_mutation(
+        m,
+        &[
+            schemas::FAVORITE_STICKER.name,
+            schemas::REMOVE_RECENT_STICKER.name,
+        ],
+        "missing-filehash",
+        "Skipping sticker mutation: missing filehash in index",
+        now,
+    ) {
+        IndexedSetClaim::Unclaimed => return AppStateDispatchOutcome::Unclaimed,
+        IndexedSetClaim::Skipped(reason) => return AppStateDispatchOutcome::Skipped(reason),
+        IndexedSetClaim::Claimed {
+            command,
+            id,
+            timestamp,
+            action_timestamp,
+            ..
+        } => (command, id, timestamp, action_timestamp),
     };
-
-    let ts = m
-        .action_value
-        .as_ref()
-        .and_then(|v| v.timestamp)
-        .unwrap_or(0);
-    let time = wacore::time::from_millis(ts).unwrap_or_else(now);
+    let is_favorite = command == schemas::FAVORITE_STICKER.name;
 
     if is_favorite {
         // `isFavorite` is what says which way the mutation goes, so WA Web
         // counts a `stickerAction` without it as a malformed action value.
-        if let Some(val) = &mut m.action_value
+        if let Some(val) = &m.action_value
             && val
                 .sticker_action
                 .as_option()
                 .is_some_and(|a| a.is_favorite.is_some())
-            && let Some(act) = val.sticker_action.take()
+            && let Some(act) = val.sticker_action.as_option().cloned()
         {
             event_bus.dispatch(Event::FavoriteStickerUpdate(
                 FavoriteStickerUpdate::builder()
                     .filehash(filehash)
                     .timestamp(time)
+                    .maybe_action_timestamp(action_timestamp)
                     .action(Box::new(act))
                     .from_full_sync(event_full_sync)
                     .build(),
@@ -91,13 +93,14 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
         // malformed. The default action carries exactly that `None`.
         let act = m
             .action_value
-            .as_mut()
-            .and_then(|v| v.remove_recent_sticker_action.take())
+            .as_ref()
+            .and_then(|v| v.remove_recent_sticker_action.as_option().cloned())
             .unwrap_or_default();
         event_bus.dispatch(Event::RemoveRecentStickerUpdate(
             RemoveRecentStickerUpdate::builder()
                 .filehash(filehash)
                 .timestamp(time)
+                .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
                 .from_full_sync(event_full_sync)
                 .build(),
@@ -112,6 +115,7 @@ mod tests {
     use crate::features::chat_actions::build_action_index;
     use std::sync::{Arc, Mutex};
     use wacore::types::events::{CoreEventBus, EventHandler, EventInterest};
+    use waproto::whatsapp as wa;
 
     const FILEHASH: &str = "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=";
 
@@ -132,7 +136,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_sticker_mutation_outcome(&bus, &mut m.clone(), true);
+        let outcome = dispatch_sticker_mutation_outcome(&bus, &m.clone(), true);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -267,6 +271,10 @@ mod tests {
                 assert_eq!(u.filehash, FILEHASH);
                 assert_eq!(u.action.last_sticker_sent_ts, Some(1_700_000_000_000));
                 assert_eq!(u.timestamp.as_millis(), 1_700_000_000_500);
+                assert_eq!(
+                    u.action_timestamp.map(|t| t.as_millis()),
+                    Some(1_700_000_000_500)
+                );
             }
             other => panic!("expected RemoveRecentStickerUpdate, got {other:?}"),
         }

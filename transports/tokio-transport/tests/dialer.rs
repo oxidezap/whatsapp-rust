@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wacore::net::TransportFactory;
 use whatsapp_rust_tokio_transport::{
-    BoxedStream, StreamDialer, TokioTransportError, TokioWebSocketTransportFactory,
+    BoxedStream, Connector, StreamDialer, TokioTransportError, TokioWebSocketTransportFactory,
 };
 
 struct RecordingDialer(Arc<Mutex<Vec<(String, u16)>>>);
@@ -29,6 +29,7 @@ async fn url_destinations_and_typed_dial_errors() {
         let factory: Box<dyn TransportFactory> = Box::new(
             TokioWebSocketTransportFactory::new()
                 .with_url(url)
+                .with_connector(Connector::Plain)
                 .with_dialer(RecordingDialer(calls.clone())),
         );
         let error = factory.create_transport().await.err().unwrap();
@@ -75,6 +76,7 @@ async fn invalid_urls_and_origin_never_invoke_the_dialer() {
     }
     let calls = Arc::new(Mutex::new(Vec::new()));
     let factory = TokioWebSocketTransportFactory::new()
+        .with_url("ws://relay.example/ws/chat")
         .with_origin("bad\r\nheader")
         .with_dialer(RecordingDialer(calls.clone()));
     assert!(factory.create_transport().await.is_err());
@@ -153,11 +155,13 @@ async fn transport_timeout_cancels_an_in_progress_dial() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready = Arc::new(tokio::sync::Notify::new());
-        let factory = TokioWebSocketTransportFactory::new().with_dialer(WaitingDialer {
-            addr: listener.local_addr().unwrap(),
-            ready: ready.clone(),
-            dropped: dropped.clone(),
-        });
+        let factory = TokioWebSocketTransportFactory::new()
+            .with_url("ws://relay.example/ws/chat")
+            .with_dialer(WaitingDialer {
+                addr: listener.local_addr().unwrap(),
+                ready: ready.clone(),
+                dropped: dropped.clone(),
+            });
         let mut connection = Box::pin(factory.create_transport());
         tokio::select! {
             _ = &mut connection => panic!("pending dial completed"),

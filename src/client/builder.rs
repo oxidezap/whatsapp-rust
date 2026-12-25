@@ -103,6 +103,8 @@ pub enum ClientBuilderError {
     MissingHttpClient,
     #[error("background saver interval must be greater than zero")]
     InvalidBackgroundSaverInterval,
+    #[error("ack queue limits must be at least the defaults and at most 65536 items")]
+    InvalidAckQueueLimits,
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin install timeout must be greater than zero")]
@@ -178,6 +180,8 @@ pub struct ClientOptions {
     pub wanted_pre_key_count: Option<usize>,
     /// Optional `(burst, refill_per_minute)` override for outbound retry resends.
     pub resend_rate_limit: Option<(u32, u32)>,
+    /// Limits of the deferred transport ACK queue.
+    pub ack_queue_limits: crate::AckQueueLimits,
     /// `None` disables periodic persistence; zero is rejected during build.
     pub background_saver_interval: Option<Duration>,
     /// Stanzas processed concurrently while the offline backlog drains.
@@ -186,6 +190,8 @@ pub struct ClientOptions {
     /// clamped to the same range. Per-chat ordering is unaffected — the chat
     /// lane owns that regardless of pool width.
     pub offline_drain_permits: usize,
+    /// Post-quantum (PQXDH) 1:1 sessions; see [`ClientBuilder::with_pq_signal_policy`].
+    pub pq_signal_policy: crate::pq_signal::PqSignalPolicy,
 }
 
 impl Default for ClientOptions {
@@ -201,8 +207,10 @@ impl Default for ClientOptions {
             additional_static_media_hosts: Vec::new(),
             wanted_pre_key_count: None,
             resend_rate_limit: None,
+            ack_queue_limits: crate::AckQueueLimits::default(),
             background_saver_interval: None,
             offline_drain_permits: 0,
+            pq_signal_policy: crate::pq_signal::PqSignalPolicy::default(),
         }
     }
 }
@@ -217,7 +225,7 @@ pub struct ClientBuilder {
     runtime: Option<Arc<dyn Runtime>>,
     persistence_manager: Option<Arc<PersistenceManager>>,
     transport_factory: Option<Arc<dyn TransportFactory>>,
-    http_client: Option<Arc<dyn HttpClient>>,
+    http_client: Option<crate::http::AnyHttpClient>,
     options: ClientOptions,
     // Keep unused extension configuration to one null pointer. The typed
     // assembly payload is allocated only when an extension is registered.
@@ -395,16 +403,29 @@ impl ClientBuilder {
     }
 
     /// Move a concrete HTTP client into this builder, without requiring Clone.
+    /// The client is erased into
+    /// [`AnyHttpClient::Erased`](crate::http::AnyHttpClient::Erased); pass
+    /// [`Self::with_typed_http_client`] to keep a bundled adapter on its
+    /// direct dispatch arm.
     pub fn with_http_client<H>(mut self, http_client: H) -> Self
     where
         H: HttpClient + 'static,
     {
-        self.http_client = Some(Arc::new(http_client));
+        self.http_client = Some(crate::http::AnyHttpClient::erased(Arc::new(http_client)));
         self
     }
 
     /// Reuse an already-shared HTTP client and its pool across sessions.
     pub fn with_http_client_arc(mut self, http_client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = Some(crate::http::AnyHttpClient::erased(http_client));
+        self
+    }
+
+    /// Install an already-closed-dispatch HTTP client, for example an
+    /// `AnyHttpClient::ureq` over the bundled adapter when the `ureq-client`
+    /// feature is enabled, or a handle cloned from
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
+    pub fn with_typed_http_client(mut self, http_client: crate::http::AnyHttpClient) -> Self {
         self.http_client = Some(http_client);
         self
     }
@@ -639,11 +660,18 @@ impl ClientBuilder {
 
     /// A/B props to keep from the server's catalog, on top of the ones the
     /// library reads itself, so the application can read them with
-    /// [`Client::ab_prop_enabled`]. The client discards every prop it does not
-    /// watch while the catalog streams in, so the set is fixed here, before
-    /// the first fetch. Accumulates across calls.
+    /// [`Client::ab_prop_enabled`] or [`Client::ab_prop_str`]. The client
+    /// discards every prop it does not watch while the catalog streams in, so
+    /// the set is fixed here, before the first fetch. Accumulates across calls.
     pub fn with_watched_ab_props(mut self, props: impl IntoIterator<Item = AbProp>) -> Self {
         self.options.watched_ab_props.extend(props);
+        self
+    }
+
+    /// Choose whether the client uploads Kyber prekeys and creates
+    /// post-quantum (PQXDH) 1:1 sessions; see [`crate::PqSignalPolicy`].
+    pub fn with_pq_signal_policy(mut self, policy: crate::pq_signal::PqSignalPolicy) -> Self {
+        self.options.pq_signal_policy = policy;
         self
     }
 
@@ -674,6 +702,14 @@ impl ClientBuilder {
     /// Override the outbound retry token bucket's burst and per-minute refill.
     pub fn with_resend_rate_limit(mut self, burst: u32, refill_per_min: u32) -> Self {
         self.options.resend_rate_limit = Some((burst, refill_per_min));
+        self
+    }
+
+    /// Size the deferred transport ACK queue, for accounts that receive large
+    /// bursts of receipts. See [`crate::AckQueueLimits`].
+    pub fn with_ack_queue_limits(mut self, items: usize, bytes: usize) -> Self {
+        self.options.ack_queue_limits.items = items;
+        self.options.ack_queue_limits.bytes = bytes;
         self
     }
 
@@ -831,6 +867,14 @@ impl ClientBuilder {
                 .cloned()
                 .ok_or(ClientBuilderError::MissingHttpClient)?;
 
+            let (ack, min) = (
+                self.options.ack_queue_limits,
+                crate::AckQueueLimits::default(),
+            );
+            let items = min.items..=crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+            if !items.contains(&ack.items) || ack.bytes < min.bytes {
+                return Err(ClientBuilderError::InvalidAckQueueLimits);
+            }
             if self.options.background_saver_interval == Some(Duration::ZERO) {
                 return Err(ClientBuilderError::InvalidBackgroundSaverInterval);
             }
@@ -865,7 +909,7 @@ impl ClientBuilder {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn TransportFactory>,
-        http_client: Arc<dyn HttpClient>,
+        http_client: crate::http::AnyHttpClient,
     ) -> Result<ClientBuild, ClientBuilderError> {
         let options = self.options;
         #[cfg(feature = "plugins")]
@@ -968,11 +1012,18 @@ impl ClientBuilder {
             client.ab_props.watch_many(&options.watched_ab_props).await;
         }
         client.set_presence_policy(options.presence_policy);
+        client.set_pq_signal_policy(options.pq_signal_policy);
         if let Some(count) = options.wanted_pre_key_count {
             client.set_wanted_pre_key_count(count);
         }
         if let Some((burst, refill_per_min)) = options.resend_rate_limit {
             client.set_resend_rate_limit(burst, refill_per_min);
+        }
+        if options.ack_queue_limits != crate::AckQueueLimits::default() {
+            let queues =
+                crate::inbound_queue::QueueBudgets::with_ack_limits(options.ack_queue_limits);
+            let installed = client.inbound_queues.set(Box::new(queues)).is_ok();
+            debug_assert!(installed, "ACK limits must be set before the first stanza");
         }
         if let Some(meter) = self.alloc_meter {
             let _ = client.alloc_meter.set(meter);
@@ -1426,6 +1477,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for CountingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.spawns.fetch_add(1, Ordering::SeqCst);
             TokioRuntime.spawn(future)
@@ -1653,7 +1709,7 @@ mod tests {
         assert!(client.inbound_durability_hook.get().is_none());
         assert!(client.history_sync_capture_hook.get().is_none());
         assert!(Arc::ptr_eq(
-            client.history_sync_durability_hook.get().unwrap(),
+            client.history_sync_durability_hook().unwrap(),
             &hook
         ));
 
@@ -1892,6 +1948,14 @@ mod tests {
             client.ab_prop_enabled(AURA_PINNED_CHATS_ENABLED).await,
             None
         );
+        assert_eq!(
+            client
+                .ab_prop_str(AURA_PINNED_CHATS_BENEFIT_ACTIVE)
+                .await
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(client.ab_prop_str(AURA_PINNED_CHATS_ENABLED).await, None);
         client.signal_shutdown_sync();
     }
 
@@ -2011,7 +2075,7 @@ mod tests {
                 runtime,
                 persistence_manager.clone(),
                 Arc::new(MockTransportFactory::new()),
-                Arc::new(MockHttpClient),
+                crate::http::AnyHttpClient::erased(Arc::new(MockHttpClient)),
                 None,
                 CacheConfig::default(),
                 extensions,
@@ -2306,6 +2370,47 @@ mod tests {
         assert_eq!(spawns.load(Ordering::SeqCst), before + 1);
         assert!(!client.major_sync_task_sender.is_closed());
         client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn ack_queue_limits_reach_the_budget_and_the_worker() {
+        let client = complete_builder()
+            .await
+            .with_ack_queue_limits(4096, 1024 * 1024)
+            .build()
+            .await
+            .expect("custom ACK limits")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack.available(), 1024 * 1024);
+        assert_eq!(client.inbound_queues().ack_limits().items, 4096);
+
+        let min = crate::AckQueueLimits::default();
+        let max_items = crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+        for (items, bytes) in [
+            (min.items - 1, min.bytes),
+            (min.items, min.bytes - 1),
+            (max_items + 1, min.bytes),
+            (usize::MAX, min.bytes),
+        ] {
+            let result = complete_builder()
+                .await
+                .with_ack_queue_limits(items, bytes)
+                .build()
+                .await;
+            assert!(
+                matches!(result, Err(ClientBuilderError::InvalidAckQueueLimits)),
+                "items={items} bytes={bytes}"
+            );
+        }
+
+        let client = complete_builder()
+            .await
+            .with_ack_queue_limits(max_items, min.bytes)
+            .build()
+            .await
+            .expect("largest item limit")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack_limits().items, max_items);
     }
 
     #[tokio::test]

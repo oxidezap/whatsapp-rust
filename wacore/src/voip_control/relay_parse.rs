@@ -515,12 +515,11 @@ pub fn get_ipv4_address_bytes(endpoint: &RelayEndpoint) -> Option<[u8; 6]> {
             continue;
         }
         let Some(ipv4) = &addr.ipv4 else { continue };
-        let octets: Vec<u8> = ipv4.split('.').filter_map(|n| n.parse().ok()).collect();
-        if octets.len() != 4 {
+        let Ok(ip) = ipv4.parse::<std::net::Ipv4Addr>() else {
             continue;
-        }
+        };
         let mut buf = [0u8; 6];
-        buf[..4].copy_from_slice(&octets);
+        buf[..4].copy_from_slice(&ip.octets());
         buf[4] = (addr.port >> 8) as u8;
         buf[5] = addr.port as u8;
         return Some(buf);
@@ -558,6 +557,26 @@ pub fn token_to_ice_ufrag(token_bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(token_bytes)
 }
 
+/// ice-ufrag for the synthetic SDP of one relay endpoint: its `<auth_token>`, or the allocate
+/// `<token>` when the relay carried no auth token for it. WA Web builds the SDP answer with
+/// `authToken ?? token` (`WAWebVoipRelayConnectionUtils`, `USE_AUTH_TOKEN_FOR_ICE`), where
+/// `authToken` is null when `auth_tokens` is absent or `auth_token_id` is out of range. An
+/// offer ack without `<auth_token>` children (the shape an Android login sees) therefore still
+/// gets a ufrag the relay accepts instead of an empty one.
+///
+/// The two are separately indexed sets (`auth_token_id` and `token_id`), and the `<token>` is
+/// the STUN allocation credential that goes on the wire as `RELAY-TOKEN`. When an auth token
+/// exists, a ufrag built from the allocate token instead is refused at the browser's first
+/// connectivity check, which surfaces as a call that will not connect rather than as a bad
+/// credential.
+pub fn endpoint_ice_ufrag(auth_token: &[u8], relay_token: &[u8]) -> String {
+    if auth_token.is_empty() {
+        token_to_ice_ufrag(relay_token)
+    } else {
+        token_to_ice_ufrag(auth_token)
+    }
+}
+
 /// ice-pwd for the synthetic SDP: base64 of the relay key.
 pub fn get_relay_key_for_sdp(relay_data: &RelayData) -> String {
     match &relay_data.relay_key {
@@ -581,6 +600,27 @@ mod tests {
     use super::*;
     use wacore_binary::Node;
     use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn ipv4_address_bytes_skip_malformed_and_pick_later_valid() {
+        let addr = |ip: &str, port| RelayAddress {
+            protocol: 0,
+            ipv4: Some(ip.to_owned()),
+            ipv6: None,
+            port,
+        };
+        let mut ep = RelayEndpoint::default();
+        for bad in ["1.2.bad.3.4", "1.2.256.3.4", "1.2..3.4"] {
+            ep.addresses = vec![addr(bad, 3478)];
+            assert_eq!(get_ipv4_address_bytes(&ep), None, "{bad:?}");
+            ep.addresses.push(addr("5.6.7.8", 3479));
+            assert_eq!(
+                get_ipv4_address_bytes(&ep),
+                Some([5, 6, 7, 8, 0x0d, 0x97]),
+                "{bad:?}"
+            );
+        }
+    }
 
     fn as_ref(n: &Node) -> NodeRef<'_> {
         n.as_node_ref()

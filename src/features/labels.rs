@@ -34,7 +34,7 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_label_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_label_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
@@ -43,7 +43,7 @@ pub(crate) fn dispatch_label_mutation_outcome(
 pub(crate) fn dispatch_label_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     if m.index
@@ -75,8 +75,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
 
     match kind {
         "label_edit" => {
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_edit_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_edit_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::LabelEditUpdate(
                     LabelEditUpdate::builder()
@@ -103,8 +103,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                 log::warn!("Skipping label_message mutation: missing or empty message id in index");
                 return AppStateDispatchOutcome::Skipped("missing-message-id");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_association_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_association_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::MessageLabelAssociationUpdate(
                     MessageLabelAssociationUpdate::builder()
@@ -126,8 +126,8 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
             let Some(chat_jid) = parse_association_chat_jid(kind, &m.index) else {
                 return AppStateDispatchOutcome::Skipped("bad-chat-jid");
             };
-            if let Some(val) = &mut m.action_value
-                && let Some(act) = val.label_association_action.take()
+            if let Some(val) = &m.action_value
+                && let Some(act) = val.label_association_action.as_option().cloned()
             {
                 event_bus.dispatch(Event::LabelAssociationUpdate(
                     LabelAssociationUpdate::builder()
@@ -220,8 +220,7 @@ fn parse_association_chat_jid(kind: &str, index: &[String]) -> Option<Jid> {
     }
 }
 
-/// Outcome returned by [`Labels::rebuild`], pairing the resync verdict with the
-/// resulting persisted [`ChatLabelsView`].
+/// The resync verdict and the resulting persisted [`ChatLabelsView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChatLabelsRebuild {
@@ -230,8 +229,8 @@ pub struct ChatLabelsRebuild {
 }
 
 impl ChatLabelsRebuild {
-    /// True only when the snapshot resync completed (`report.all_synced()`) AND the
-    /// persisted projection reached a verified `Synced` state.
+    /// True when there is a verified `Synced` view and the report has no
+    /// unfinished collections.
     pub fn is_complete(&self) -> bool {
         self.report.all_synced() && self.view.is_synced()
     }
@@ -283,13 +282,42 @@ pub enum ChatLabelChange<'a> {
 }
 
 impl GuardedLabels<'_> {
-    /// Read the persisted view while this guard is current. This does not fetch
-    /// changes from the server; a synced view can predate this connection.
+    /// Read the persisted custom-only view while this guard is current. This
+    /// does not fetch changes from the server; a synced view can predate this
+    /// connection.
     pub async fn view(&self) -> Result<ChatLabelsView, AppStateError> {
         self.ensure_current()?;
         let view = self.scope.client.labels().view().await;
         self.ensure_current()?;
         view
+    }
+
+    /// Read all persisted chat labels (including predefined, favorites, and
+    /// system lists) and all persisted memberships while this guard is current.
+    /// This does not fetch changes from the server; a synced view can predate
+    /// this connection.
+    pub async fn view_all(&self) -> Result<ChatLabelsView, AppStateError> {
+        self.ensure_current()?;
+        let view = self.scope.client.labels().view_all().await;
+        self.ensure_current()?;
+        view
+    }
+
+    /// Rebuild an uninitialized projection on this connection.
+    ///
+    /// The projection is checked after reserving its collection. A synced or
+    /// partial projection is returned with an empty report and no request is
+    /// sent. A partial projection can finish through incremental app-state sync.
+    ///
+    /// A reservation timeout or missing decode keys reports the collection as
+    /// retryable. Normal app-state sync handles requesting missing keys.
+    ///
+    /// Returns [`AppStateError::StaleConnection`] if the connection retires
+    /// during the operation. Pages already committed remain available to sync
+    /// on the next connection. Inspect [`ChatLabelsRebuild::is_complete`] to
+    /// check whether the returned projection is ready to use.
+    pub async fn rebuild_if_uninitialized(&self) -> Result<ChatLabelsRebuild, AppStateError> {
+        self.scope.client.rebuild_uninitialized_labels(self).await
     }
 
     /// Write a legacy name/color definition on the captured connection.
@@ -521,6 +549,24 @@ impl<'a> Labels<'a> {
         self.client
             .persistence_manager
             .read_chat_labels()
+            .await
+            .map_err(|error| AppStateError::Internal(Box::new(error)))
+    }
+
+    /// Read all persisted chat labels (including predefined, favorites, and
+    /// system lists) and all persisted chat memberships at the persisted,
+    /// verified `regular` app-state collection position.
+    ///
+    /// Use [`ChatLabel::is_custom`] or [`ChatLabel::list_type_enum`] to narrow
+    /// the returned definitions when needed. Check [`ChatLabelsView::sync_state`]
+    /// (or [`ChatLabelsView::is_synced`] / [`ChatLabelsView::is_complete_empty`])
+    /// to distinguish a confirmed empty collection (`Synced { version: 0 }`)
+    /// from an uninitialized store or an unfinished multi-page rebuild
+    /// (`Partial { version }`).
+    pub async fn view_all(&self) -> Result<ChatLabelsView, AppStateError> {
+        self.client
+            .persistence_manager
+            .read_all_chat_labels()
             .await
             .map_err(|error| AppStateError::Internal(Box::new(error)))
     }
@@ -861,7 +907,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_label_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome = dispatch_label_mutation_outcome(&bus, &m.clone(), false);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -905,7 +951,7 @@ mod tests {
                     ] {
                         mutation.operation = operation;
                         assert_eq!(
-                            dispatch_label_mutation_outcome(&bus, &mut mutation, full_sync),
+                            dispatch_label_mutation_outcome(&bus, &mutation, full_sync),
                             AppStateDispatchOutcome::Event("LabelSublistUpdate")
                         );
                     }
@@ -1081,8 +1127,7 @@ mod tests {
                     let rec = Arc::new(Recorder::default());
                     bus.subscribe_handler(rec.clone()).detach();
                     let before = wacore::time::now_utc();
-                    let outcome =
-                        dispatch_label_mutation_outcome(&bus, &mut mutation, from_full_sync);
+                    let outcome = dispatch_label_mutation_outcome(&bus, &mutation, from_full_sync);
                     let after = wacore::time::now_utc();
                     let events = rec.events.lock().unwrap();
                     assert_eq!(events.len(), 1, "{kind} {raw:?}");
@@ -1655,7 +1700,7 @@ mod tests {
                 name: wacore::appstate::patch_decode::WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some(snapshot_v1.clone()),
+                snapshot: Some(snapshot_v1.clone().into()),
                 snapshot_ref: None,
                 error: None,
             },
@@ -1735,7 +1780,7 @@ mod tests {
                 name: wacore::appstate::patch_decode::WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some(snapshot_v1),
+                snapshot: Some(snapshot_v1.into()),
                 snapshot_ref: None,
                 error: None,
             },
@@ -2009,5 +2054,176 @@ mod tests {
         );
         assert!(empty.is_synced());
         assert!(empty.is_complete_empty());
+    }
+
+    #[tokio::test]
+    async fn client_labels_view_all_recovers_predefined_and_favorites_while_view_stays_custom_only()
+    {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+
+        let key_id = b"key-1".to_vec();
+        let master = [7u8; 32];
+        let keys = wacore::appstate::keys::expand_app_state_keys(&master);
+        client
+            .persistence_manager
+            .backend()
+            .set_sync_key(
+                &key_id,
+                wacore::store::traits::AppStateSyncKey {
+                    key_data: master.to_vec(),
+                    fingerprint: vec![],
+                    timestamp: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let make_label =
+            |id: &str,
+             name: &str,
+             predefined_id: Option<i32>,
+             list_type: Option<wa::sync_action_value::label_edit_action::ListType>| {
+                let mut val = wa::SyncActionValue::default();
+                val.label_edit_action = waproto::protobuf::MessageField::some({
+                    let mut act = wa::sync_action_value::LabelEditAction::default();
+                    act.name = Some(name.into());
+                    act.predefined_id = predefined_id;
+                    act.r#type = list_type;
+                    act
+                });
+                encrypt_label_mutation(
+                    wa::syncd_mutation::SyncdOperation::SET,
+                    &format!(r#"["label_edit","{id}"]"#),
+                    val,
+                    &keys,
+                    &key_id,
+                )
+            };
+        let make_assoc = |label_id: &str, chat: &str, labeled: bool| {
+            let mut val = wa::SyncActionValue::default();
+            val.label_association_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelAssociationAction::default();
+                act.labeled = Some(labeled);
+                act
+            });
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                &format!(r#"["label_jid","{label_id}","{chat}"]"#),
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+
+        let chat_a = "12025550111@s.whatsapp.net";
+        let chat_b = "12025550112@s.whatsapp.net";
+        let chat_a_jid: Jid = chat_a.parse().unwrap();
+        let chat_b_jid: Jid = chat_b.parse().unwrap();
+
+        let snap_mutations = vec![
+            make_label(
+                "5",
+                "Work",
+                None,
+                Some(wa::sync_action_value::label_edit_action::ListType::CUSTOM),
+            ),
+            make_label(
+                "1",
+                "New Customer",
+                Some(1),
+                Some(wa::sync_action_value::label_edit_action::ListType::PREDEFINED),
+            ),
+            make_label(
+                "3",
+                "Favorites",
+                None,
+                Some(wa::sync_action_value::label_edit_action::ListType::FAVORITES),
+            ),
+            make_assoc("5", chat_a, true),
+            make_assoc("1", chat_a, true),
+            make_assoc("3", chat_b, true),
+        ];
+
+        let mut sim_state = wacore::appstate::hash::HashState::default();
+        let (_, res) = sim_state.update_hash(&snap_mutations, |_, _| Ok(None));
+        res.unwrap();
+        sim_state.version = 1;
+        let snapshot_v1 = {
+            let mut proto = wa::SyncdSnapshot::default();
+            proto.version = waproto::protobuf::MessageField::some({
+                let mut v = wa::SyncdVersion::default();
+                v.version = Some(1);
+                v
+            });
+            proto.records = snap_mutations
+                .iter()
+                .map(|m| m.record.as_option().unwrap().clone())
+                .collect();
+            proto.mac = Some(sim_state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.key_id = waproto::protobuf::MessageField::some({
+                let mut kid = wa::KeyId::default();
+                kid.id = Some(key_id.clone());
+                kid
+            });
+            proto
+        };
+
+        client
+            .get_app_state_processor()
+            .process_patch_list(
+                wacore::appstate::patch_decode::PatchList {
+                    name: wacore::appstate::patch_decode::WAPatchName::Regular,
+                    has_more_patches: false,
+                    patches: Vec::new(),
+                    snapshot: Some(snapshot_v1.into()),
+                    snapshot_ref: None,
+                    error: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let custom_view = client.labels().view().await.unwrap();
+        assert_eq!(custom_view.verified_version(), Some(1));
+        assert_eq!(
+            custom_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["5"]
+        );
+        assert_eq!(custom_view.memberships.len(), 1);
+
+        let all_view = client.labels().view_all().await.unwrap();
+        let guarded_all_view = client.labels().guard().unwrap().view_all().await.unwrap();
+        assert_eq!(all_view, guarded_all_view);
+        assert_eq!(all_view.verified_version(), Some(1));
+        assert_eq!(
+            all_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "3", "5"]
+        );
+        assert_eq!(
+            all_view.chats_for_label("1").collect::<Vec<_>>(),
+            vec![&chat_a_jid]
+        );
+        assert_eq!(
+            all_view.chats_for_label("3").collect::<Vec<_>>(),
+            vec![&chat_b_jid]
+        );
+        assert_eq!(
+            all_view
+                .labels_for_chat(&chat_a_jid)
+                .into_iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "5"]
+        );
     }
 }

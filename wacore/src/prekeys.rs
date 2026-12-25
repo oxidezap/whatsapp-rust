@@ -121,6 +121,48 @@ pub fn try_compute_key_bundle_digest<'a, E>(
     Ok(hasher.finalize().into())
 }
 
+/// SHA-256 digest of a key bundle that includes Kyber keys, as
+/// `WARequestPreKeyDigestProtocol` computes it for a 32-byte server hash:
+/// identity, signed prekey, its signature, the listed classic prekeys in
+/// server order, then the Kyber last-resort key and its signature, then the
+/// listed one-time Kyber keys sorted by ID. The caller sorts `kyber_pubkeys`.
+pub fn try_compute_pq_key_bundle_digest<'a, E>(
+    identity_pub_key: &[u8],
+    signed_prekey_pub: &[u8],
+    signed_prekey_signature: &[u8],
+    prekey_pubkeys: impl IntoIterator<Item = Result<&'a [u8], E>>,
+    kyber_last_resort: Option<(&[u8], &[u8])>,
+    kyber_pubkeys: impl IntoIterator<Item = impl AsRef<[u8]>>,
+) -> Result<[u8; 32], E> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(identity_pub_key);
+    hasher.update(signed_prekey_pub);
+    hasher.update(signed_prekey_signature);
+    for pk in prekey_pubkeys {
+        hasher.update(pk?);
+    }
+    if let Some((public, signature)) = kyber_last_resort {
+        hasher.update(public);
+        hasher.update(signature);
+    }
+    for pk in kyber_pubkeys {
+        hasher.update(pk);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Schema wire type for a `PreKeyRecordStructure` field, if known: `id` is
+/// varint (0), `publicKey`/`privateKey` are length-delimited (2). Unknown
+/// fields carry no expectation and keep skip-by-wire-type handling.
+fn expected_prekey_wire_type(field_number: u32) -> Option<u32> {
+    match field_number {
+        1 => Some(0),
+        2 | 3 => Some(2),
+        _ => None,
+    }
+}
+
 /// Extract the `publicKey` field (tag 2) from a protobuf-encoded
 /// PreKeyRecordStructure without a full prost decode.
 ///
@@ -135,10 +177,19 @@ pub fn extract_prekey_public_key(record: &[u8]) -> Option<&[u8]> {
     let mut pos = 0;
     let mut result: Option<&[u8]> = None;
     while pos < record.len() {
-        let (tag_byte, consumed) = decode_varint(&record[pos..])?;
+        let (tag, consumed) = decode_varint(&record[pos..])?;
+        let tag = u32::try_from(tag).ok()?;
+        let field_number = tag >> 3;
+        if field_number == 0 {
+            return None;
+        }
+        let wire_type = tag & 0x7;
+        // Fail closed on a known field with a mismatched wire type, matching
+        // the reference decoder; unknown fields are skipped by wire type.
+        if expected_prekey_wire_type(field_number).is_some_and(|e| e != wire_type) {
+            return None;
+        }
         pos += consumed;
-        let field_number = (tag_byte >> 3) as u32;
-        let wire_type = (tag_byte & 0x7) as u32;
         match wire_type {
             // varint
             0 => {
@@ -149,14 +200,14 @@ pub fn extract_prekey_public_key(record: &[u8]) -> Option<&[u8]> {
             2 => {
                 let (len, c) = decode_varint(&record[pos..])?;
                 pos += c;
-                let len = len as usize;
-                if pos + len > record.len() {
-                    return None;
-                }
+                // Checked: an attacker-chosen length must not overflow `pos + len`
+                // (or truncate on 32-bit targets) before the bounds check.
+                let len = usize::try_from(len).ok()?;
+                let end = pos.checked_add(len).filter(|&end| end <= record.len())?;
                 if field_number == 2 {
-                    result = Some(&record[pos..pos + len]);
+                    result = Some(&record[pos..end]);
                 }
-                pos += len;
+                pos = end;
             }
             // fixed64
             1 => {
@@ -197,6 +248,16 @@ fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 
 impl PreKeyUtils {
     pub fn build_fetch_prekeys_request(jids: &[Jid], reason: Option<&str>) -> Node {
+        Self::build_fetch_prekeys_request_with_pq(jids, reason, false)
+    }
+
+    /// [`Self::build_fetch_prekeys_request`] with `pqsupport="true"` on the
+    /// `<key>` node when `pq_support` is set.
+    pub fn build_fetch_prekeys_request_with_pq(
+        jids: &[Jid],
+        reason: Option<&str>,
+        pq_support: bool,
+    ) -> Node {
         let user_nodes = jids.iter().map(|jid| {
             let mut user_builder = NodeBuilder::new("user").attr("jid", jid);
             if let Some(r) = reason {
@@ -205,7 +266,11 @@ impl PreKeyUtils {
             user_builder.build()
         });
 
-        NodeBuilder::new("key").children(user_nodes).build()
+        let mut key = NodeBuilder::new("key");
+        if pq_support {
+            key = key.attr("pqsupport", "true");
+        }
+        key.children(user_nodes).build()
     }
 
     pub fn build_upload_prekeys_request<'a>(
@@ -450,6 +515,14 @@ impl PreKeyUtils {
             identity_key,
         )?;
 
+        // Only a `pqsupport` fetch returns `<pqkey>`. Its signature is checked
+        // when the bundle is processed, where a forged key fails the session.
+        if let Some(kyber) = crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node)
+            .or_else(|| crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(node))
+        {
+            bundle = bundle.with_kyber_pre_key(kyber.id.into(), kyber.public, &kyber.signature)?;
+        }
+
         // Companion devices (device != 0) carry a <device-identity> that ADV-binds
         // the fetched identity key to the account, so a relay can't substitute a
         // fabricated identity. Matches WA Web SessionApi.createSignalSession. The
@@ -575,6 +648,79 @@ mod tests {
     use wacore_binary::NodeValue;
 
     #[test]
+    fn extract_prekey_public_key_rejects_overflowing_length() {
+        let max_len = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+
+        // Field 2 (publicKey), length-delimited, length u64::MAX.
+        let mut record = vec![0x12];
+        record.extend_from_slice(&max_len);
+        record.push(0x00);
+        assert_eq!(extract_prekey_public_key(&record), None);
+
+        // Skipped field 1, length-delimited, length u64::MAX.
+        let mut record = vec![0x0A];
+        record.extend_from_slice(&max_len);
+        record.push(0x00);
+        assert_eq!(extract_prekey_public_key(&record), None);
+    }
+
+    #[test]
+    fn extract_prekey_public_key_rejects_invalid_tags() {
+        use waproto::protobuf::Message;
+
+        fn encode_varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        let valid_record = {
+            let mut proto_ = waproto::whatsapp::PreKeyRecordStructure::default();
+            proto_.id = Some(1);
+            proto_.public_key = Some(vec![0x05u8; 33]);
+            proto_.private_key = Some(vec![0x09u8; 32]);
+            proto_
+        }
+        .encode_to_vec();
+
+        // Tag whose low 32 bits of (tag >> 3) alias field 2 (publicKey).
+        let aliased_tag = (((1u64 << 32) | 2) << 3) | 2;
+        let mut aliased = encode_varint(aliased_tag);
+        aliased.push(4);
+        aliased.extend_from_slice(&[0xAA; 4]);
+        assert!(waproto::whatsapp::PreKeyRecordStructure::decode(&mut aliased.as_slice()).is_err());
+        assert_eq!(extract_prekey_public_key(&aliased), None);
+
+        // Trailing invalid tags after an otherwise valid record must also be rejected:
+        // field 0, first tag above u32::MAX (2^32), and MAX_FIELD_NUMBER + 1.
+        for bad_tag in [0u64, 1u64 << 32, (1u64 << 29) << 3] {
+            let mut malformed = valid_record.clone();
+            malformed.extend_from_slice(&encode_varint(bad_tag));
+            malformed.push(0x00); // varint value 0
+            assert!(
+                waproto::whatsapp::PreKeyRecordStructure::decode(&mut malformed.as_slice())
+                    .is_err(),
+                "prost must reject tag {bad_tag:#x}"
+            );
+            assert_eq!(
+                extract_prekey_public_key(&malformed),
+                None,
+                "extractor must reject tag {bad_tag:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn prekey_response_requires_list() {
         let response = NodeBuilder::new("iq").build();
         assert!(matches!(
@@ -629,6 +775,74 @@ mod tests {
             waproto::whatsapp::PreKeyRecordStructure::decode_from_slice(&bad_wire[..]).is_err()
         );
         assert_eq!(extract_prekey_public_key(&bad_wire), None);
+
+        fn encode_varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        // Unknown fields keep protobuf forward compatibility: well-formed
+        // unknown fields of every framable wire type are skipped and the
+        // valid record behind them still yields its public key.
+        let unknown_prefixes: Vec<Vec<u8>> = vec![
+            {
+                let mut v = encode_varint(99 << 3);
+                v.push(0x2A);
+                v
+            },
+            {
+                let mut v = encode_varint((99 << 3) | 2);
+                v.push(0x01);
+                v.push(0xAA);
+                v
+            },
+            {
+                let mut v = encode_varint((99 << 3) | 1);
+                v.extend_from_slice(&[0u8; 8]);
+                v
+            },
+            {
+                let mut v = encode_varint((99 << 3) | 5);
+                v.extend_from_slice(&[0u8; 4]);
+                v
+            },
+        ];
+        for prefix in unknown_prefixes {
+            let mut with_unknown = prefix;
+            with_unknown.extend_from_slice(&record);
+            assert!(
+                waproto::whatsapp::PreKeyRecordStructure::decode_from_slice(&with_unknown).is_ok(),
+                "reference decoder must accept well-formed unknown fields"
+            );
+            assert_eq!(
+                extract_prekey_public_key(&with_unknown),
+                Some(public_key.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn expected_prekey_wire_type_matches_schema() {
+        // whatsapp.proto PreKeyRecordStructure: id=1 uint32 (varint),
+        // publicKey=2 / privateKey=3 bytes (length-delimited). Field 0 is
+        // invalid and any other field is unknown, so neither carries an
+        // expectation.
+        assert_eq!(expected_prekey_wire_type(1), Some(0));
+        assert_eq!(expected_prekey_wire_type(2), Some(2));
+        assert_eq!(expected_prekey_wire_type(3), Some(2));
+        assert_eq!(expected_prekey_wire_type(0), None);
+        assert_eq!(expected_prekey_wire_type(99), None);
     }
 
     fn mock_device_key() -> &'static KeyPair {

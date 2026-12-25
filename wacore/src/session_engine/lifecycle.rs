@@ -127,6 +127,75 @@ pub enum DesiredConnection {
     Shutdown { was_paused: bool },
 }
 
+/// How the current connection ended, when a handler already knows before
+/// the read loop exits through the per-connection shutdown. Typed rather
+/// than a flag so classification matches on the cause, and taking it is
+/// what keeps the next connection from inheriting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseCause {
+    #[default]
+    Unmarked,
+    /// Ended unexpectedly (stream:error CLOSE_SOCKET range, watchdog
+    /// recycle): the consumer is owed a `Disconnected` event.
+    Unexpected,
+}
+
+/// The stored form of [`CloseCause`], packed into two bytes so carrying
+/// the stream-error code does not grow `LifecycleSnapshot` past its
+/// alignment boundary inline in the live client. Private: the public
+/// surface is the enum above plus `stream_error_code()` accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PackedCloseCause(u16);
+
+impl PackedCloseCause {
+    const UNMARKED: Self = Self(0);
+    const UNEXPECTED: Self = Self(1);
+    const STREAM_ERROR_NO_CODE: Self = Self(2);
+
+    fn stream_error(code: Option<u16>) -> Self {
+        match code {
+            // The offset keeps codes clear of the sentinels above.
+            Some(code) if code <= u16::MAX - 3 => Self(code + 3),
+            // A code past the packed range is dropped, never changed into
+            // a different code: the close still reports a stream error.
+            Some(_) | None => Self::STREAM_ERROR_NO_CODE,
+        }
+    }
+
+    fn close_cause(self) -> CloseCause {
+        if self == Self::UNMARKED {
+            CloseCause::Unmarked
+        } else {
+            CloseCause::Unexpected
+        }
+    }
+
+    /// `Some(code)` when a stream error retired the socket, with the
+    /// stanza's numeric code when it carried one (`xml-not-well-formed`
+    /// has none).
+    fn stream_error_code(self) -> Option<Option<u16>> {
+        match self {
+            Self::UNMARKED | Self::UNEXPECTED => None,
+            Self::STREAM_ERROR_NO_CODE => Some(None),
+            Self(code) => Some(Some(code - 3)),
+        }
+    }
+}
+
+/// Why the reconnect backoff must not be forgiven. Typed because the two
+/// sources re-arm differently: a rate limit is paid once per connection
+/// attempt, while a manual reconnect's penalty only preserves the delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackoffPenalty {
+    #[default]
+    None,
+    /// Delay imposed locally (manual reconnect) or carried over from a
+    /// previous attempt's rate limit; a new 429 still adds its steps.
+    Preserved,
+    /// This attempt already paid the rate-limit steps.
+    RateLimited,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Shutdown,
@@ -203,9 +272,10 @@ pub struct LifecycleSnapshot {
     attempt_active: bool,
     pause_exit_pending: bool,
     backoff_attempt: u32,
-    penalty: bool,
+    penalty: BackoffPenalty,
     ready_reached: bool,
     orphaned: bool,
+    close_cause: PackedCloseCause,
 }
 
 impl LifecycleSnapshot {
@@ -246,10 +316,19 @@ impl LifecycleSnapshot {
         self.backoff_attempt
     }
     pub fn penalty_pending(self) -> bool {
-        self.penalty
+        self.penalty != BackoffPenalty::None
     }
     pub fn needs_cleanup(self) -> bool {
         self.orphaned
+    }
+    pub fn close_cause(self) -> CloseCause {
+        self.close_cause.close_cause()
+    }
+
+    /// `Some(code)` when a stream error retired the socket, with the
+    /// stanza's numeric code when it carried one.
+    pub fn stream_error_code(self) -> Option<Option<u16>> {
+        self.close_cause.stream_error_code()
     }
 
     pub fn driving(self) -> bool {
@@ -322,9 +401,10 @@ impl Lifecycle {
                 attempt_active: false,
                 pause_exit_pending: false,
                 backoff_attempt: 0,
-                penalty: false,
+                penalty: BackoffPenalty::None,
                 ready_reached: false,
                 orphaned: false,
+                close_cause: PackedCloseCause::UNMARKED,
             },
             next_operation: 0,
             attempt: None,
@@ -476,11 +556,19 @@ impl Lifecycle {
         };
         self.attempt = Some(ticket);
         self.backoff = None;
+        // A new attempt re-arms the rate-limit steps even when the previous
+        // login never authenticated; the delay itself stays preserved.
+        if self.snapshot.penalty == BackoffPenalty::RateLimited {
+            self.snapshot.penalty = BackoffPenalty::Preserved;
+        }
         self.snapshot.attempt_active = true;
         self.snapshot.transport = TransportPhase::Opening;
         self.snapshot.authentication = AuthenticationPhase::LoggedOut;
         self.snapshot.ready_reached = false;
         self.snapshot.intent = DisconnectIntent::Unexpected;
+        // A cancelled reader never took the previous connection's cause;
+        // the new attempt must not inherit its disconnect reason.
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         if let DriveState::Supervisor { lease, .. } = self.snapshot.drive {
             self.snapshot.drive = DriveState::Supervisor {
                 lease,
@@ -581,8 +669,9 @@ impl Lifecycle {
             return false;
         }
         self.snapshot.authentication = AuthenticationPhase::Admitted(ticket);
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         self.connected_at = Some(now);
-        self.snapshot.penalty = false;
+        self.snapshot.penalty = BackoffPenalty::None;
         true
     }
 
@@ -776,7 +865,12 @@ impl Lifecycle {
             self.expect_disconnect();
         } else {
             self.request_intentional_disconnect();
-            self.snapshot.penalty = true;
+            // A rate limit this attempt already paid stays paid: teardown
+            // can still deliver another 429 from the same connection, and
+            // it must not add its steps twice. `begin_attempt` re-arms.
+            if self.snapshot.penalty == BackoffPenalty::None {
+                self.snapshot.penalty = BackoffPenalty::Preserved;
+            }
             self.snapshot.backoff_attempt = Self::MANUAL_RECONNECT_ATTEMPT;
         }
         if self.snapshot.connected() {
@@ -785,9 +879,16 @@ impl Lifecycle {
     }
 
     pub fn apply_backoff_penalty(&mut self, steps: u32) {
+        // Once per attempt: repeats of the same signal on a dying socket
+        // are one penalty, not five. `begin_attempt` re-arms it, so a login
+        // rate-limited before `<success>` pays again on the next attempt,
+        // and a manual reconnect's preserved delay does not suppress it.
+        if self.snapshot.penalty == BackoffPenalty::RateLimited {
+            return;
+        }
         self.backoff = None;
         self.snapshot.backoff_attempt = self.snapshot.backoff_attempt.saturating_add(steps);
-        self.snapshot.penalty = true;
+        self.snapshot.penalty = BackoffPenalty::RateLimited;
     }
 
     #[cfg(feature = "test-util")]
@@ -796,7 +897,11 @@ impl Lifecycle {
     }
     #[cfg(feature = "test-util")]
     pub fn fixture_penalty(&mut self, penalty: bool) {
-        self.snapshot.penalty = penalty;
+        self.snapshot.penalty = if penalty {
+            BackoffPenalty::Preserved
+        } else {
+            BackoffPenalty::None
+        };
     }
     #[cfg(feature = "test-util")]
     pub fn fixture_authenticated_at(&mut self, at: Option<Instant>) {
@@ -819,9 +924,48 @@ impl Lifecycle {
     }
 
     pub fn reset_backoff(&mut self) {
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         self.snapshot.backoff_attempt = 0;
         self.connected_at = None;
         self.backoff = None;
+    }
+
+    /// The watchdog ended this connection for silence, so its uptime must not
+    /// count as stability: a handshake-then-silence cycle outlasts the reset
+    /// window by construction (first ping plus its deadline), and reading it
+    /// as stable would pin every retry at the first delay. The attempt count
+    /// itself is left standing so the backoff keeps growing.
+    /// This connection ended unexpectedly through the per-connection
+    /// shutdown (a stream:error in WA Web's CLOSE_SOCKET range, or the
+    /// watchdog recycling a silenced socket), so the consumer is owed the
+    /// `Disconnected` event the expected exit would swallow.
+    pub fn mark_unexpected_close(&mut self) {
+        // The watchdog can race a stream error that already retired this
+        // socket; its generic mark must not erase the specific reason.
+        if self.snapshot.close_cause == PackedCloseCause::UNMARKED {
+            self.snapshot.close_cause = PackedCloseCause::UNEXPECTED;
+        }
+    }
+
+    /// The stream error is the specific reason this socket was retired, so
+    /// it upgrades a watchdog mark; a second stream error in the same batch
+    /// does not replace the one that retired the socket. A code above
+    /// `u16::MAX - 3` does not fit the packed storage and is reported
+    /// without a code rather than as a different one.
+    pub fn mark_stream_error_close(&mut self, code: Option<u16>) {
+        if self.snapshot.close_cause.stream_error_code().is_none() {
+            self.snapshot.close_cause = PackedCloseCause::stream_error(code);
+        }
+    }
+
+    /// Consume the mark at classification time: left standing, the next
+    /// connection would inherit this one's close cause.
+    pub fn take_close_cause(&mut self) -> CloseCause {
+        std::mem::take(&mut self.snapshot.close_cause).close_cause()
+    }
+
+    pub fn forfeit_stability_anchor(&mut self) {
+        self.connected_at = None;
     }
 
     pub fn next_connection(&mut self, now: Instant) -> Result<NextConnection, LifecycleError> {
@@ -862,7 +1006,11 @@ impl Lifecycle {
             return Ok(NextConnection::SampleBackoff(self.backoff_request(pending)));
         }
         let serial = self.operation()?;
-        if should_reset_backoff(self.connected_at.take(), now, self.snapshot.penalty) {
+        if should_reset_backoff(
+            self.connected_at.take(),
+            now,
+            self.snapshot.penalty_pending(),
+        ) {
             self.snapshot.backoff_attempt = 0;
         }
         let attempt = self.snapshot.backoff_attempt;
@@ -1097,6 +1245,53 @@ mod tests {
     }
 
     #[test]
+    fn a_watchdog_recycle_keeps_the_backoff_growing_past_the_stability_window() {
+        let (mut state, transport, _) = connected();
+        state.snapshot.backoff_attempt = 3;
+        state.forfeit_stability_anchor();
+        state.transport_lost(transport);
+        let NextConnection::SampleBackoff(request) = state
+            .next_connection(Instant::ZERO + Duration::from_secs(40))
+            .unwrap()
+        else {
+            panic!("backoff")
+        };
+        assert_eq!(request.attempt(), 3, "silence is not a stable connection");
+    }
+
+    #[test]
+    fn a_rate_limit_pays_once_per_attempt_even_before_login_succeeds() {
+        let (mut state, transport, _) = connected();
+        state.apply_backoff_penalty(5);
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), 5);
+        // Rejected before `<success>` again: the next attempt pays again.
+        state.transport_lost(transport);
+        state.begin_attempt().unwrap();
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), 10);
+        // A manual reconnect's preserved delay does not suppress a 429.
+        let (mut state, _, _) = connected();
+        state.request_reconnect(false);
+        let manual = state.snapshot().backoff_attempt();
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), manual + 5);
+        // Manual reconnect after a paid 429: a second 429 from the same
+        // connection during teardown does not pay again, but the next
+        // attempt's does.
+        let (mut state, transport, _) = connected();
+        state.apply_backoff_penalty(5);
+        state.request_reconnect(false);
+        let manual = state.snapshot().backoff_attempt();
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), manual);
+        state.transport_lost(transport);
+        state.begin_attempt().unwrap();
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), manual + 5);
+    }
+
+    #[test]
     fn exhausted_backoff_identity_does_not_consume_the_stability_anchor() {
         let (mut state, transport, _) = connected();
         state.transport_lost(transport);
@@ -1117,5 +1312,58 @@ mod tests {
             Err(LifecycleError::GenerationExhausted)
         );
         assert!(WorkerGeneration::new(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_stream_error_reason_survives_the_watchdog_in_either_order() {
+        let mut state = Lifecycle::default();
+        state.mark_stream_error_close(Some(503));
+        state.mark_unexpected_close();
+        assert_eq!(state.snapshot().stream_error_code(), Some(Some(503)));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+        assert_eq!(state.snapshot().stream_error_code(), None);
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
+
+        let mut state = Lifecycle::default();
+        state.mark_unexpected_close();
+        state.mark_stream_error_close(None);
+        state.mark_stream_error_close(Some(500));
+        assert_eq!(state.snapshot().stream_error_code(), Some(None));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+
+        let mut state = Lifecycle::default();
+        state.mark_unexpected_close();
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+    }
+
+    #[test]
+    fn a_new_attempt_does_not_inherit_the_previous_close_cause() {
+        let mut state = Lifecycle::default();
+        state.start_drive(DriveKind::Supervisor).unwrap();
+        state.mark_stream_error_close(Some(503));
+        state.begin_attempt().unwrap();
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
+    }
+
+    #[test]
+    fn an_unpackable_stream_error_code_is_dropped_not_changed() {
+        let mut state = Lifecycle::default();
+        state.mark_stream_error_close(Some(u16::MAX - 3));
+        assert_eq!(
+            state.snapshot().stream_error_code(),
+            Some(Some(u16::MAX - 3))
+        );
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+
+        state.mark_stream_error_close(Some(u16::MAX));
+        assert_eq!(state.snapshot().stream_error_code(), Some(None));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+    }
+
+    #[test]
+    fn the_close_cause_stays_packed_inside_the_snapshot() {
+        assert_eq!(size_of::<PackedCloseCause>(), 2);
+        #[cfg(target_pointer_width = "64")]
+        assert!(size_of::<LifecycleSnapshot>() <= 64);
     }
 }

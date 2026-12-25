@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xtask_support::{capture, run as execute};
@@ -218,10 +219,27 @@ pub fn run(root: &Path, lane: Lane, toolchain: &str) -> Result<u8> {
     let packages = published(&meta)?;
     let order = publication_order(&meta, &packages)?;
     // Keep the owner alive until the consumers finish.
-    run_staged(&root, &root, &staged, lane, toolchain, &packages, &order)
+    run_staged(
+        &root,
+        &root,
+        &staged,
+        lane,
+        toolchain,
+        PackageSet {
+            packages: &packages,
+            order: &order,
+            consumer_shard: None,
+        },
+    )
 }
 
-pub fn frozen(root: &Path, baseline: &str, lane: Lane, toolchain: &str) -> Result<u8> {
+pub fn frozen(
+    root: &Path,
+    baseline: &str,
+    lane: Lane,
+    toolchain: &str,
+    consumer_shard: Option<(usize, NonZeroUsize)>,
+) -> Result<u8> {
     let stage = tempfile::Builder::new()
         .prefix("whatsapp-frozen-consumers-")
         .tempdir_in(root.parent().context("checkout parent")?)?;
@@ -249,8 +267,11 @@ pub fn frozen(root: &Path, baseline: &str, lane: Lane, toolchain: &str) -> Resul
         &staged,
         lane,
         toolchain,
-        &packages,
-        &order,
+        PackageSet {
+            packages: &packages,
+            order: &order,
+            consumer_shard,
+        },
     )
 }
 
@@ -264,15 +285,25 @@ fn qualification_paths(root: &Path, stage: &Path) -> Result<(PathBuf, PathBuf)> 
     Ok((root, stage))
 }
 
+struct PackageSet<'a> {
+    packages: &'a BTreeMap<String, Package>,
+    order: &'a [String],
+    consumer_shard: Option<(usize, NonZeroUsize)>,
+}
+
 fn run_staged(
     root: &Path,
     consumer_source: &Path,
     stage: &Path,
     lane: Lane,
     toolchain: &str,
-    packages: &BTreeMap<String, Package>,
-    order: &[String],
+    set: PackageSet,
 ) -> Result<u8> {
+    let PackageSet {
+        packages,
+        order,
+        consumer_shard,
+    } = set;
     let commit = String::from_utf8(
         capture(
             Command::new("git")
@@ -405,6 +436,8 @@ fn run_staged(
             dry_run: false,
             expected_head: None,
         },
+        None,
+        consumer_shard,
     )
 }
 

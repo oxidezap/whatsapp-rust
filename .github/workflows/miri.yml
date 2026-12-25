@@ -64,6 +64,8 @@ jobs:
           # No `unsafe` of its own, but it drives wacore-binary's zero-copy
           # decode over real Noise frames and pulls the crypto stack
           # (aes/sha2/curve25519), whose unsafe backends this exercises.
+          # Two legs because the pq tests dominate interpretation time with
+          # ML-KEM operations, and one leg holding both crossed the timeout.
           #
           # wacore-appstate is deliberately absent: `inout` 0.2.2's
           # `PaddedInOutBuf::into_out` invalidates the `&mut [u8]` that `cbc`'s
@@ -71,9 +73,12 @@ jobs:
           # Stacked Borrows. That is on the AES-CBC path every appstate record
           # takes, so the leg cannot be green until the dependency is fixed —
           # nothing in this workspace can make it so.
-          - name: wacore-noise
-            cache-key: noise
-            args: -p wacore-noise --lib
+          - name: wacore-noise (core)
+            cache-key: noise-core
+            args: "-p wacore-noise --lib -- --skip pq::"
+          - name: wacore-noise (pq)
+            cache-key: noise-pq
+            args: "-p wacore-noise --lib -- pq::"
           # Exercise address ownership in the production Signal runtime.
           - name: wacore-libsignal (address)
             cache-key: libsignal-address
@@ -87,7 +92,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
           # Miri and its interpreted sysroot require nightly; keep every UB leg.
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -99,22 +104,21 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      # No sccache here: cargo-miri drives the build through its own
-      # RUSTC_WRAPPER and the two cannot share that slot.
-      - name: Cache Rust build (registry + target + Miri sysroot)
-        uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "true"
-          # `cargo miri setup` builds the interpreted sysroot here; without it
-          # every run recompiles core/std from rust-src.
-          cache-directories: ~/.cache/miri
-          # Each leg interprets a different feature set into target/miri.
-          key: ${{ matrix.cache-key }}
+          cache-generation: rust-ci-miri-${{ matrix.cache-key }}
+          incremental: 'false'
+      - name: Cache the interpreted sysroot
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/miri
+          key: miri-sysroot-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}
       - name: Build Miri sysroot
-        run: cargo miri setup
+        run: mbx miri setup
       # Default flags: Stacked Borrows, isolation on. Deliberately no
       # -Zmiri-strict-provenance — `bytes` rebuilds its tagged `Shared` pointer
       # out of an integer, which strict provenance rejects on sight and which is
       # not the class of bug this gate is looking for.
       - name: Run tests under Miri
-        run: cargo miri test ${{ matrix.args }}
+        run: mbx miri test ${{ matrix.args }}

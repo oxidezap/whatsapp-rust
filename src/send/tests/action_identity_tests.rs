@@ -25,6 +25,17 @@ async fn typed_cag_reactions_and_comments_keep_parent_author_and_comment_secret(
         GroupSendFixture::new_lid(2).await,
     ] {
         mark_cag(&fixture).await;
+        if fixture.member.is_pn() {
+            fixture
+                .client
+                .add_lid_pn_mapping(
+                    "200000000000010",
+                    &fixture.member.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+        }
         let modifier = fixture.client.lid().unwrap().to_non_ad_string();
         for from_me in [false, true] {
             let author = if from_me {

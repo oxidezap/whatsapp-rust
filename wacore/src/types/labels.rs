@@ -115,7 +115,12 @@ pub enum ChatLabelsSyncState {
     Synced { version: u64 },
 }
 
-/// Consistent, per-device read view of custom chat labels and their memberships.
+/// Consistent, per-device read view of chat labels and their memberships.
+///
+/// `Labels::view` / `AppSyncStore::read_chat_labels` populates this with
+/// custom user-created labels and their memberships; `Labels::view_all` /
+/// `AppSyncStore::read_all_chat_labels` populates it with every persisted
+/// definition and membership (including predefined, favorites, and system lists).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ChatLabelsView {
@@ -172,7 +177,7 @@ impl ChatLabelsView {
         self.is_synced() && self.labels.is_empty() && self.memberships.is_empty()
     }
 
-    /// Look up a custom label definition by ID.
+    /// Look up a label definition by ID.
     pub fn label(&self, label_id: &str) -> Option<&ChatLabel> {
         self.labels.iter().find(|label| label.id == label_id)
     }
@@ -185,7 +190,7 @@ impl ChatLabelsView {
             .map(|membership| &membership.chat_jid)
     }
 
-    /// Return all custom labels currently associated with `chat_jid`.
+    /// Return all labels in this view currently associated with `chat_jid`.
     pub fn labels_for_chat(&self, chat_jid: &Jid) -> Vec<&ChatLabel> {
         self.memberships
             .iter()
@@ -295,13 +300,23 @@ pub fn sort_chat_labels(labels: &mut [ChatLabel]) {
     heapsort_by(labels, cmp_chat_labels);
 }
 
-/// Assemble a consistent [`ChatLabelsView`] from persisted `regular` hash state,
-/// label completeness metadata, and raw label/membership rows.
-pub fn build_chat_labels_view(
+fn parse_membership(
+    (label_id, chat_jid, action_timestamp_ms): (String, String, Option<i64>),
+) -> Option<ChatLabelMembership> {
+    let Ok(chat_jid) = chat_jid.parse::<Jid>() else {
+        return None;
+    };
+    let mut membership = ChatLabelMembership::new(label_id, chat_jid);
+    membership.action_timestamp_ms = action_timestamp_ms;
+    Some(membership)
+}
+
+fn assemble_chat_labels_view(
     hash_state: Option<&crate::appstate::hash::HashState>,
     label_state: Option<(u64, bool)>,
     raw_labels: Vec<ChatLabel>,
     raw_memberships: Vec<(String, String, Option<i64>)>,
+    custom_only: bool,
 ) -> ChatLabelsView {
     let (Some(hash_state), Some((label_version, label_complete))) = (hash_state, label_state)
     else {
@@ -311,26 +326,30 @@ pub fn build_chat_labels_view(
         return ChatLabelsView::uninitialized();
     }
 
-    let mut labels: Vec<ChatLabel> = raw_labels
-        .into_iter()
-        .filter(ChatLabel::is_custom)
-        .collect();
+    let mut labels: Vec<ChatLabel> = if custom_only {
+        raw_labels
+            .into_iter()
+            .filter(ChatLabel::is_custom)
+            .collect()
+    } else {
+        raw_labels
+    };
     sort_chat_labels(&mut labels);
 
-    let mut custom_ids: Vec<&str> = labels.iter().map(|label| label.id.as_str()).collect();
-    heapsort_by(&mut custom_ids, cmp_str_ref);
-    let mut memberships: Vec<ChatLabelMembership> = raw_memberships
-        .into_iter()
-        .filter(|(label_id, _, _)| custom_ids.binary_search(&label_id.as_str()).is_ok())
-        .filter_map(|(label_id, chat_jid, action_timestamp_ms)| {
-            let Ok(chat_jid) = chat_jid.parse::<Jid>() else {
-                return None;
-            };
-            let mut membership = ChatLabelMembership::new(label_id, chat_jid);
-            membership.action_timestamp_ms = action_timestamp_ms;
-            Some(membership)
-        })
-        .collect();
+    let mut memberships: Vec<ChatLabelMembership> = if custom_only {
+        let mut custom_ids: Vec<&str> = labels.iter().map(|label| label.id.as_str()).collect();
+        heapsort_by(&mut custom_ids, cmp_str_ref);
+        raw_memberships
+            .into_iter()
+            .filter(|(label_id, _, _)| custom_ids.binary_search(&label_id.as_str()).is_ok())
+            .filter_map(parse_membership)
+            .collect()
+    } else {
+        raw_memberships
+            .into_iter()
+            .filter_map(parse_membership)
+            .collect()
+    };
     heapsort_by(&mut memberships, cmp_chat_label_memberships);
 
     let sync_state = if !hash_state.mac_mismatch_fatal && hash_state.bootstrapped && label_complete
@@ -345,6 +364,31 @@ pub fn build_chat_labels_view(
     };
 
     ChatLabelsView::new(sync_state, labels, memberships)
+}
+
+/// Assemble a consistent [`ChatLabelsView`] of custom chat labels and their
+/// memberships from persisted `regular` hash state, label completeness
+/// metadata, and raw label/membership rows.
+pub fn build_chat_labels_view(
+    hash_state: Option<&crate::appstate::hash::HashState>,
+    label_state: Option<(u64, bool)>,
+    raw_labels: Vec<ChatLabel>,
+    raw_memberships: Vec<(String, String, Option<i64>)>,
+) -> ChatLabelsView {
+    assemble_chat_labels_view(hash_state, label_state, raw_labels, raw_memberships, true)
+}
+
+/// Assemble a consistent [`ChatLabelsView`] of all persisted chat labels
+/// (including predefined, favorites, and system lists) and all persisted
+/// memberships from `regular` hash state, label completeness metadata, and
+/// raw label/membership rows.
+pub fn build_all_chat_labels_view(
+    hash_state: Option<&crate::appstate::hash::HashState>,
+    label_state: Option<(u64, bool)>,
+    raw_labels: Vec<ChatLabel>,
+    raw_memberships: Vec<(String, String, Option<i64>)>,
+) -> ChatLabelsView {
+    assemble_chat_labels_view(hash_state, label_state, raw_labels, raw_memberships, false)
 }
 
 #[cfg(test)]
@@ -401,5 +445,100 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["2", "10", "1a"]
         );
+    }
+
+    #[test]
+    fn build_all_chat_labels_view_keeps_predefined_favorites_and_custom_with_same_version_semantics()
+     {
+        use waproto::whatsapp::sync_action_value::label_edit_action::ListType;
+
+        let mut custom = ChatLabel::custom("5", "Work");
+        custom.order_index = Some(3);
+
+        let mut predefined_typed = ChatLabel::new("1", "New Customer");
+        predefined_typed.predefined_id = Some(1);
+        predefined_typed.list_type = Some(ListType::PREDEFINED as i32);
+        predefined_typed.order_index = Some(1);
+
+        let mut predefined_legacy = ChatLabel::new("2", "Pending Payment");
+        predefined_legacy.predefined_id = Some(2);
+        predefined_legacy.order_index = Some(2);
+
+        let mut favorites = ChatLabel::new("3", "Favorites");
+        favorites.list_type = Some(ListType::FAVORITES as i32);
+        favorites.order_index = Some(0);
+
+        let meta_ai = ChatLabel::new(META_AI_LIST_ID, "Meta AI");
+
+        let hash_state = crate::appstate::hash::HashState {
+            version: 9,
+            hash: [3; 128],
+            bootstrapped: true,
+            mac_mismatch_fatal: false,
+            ..Default::default()
+        };
+        let raw_labels = vec![
+            custom,
+            predefined_typed,
+            predefined_legacy,
+            favorites,
+            meta_ai,
+        ];
+        let raw_memberships = vec![
+            ("5".into(), "12025550111@s.whatsapp.net".into(), Some(10)),
+            ("1".into(), "12025550111@s.whatsapp.net".into(), Some(20)),
+            ("2".into(), "12025550112@s.whatsapp.net".into(), Some(30)),
+            ("3".into(), "12025550113@s.whatsapp.net".into(), Some(40)),
+            ("99".into(), "12025550114@s.whatsapp.net".into(), Some(50)),
+        ];
+
+        let custom_view = build_chat_labels_view(
+            Some(&hash_state),
+            Some((9, true)),
+            raw_labels.clone(),
+            raw_memberships.clone(),
+        );
+        assert_eq!(custom_view.verified_version(), Some(9));
+        assert_eq!(
+            custom_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["5"]
+        );
+        assert_eq!(custom_view.memberships.len(), 1);
+        assert_eq!(custom_view.memberships[0].label_id, "5");
+
+        let all_view = build_all_chat_labels_view(
+            Some(&hash_state),
+            Some((9, true)),
+            raw_labels,
+            raw_memberships,
+        );
+        assert_eq!(all_view.verified_version(), Some(9));
+        assert_eq!(
+            all_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["3", "1", "2", "5", META_AI_LIST_ID]
+        );
+        assert_eq!(all_view.memberships.len(), 5);
+        assert_eq!(
+            all_view.label("3").and_then(|l| l.list_type_enum()),
+            Some(ListType::FAVORITES)
+        );
+        assert_eq!(all_view.label("1").and_then(|l| l.predefined_id), Some(1));
+        assert_eq!(all_view.label("2").and_then(|l| l.predefined_id), Some(2));
+
+        let mismatch = build_all_chat_labels_view(
+            Some(&hash_state),
+            Some((8, true)),
+            vec![ChatLabel::custom("5", "Work")],
+            Vec::new(),
+        );
+        assert_eq!(mismatch, ChatLabelsView::uninitialized());
     }
 }

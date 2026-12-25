@@ -1320,3 +1320,125 @@ async fn status_reference_reaction_and_receipts_keep_author_scope() {
         );
     }
 }
+
+#[tokio::test]
+async fn receipt_visibility_reaches_the_wire() {
+    let (client, transport) = crate::test_utils::create_iq_test_client().await;
+    let group: Jid = "120363000000000001@g.us".parse().unwrap();
+    let peer: Jid = "100000000000001@lid".parse().unwrap();
+    let group_info = info(&group, &peer, false);
+    let group_ref = MessageRef::from_info(&group_info).unwrap();
+    client
+        .mark_message_read_with_visibility(&group_ref, crate::ReceiptVisibility::SelfOnly)
+        .await
+        .unwrap();
+    client
+        .mark_message_played_with_visibility(&group_ref, crate::ReceiptVisibility::SelfOnly)
+        .await
+        .unwrap();
+    client.mark_message_read(&group_ref).await.unwrap();
+    client
+        .mark_as_read_with_visibility(
+            &Jid::status_broadcast(),
+            Some(&peer),
+            &["CONTENT_TARGET"],
+            crate::ReceiptVisibility::SelfOnly,
+        )
+        .await
+        .unwrap();
+    let receipts: Vec<_> = transport_nodes(&transport)
+        .into_iter()
+        .filter(|node| node.get().tag == "receipt")
+        .map(|node| {
+            let mut attrs = node.get().attrs();
+            (
+                attrs.optional_jid("to").unwrap(),
+                attrs.optional_string("type").map(|t| t.to_string()),
+                attrs.optional_jid("participant"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        receipts,
+        vec![
+            (group.clone(), Some("read-self".into()), Some(peer.clone())),
+            (
+                group.clone(),
+                Some("played-self".into()),
+                Some(peer.clone())
+            ),
+            (group, Some("read".into()), Some(peer.clone())),
+            (
+                Jid::status_broadcast(),
+                Some("read-self".into()),
+                Some(peer)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn own_message_refs_are_refused_for_every_visibility() {
+    let (client, _) = crate::test_utils::create_iq_test_client().await;
+    let peer: Jid = "100000000000001@lid".parse().unwrap();
+    let own_info = info(&peer, &peer, true);
+    let own = MessageRef::from_info(&own_info).unwrap();
+    for visibility in [
+        crate::ReceiptVisibility::AccountPrivacy,
+        crate::ReceiptVisibility::Visible,
+        crate::ReceiptVisibility::SelfOnly,
+    ] {
+        assert!(matches!(
+            client
+                .mark_message_read_with_visibility(&own, visibility)
+                .await,
+            Err(crate::ReceiptError::MessageRef(
+                MessageRefError::ExpectedIncoming
+            ))
+        ));
+        assert!(matches!(
+            client
+                .mark_message_played_with_visibility(&own, visibility)
+                .await,
+            Err(crate::ReceiptError::MessageRef(
+                MessageRefError::ExpectedIncoming
+            ))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn always_pin_is_an_explicit_zero_pin_for_all_distinct_from_unpin() {
+    let (client, _) = crate::test_utils::create_iq_test_client().await;
+    let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+    let target = MessageRef::new(&peer, MessageId::new("PIN_TARGET").unwrap(), None, true).unwrap();
+    let expected_key = target.to_raw_key();
+    type PinType = wa::message::pin_in_chat_message::Type;
+    assert_eq!(PinDuration::default(), PinDuration::Days7);
+
+    for (duration, expected_type, expected_secs) in [
+        (Some(PinDuration::Always), PinType::PinForAll, 0),
+        (Some(PinDuration::Hours24), PinType::PinForAll, 86_400),
+        (Some(PinDuration::Days7), PinType::PinForAll, 604_800),
+        (Some(PinDuration::Days30), PinType::PinForAll, 2_592_000),
+        (None, PinType::UnpinForAll, 0),
+    ] {
+        let result = match duration {
+            Some(duration) => client.pin_message(&target, duration).await.unwrap(),
+            None => client.unpin_message(&target).await.unwrap(),
+        };
+        let decoded =
+            waproto::codec::message_decode(&waproto::codec::message_to_vec(&result.message))
+                .unwrap();
+        let pin = decoded.pin_in_chat_message.as_option().unwrap();
+        assert_eq!(pin.key.as_option(), Some(&expected_key));
+        assert_eq!(pin.r#type, Some(expected_type));
+        assert_eq!(
+            decoded
+                .message_context_info
+                .as_option()
+                .and_then(|context| context.message_add_on_duration_in_secs),
+            Some(expected_secs)
+        );
+    }
+}

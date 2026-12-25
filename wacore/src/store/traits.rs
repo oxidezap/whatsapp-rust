@@ -13,13 +13,59 @@ use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::Jid;
+use waproto::whatsapp::ADVEncryptionType;
 
 /// Inline protocol-sized message secret. The array makes invalid lengths
 /// unrepresentable without a heap allocation or pointer indirection per row.
 pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
+
+/// A stored Kyber (ML-KEM-1024) prekey of this device.
+///
+/// `record` is a serialized `KyberPreKeyRecord`: the 64-byte decapsulation
+/// seed, the identity key's signature over the public key, its timestamp and
+/// whether it is the last-resort key. The other fields duplicate what a
+/// backend needs to query without parsing the record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KyberPreKeyRow {
+    /// Below 2^24 - 1, the 3-byte wire limit.
+    pub id: u32,
+    pub record: Bytes,
+    /// Last-resort keys survive use; one-time keys are deleted after use.
+    pub last_resort: bool,
+    pub uploaded: bool,
+    /// Creation time in milliseconds. IDs wrap, so recency is ordered by this.
+    pub created_at_ms: i64,
+}
+
+impl std::fmt::Debug for KyberPreKeyRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KyberPreKeyRow")
+            .field("id", &self.id)
+            .field("last_resort", &self.last_resort)
+            .field("uploaded", &self.uploaded)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reserved range and batch size of one persisted Kyber SET.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KyberSetPlan {
+    pub start: u32,
+    pub max_keys: u32,
+    pub batch: u32,
+}
+
+fn kyber_unsupported() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "backend does not store Kyber prekeys",
+    ))
+}
 
 /// Encoded prekeys with consecutive IDs held in one buffer.
 pub struct PackedPreKeys {
@@ -696,6 +742,20 @@ impl DeviceListRecord {
     }
 }
 
+/// How a typed device-list write treats the stored account type.
+///
+/// `Store` carries the effective type from a verified ADV update, with
+/// a wire-absent field already mapped to E2EE by the caller. `Clear`
+/// stores unknown, for a replacement row whose source epoch carried
+/// no verified type. `Preserve` leaves any stored type untouched and
+/// stores unknown for a new row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceAccountTypeUpdate {
+    Preserve,
+    Store(ADVEncryptionType),
+    Clear,
+}
+
 impl crate::stats::HeapSize for DeviceListRecord {
     /// The `user` string is shared with the registry cache's key, so the
     /// report must not also count it there.
@@ -777,6 +837,25 @@ pub trait SignalStore: Send + Sync {
             self.put_session(address, session).await?;
         }
         Ok(())
+    }
+
+    /// Whether this backend publishes a session and retires its consumed
+    /// one-time Kyber prekey in a single durable operation.
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        false
+    }
+
+    /// Publish sessions and retire their consumed one-time Kyber keys in
+    /// one durable operation. A backend that enables Kyber must implement it.
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        if !consumed.is_empty() {
+            return Err(kyber_unsupported());
+        }
+        self.put_sessions_batch(sessions).await
     }
 
     /// Load multiple encrypted sessions in a single backend operation.
@@ -935,6 +1014,111 @@ pub trait SignalStore: Send + Sync {
         }
         Ok(())
     }
+
+    // --- Kyber PreKey Operations (post-quantum Signal) ---
+    //
+    // A backend that leaves these at their defaults keeps the client classic:
+    // it never uploads Kyber prekeys or starts PQXDH sessions, and a PQXDH
+    // prekey message addressed to it fails like one naming an unknown prekey.
+
+    /// Whether this backend implements every Kyber prekey operation below.
+    fn supports_kyber_prekeys(&self) -> bool {
+        false
+    }
+
+    /// Insert keys, not yet uploaded. Storing the same record again under its
+    /// ID is a no-op; an ID that holds a different key is an error, which can
+    /// only follow an ID counter wrap.
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        let _ = keys;
+        Err(kyber_unsupported())
+    }
+
+    /// Load a Kyber prekey by ID.
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Mark stored keys as uploaded. UPDATE semantics, like
+    /// [`Self::mark_prekeys_uploaded`]: a deleted key stays deleted.
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        let _ = ids;
+        Err(kyber_unsupported())
+    }
+
+    /// Delete Kyber prekeys: one-time keys after use, and keys the server
+    /// rejected.
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        let _ = ids;
+        Err(kyber_unsupported())
+    }
+
+    /// The most recently created last-resort key whose `uploaded` flag
+    /// equals `uploaded`. An uploaded one is what a retry receipt carries; a
+    /// not-uploaded one heads a SET whose outcome was unknown, which the
+    /// client sends again. Ordered by creation time because IDs wrap.
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let _ = uploaded;
+        Ok(None)
+    }
+
+    /// Advance the persistent ID counter by `count` and return the first
+    /// reserved ID. The counter starts at 1 and wraps below 2^24 - 1, as
+    /// `WAWebUploadPQPrekeysJob` does; reserved IDs are `(start + i) % limit`.
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        let _ = count;
+        Err(kyber_unsupported())
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(None)
+    }
+
+    /// Persist the exact reserved IDs before sending the SET.
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        if plan.is_some() {
+            Err(kyber_unsupported())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether the Kyber upload completed after the last classic prekey SET.
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Record the Kyber upload state. Cleared before every classic SET.
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let _ = migrated;
+        Err(kyber_unsupported())
+    }
+}
+
+/// A prepared directory write: its bytes plus the completion
+/// lease the backend worker must hold until the write lands.
+pub struct DirectoryWrite {
+    pub bytes: Vec<u8>,
+    pub lease: Option<crate::appstate_sync::DirectoryCommitLease>,
+}
+
+/// One app-state cursor commit, carrying the inputs its existing
+/// `commit_*_with_labels` and `set_version_with_labels` methods take. The
+/// snapshot batch variant keeps the optimized MAC transfer: the caller must
+/// discard the vector even on error or cancellation.
+pub enum AppStateCommit<'a> {
+    Patch {
+        removed_index_macs: &'a [Vec<u8>],
+        added: &'a [AppStateMutationMAC],
+    },
+    Snapshot {
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+    },
+    Version,
 }
 
 /// WhatsApp app state synchronization storage.
@@ -943,6 +1127,90 @@ pub trait SignalStore: Send + Sync {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait AppSyncStore: Send + Sync {
+    /// Optional per-device business directory. Older backends return `None`
+    /// and retain assignments only in memory. There is deliberately no
+    /// standalone setter: the directory is written by
+    /// [`Self::commit_app_state_with_directory`], atomically with the cursor
+    /// commit it belongs to, so it can never get ahead of that cursor.
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Replace the stored directory bytes only if they still equal
+    /// `expected`, atomically under the same lock or transaction that
+    /// guards directory writes. Used to discharge a snapshot comparison
+    /// after its removals were announced, without touching the cursor,
+    /// MACs, or a newer obligation that landed meanwhile. Returns
+    /// whether the replacement happened. Backends without directory
+    /// storage return `Ok(false)`.
+    async fn replace_business_directory_if_match(
+        &self,
+        _expected: &[u8],
+        _replacement: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Commit a collection state change, optionally writing the prepared
+    /// `regular` business directory in the same atomic unit. Backends that
+    /// persist a directory must override this so the directory and the
+    /// cursor become visible together; the default delegates to the
+    /// existing `commit_*_with_labels` methods and drops `directory`, which
+    /// keeps pre-directory backends working with in-memory assignments.
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        _directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                self.commit_patch_with_labels(name, state, removed_index_macs, added, label_commit)
+                    .await
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                self.commit_snapshot_batch(name, state, mutation_macs, label_commit)
+                    .await
+            }
+            AppStateCommit::Version => {
+                self.set_version_with_labels(name, state, label_commit)
+                    .await
+            }
+        }
+    }
+
+    /// Like [`Self::commit_app_state_with_directory`], additionally
+    /// holding the write's completion lease for the whole commit so
+    /// a backend worker that outlives a cancelled caller still owns
+    /// the completion signal assignments waiters need. Backends
+    /// that detach their writes must clone the lease into the
+    /// worker (the SQLite backend does so via its write record);
+    /// in-line backends get this default, which holds it in this
+    /// future until the commit returns.
+    async fn commit_app_state_with_directory_and_lease(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
+    ) -> Result<()> {
+        let _lease = directory.as_ref().and_then(|write| write.lease.clone());
+        self.commit_app_state_with_directory(
+            name,
+            state,
+            commit,
+            label_commit,
+            directory.map(|write| write.bytes),
+        )
+        .await
+    }
+
     /// Get an app state sync key by ID.
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
 
@@ -1066,6 +1334,19 @@ pub trait AppSyncStore: Send + Sync {
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()>;
 
+    /// Same atomic commit as [`Self::commit_snapshot_with_labels`]. The caller
+    /// has finished with the rows, so a backend can take the buffers for its
+    /// worker. The caller must discard the vector even on error or cancellation.
+    fn commit_snapshot_batch<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+        label_commit: Option<LabelCommit<'a>>,
+    ) -> crate::runtime::BoxFuture<'a, Result<()>> {
+        self.commit_snapshot_with_labels(name, state, mutation_macs, label_commit)
+    }
+
     /// Atomically update collection version state alongside materialized label
     /// state (used when confirming an empty `regular` bootstrap or finalizing a
     /// snapshot without delta patches).
@@ -1081,6 +1362,13 @@ pub trait AppSyncStore: Send + Sync {
     /// Read custom chat labels and current memberships anchored at this device's
     /// verified `regular` collection position.
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        Ok(ChatLabelsView::uninitialized())
+    }
+
+    /// Read all persisted chat labels (including predefined, favorites, and
+    /// system lists) and all persisted memberships anchored at this device's
+    /// verified `regular` collection position.
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
         Ok(ChatLabelsView::uninitialized())
     }
 }
@@ -1215,7 +1503,111 @@ pub trait ProtocolStore: Send + Sync {
         Ok(records)
     }
 
+    /// Whether this backend persists verified account types beside
+    /// device registry rows. Callers must check this before trusting
+    /// an unknown read. Without the gate, a non-persisting backend
+    /// would report unknown forever and a missing-to-HOSTED check
+    /// could fire on every sync for the same user.
+    ///
+    /// Opting into typed storage also requires orphan enumeration:
+    /// type transitions recover companion state through
+    /// [`SignalStore::get_signal_addresses_for_user`], and an opted-in
+    /// backend that cannot enumerate fails those transitions closed
+    /// instead of publishing over unretired state. Override
+    /// [`Self::supports_signal_address_enumeration`] only when the
+    /// backend implements that method.
+    fn supports_device_account_types(&self) -> bool {
+        false
+    }
+
+    /// Whether [`SignalStore::get_signal_addresses_for_user`] is implemented
+    /// by this backend. Backends that opt into typed device storage
+    /// must return `true` here so type-transition cleanup can prove
+    /// it enumerated orphan companion state.
+    fn supports_signal_address_enumeration(&self) -> bool {
+        false
+    }
+
+    /// Account encryption type last observed from a verified ADV update
+    /// for `user`, stored beside the device registry row.
+    ///
+    /// This is account-level metadata. It is distinct from per-device
+    /// hosted flags on [`DeviceInfo`] and from the row's `raw_id`.
+    /// `None` means unknown. On a supporting backend that covers a
+    /// legacy row with no stored type and an absent row. Callers that
+    /// must tell those apart also check record presence. On a backend
+    /// without support, from [`Self::supports_device_account_types`],
+    /// every read is unknown. Unknown must never be read as observed
+    /// E2EE.
+    ///
+    /// Backends that override the typed updates below must preserve
+    /// the stored value when plain [`Self::update_device_list`]
+    /// rewrites the row, and must clear it in [`Self::delete_devices`].
+    async fn get_device_account_type(&self, _user: &str) -> Result<Option<ADVEncryptionType>> {
+        Ok(None)
+    }
+
+    /// Batched variant of [`Self::get_device_account_type`]. The result
+    /// is aligned with `users`, in the order asked, with `None`
+    /// wherever the type is unknown or the row is absent. The default
+    /// loops over the single read.
+    async fn get_device_account_types(
+        &self,
+        users: &[&str],
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        let mut types = Vec::with_capacity(users.len());
+        for user in users {
+            types.push(self.get_device_account_type(user).await?);
+        }
+        Ok(types)
+    }
+
+    /// Write a device record together with its verified account type
+    /// update. See [`DeviceAccountTypeUpdate`] for the three modes.
+    /// Callers pass `Preserve` for writes that observed no verified
+    /// type, such as remove and update notifications and own-account
+    /// sync. Backends that support the metadata must apply the record
+    /// and the type treatment in one operation, so a failure cannot
+    /// publish one without the other.
+    ///
+    /// The default forwards to [`Self::update_device_list`] and drops
+    /// the type treatment. Legacy backends then keep reporting
+    /// unknown forever, distinguishable through
+    /// [`Self::supports_device_account_types`].
+    async fn update_device_list_with_account_type(
+        &self,
+        record: DeviceListRecord,
+        _update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        self.update_device_list(record).await
+    }
+
+    /// Batched variant of [`Self::update_device_list_with_account_type`].
+    /// `updates` aligns with `records` by position. A length mismatch
+    /// is a validation error before any write. Backends that support
+    /// the metadata should override with a single transaction. The
+    /// default forwards the whole batch to
+    /// [`Self::update_device_lists`] in one call, so a legacy
+    /// optimized batch override keeps its single transaction instead
+    /// of degrading into per-record writes. Types are dropped on that
+    /// path, exactly as the single default drops them.
+    async fn update_device_lists_with_account_types(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: Vec<DeviceAccountTypeUpdate>,
+    ) -> Result<()> {
+        if records.len() != updates.len() {
+            return Err(crate::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
+        }
+        self.update_device_lists(records).await
+    }
+
     /// Delete a device list record, forcing a network re-fetch on next query.
+    /// Implementations that store account types clear the type with the row.
     async fn delete_devices(&self, user: &str) -> Result<()>;
 
     // --- Group Metadata Cache (WA Web participant-phash re-query skip) ---
@@ -1238,6 +1630,43 @@ pub trait ProtocolStore: Send + Sync {
     /// No-op by default.
     async fn delete_group_metadata(&self, _group_jid: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Record that a forced sender-key retirement is owed for `group_jid`
+    /// under the opaque `token` until both durable key deletion and
+    /// device tracking reset succeed. Recording replaces any prior token
+    /// for the group. The default reports unsupported so callers can
+    /// distinguish stores without durable confirmation from stores that
+    /// confirm no intent.
+    async fn put_group_retirement_intent(&self, _group_jid: &str, _token: &[u8; 16]) -> Result<()> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
+    /// The pending retirement intent token for `group_jid`, if any. The
+    /// default reports unsupported, never a durable confirmation.
+    async fn group_retirement_intent(&self, _group_jid: &str) -> Result<Option<[u8; 16]>> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
+    /// Clear the retirement intent for `group_jid` only when it still
+    /// carries `token`, returning whether a row was cleared. A newer
+    /// duty recorded under a different token is left untouched. The
+    /// default reports unsupported, never a success.
+    async fn clear_group_retirement_intent(
+        &self,
+        _group_jid: &str,
+        _token: &[u8; 16],
+    ) -> Result<bool> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
     }
 
     // --- TcToken Storage ---
@@ -1318,13 +1747,30 @@ pub trait ProtocolStore: Send + Sync {
     // --- Sent Message Store (retry support, matches WA Web's getMessageTable) ---
 
     /// Store a sent message's serialized payload for retry handling.
-    /// Called after each send_message(); the payload is the protobuf-encoded Message.
+    /// The payload is opaque to the backend. Ordinary sends store a protobuf-encoded
+    /// Message. Scheduled sends prefix it with local retry metadata.
     async fn store_sent_message(
         &self,
         chat_jid: &str,
         message_id: &str,
         payload: &[u8],
     ) -> Result<()>;
+
+    /// Store a scheduled retry record with expiration measured from publication.
+    /// Backends with timestamp-based expiry can use `scheduled_at` as the earliest
+    /// insertion timestamp. Scheduled records require non-consuming reads via
+    /// [`Self::get_sent_message`]. The default checks read support and uses the
+    /// backend's usual expiry policy.
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        _scheduled_at: i64,
+    ) -> Result<()> {
+        self.get_sent_message(chat_jid, message_id).await?;
+        self.store_sent_message(chat_jid, message_id, payload).await
+    }
 
     /// Read a sent payload without removing it or refreshing its expiry.
     /// Cancellation, including detached backend I/O, must leave the row unchanged.
@@ -1686,6 +2132,101 @@ pub enum PendingInboundMutation {
     Conflict,
 }
 
+/// Persisted link-preview settings for one account: the
+/// disable-link-previews preference, the primary's synced support bits,
+/// and their millisecond sync timestamps. Kept outside `Device` so the
+/// public device record shape does not grow for preview-only state.
+/// `disabled: None` means app-state sync has never established the
+/// preference, which is not the same as previews turned on. Timestamps
+/// are zero while the matching value is unset.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredLinkPreviewSettings {
+    pub disabled: Option<bool>,
+    pub disabled_at_ms: i64,
+    /// Bit 0 once any flag list has synced, bit 1 when `link_preview`
+    /// was present, bit 2 when `link_preview_hq_thumbnail` was present,
+    /// bit 3 once a whole `regular` replay has settled the settings,
+    /// bit 4 while such a replay has applied its snapshot but later
+    /// pages are still owed.
+    pub flags: u8,
+    pub flags_at_ms: i64,
+}
+
+impl StoredLinkPreviewSettings {
+    /// Record the preference at `at_ms`. Returns whether the write
+    /// applied: a write older than the stored timestamp is ignored, so
+    /// a re-sync replay or a setter racing a newer remote toggle cannot
+    /// regress it.
+    pub fn record_link_previews_disabled(&mut self, disabled: bool, at_ms: i64) -> bool {
+        if self.disabled.is_some() && at_ms < self.disabled_at_ms {
+            return false;
+        }
+        self.disabled = Some(disabled);
+        self.disabled_at_ms = at_ms;
+        true
+    }
+
+    /// The primary's link-preview support from its last synced flag
+    /// list: `(link_preview, link_preview_hq_thumbnail)` presence
+    /// bits, or `None` when no list has synced yet.
+    pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
+        if self.flags & 0b001 != 0 {
+            Some((self.flags & 0b010 != 0, self.flags & 0b100 != 0))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the one-time startup backfill for these settings has run.
+    pub fn link_preview_bootstrapped(&self) -> bool {
+        self.flags & 0b1000 != 0
+    }
+
+    pub fn mark_link_preview_bootstrapped(&mut self) -> bool {
+        if self.link_preview_bootstrapped() && !self.link_preview_snapshot_pending() {
+            return false;
+        }
+        self.flags = (self.flags & !0b10000) | 0b1000;
+        true
+    }
+
+    /// Whether a whole `regular` replay applied its snapshot but has
+    /// not reached the final page, so a later page can still carry a
+    /// newer setting. Settling then only needs an incremental sync to
+    /// the head, not another replay.
+    pub fn link_preview_snapshot_pending(&self) -> bool {
+        self.flags & 0b10000 != 0
+    }
+
+    pub fn mark_link_preview_snapshot_pending(&mut self) -> bool {
+        if self.link_preview_bootstrapped() || self.link_preview_snapshot_pending() {
+            return false;
+        }
+        self.flags |= 0b10000;
+        true
+    }
+
+    /// Record primary flag bits (`link_preview`, HQ) at `at_ms`, with
+    /// the same older-write guard as the preference. Returns whether
+    /// it applied.
+    pub fn record_primary_link_preview_flags(
+        &mut self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> bool {
+        if self.flags & 0b001 != 0 && at_ms < self.flags_at_ms {
+            return false;
+        }
+        self.flags = (self.flags & 0b11000)
+            | 0b001
+            | if link_preview { 0b010 } else { 0 }
+            | if hq_thumbnail { 0b100 } else { 0 };
+        self.flags_at_ms = at_ms;
+        true
+    }
+}
+
 /// Device data persistence operations.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -1703,6 +2244,31 @@ pub trait DeviceStore: Send + Sync {
 
     /// Load device data.
     async fn load(&self) -> Result<Option<crate::store::Device>>;
+
+    /// Load the persisted link-preview settings record, when one was
+    /// stored. The default reports none stored. That is truthful only
+    /// alongside the save default below, which refuses instead of
+    /// pretending to persist: a backend on the defaults has never
+    /// stored anything, so unknown is the correct state for it until
+    /// its first save fails loudly instead of losing the preference
+    /// silently.
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        Ok(None)
+    }
+
+    /// Persist the link-preview settings record durably enough to
+    /// survive a restart. The default refuses rather than reporting
+    /// success for storage that would be lost, so callers surface the
+    /// failure instead of advancing state on a preference that was
+    /// never actually stored.
+    async fn save_link_preview_settings(
+        &self,
+        _settings: &StoredLinkPreviewSettings,
+    ) -> Result<()> {
+        Err(crate::store::error::StoreError::InvalidConfig(
+            "link preview settings storage is unsupported by this backend".into(),
+        ))
+    }
 
     /// Check if a device exists.
     async fn exists(&self) -> Result<bool>;
@@ -1829,6 +2395,35 @@ pub trait MsgSecretStore: Send + Sync {
     /// with `expires_at = 0` (never) are kept. Returns the number removed so
     /// the keepalive cleanup can log/throttle.
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32>;
+
+    /// Whether this backend persists active WASA root pointers.
+    /// Backends that do not override the WASA active-root methods return
+    /// `false` so unrelated AppState syncs are not blocked while direct calls
+    /// to the WASA methods still fail closed.
+    fn supports_wasa_active_root(&self) -> bool {
+        false
+    }
+
+    /// Hydrate the persisted WASA root state together with the validated active
+    /// `MessageSecret` (if an active root is selected) for a `@bot` JID.
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        _bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        Err(unsupported_wasa_active_root())
+    }
+
+    /// Atomically apply a WASA root state transition (AppState sync or live
+    /// distribution), upserting listed secrets, retiring removed historical
+    /// WASA roots, and updating the persisted selection/ordering state.
+    async fn apply_wasa_root_update(
+        &self,
+        _bot_jid: &str,
+        _update: &WasaRootUpdate,
+        _now: i64,
+    ) -> Result<WasaApplyResult> {
+        Err(unsupported_wasa_active_root())
+    }
 }
 
 /// Merge two `expires_at` deadlines on key conflict: `0` ("never") wins,
@@ -1846,6 +2441,293 @@ pub fn merge_msg_secret_expiry(existing: i64, incoming: i64) -> i64 {
 /// time. `max` already yields this because every real timestamp is `> 0`.
 pub fn merge_msg_secret_message_ts(existing: i64, incoming: i64) -> i64 {
     existing.max(incoming)
+}
+
+/// Currently selected active WASA root and the `msg_secrets` sender key it was
+/// stored under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaSelectedRoot {
+    pub root_id: String,
+    pub sender_jid: String,
+}
+
+/// Persisted WASA root selection and ordering state per `(device_id, bot_jid)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WasaRootState {
+    pub active: Option<WasaSelectedRoot>,
+    /// Authoritative AppState epoch, if any AppState sync has been applied.
+    pub epoch: Option<i64>,
+    /// Server timestamp (unix seconds) of the newest accepted live
+    /// `RootSecretDistributeMessage`, kept separate from AppState epoch.
+    pub live_ts: Option<i64>,
+    pub history: WasaRootHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WasaRootHistory {
+    /// Root IDs and the sender keys of their retained secret rows.
+    pub known: BTreeMap<String, String>,
+    /// Omitted root IDs remain revoked even after the secret is pruned.
+    pub retired: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_app_state: Option<WasaAppStateRevision>,
+}
+
+/// The verified AppState collection version and the progress for one bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WasaAppStateRevision {
+    version: u64,
+    progress: WasaAppStateProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum WasaAppStateProgress {
+    Mutation(u64),
+    Complete,
+}
+
+impl WasaAppStateRevision {
+    pub fn mutation(version: u64, index: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Mutation(index),
+        }
+    }
+
+    pub fn complete(version: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Complete,
+        }
+    }
+}
+
+/// One validated entry from an AppState `WASARootSecretAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaAppStateRootEntry {
+    pub id: String,
+    pub secret: MessageSecret,
+    pub epoch: i64,
+    pub is_active: bool,
+}
+
+/// Input to [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasaRootUpdate {
+    AppState {
+        revision: WasaAppStateRevision,
+        sender_jid: String,
+        entries: Vec<WasaAppStateRootEntry>,
+    },
+    Live {
+        root_id: String,
+        sender_jid: String,
+        secret: MessageSecret,
+        live_ts: i64,
+    },
+}
+
+/// Pure result of [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaTransitionOutcome {
+    pub accepted: bool,
+    pub new_state: Option<WasaRootState>,
+    pub upsert_secrets: Vec<(String, String, MessageSecret)>,
+    pub retire_secrets: Vec<(String, String)>,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Hydrated WASA root state together with the validated active secret (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaHydratedRoot {
+    pub state: WasaRootState,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Result of [`MsgSecretStore::apply_wasa_root_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaApplyResult {
+    pub accepted: bool,
+    pub hydrated: WasaHydratedRoot,
+}
+
+impl WasaRootState {
+    fn rejected() -> WasaTransitionOutcome {
+        WasaTransitionOutcome {
+            accepted: false,
+            new_state: None,
+            upsert_secrets: Vec::new(),
+            retire_secrets: Vec::new(),
+            active_secret: None,
+        }
+    }
+
+    /// Single shared transition for AppState sync and live `RootSecretDistributeMessage`.
+    ///
+    /// - AppState selects only explicit `is_active` (`Status::ACTIVE`) entries,
+    ///   rejects empty IDs, chooses the first entry on equal epoch (`>`),
+    ///   retains inactive entries still listed, and retires IDs omitted from
+    ///   the previous authoritative list.
+    /// - Removing active selection retains ordering state and retired IDs.
+    /// - AppState `epoch` and live `live_ts` are ordered independently.
+    pub fn apply_transition(
+        existing: Option<&Self>,
+        update: &WasaRootUpdate,
+    ) -> WasaTransitionOutcome {
+        match update {
+            WasaRootUpdate::AppState {
+                revision,
+                sender_jid,
+                entries,
+            } => {
+                let action_max_epoch = entries
+                    .iter()
+                    .filter(|e| !e.id.is_empty())
+                    .map(|e| e.epoch)
+                    .max();
+                let replayed = existing
+                    .and_then(|state| state.history.last_app_state)
+                    .is_some_and(|applied| *revision <= applied);
+                let stale_epoch = existing
+                    .and_then(|s| s.epoch)
+                    .zip(action_max_epoch)
+                    .is_some_and(|(current, incoming)| incoming < current);
+                if replayed || stale_epoch {
+                    return Self::rejected();
+                }
+
+                let mut selected: Option<(&str, i64, &MessageSecret)> = None;
+                let mut upsert_secrets = Vec::with_capacity(entries.len());
+                let mut history = WasaRootHistory {
+                    known: BTreeMap::new(),
+                    retired: existing.map_or_else(BTreeSet::new, |cur| cur.history.retired.clone()),
+                    last_app_state: Some(*revision),
+                };
+
+                for entry in entries {
+                    if entry.id.is_empty() || history.known.contains_key(&entry.id) {
+                        continue;
+                    }
+                    history.known.insert(entry.id.clone(), sender_jid.clone());
+                    history.retired.remove(&entry.id);
+                    upsert_secrets.push((
+                        sender_jid.clone(),
+                        entry.id.clone(),
+                        entry.secret.clone(),
+                    ));
+                    if entry.is_active
+                        && selected
+                            .as_ref()
+                            .is_none_or(|(_, best_epoch, _)| entry.epoch > *best_epoch)
+                    {
+                        selected = Some((&entry.id, entry.epoch, &entry.secret));
+                    }
+                }
+
+                let mut retire_secrets = Vec::new();
+                if let Some(cur) = existing {
+                    for (id, sender) in &cur.history.known {
+                        match history.known.get(id) {
+                            None => {
+                                history.retired.insert(id.clone());
+                                retire_secrets.push((sender.clone(), id.clone()));
+                            }
+                            Some(current_sender) if current_sender != sender => {
+                                retire_secrets.push((sender.clone(), id.clone()));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+
+                let next_epoch = match (existing.and_then(|s| s.epoch), action_max_epoch) {
+                    (Some(cur), Some(new)) => Some(cur.max(new)),
+                    (None, Some(new)) => Some(new),
+                    (cur, None) => cur,
+                };
+
+                let (active, active_secret) = match selected {
+                    Some((id, _, secret)) => (
+                        Some(WasaSelectedRoot {
+                            root_id: id.to_owned(),
+                            sender_jid: sender_jid.clone(),
+                        }),
+                        Some(secret.clone()),
+                    ),
+                    None => (None, None),
+                };
+
+                let new_state = Self {
+                    active,
+                    epoch: next_epoch,
+                    live_ts: existing.and_then(|s| s.live_ts),
+                    history,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets,
+                    retire_secrets,
+                    active_secret,
+                }
+            }
+            WasaRootUpdate::Live {
+                root_id,
+                sender_jid,
+                secret,
+                live_ts,
+            } => {
+                if root_id.is_empty() {
+                    return Self::rejected();
+                }
+                if let Some(cur) = existing {
+                    if cur.live_ts.is_some_and(|cur_ts| *live_ts <= cur_ts) {
+                        return Self::rejected();
+                    }
+                    if cur.history.retired.contains(root_id)
+                        || (cur.history.known.contains_key(root_id)
+                            && cur.active.as_ref().is_none_or(|a| a.root_id != *root_id))
+                    {
+                        return Self::rejected();
+                    }
+                }
+
+                let mut history =
+                    existing.map_or_else(WasaRootHistory::default, |s| s.history.clone());
+                let retire_secrets = history
+                    .known
+                    .insert(root_id.clone(), sender_jid.clone())
+                    .filter(|previous_sender| previous_sender != sender_jid)
+                    .map_or_else(Vec::new, |sender| vec![(sender, root_id.clone())]);
+                let new_state = Self {
+                    active: Some(WasaSelectedRoot {
+                        root_id: root_id.clone(),
+                        sender_jid: sender_jid.clone(),
+                    }),
+                    epoch: existing.and_then(|s| s.epoch),
+                    live_ts: Some(*live_ts),
+                    history,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), secret.clone())],
+                    retire_secrets,
+                    active_secret: Some(secret.clone()),
+                }
+            }
+        }
+    }
+}
+
+/// Error returned by the default WASA active-root methods so a backend that
+/// does not override them fails closed instead of silently losing roots.
+fn unsupported_wasa_active_root() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Validation(
+        "backend does not support persisting active WASA root secrets".to_string(),
+    )
 }
 
 /// Combined storage backend trait.
@@ -1904,5 +2786,102 @@ mod pending_group_metadata_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod wasa_replay_regression {
+    use super::*;
+
+    #[test]
+    fn replayed_app_state_does_not_replace_newer_live_root() {
+        let app = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(1),
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let state = WasaRootState::apply_transition(None, &app)
+            .new_state
+            .unwrap();
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 100,
+        };
+        let state = WasaRootState::apply_transition(Some(&state), &live)
+            .new_state
+            .unwrap();
+        let replay = WasaRootState::apply_transition(Some(&state), &app);
+        assert!(!replay.accepted);
+    }
+
+    #[test]
+    fn completed_app_state_version_rejects_patch_and_snapshot_replays() {
+        let update = |revision, id: &str| WasaRootUpdate::AppState {
+            revision,
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: id.into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let apply = |state: Option<&WasaRootState>, update| {
+            WasaRootState::apply_transition(state, &update)
+                .new_state
+                .unwrap()
+        };
+        let first = update(WasaAppStateRevision::mutation(5, 0), "first");
+        let complete = update(WasaAppStateRevision::complete(5), "final");
+        let state = apply(None, first.clone());
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        let state = apply(Some(&state), complete.clone());
+        let state = apply(
+            Some(&state),
+            WasaRootUpdate::Live {
+                root_id: "live".into(),
+                sender_jid: "100000010@lid".into(),
+                secret: MessageSecret::from_bytes([2; 32]),
+                live_ts: 100,
+            },
+        );
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        assert!(!WasaRootState::apply_transition(Some(&state), &complete).accepted);
+        let later = apply(
+            Some(&state),
+            update(WasaAppStateRevision::complete(6), "later"),
+        );
+        assert_eq!(later.active.unwrap().root_id, "later");
+    }
+
+    #[test]
+    fn revoked_live_root_cannot_be_reactivated_by_later_delivery() {
+        let live = |ts| WasaRootUpdate::Live {
+            root_id: "old-live".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([1; 32]),
+            live_ts: ts,
+        };
+        let state = WasaRootState::apply_transition(None, &live(100))
+            .new_state
+            .unwrap();
+        let revoked = WasaRootState::apply_transition(
+            Some(&state),
+            &WasaRootUpdate::AppState {
+                revision: WasaAppStateRevision::complete(1),
+                sender_jid: "100000010@lid".into(),
+                entries: vec![],
+            },
+        )
+        .new_state
+        .unwrap();
+        assert!(!WasaRootState::apply_transition(Some(&revoked), &live(200)).accepted);
     }
 }

@@ -10,19 +10,51 @@ type BlockingJob = Box<dyn FnOnce() + 'static>;
 
 /// Execution on the inner runtime with one selected clock.
 /// Virtual clocks supply their own timers. Other clocks must advance with the inner executor.
-#[derive(Clone)]
-pub struct ClockedRuntime {
+///
+/// The clock type stays a parameter so `sleep` dispatch reaches the concrete
+/// clock without a vtable hop. `erased` is the same allocation viewed through
+/// `dyn Clock`, which `Runtime::clock` hands out as `&Arc<dyn Clock>` and
+/// callers compare by identity, so it shares the typed `Arc` instead of
+/// owning a second clock.
+pub struct ClockedRuntime<C: Clock + ?Sized = dyn Clock> {
     inner: Arc<dyn Runtime>,
-    clock: Arc<dyn Clock>,
+    clock: Arc<C>,
+    erased: Arc<dyn Clock>,
 }
 
-impl ClockedRuntime {
-    pub fn new(inner: Arc<dyn Runtime>, clock: Arc<dyn Clock>) -> Self {
-        Self { inner, clock }
+// Manual because every field is an `Arc`: deriving would add a spurious
+// `C: Clone` bound that `VirtualClock` does not satisfy.
+impl<C: Clock + ?Sized> Clone for ClockedRuntime<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            clock: Arc::clone(&self.clock),
+            erased: Arc::clone(&self.erased),
+        }
     }
 }
 
-impl Runtime for ClockedRuntime {
+impl<C: Clock> ClockedRuntime<C> {
+    pub fn new(inner: Arc<dyn Runtime>, clock: Arc<C>) -> Self {
+        Self {
+            inner,
+            erased: clock.clone(),
+            clock,
+        }
+    }
+}
+
+impl ClockedRuntime<dyn Clock> {
+    pub fn new_erased(inner: Arc<dyn Runtime>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            inner,
+            erased: clock.clone(),
+            clock,
+        }
+    }
+}
+
+impl<C: Clock + ?Sized> Runtime for ClockedRuntime<C> {
     fn crypto_provider(
         &self,
     ) -> Option<Arc<dyn crate::libsignal::crypto::SymmetricCryptoProvider>> {
@@ -30,13 +62,16 @@ impl Runtime for ClockedRuntime {
     }
 
     fn clock(&self) -> Option<&Arc<dyn Clock>> {
-        Some(&self.clock)
+        Some(&self.erased)
     }
     fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
         self.inner.spawn(future)
     }
     fn spawn_detached(&self, future: BoxFuture<'static, ()>) {
         self.inner.spawn_detached(future);
+    }
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.inner.try_spawn_detached(future)
     }
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         self.clock
@@ -70,6 +105,11 @@ mod tests {
     }
     struct RecordingRuntime(Arc<Calls>);
     impl Runtime for RecordingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _future: BoxFuture<'static, ()>) -> AbortHandle {
             self.0.spawn.fetch_add(1, Ordering::Relaxed);
             AbortHandle::noop()
@@ -120,5 +160,32 @@ mod tests {
         assert_eq!(calls.blocking.load(Ordering::Relaxed), 1);
         assert_eq!(calls.yield_now.load(Ordering::Relaxed), 1);
         assert_eq!(completed.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn typed_virtual_clock_sleep_wakes_on_advance_without_inner_timer() {
+        let calls = Arc::new(Calls::default());
+        let clock =
+            Arc::new(crate::time::VirtualClock::new(1000, crate::time::Instant::ZERO).unwrap());
+        let erased_expected: Arc<dyn Clock> = clock.clone();
+        let runtime = ClockedRuntime::new(Arc::new(RecordingRuntime(calls.clone())), clock.clone());
+        let sleeper = runtime.sleep(Duration::from_secs(5));
+        clock.advance(Duration::from_secs(5)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sleeper)
+            .await
+            .expect("virtual sleep wakes on advance");
+        assert_eq!(calls.sleep.load(Ordering::Relaxed), 0);
+        assert!(
+            Arc::ptr_eq(
+                runtime.clock().expect("typed clock stays erasable"),
+                &erased_expected,
+            ),
+            "the erased handle must share the typed clock allocation"
+        );
+        let cloned = runtime.clone();
+        assert!(Arc::ptr_eq(
+            cloned.clock().expect("cloned runtime keeps the clock"),
+            &erased_expected,
+        ));
     }
 }

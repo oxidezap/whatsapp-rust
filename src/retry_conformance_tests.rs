@@ -56,6 +56,7 @@ async fn captured_web_session_scenarios_match_core_repair_outcomes() {
                 message,
                 case["retryCount"].as_u64().unwrap() as u8,
                 &node.as_node_ref(),
+                RetrySessionPolicy::Classic,
             )
             .await;
         client.flush_signal_cache().await.unwrap();
@@ -112,7 +113,7 @@ async fn captured_retry_repair_cancelled_while_waiting_for_lock_has_no_effects()
     let node = build_retry_receipt_with_registration(7);
     let node_ref = node.as_node_ref();
     let mut repair =
-        Box::pin(client.reconcile_retry_session(&requester, "CANCELLED-RETRY", 2, &node_ref));
+        Box::pin(client.reconcile_retry_session(&requester, "CANCELLED-RETRY", 2, &node_ref, RetrySessionPolicy::Classic));
     // Poll deterministically into the held mutex, without relying on scheduling.
     assert!(
         std::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(repair.as_mut(), cx)))
@@ -162,7 +163,7 @@ async fn captured_retry_cancel_after_durable_delete_keeps_tombstone_recoverable(
         tokio::spawn(async move {
             let receipt = build_retry_receipt_with_registration(7);
             client
-                .reconcile_retry_session(&requester, "AFTER-DELETE", 2, &receipt.as_node_ref())
+                .reconcile_retry_session(&requester, "AFTER-DELETE", 2, &receipt.as_node_ref(), RetrySessionPolicy::Classic)
                 .await;
         })
     };
@@ -243,7 +244,7 @@ async fn captured_retry_failed_delete_flush_remains_recoverable_before_and_after
         // This handwritten wrapper logs persistence failure. Its cache view
         // must remain deleted even when durable deletion did not commit.
         client
-            .reconcile_retry_session(&requester, "DELETE-FAILURE", 2, &receipt.as_node_ref())
+            .reconcile_retry_session(&requester, "DELETE-FAILURE", 2, &receipt.as_node_ref(), RetrySessionPolicy::Classic)
             .await;
         assert_eq!(
             raw.get_session(address.as_str()).await.unwrap().is_none(),

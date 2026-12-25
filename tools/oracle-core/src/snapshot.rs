@@ -167,8 +167,11 @@ mod tests {
     fn nullable_capture_preserves_present_memory_and_raw_zero_address_reads() {
         let (_local, _cross_process) = crate::test_common::threaded_guard();
         let engine = crate::host::build_engine().unwrap();
-        let memory =
-            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap();
+        let memory = wasmtime::SharedMemory::new(
+            &engine,
+            wasmtime::MemoryType::shared(1, 1).expect("shared memory type is valid"),
+        )
+        .unwrap();
         let mut state =
             crate::state::HostState::for_thread(Default::default(), 0, Default::default());
         state.memory = Some(memory);

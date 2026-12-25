@@ -1,9 +1,11 @@
 use crate::client::Client;
 use crate::http::{
-    HTTP_STATUS_GONE, HTTP_STATUS_NOT_FOUND, HTTP_STATUS_OK, HTTP_STATUS_REDIRECTION_START,
-    HTTP_STATUS_UNAUTHORIZED, HttpClient, HttpStatusError,
+    AnyHttpClient, HTTP_STATUS_GONE, HTTP_STATUS_NOT_FOUND, HTTP_STATUS_OK,
+    HTTP_STATUS_REDIRECTION_START, HTTP_STATUS_UNAUTHORIZED, HttpClient, HttpStatusError,
 };
-use crate::mediaconn::{MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, MediaConn, is_media_auth_error};
+use crate::mediaconn::{
+    MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, MediaConn, is_media_auth_error, is_media_throttle_status,
+};
 #[cfg(test)]
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -222,16 +224,11 @@ impl ExpectedMediaHashes {
 
 /// A specific cause retained across media host retries.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum DownloadCause {
     #[error("{0}")]
     Policy(#[from] DownloadPolicyError),
-    #[error("{context}")]
-    Status {
-        context: String,
-        #[source]
-        status: HttpStatusError,
-    },
+    #[error("download failed with status {}", .0.status)]
+    Status(#[source] HttpStatusError),
     #[error("{0}")]
     Http(#[from] crate::http::HttpError),
     #[error("{0}")]
@@ -261,7 +258,6 @@ impl std::fmt::Debug for DownloadCause {
 
 /// Failure to retrieve or decode a sticker pack from the CDN.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum FetchStickerPackError {
     #[error("{0}")]
     Profile(#[from] crate::upload::MediaProfileError),
@@ -288,7 +284,6 @@ impl std::fmt::Debug for FetchStickerPackError {
 /// `Display` and `Debug` omit opaque cause text, which may contain signed URLs.
 /// Inspect [`std::error::Error::source`] explicitly to recover the original cause.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum MediaDownloadError {
     /// The application byte policy cannot be satisfied. No host retry is attempted.
     #[error("{0}")]
@@ -308,10 +303,14 @@ pub enum MediaDownloadError {
     /// The route named no hosts, so nothing was ever contacted.
     #[error("the media route names no hosts")]
     NoHosts,
-    /// No host was contacted and none could be: the reference is too incomplete
-    /// to build a URL from, so the fix is the metadata, not the network.
-    #[error("{:?}", MediaErrorDiagnostic(.0.as_ref()))]
-    Other(#[from] BoxedErrorSource<DownloadCause>),
+    /// No host was contacted: the reference could not be turned into a
+    /// request, or a media session was needed to obtain one. The fix is the
+    /// metadata or the session, not the network.
+    #[error("could not prepare the media reference: {:?}", MediaErrorDiagnostic(.0.as_ref()))]
+    Preparation(#[source] BoxedErrorSource<DownloadCause>),
+    /// A forced refresh after rejection yielded no hosts.
+    #[error("the refreshed media route names no hosts after CDN rejection: {:?}", MediaErrorDiagnostic(.0.as_ref()))]
+    NoHostsAfterRefresh(#[source] BoxedErrorSource<DownloadCause>),
     /// Cleanup failed; `failure` preserves the original classification and source
     /// chain, while `cleanup` explains why the sink may retain unverified bytes.
     #[error("{failure}; failed to clear the writer: {:?}", .cleanup.kind())]
@@ -329,7 +328,6 @@ pub enum MediaDownloadError {
 /// Like [`MediaDownloadError`], both diagnostic formats redact opaque causes;
 /// the original errors remain accessible through the standard source chain.
 #[derive(thiserror::Error)]
-#[non_exhaustive]
 pub enum ClientDownloadError {
     /// The application byte policy cannot be satisfied. No host retry is attempted.
     #[error("{0}")]
@@ -435,8 +433,12 @@ impl std::fmt::Debug for MediaDownloadError {
                 .debug_tuple("WriterIo")
                 .field(&MediaErrorDiagnostic(e.as_ref()))
                 .finish(),
-            Self::Other(e) => f
-                .debug_tuple("Other")
+            Self::Preparation(e) => f
+                .debug_tuple("Preparation")
+                .field(&MediaErrorDiagnostic(e.as_ref()))
+                .finish(),
+            Self::NoHostsAfterRefresh(e) => f
+                .debug_tuple("NoHostsAfterRefresh")
                 .field(&MediaErrorDiagnostic(e.as_ref()))
                 .finish(),
             Self::NoHosts => f.write_str("NoHosts"),
@@ -498,7 +500,7 @@ impl From<DownloadRequestError> for ClientDownloadError {
             DownloadRequestError::Auth(e) | DownloadRequestError::NotFound(e) => {
                 Self::ReferenceRejected(e.into())
             }
-            DownloadRequestError::Other(e) => Self::HostsUnreachable(e.into()),
+            DownloadRequestError::HostsUnreachable(e) => Self::HostsUnreachable(e.into()),
             DownloadRequestError::WriterIo(e) => Self::WriterIo(e.into()),
             DownloadRequestError::Prepare(e) => Self::Preparation(e.into()),
             DownloadRequestError::NoHosts => Self::NoHosts,
@@ -525,14 +527,14 @@ impl From<DownloadRequestError> for MediaDownloadError {
             DownloadRequestError::Auth(e) | DownloadRequestError::NotFound(e) => {
                 Self::ReferenceRejected(e.into())
             }
-            DownloadRequestError::Other(e) => Self::HostsUnreachable(e.into()),
+            DownloadRequestError::HostsUnreachable(e) => Self::HostsUnreachable(e.into()),
             DownloadRequestError::WriterIo(e) => Self::WriterIo(e.into()),
-            DownloadRequestError::Prepare(e) => Self::Other(e.into()),
+            DownloadRequestError::Prepare(e) => Self::Preparation(e.into()),
             DownloadRequestError::NoHosts => Self::NoHosts,
             DownloadRequestError::Session { source, .. } => {
-                Self::Other(BoxedErrorSource::new(DownloadCause::Session(source)))
+                Self::Preparation(BoxedErrorSource::new(DownloadCause::Session(source)))
             }
-            DownloadRequestError::NoHostsAfterRefresh(e) => Self::Other(e.into()),
+            DownloadRequestError::NoHostsAfterRefresh(e) => Self::NoHostsAfterRefresh(e.into()),
             DownloadRequestError::Cleanup { failure, cleanup } => Self::WriterCleanup {
                 failure: BoxedErrorSource::new((*failure).into()),
                 cleanup,
@@ -547,7 +549,7 @@ enum DownloadRequestError {
     Auth(Box<DownloadCause>),
     /// 404/410: the media reference expired or was not found.
     NotFound(Box<DownloadCause>),
-    Other(Box<DownloadCause>),
+    HostsUnreachable(Box<DownloadCause>),
     WriterIo(Box<DownloadCause>),
     /// The request list could not be built, so no host was ever contacted and
     /// no host ever could be: the reference itself is incomplete.
@@ -567,48 +569,36 @@ enum DownloadRequestError {
 
 impl DownloadRequestError {
     fn auth(status_code: u16) -> Self {
-        Self::Auth(Self::refused(
-            status_code,
-            format!("Download failed with status: {status_code}"),
-        ))
+        Self::Auth(Self::refused(status_code))
     }
 
     fn not_found(status_code: u16) -> Self {
-        Self::NotFound(Self::refused(
-            status_code,
-            format!("Download media not found/expired with status: {status_code}"),
-        ))
+        Self::NotFound(Self::refused(status_code))
     }
 
-    /// A status this path does not act on itself (429, 5xx, …). Still carries
-    /// the status: the retry loop ignoring it does not mean the caller will,
-    /// and "back off" and "upstream is broken" are its calls to make.
+    /// A status with no dedicated arm here. Still carries the status: the
+    /// caller decides what to do next, and the retry loop stops at once for
+    /// a throttle status (429, 507) instead of asking the next host.
     fn refused_status(status_code: u16) -> Self {
-        Self::Other(Self::refused(
-            status_code,
-            format!("Download failed with status: {status_code}"),
-        ))
+        Self::HostsUnreachable(Self::refused(status_code))
     }
 
-    /// The message stays what it was; the status also becomes a typed node in
-    /// the chain so [`ErrorChainExt::http_status`] can recover it instead of a
-    /// consumer parsing this text.
+    /// The status becomes a typed node in the chain so
+    /// [`ErrorChainExt::http_status`] can recover it instead of a consumer
+    /// parsing message text.
     ///
     /// [`ErrorChainExt::http_status`]: crate::error::ErrorChainExt::http_status
-    fn refused(status_code: u16, context: String) -> Box<DownloadCause> {
-        Box::new(DownloadCause::Status {
-            context,
-            status: HttpStatusError {
-                status: status_code,
-            },
-        })
+    fn refused(status_code: u16) -> Box<DownloadCause> {
+        Box::new(DownloadCause::Status(HttpStatusError {
+            status: status_code,
+        }))
     }
 
     /// For failures with no HTTP status at all — a socket that never connected,
     /// a body that would not decrypt. `http_status()` reports `None` for these,
     /// which is how a caller tells our bug from the CDN's.
-    fn other(err: impl Into<DownloadCause>) -> Self {
-        Self::Other(Box::new(err.into()))
+    fn hosts_unreachable(err: impl Into<DownloadCause>) -> Self {
+        Self::HostsUnreachable(Box::new(err.into()))
     }
 
     fn prepare(err: impl Into<DownloadCause>) -> Self {
@@ -622,7 +612,7 @@ impl DownloadRequestError {
     fn streamed(error: MediaDecryptionError) -> Self {
         match error {
             MediaDecryptionError::Io(error) => Self::streamed_io(error),
-            error => Self::other(error),
+            error => Self::hosts_unreachable(error),
         }
     }
 
@@ -654,7 +644,7 @@ impl DownloadRequestError {
             }) {
                 return Self::ResourcePolicy(policy.0);
             }
-            return Self::other(error);
+            return Self::hosts_unreachable(error);
         }
         // Strip the private origin tag: direct downcasts must expose the same
         // original OS code and message as buffered writer failures.
@@ -679,6 +669,16 @@ impl DownloadRequestError {
         matches!(self, Self::NotFound(_))
     }
 
+    /// Throttle statuses arrive as `HostsUnreachable` from `validate_download_status`,
+    /// the only constructor that wraps a status without a dedicated arm.
+    /// They are terminal for the retry loops: the next host would only
+    /// repeat the same refusal.
+    fn is_throttle(&self) -> bool {
+        matches!(self, Self::HostsUnreachable(err)
+            if crate::error::ErrorChainExt::http_status(err.as_ref())
+                .is_some_and(is_media_throttle_status))
+    }
+
     /// A download's signed reference can expire independently of upload auth.
     /// WA Web treats 403/404/410 as terminal download errors; refreshing hosts
     /// cannot re-sign that reference. Retain our bounded 401 recovery only.
@@ -699,7 +699,7 @@ impl DownloadRequestError {
             Self::ResourcePolicy(e) => Box::new(DownloadCause::Policy(e)),
             Self::Auth(err)
             | Self::NotFound(err)
-            | Self::Other(err)
+            | Self::HostsUnreachable(err)
             | Self::WriterIo(err)
             | Self::Prepare(err) => err,
             Self::NoHosts => Box::new(DownloadCause::NoHosts),
@@ -767,10 +767,10 @@ fn decrypt_or_validate_buffered_body_with_provider(
                 hashes.plaintext(),
             )
         }
-        .map_err(DownloadRequestError::other),
+        .map_err(DownloadRequestError::hosts_unreachable),
         MediaDecryption::Plaintext { file_sha256 } => {
             DownloadUtils::validate_plaintext_sha256(body, file_sha256)
-                .map_err(DownloadRequestError::other)
+                .map_err(DownloadRequestError::hosts_unreachable)
         }
     }
 }
@@ -832,7 +832,9 @@ where
                     retry_with_fresh_route = true;
                     break;
                 }
-                Err(err) if err.is_auth() || err.is_not_found() => return Err(err),
+                Err(err) if err.is_auth() || err.is_not_found() || err.is_throttle() => {
+                    return Err(err);
+                }
                 Err(err) => {
                     let err = err.into_cause();
                     // Transport error text can include the signed URL too.
@@ -849,7 +851,7 @@ where
     }
 
     match last_err {
-        Some(err) => Err(DownloadRequestError::Other(err)),
+        Some(err) => Err(DownloadRequestError::HostsUnreachable(err)),
         None => Err(DownloadRequestError::NoHosts),
     }
 }
@@ -982,7 +984,7 @@ where
                 },
                 // The writer went into the failed executor and did not come back,
                 // so there is nothing left here to clean up.
-                Err(err) => return Err(DownloadRequestError::Other(err)),
+                Err(err) => return Err(DownloadRequestError::HostsUnreachable(err)),
             };
             writer = next_writer;
 
@@ -998,7 +1000,7 @@ where
                     retry_with_fresh_route = true;
                     break;
                 }
-                err if err.is_auth() || err.is_not_found() => {
+                err if err.is_auth() || err.is_not_found() || err.is_throttle() => {
                     return Err(discard_failed_write(runtime, writer, err).await);
                 }
                 err => {
@@ -1015,7 +1017,7 @@ where
     }
 
     let failure = match last_err {
-        Some(err) => DownloadRequestError::Other(err),
+        Some(err) => DownloadRequestError::HostsUnreachable(err),
         None => DownloadRequestError::NoHosts,
     };
     Err(discard_failed_write(runtime, writer, failure).await)
@@ -1024,7 +1026,7 @@ where
 /// Fetch one prepared request into memory, decrypting as it goes when the HTTP
 /// client can stream and reusing the buffered response allocation when it can't.
 async fn execute_request_into_memory(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -1055,7 +1057,7 @@ async fn execute_request_into_memory(
         {
             Ok(WriterAttempt::Verified(data)) => Ok(data),
             Ok(WriterAttempt::Failed(_, error)) => Err(error),
-            Err(error) => Err(DownloadRequestError::Other(error)),
+            Err(error) => Err(DownloadRequestError::HostsUnreachable(error)),
         };
     }
     if http_client.supports_streaming() {
@@ -1063,7 +1065,7 @@ async fn execute_request_into_memory(
         match streaming_download_and_decrypt(http_client, runtime, request, hashes, writer).await {
             Ok((writer, Ok(()))) => Ok(writer.into_parts().0),
             Ok((_, Err(e))) => Err(e),
-            Err(e) => Err(DownloadRequestError::Other(e)),
+            Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
         }
     } else if hashes
         .budget
@@ -1088,6 +1090,32 @@ fn download_capacity(downloadable: &dyn Downloadable) -> usize {
 }
 
 struct CancelDownloadOnDrop(Option<DownloadBudget>);
+
+impl CancelDownloadOnDrop {
+    fn for_memory(
+        http: &AnyHttpClient,
+        downloadable: &dyn Downloadable,
+        limits: DownloadLimits,
+    ) -> Result<Self, DownloadPolicyError> {
+        if !limits.is_bounded() {
+            return Ok(Self(None));
+        }
+        if !http.supports_streaming()
+            && !(downloadable.is_encrypted() && http.supports_async_streaming())
+        {
+            return Err(DownloadPolicyError::StreamingRequired);
+        }
+        Ok(Self(Some(DownloadBudget::new(limits))))
+    }
+
+    fn for_attempt(&self, downloadable: &dyn Downloadable) -> ExpectedMediaHashes {
+        ExpectedMediaHashes {
+            budget: self.0.clone(),
+            ..ExpectedMediaHashes::from_downloadable(downloadable)
+        }
+    }
+}
+
 impl Drop for CancelDownloadOnDrop {
     fn drop(&mut self) {
         if let Some(budget) = &self.0 {
@@ -1104,7 +1132,7 @@ impl Drop for CancelDownloadOnDrop {
 /// keeps asking the server for its hosts; this is the path for callers that have
 /// no session to ask with.
 pub struct MediaDownloader {
-    http_client: Arc<dyn HttpClient>,
+    http_client: AnyHttpClient,
     runtime: Arc<dyn Runtime>,
     route: MediaRoute,
 }
@@ -1125,8 +1153,31 @@ fn client_refresh_budget(downloadable: &dyn Downloadable) -> usize {
 }
 
 impl MediaDownloader {
+    /// Erase a consumer-supplied client into the closed dispatch. Prefer
+    /// [`Self::new_typed`] when the caller already holds an
+    /// [`AnyHttpClient`], for example cloned from
+    /// [`Client::typed_http_client`](crate::Client::typed_http_client).
     pub fn new(
         http_client: Arc<dyn HttpClient>,
+        runtime: Arc<dyn Runtime>,
+        route: MediaRoute,
+    ) -> Self {
+        Self::new_typed(AnyHttpClient::erased(http_client), runtime, route)
+    }
+
+    /// [`Self::new`] over [`MediaRoute::default_hosts`].
+    pub fn with_default_hosts(http_client: Arc<dyn HttpClient>, runtime: Arc<dyn Runtime>) -> Self {
+        Self::new(http_client, runtime, MediaRoute::default_hosts())
+    }
+
+    /// [`Self::new_typed`] over [`MediaRoute::default_hosts`].
+    pub fn with_default_hosts_typed(http_client: AnyHttpClient, runtime: Arc<dyn Runtime>) -> Self {
+        Self::new_typed(http_client, runtime, MediaRoute::default_hosts())
+    }
+
+    /// Build over an already-closed-dispatch client, preserving its arm.
+    pub fn new_typed(
+        http_client: AnyHttpClient,
         runtime: Arc<dyn Runtime>,
         route: MediaRoute,
     ) -> Self {
@@ -1137,18 +1188,12 @@ impl MediaDownloader {
         }
     }
 
-    /// [`Self::new`] over [`MediaRoute::default_hosts`].
-    pub fn with_default_hosts(http_client: Arc<dyn HttpClient>, runtime: Arc<dyn Runtime>) -> Self {
-        Self::new(http_client, runtime, MediaRoute::default_hosts())
-    }
-
     /// Apply an explicit mobile profile for session-independent CDN downloads.
     pub fn with_mobile_http_profile(
         mut self,
         profile: wacore::download::MobileMediaHttpProfile,
     ) -> Self {
-        self.http_client =
-            crate::upload::profile_media_http_client(self.http_client, Some(profile));
+        self.http_client = self.http_client.clone().profiled(profile);
         self
     }
 
@@ -1172,15 +1217,7 @@ impl MediaDownloader {
         downloadable: &dyn Downloadable,
         limits: DownloadLimits,
     ) -> Result<Vec<u8>, MediaDownloadError> {
-        if limits.is_bounded()
-            && !self.http_client.supports_streaming()
-            && !(downloadable.is_encrypted() && self.http_client.supports_async_streaming())
-        {
-            return Err(DownloadPolicyError::StreamingRequired.into());
-        }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop::for_memory(&self.http_client, downloadable, limits)?;
 
         let capacity = limits.plaintext_capacity(download_capacity(downloadable) as u64) as usize;
         download_media_with_retry(
@@ -1195,10 +1232,7 @@ impl MediaDownloader {
                     &self.http_client,
                     &self.runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     capacity,
                 )
                 .await
@@ -1237,9 +1271,7 @@ impl MediaDownloader {
             .await
             .into());
         }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop(Some(DownloadBudget::cancellable(limits)));
 
         download_to_writer_with_retry(
             NO_MEDIA_CONN_REFRESH,
@@ -1255,10 +1287,7 @@ impl MediaDownloader {
                     &self.http_client,
                     &self.runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     writer,
                 )
                 .await
@@ -1304,15 +1333,7 @@ impl Client {
             ClientDownloadError::Preparation(BoxedErrorSource::new(error.into()))
         })?;
         let media_http = &media_http;
-        if limits.is_bounded()
-            && !self.http_client.supports_streaming()
-            && !(downloadable.is_encrypted() && self.http_client.supports_async_streaming())
-        {
-            return Err(DownloadPolicyError::StreamingRequired.into());
-        }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop::for_memory(&self.http_client, downloadable, limits)?;
 
         // Each attempt owns a fresh buffer, so failed hosts cannot leave a stale
         // tail behind a shorter retry. Streaming clients decrypt directly into a
@@ -1329,10 +1350,7 @@ impl Client {
                     media_http,
                     runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     capacity,
                 )
                 .await
@@ -1466,9 +1484,12 @@ impl Client {
             .await
             .into());
         }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        self.download_to_writer_with_budget::<W, WriteBufferedBody>(downloadable, writer, budget)
-            .await
+        self.download_to_writer_with_budget::<W, WriteBufferedBody>(
+            downloadable,
+            writer,
+            DownloadBudget::cancellable(limits),
+        )
+        .await
     }
 
     pub(crate) fn prepare_memory_download(
@@ -1493,7 +1514,7 @@ impl Client {
         self.download_to_writer_with_budget::<_, AdoptBufferedBody>(
             downloadable,
             writer,
-            Some(DownloadBudget::cancellable(DownloadLimits::default())),
+            DownloadBudget::cancellable(DownloadLimits::default()),
         )
         .await
         // Publish the shared owner on the caller, after the blocking download
@@ -1505,7 +1526,7 @@ impl Client {
         &self,
         downloadable: &dyn Downloadable,
         writer: W,
-        budget: Option<DownloadBudget>,
+        budget: DownloadBudget,
     ) -> Result<W, ClientDownloadError>
     where
         W: DownloadWriter + MaybeSend + 'static,
@@ -1524,8 +1545,7 @@ impl Client {
             }
         };
         let media_http = &media_http;
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop(Some(budget));
 
         download_to_writer_with_retry(
             client_refresh_budget(downloadable),
@@ -1538,10 +1558,7 @@ impl Client {
                     media_http,
                     &self.runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     writer,
                     std::convert::identity,
                 )
@@ -1632,7 +1649,7 @@ async fn discard_failed_write<W: DownloadWriter + MaybeSend + 'static>(
 /// Download + decrypt to a writer. Uses streaming when available,
 /// falls back to buffered otherwise. Returns writer for retry.
 async fn streaming_download_and_decrypt<W: DownloadWriter + MaybeSend + 'static>(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -1651,7 +1668,7 @@ async fn streaming_download_and_decrypt<W: DownloadWriter + MaybeSend + 'static>
 }
 
 async fn streaming_download_and_decrypt_mapped<W, T, Finish, StoreBody>(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -1686,7 +1703,7 @@ where
                 Err(error) => {
                     return Ok(WriterAttempt::Failed(
                         writer,
-                        DownloadRequestError::other(error),
+                        DownloadRequestError::hosts_unreachable(error),
                     ));
                 }
             }
@@ -1781,7 +1798,9 @@ where
             .map_err(DownloadRequestError::ResourcePolicy)?;
         clear_writer(current_writer.as_mut().expect("media writer"))
             .map_err(DownloadRequestError::writer_io)?;
-        let response = response.await.map_err(DownloadRequestError::other)?;
+        let response = response
+            .await
+            .map_err(DownloadRequestError::hosts_unreachable)?;
         validate_download_status(response.status_code)?;
         use futures::io::AsyncReadExt;
 
@@ -1859,7 +1878,7 @@ where
 
 fn streamed_download_job<W, T, Finish>(
     admission: Option<wacore::net::StreamingRequestPermit>,
-    http_client: Arc<dyn HttpClient>,
+    http_client: AnyHttpClient,
     url: String,
     decryption: MediaDecryption,
     hashes: ExpectedMediaHashes,
@@ -1900,7 +1919,7 @@ where
             let http_request = crate::http::HttpRequest::get(url);
             let resp = http_client
                 .execute_streaming(http_request)
-                .map_err(DownloadRequestError::other)?;
+                .map_err(DownloadRequestError::hosts_unreachable)?;
 
             validate_download_status(resp.status_code)?;
 
@@ -1950,7 +1969,7 @@ where
 
 /// Buffered fallback when streaming is not available.
 async fn buffered_download_and_decrypt<W, T, Finish, StoreBody>(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -2030,14 +2049,14 @@ fn log_download_retry(request: &wacore::download::DownloadRequest, error: &Downl
 }
 
 async fn buffered_download_body(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     request: &wacore::download::DownloadRequest,
 ) -> Result<Vec<u8>, DownloadRequestError> {
     let http_request = crate::http::HttpRequest::get(request.url.clone());
     let response = http_client
         .execute(http_request)
         .await
-        .map_err(DownloadRequestError::other)?;
+        .map_err(DownloadRequestError::hosts_unreachable)?;
     validate_download_status(response.status_code)?;
     Ok(response.body)
 }
@@ -2046,7 +2065,7 @@ async fn buffered_download_body(
 /// for the final plaintext. This is especially important on WASM, where the
 /// JS `Uint8Array` must already be copied into linear memory at the FFI edge.
 async fn buffered_download_to_vec(
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &AnyHttpClient,
     runtime: &Arc<dyn Runtime>,
     request: &wacore::download::DownloadRequest,
     hashes: ExpectedMediaHashes,
@@ -2350,7 +2369,7 @@ mod tests {
                 Box::new(MediaDownloadError::ReferenceRejected(cause().into())),
                 Box::new(MediaDownloadError::HostsUnreachable(cause().into())),
                 Box::new(MediaDownloadError::WriterIo(cause().into())),
-                Box::new(MediaDownloadError::Other(cause().into())),
+                Box::new(MediaDownloadError::Preparation(cause().into())),
                 Box::new(MediaDownloadError::WriterCleanup {
                     failure: BoxedErrorSource::new(MediaDownloadError::HostsUnreachable(
                         cause().into(),
@@ -2666,7 +2685,7 @@ mod tests {
                     {
                         Ok((writer, Ok(()))) => Ok(writer.into_inner()),
                         Ok((_, Err(e))) => Err(e),
-                        Err(e) => Err(DownloadRequestError::Other(e)),
+                        Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
                     }
                 }
             },
@@ -2735,7 +2754,7 @@ mod tests {
                         {
                             Ok((writer, Ok(()))) => Ok(writer.into_inner()),
                             Ok((_, Err(e))) => Err(e),
-                            Err(e) => Err(DownloadRequestError::Other(e)),
+                            Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
                         }
                     }
                 },
@@ -2790,7 +2809,7 @@ mod tests {
                     {
                         Ok((writer, Ok(()))) => Ok(writer.into_inner()),
                         Ok((_, Err(e))) => Err(e),
-                        Err(e) => Err(DownloadRequestError::Other(e)),
+                        Err(e) => Err(DownloadRequestError::HostsUnreachable(e)),
                     }
                 }
             },
@@ -2862,8 +2881,17 @@ mod tests {
         ));
         assert!(matches!(
             validate_download_status(HTTP_STATUS_REDIRECTION_START),
-            Err(DownloadRequestError::Other(_))
+            Err(DownloadRequestError::HostsUnreachable(_))
         ));
+        for status in [429, 507] {
+            let error = validate_download_status(status).unwrap_err();
+            assert!(error.is_throttle(), "status {status} must be terminal");
+            assert_eq!(error.into_cause().http_status(), Some(status));
+        }
+        assert!(
+            !validate_download_status(500).unwrap_err().is_throttle(),
+            "a transient status must still fail over"
+        );
     }
 
     #[test]
@@ -3035,9 +3063,9 @@ mod tests {
                     async move {
                         seen_urls.lock().await.push(url.clone());
                         if url.contains("bad-host") {
-                            Err(DownloadRequestError::other(std::io::Error::other(
-                                "connection reset",
-                            )))
+                            Err(DownloadRequestError::hosts_unreachable(
+                                std::io::Error::other("connection reset"),
+                            ))
                         } else {
                             Ok(body)
                         }
@@ -3103,9 +3131,9 @@ mod tests {
                     let url = request.url.clone();
                     async move {
                         seen_urls.lock().await.push(url.clone());
-                        Err::<Vec<u8>, _>(DownloadRequestError::other(std::io::Error::other(
-                            format!("host {url} down"),
-                        )))
+                        Err::<Vec<u8>, _>(DownloadRequestError::hosts_unreachable(
+                            std::io::Error::other(format!("host {url} down")),
+                        ))
                     }
                 }
             },
@@ -3435,6 +3463,11 @@ mod tests {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Runtime for CountRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: wacore::runtime::BoxFuture<'static, ()>,
@@ -3613,8 +3646,9 @@ mod tests {
             if overflow {
                 body.push(0);
             }
-            let http: Arc<dyn HttpClient> =
-                Arc::new(AsyncBodyHttp::new(Box::pin(futures::io::Cursor::new(body))));
+            let http = AnyHttpClient::erased(Arc::new(AsyncBodyHttp::new(Box::pin(
+                futures::io::Cursor::new(body),
+            ))));
             let result = streaming_download_and_decrypt_mapped::<_, _, _, AdoptBufferedBody>(
                 &http,
                 &runtime,
@@ -3671,8 +3705,9 @@ mod tests {
         }
 
         let released = Arc::new(AtomicBool::new(false));
-        let http: Arc<dyn HttpClient> =
-            Arc::new(AsyncBodyHttp::new(Box::pin(WaitingBody(released.clone()))));
+        let http = AnyHttpClient::erased(Arc::new(AsyncBodyHttp::new(Box::pin(WaitingBody(
+            released.clone(),
+        )))));
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let (params, _) = encrypted_params(b"synthetic media");
         let request =
@@ -3815,7 +3850,7 @@ mod tests {
                 .remove(0);
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let reading = Arc::new(tokio::sync::Notify::new());
-        let http: Arc<dyn HttpClient> = Arc::new(LoopbackHttp(address, reading.clone()));
+        let http = AnyHttpClient::erased(Arc::new(LoopbackHttp(address, reading.clone())));
         let mut attempt = Box::pin(streaming_download_and_decrypt_mapped::<
             _,
             _,
@@ -3918,6 +3953,31 @@ mod tests {
         assert!(
             output.capacity() <= data.len(),
             "a bogus declared size must not reserve more output than the wire budget can produce"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbounded_download_releases_speculative_capacity_beyond_the_body() {
+        use sha2::{Digest, Sha256};
+        let data = b"small media";
+        let params = DownloadParams::plaintext(
+            "/small",
+            &Sha256::digest(data),
+            4 * 1024 * 1024,
+            MediaType::Image,
+        )
+        .unwrap();
+        let http = RoutedHttpClient::streaming(Vec::new(), (200, data.to_vec()));
+        let dl = downloader(http, &["cdn.example"]);
+        let output = dl
+            .download(&params, DownloadLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(output, data);
+        assert!(
+            output.capacity() < 64 * 1024,
+            "a bogus declared size must not stay reserved in the returned buffer, capacity={}",
+            output.capacity()
         );
     }
 
@@ -4132,7 +4192,7 @@ mod tests {
         let (params, encrypted) = encrypted_params(b"cancelled");
         let http = RoutedHttpClient::new(Vec::new(), (200, encrypted));
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
-        let adapter: Arc<dyn HttpClient> = http.clone();
+        let adapter = AnyHttpClient::erased(http.clone());
         let budget = DownloadBudget::cancellable(DownloadLimits::default());
         budget.cancel();
         let request = plaintext_request("https://cdn.example/cancelled".into());
@@ -4171,7 +4231,7 @@ mod tests {
             }
         }
         let budget = DownloadBudget::cancellable(DownloadLimits::default());
-        let adapter: Arc<dyn HttpClient> = Arc::new(CancelResponse(budget.clone()));
+        let adapter = AnyHttpClient::erased(Arc::new(CancelResponse(budget.clone())));
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let request = plaintext_request("https://cdn.example/cancelled".into());
         let (writer, result) = streaming_download_and_decrypt(
@@ -4489,11 +4549,11 @@ mod tests {
                     DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
                         .unwrap()
                         .remove(0);
-                let http: Arc<dyn HttpClient> = if streaming {
+                let http = AnyHttpClient::erased(if streaming {
                     RoutedHttpClient::streaming(Vec::new(), (200, body))
                 } else {
                     RoutedHttpClient::new(Vec::new(), (200, body))
-                };
+                });
                 let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
                 let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let observed = finished.clone();
@@ -4572,11 +4632,11 @@ mod tests {
                 DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
                     .unwrap()
                     .remove(0);
-            let http: Arc<dyn HttpClient> = if streaming {
+            let http = AnyHttpClient::erased(if streaming {
                 RoutedHttpClient::streaming(Vec::new(), (200, body))
             } else {
                 RoutedHttpClient::new(Vec::new(), (200, body))
-            };
+            });
             let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
             let attempt = streaming_download_and_decrypt_mapped::<_, _, _, WriteBufferedBody>(
                 &http,
@@ -4643,7 +4703,7 @@ mod tests {
                     .unwrap()
                     .remove(0);
             let http = RoutedHttpClient::streaming(Vec::new(), (200, encrypted));
-            let http_client: Arc<dyn HttpClient> = http.clone();
+            let http_client = AnyHttpClient::erased(http.clone());
             let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
             let budget = DownloadBudget::new(DownloadLimits::new(100, 100));
             let writer = CancelOnWrite {
@@ -4691,7 +4751,7 @@ mod tests {
                 .unwrap()
                 .remove(0);
         let http = RoutedHttpClient::streaming(Vec::new(), (200, encrypted));
-        let http_client: Arc<dyn HttpClient> = http.clone();
+        let http_client = AnyHttpClient::erased(http.clone());
         let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
         let budget = DownloadBudget::new(DownloadLimits::new(100, 100));
         budget.cancel();
@@ -4719,94 +4779,227 @@ mod tests {
         assert!(http.urls().is_empty());
     }
 
-    #[tokio::test]
-    async fn dropping_bounded_future_stops_writes_after_blocked_read_returns() {
-        use std::io::Read;
-        use std::sync::mpsc;
-        use std::time::Duration;
+    struct GatedBody {
+        bytes: Cursor<Vec<u8>>,
+        reads: usize,
+        reads_total: Arc<std::sync::atomic::AtomicUsize>,
+        consumed: Arc<std::sync::atomic::AtomicUsize>,
+        started: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        finished: std::sync::mpsc::Sender<()>,
+    }
 
-        struct GatedBody {
-            bytes: Cursor<Vec<u8>>,
-            reads: usize,
-            started: mpsc::Sender<()>,
-            resume: mpsc::Receiver<()>,
-            finished: mpsc::Sender<()>,
+    impl std::io::Read for GatedBody {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.reads_total
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.reads == 2 {
+                let _ = self.started.send(());
+                self.resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("test must release the gated read");
+            }
+            let n = self.bytes.read(out)?;
+            self.consumed
+                .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
         }
-        impl Read for GatedBody {
-            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-                self.reads += 1;
-                if self.reads == 2 {
-                    self.started.send(()).unwrap();
-                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                self.bytes.read(out)
+    }
+
+    impl Drop for GatedBody {
+        fn drop(&mut self) {
+            let _ = self.finished.send(());
+        }
+    }
+
+    struct GatedHttp {
+        body: std::sync::Mutex<Option<GatedBody>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for GatedHttp {
+        async fn execute(
+            &self,
+            _: crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+            unreachable!("gated downloads must stream")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn execute_streaming(
+            &self,
+            _: crate::http::HttpRequest,
+        ) -> Result<wacore::net::StreamingHttpResponse, crate::http::HttpError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.body.lock().unwrap().take() {
+                Some(body) => Ok(wacore::net::StreamingHttpResponse::new(200, Box::new(body))),
+                None => Ok(wacore::net::StreamingHttpResponse::new(
+                    500,
+                    Box::new(Cursor::new(Vec::new())),
+                )),
             }
         }
-        impl Drop for GatedBody {
-            fn drop(&mut self) {
-                let _ = self.finished.send(());
-            }
-        }
-        struct GatedHttp(std::sync::Mutex<Option<GatedBody>>);
-        #[async_trait::async_trait]
-        impl HttpClient for GatedHttp {
-            async fn execute(
-                &self,
-                _: crate::http::HttpRequest,
-            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
-                unreachable!("bounded downloads must stream")
-            }
-            fn supports_streaming(&self) -> bool {
-                true
-            }
-            fn execute_streaming(
-                &self,
-                _: crate::http::HttpRequest,
-            ) -> Result<wacore::net::StreamingHttpResponse, crate::http::HttpError> {
-                Ok(wacore::net::StreamingHttpResponse::new(
-                    200,
-                    Box::new(self.0.lock().unwrap().take().unwrap()),
-                ))
-            }
-        }
-        let (params, encrypted) = encrypted_params(&vec![7; 32 * 1024]);
+    }
+
+    async fn run_gated_writer_download(
+        use_client: bool,
+        limits: DownloadLimits,
+        drop_future: bool,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let plaintext = vec![7u8; 32 * 1024];
+        let (params, encrypted) = encrypted_params(&plaintext);
+        let wire_len = encrypted.len();
         let (started_tx, started_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
-        let http = Arc::new(GatedHttp(std::sync::Mutex::new(Some(GatedBody {
-            bytes: Cursor::new(encrypted),
-            reads: 0,
-            started: started_tx,
-            resume: resume_rx,
-            finished: finished_tx,
-        }))));
-        let dl = MediaDownloader::with_default_hosts(http, Arc::new(crate::TokioRuntime));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reads_total = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let http = Arc::new(GatedHttp {
+            body: std::sync::Mutex::new(Some(GatedBody {
+                bytes: Cursor::new(encrypted),
+                reads: 0,
+                reads_total: reads_total.clone(),
+                consumed: consumed.clone(),
+                started: started_tx,
+                resume: resume_rx,
+                finished: finished_tx,
+            })),
+            calls: calls.clone(),
+        });
         let sink = SharedWriter::new();
         let writer = sink.clone();
-        let task = tokio::spawn(async move {
-            dl.download_to_writer(&params, writer, DownloadLimits::new(65536, 65536))
-                .await
-        });
+        let hosts = ["first.example.com", "second.example.com"];
+        let task = if use_client {
+            let client = crate::test_utils::create_test_client_with_http(
+                "gated-writer-download",
+                http.clone(),
+            )
+            .await;
+            *client.media_conn.write().await = Some(media_conn("auth", &hosts));
+            tokio::spawn(async move {
+                client
+                    .download_to_writer(&params, writer, limits)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            })
+        } else {
+            let dl = MediaDownloader::new(
+                http,
+                Arc::new(crate::TokioRuntime),
+                MediaRoute::new(hosts.iter().copied().map(MediaHost::new).collect()),
+            );
+            tokio::spawn(async move {
+                dl.download_to_writer(&params, writer, limits)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            })
+        };
         tokio::task::spawn_blocking(move || {
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
         })
         .await
         .unwrap();
-        let before = sink.contents().len();
-        assert!(before > 0, "first chunk reaches the unverified sink");
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        resume_tx.send(()).unwrap();
-        tokio::task::spawn_blocking(move || {
-            finished_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            sink.contents().len(),
-            before,
-            "cancelled blocking work must stop publishing chunks"
+        let before = sink.contents();
+        assert!(
+            !before.is_empty() && before.len() < plaintext.len(),
+            "first chunk reaches the unverified sink before the gate"
         );
+        let completed = if drop_future {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            resume_tx.send(()).unwrap();
+            None
+        } else {
+            resume_tx.send(()).unwrap();
+            Some(task.await.unwrap().unwrap())
+        };
+        tokio::task::spawn_blocking(move || {
+            finished_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one attempt");
+        if drop_future {
+            assert_eq!(
+                reads_total.load(Ordering::SeqCst),
+                2,
+                "the blocked read returns and no third read executes"
+            );
+            assert_eq!(
+                sink.contents(),
+                before,
+                "no chunk is published after the future is dropped"
+            );
+            assert!(
+                consumed.load(Ordering::SeqCst) < wire_len,
+                "the full body is not read after the future is dropped"
+            );
+        } else {
+            let writer = completed.unwrap();
+            assert_eq!(writer.contents(), plaintext);
+            assert_eq!(consumed.load(Ordering::SeqCst), wire_len);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_writer_future_stops_writes_after_blocked_read_returns() {
+        for (use_client, bounded) in [(false, true), (false, false), (true, true), (true, false)] {
+            let limits = if bounded {
+                DownloadLimits::new(65536, 65536)
+            } else {
+                DownloadLimits::default()
+            };
+            run_gated_writer_download(use_client, limits, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_downloads_complete_after_gated_read_releases() {
+        for (use_client, bounded) in [(false, true), (false, false), (true, true), (true, false)] {
+            let limits = if bounded {
+                DownloadLimits::new(65536, 65536)
+            } else {
+                DownloadLimits::default()
+            };
+            run_gated_writer_download(use_client, limits, false).await;
+        }
+
+        let plaintext = b"buffered unlimited payload";
+        for use_client in [false, true] {
+            let (params, encrypted) = encrypted_params(plaintext);
+            let http = RoutedHttpClient::new(Vec::new(), (200, encrypted));
+            let writer = if use_client {
+                let client = crate::test_utils::create_test_client_with_http(
+                    "buffered-writer",
+                    http.clone(),
+                )
+                .await;
+                *client.media_conn.write().await = Some(media_conn("auth", &["cdn.example.com"]));
+                client
+                    .download_to_writer(&params, Cursor::new(Vec::new()), Default::default())
+                    .await
+                    .unwrap()
+            } else {
+                downloader(http, &["cdn.example.com"])
+                    .download_to_writer(&params, Cursor::new(Vec::new()), Default::default())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(writer.into_inner(), plaintext);
+        }
     }
 
     async fn reject_declared_hash_mismatch(streaming: bool, to_writer: bool) {
@@ -4852,7 +5045,7 @@ mod tests {
                         .expect_err("valid HMAC must not excuse a declared hash mismatch")
                 };
                 if malformed_length {
-                    assert!(matches!(error, MediaDownloadError::Other(_)));
+                    assert!(matches!(error, MediaDownloadError::Preparation(_)));
                     assert!(http.urls().is_empty());
                 } else {
                     assert!(matches!(error, MediaDownloadError::HostsUnreachable(_)));
@@ -5307,7 +5500,7 @@ mod tests {
             .expect_err("an incomplete reference cannot succeed");
 
         assert!(
-            matches!(err, MediaDownloadError::Other(_)),
+            matches!(err, MediaDownloadError::Preparation(_)),
             "a reference that cannot build a URL is not a host failure, got {err:?}"
         );
         assert!(
@@ -5415,7 +5608,7 @@ mod tests {
                     result.unwrap();
                     assert_eq!(body, plaintext);
                 } else {
-                    let DownloadRequestError::Other(error) = result.unwrap_err() else {
+                    let DownloadRequestError::HostsUnreachable(error) = result.unwrap_err() else {
                         panic!("malformed integrity metadata must fail validation");
                     };
                     assert!(matches!(
@@ -5726,7 +5919,7 @@ mod tests {
                     prepare,
                     invalidate,
                     |request, writer| {
-                        let http: Arc<dyn HttpClient> = http.clone();
+                        let http = AnyHttpClient::erased(http.clone());
                         let runtime = runtime.clone();
                         async move {
                             streaming_download_and_decrypt(
@@ -5748,7 +5941,7 @@ mod tests {
                     prepare,
                     invalidate,
                     |request| {
-                        let http: Arc<dyn HttpClient> = http.clone();
+                        let http = AnyHttpClient::erased(http.clone());
                         let runtime = runtime.clone();
                         async move {
                             execute_request_into_memory(
@@ -5809,7 +6002,7 @@ mod tests {
                         prepare,
                         || async {},
                         |request, writer| {
-                            let http: Arc<dyn HttpClient> = http.clone();
+                            let http = AnyHttpClient::erased(http.clone());
                             let runtime = runtime.clone();
                             async move {
                                 streaming_download_and_decrypt(
@@ -5832,7 +6025,7 @@ mod tests {
                         prepare,
                         || async {},
                         |request| {
-                            let http: Arc<dyn HttpClient> = http.clone();
+                            let http = AnyHttpClient::erased(http.clone());
                             let runtime = runtime.clone();
                             async move {
                                 execute_request_into_memory(
@@ -6276,11 +6469,11 @@ mod tests {
         ) {
             let key = [0x79; 32];
             let body = forged_body(&vec![0x11; 32 * 1024], &key);
-            let http: Arc<dyn HttpClient> = if streaming {
+            let http = AnyHttpClient::erased(if streaming {
                 RoutedHttpClient::streaming(Vec::new(), (200, body))
             } else {
                 RoutedHttpClient::new(Vec::new(), (200, body))
-            };
+            });
             let runtime: Arc<dyn Runtime> = Arc::new(crate::TokioRuntime);
             let request = wacore::download::DownloadRequest {
                 url: "https://cdn.example.com/forged".into(),
@@ -6299,7 +6492,7 @@ mod tests {
             .await
             .unwrap();
             let error = result.unwrap_err();
-            let DownloadRequestError::Other(cause) = &error else {
+            let DownloadRequestError::HostsUnreachable(cause) = &error else {
                 panic!("unexpected executor failure {error:?}")
             };
             assert_mac_cause(cause);
@@ -6315,7 +6508,7 @@ mod tests {
                 assert!(sink.contents().is_empty());
                 error
             };
-            let DownloadRequestError::Other(cause) = failure else {
+            let DownloadRequestError::HostsUnreachable(cause) = failure else {
                 panic!("cleanup changed the integrity classification: {failure:?}");
             };
             assert_mac_cause(&cause);
@@ -6872,5 +7065,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A throttle status is terminal: WA Web asks one host, then surfaces the
+    // error. Trying the next host spends another request against the same
+    // throttle. The typed status must survive on the public error.
+    #[tokio::test]
+    async fn download_throttle_status_tries_only_one_host_in_memory() {
+        let plaintext = b"throttled payload";
+        let (params, _encrypted) = encrypted_params(plaintext);
+        for status in [429, 507] {
+            for streaming in [false, true] {
+                let http = if streaming {
+                    RoutedHttpClient::streaming(Vec::new(), (status, Vec::new()))
+                } else {
+                    RoutedHttpClient::new(Vec::new(), (status, Vec::new()))
+                };
+                let dl = downloader(http.clone(), &["cdn1.example.com", "cdn2.example.com"]);
+                let err = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    dl.download(&params, Default::default()),
+                )
+                .await
+                .expect("download must finish promptly")
+                .unwrap_err();
+                let seen = http.urls();
+                assert_eq!(
+                    seen.len(),
+                    1,
+                    "status {status} streaming={streaming} must not fail over: {seen:?}"
+                );
+                assert_eq!(err.http_status(), Some(status));
+                assert!(matches!(err, MediaDownloadError::HostsUnreachable(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn download_throttle_status_tries_only_one_host_to_writer() {
+        let plaintext = b"throttled payload";
+        let (params, _encrypted) = encrypted_params(plaintext);
+        for status in [429, 507] {
+            for streaming in [false, true] {
+                let http = if streaming {
+                    RoutedHttpClient::streaming(Vec::new(), (status, Vec::new()))
+                } else {
+                    RoutedHttpClient::new(Vec::new(), (status, Vec::new()))
+                };
+                let dl = downloader(http.clone(), &["cdn1.example.com", "cdn2.example.com"]);
+                let err = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    dl.download_to_writer(&params, Cursor::new(Vec::new()), Default::default()),
+                )
+                .await
+                .expect("download_to_writer must finish promptly")
+                .unwrap_err();
+                let seen = http.urls();
+                assert_eq!(
+                    seen.len(),
+                    1,
+                    "status {status} streaming={streaming} must not fail over: {seen:?}"
+                );
+                assert_eq!(err.http_status(), Some(status));
+                assert!(matches!(err, MediaDownloadError::HostsUnreachable(_)));
+            }
+        }
+    }
+
+    // Positive control: a transient status still fails over to the next host.
+    #[tokio::test]
+    async fn download_transient_status_still_fails_over_in_memory() {
+        let plaintext = b"failover payload";
+        let (params, encrypted) = encrypted_params(plaintext);
+        let http = RoutedHttpClient::new(
+            vec![("cdn1.example.com", 500, Vec::new())],
+            (200, encrypted),
+        );
+        let dl = downloader(http.clone(), &["cdn1.example.com", "cdn2.example.com"]);
+        let downloaded = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dl.download(&params, Default::default()),
+        )
+        .await
+        .expect("download must finish promptly")
+        .expect("transient failure on the first host must fail over");
+        assert_eq!(downloaded, plaintext);
+        let seen = http.urls();
+        assert_eq!(seen.len(), 2, "expected one request per host: {seen:?}");
+        assert!(seen[0].contains("cdn1.example.com"));
+        assert!(seen[1].contains("cdn2.example.com"));
     }
 }

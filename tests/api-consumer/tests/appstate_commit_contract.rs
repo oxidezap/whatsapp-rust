@@ -177,4 +177,9 @@ fn sdk_reexports_recoverable_chat_label_types() {
     let _label = whatsapp_rust::ChatLabel::new("1", "Test");
     let _membership =
         whatsapp_rust::ChatLabelMembership::new("1", "12025550111@s.whatsapp.net".parse().unwrap());
+    let _assignments_view: Option<whatsapp_rust::ChatAssignmentsView> = None;
+    let _assignment: Option<whatsapp_rust::ChatAssignment> = None;
+    let _readiness = whatsapp_rust::ChatAssignmentsReadiness::Incomplete;
+    let _view_all = whatsapp_rust::Labels::view_all;
+    let _guarded_view_all = whatsapp_rust::GuardedLabels::view_all;
 }

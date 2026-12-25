@@ -76,15 +76,70 @@ impl Client {
     }
 }
 
+/// Poll one future under the same hook marker the commit path installs.
+#[cfg(test)]
+pub(crate) async fn poll_as_inbound_durability_hook_for_tests<F>(
+    client: &Client,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let previous = INBOUND_HOOK_CLIENT.replace(Some(std::ptr::from_ref(client) as usize));
+        let _restore = scopeguard::guard(previous, |previous| INBOUND_HOOK_CLIENT.set(previous));
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Batch entries plus the failed-publication queue, behind one pointer
+/// that stays `None` while both are empty: an idle batcher retains no
+/// collection headers for work it is not holding.
+#[derive(Default)]
+struct BatchStorage {
+    entries: Vec<PendingDelivery>,
+    /// No-journal publications the mailbox dropped or timed out on,
+    /// retained so a duplicate redelivery replays the plaintext instead
+    /// of acking a message no consumer saw.
+    failed: std::collections::VecDeque<PendingDelivery>,
+}
+
 #[derive(Default)]
 struct BatchState {
-    entries: Vec<PendingDelivery>,
+    storage: Option<Box<BatchStorage>>,
     /// A dropped request must not outlive the reconnect that discarded it.
     commit_ticket: Option<InboundCommitTicket>,
     /// Carrier bytes plus encoded projection estimates, for the flush cap.
     /// This is not an allocator measurement of decoded protobuf graphs.
     bytes: usize,
     timer_armed: bool,
+}
+
+impl BatchState {
+    fn storage_mut(&mut self) -> &mut BatchStorage {
+        self.storage.get_or_insert_with(Default::default)
+    }
+
+    fn entries_len(&self) -> usize {
+        self.storage
+            .as_ref()
+            .map_or(0, |storage| storage.entries.len())
+    }
+
+    /// Hand the storage box back once nothing is retained in either
+    /// queue. It drops under the state lock, as the failed queue already
+    /// did when it emptied.
+    fn release_storage_if_idle(&mut self) {
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.entries.is_empty() && storage.failed.is_empty())
+        {
+            self.storage = None;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +181,13 @@ impl PendingInboundBatch {
     fn mark_dropped(self) -> Vec<PendingDelivery> {
         if let Some(ticket) = self.commit_ticket {
             ticket.mark_dropped();
+        }
+        for entry in &self.entries {
+            if entry.receipt_pending
+                && let Some(scope) = &entry.receipt
+            {
+                scope.delivery_dropped();
+            }
         }
         self.entries
     }
@@ -268,8 +330,10 @@ impl InboundCommitBatcher {
     pub(crate) fn storage_layout_delta() -> isize {
         (size_of::<Arc<async_lock::Mutex<PendingStorage>>>()
             + size_of::<Arc<PendingEncodeArena>>()
+            + size_of::<Option<Box<BatchStorage>>>()
             + size_of::<live_retention::LiveRetention>()) as isize
             - size_of::<async_lock::Mutex<Vec<u8>>>() as isize
+            - size_of::<Vec<PendingDelivery>>() as isize
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BatchState> {
@@ -285,8 +349,14 @@ impl InboundCommitBatcher {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         state.bytes = 0;
         state.timer_armed = false;
+        let entries = state
+            .storage
+            .as_mut()
+            .map(|storage| std::mem::take(&mut storage.entries))
+            .unwrap_or_default();
+        state.release_storage_if_idle();
         PendingInboundBatch {
-            entries: std::mem::take(&mut state.entries),
+            entries,
             commit_ticket: state.commit_ticket.take(),
         }
     }
@@ -300,7 +370,164 @@ impl InboundCommitBatcher {
     /// advances for entries about to be dropped would turn their redelivery
     /// into an unrecoverable duplicate.
     pub(crate) fn has_entries(&self) -> bool {
-        !self.lock().entries.is_empty()
+        self.lock().entries_len() > 0
+    }
+
+    pub(super) fn retain_failed_publication(&self, entries: &[PendingDelivery]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        {
+            let failed = &mut state.storage_mut().failed;
+            // Whole batches only: evicting part of a multipart stanza would
+            // replay a prefix as if it were the message.
+            let fresh: Vec<_> = entries
+                .iter()
+                .filter(|entry| {
+                    !failed.iter().any(|kept| {
+                        (kept.origin.is_some() && kept.origin == entry.origin)
+                            || (Arc::ptr_eq(&kept.info, &entry.info)
+                                && Arc::ptr_eq(&kept.message, &entry.message))
+                    })
+                })
+                .cloned()
+                .collect();
+            if failed.len() + fresh.len() <= 2048 {
+                failed.extend(fresh);
+            }
+        }
+        state.release_storage_if_idle();
+    }
+
+    pub(super) fn take_failed_publication(&self, info: &MessageInfo) -> Vec<PendingDelivery> {
+        let mut state = self.lock();
+        let mut taken = Vec::new();
+        if let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) {
+            failed.retain(|entry| {
+                if entry.info.id == info.id
+                    && entry.info.source.chat == info.source.chat
+                    && entry.info.source.sender == info.source.sender
+                {
+                    taken.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        state.release_storage_if_idle();
+        taken
+    }
+
+    pub(super) fn clear_failed_publication(&self, entries: &[PendingDelivery]) {
+        let mut state = self.lock();
+        if let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) {
+            failed.retain(|entry| {
+                !entries.iter().any(|done| {
+                    (entry.origin.is_some() && entry.origin == done.origin)
+                        || (Arc::ptr_eq(&entry.info, &done.info)
+                            && Arc::ptr_eq(&entry.message, &done.message))
+                })
+            });
+        }
+        state.release_storage_if_idle();
+    }
+
+    pub(super) fn clear_failed_delivered(&self, entries: &[PendingDelivery]) {
+        let mut state = self.lock();
+        if let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) {
+            // Encodings are cached per entry: a batch retained before
+            // publication is compared against its own copy here, and
+            // re-encoding both payloads per pair is quadratic work
+            // under the batch-state lock. Each payload encodes at most
+            // once, and only after the cheap identity checks pass.
+            let mut failed_encodings: Vec<Option<Vec<u8>>> = vec![None; failed.len()];
+            for done in entries {
+                let mut done_encoding: Option<Vec<u8>> = None;
+                let matches: Vec<usize> = failed
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, entry)| {
+                        entry.info.id == done.info.id
+                            && entry.info.source.chat == done.info.source.chat
+                            && entry.info.source.sender == done.info.source.sender
+                            && (Arc::ptr_eq(&entry.message, &done.message)
+                                || (waproto::codec::message_encoded_len(&entry.message)
+                                    == waproto::codec::message_encoded_len(&done.message)
+                                    && {
+                                        let left =
+                                            failed_encodings[*index].get_or_insert_with(|| {
+                                                let mut buf = Vec::new();
+                                                waproto::codec::message_encode_into(
+                                                    &entry.message,
+                                                    &mut buf,
+                                                );
+                                                buf
+                                            });
+                                        let right = done_encoding.get_or_insert_with(|| {
+                                            let mut buf = Vec::new();
+                                            waproto::codec::message_encode_into(
+                                                &done.message,
+                                                &mut buf,
+                                            );
+                                            buf
+                                        });
+                                        left == right
+                                    }))
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if matches.len() == 1
+                    && (failed[matches[0]].origin.map(|origin| origin.stanza)
+                        != done.origin.map(|origin| origin.stanza)
+                        || failed[matches[0]].origin.map(|origin| origin.position)
+                            == done.origin.map(|origin| origin.position))
+                {
+                    failed.remove(matches[0]);
+                    failed_encodings.remove(matches[0]);
+                } else {
+                    let remove: Vec<usize> = matches
+                        .into_iter()
+                        .filter(|&index| {
+                            failed[index].origin.map(|origin| origin.position)
+                                == done.origin.map(|origin| origin.position)
+                        })
+                        .collect();
+                    for index in remove.into_iter().rev() {
+                        failed.remove(index);
+                        failed_encodings.remove(index);
+                    }
+                }
+            }
+        }
+        state.release_storage_if_idle();
+    }
+
+    pub(super) fn take_failed_siblings(&self, entries: &[PendingDelivery]) -> Vec<PendingDelivery> {
+        let mut state = self.lock();
+        let Some(failed) = state.storage.as_mut().map(|storage| &mut storage.failed) else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < failed.len() {
+            let sibling = entries.iter().any(|done| {
+                failed[index].origin.is_some()
+                    && done.origin.is_some()
+                    && failed[index].origin.map(|origin| origin.stanza)
+                        == done.origin.map(|origin| origin.stanza)
+                    && failed[index].origin.map(|origin| origin.position)
+                        != done.origin.map(|origin| origin.position)
+            });
+            if sibling {
+                taken.push(failed.remove(index).expect("index in range"));
+            } else {
+                index += 1;
+            }
+        }
+        state.release_storage_if_idle();
+        taken
     }
 
     /// Entries waiting for commit and their encoded bytes, for
@@ -327,7 +554,23 @@ impl InboundCommitBatcher {
     ///   from the owned bytes and leases held by backend workers.
     pub(crate) fn pending_stats(&self) -> (usize, usize) {
         let state = self.lock();
-        (state.entries.len(), state.bytes)
+        let storage = state.storage.as_ref();
+        let failed = storage.map(|storage| &storage.failed);
+        (
+            state.entries_len() + failed.map_or(0, |failed| failed.len()),
+            state.bytes
+                + storage.map_or(0, |storage| {
+                    size_of::<BatchStorage>()
+                        + storage.entries.capacity() * size_of::<PendingDelivery>()
+                })
+                + failed.map_or(0, |failed| {
+                    failed.capacity() * size_of::<PendingDelivery>()
+                        + failed
+                            .iter()
+                            .map(PendingDelivery::retained_wire_bytes)
+                            .sum::<usize>()
+                }),
+        )
     }
 
     /// Switch to immediate (live) commits. Only the end-of-drain flush (or a
@@ -365,8 +608,20 @@ impl InboundCommitBatcher {
     /// (unacked, so the server redelivers them) and still switch to live mode
     /// — staying active with a widened semaphore would batch live traffic
     /// while flushes hold only 1 of its permits.
+    fn retain_unjournaled(&self, dropped: &[PendingDelivery]) {
+        // Journal-backed entries replay from their rows; retaining them
+        // here would pin their retention charges forever.
+        let unjournaled: Vec<_> = dropped
+            .iter()
+            .filter(|entry| entry.retention.is_none())
+            .cloned()
+            .collect();
+        self.retain_failed_publication(&unjournaled);
+    }
+
     pub(crate) fn force_live_dropping_entries(&self) {
         let dropped = self.take().mark_dropped();
+        self.retain_unjournaled(&dropped);
         if !dropped.is_empty() {
             log::warn!(
                 "Dropping {} uncommitted inbound messages on forced drain exit; the server will redeliver them",
@@ -387,6 +642,7 @@ impl InboundCommitBatcher {
             .release_requested
             .store(false, Ordering::Release);
         let dropped = self.take().mark_dropped();
+        self.retain_unjournaled(&dropped);
         if !dropped.is_empty() {
             log::debug!(
                 "Dropping {} uncommitted inbound messages; the server will redeliver them",
@@ -458,7 +714,9 @@ impl Drop for ReinsertGuard<'_> {
         let mut restored: Vec<PendingDelivery> = items.iter().cloned().collect();
         // Nothing newer can normally exist (the permit serializes drain
         // flushes), but keep arrival order if it ever does.
-        restored.append(&mut state.entries);
+        if let Some(storage) = state.storage.as_mut() {
+            restored.append(&mut storage.entries);
+        }
         state.bytes = restored
             .iter()
             .map(PendingDelivery::retained_wire_bytes)
@@ -467,7 +725,8 @@ impl Drop for ReinsertGuard<'_> {
         // the next enqueue arms a fresh one, and the drain-end/teardown
         // flushes cover the gap regardless.
         state.timer_armed = false;
-        state.entries = restored;
+        let restored_len = restored.len();
+        state.storage_mut().entries = restored;
         if let Some(ticket) = self.commit_ticket.take() {
             if state.commit_ticket.is_some() {
                 ticket.mark_dropped();
@@ -477,7 +736,7 @@ impl Drop for ReinsertGuard<'_> {
         }
         log::warn!(
             "Restored {} uncommitted inbound messages to the batch after a failed or cancelled commit",
-            state.entries.len()
+            restored_len
         );
     }
 }
@@ -919,6 +1178,7 @@ impl Client {
                 producer: delivery.origin.map(|origin| origin.stanza),
 
                 index,
+                edit_origin: delivery.item.edit_origin,
                 original,
                 projection,
             };
@@ -932,6 +1192,7 @@ impl Client {
                 covered.iter().any(|incoming| {
                     incoming.producer == entry.producer
                         && incoming.index == entry.index
+                        && incoming.edit_origin == entry.edit_origin
                         && incoming.original == entry.original
                         && incoming.projection == entry.projection
                 })
@@ -1043,14 +1304,21 @@ impl Client {
     ) -> (Option<u64>, Option<InboundCommitTicket>) {
         let batcher = &self.inbound_commit_batch;
         let mut state = batcher.lock();
-        if let Some(existing) = state.entries.iter_mut().find(|existing| {
-            item.origin.is_some()
-                && existing.origin == item.origin
-                && Arc::ptr_eq(&existing.info, &item.info)
-                && Arc::ptr_eq(&existing.message, &item.message)
-                && existing.carrier == item.carrier
+        if let Some(existing) = state.storage.as_mut().and_then(|storage| {
+            storage.entries.iter_mut().find(|existing| {
+                item.origin.is_some()
+                    && existing.origin == item.origin
+                    && Arc::ptr_eq(&existing.info, &item.info)
+                    && Arc::ptr_eq(&existing.message, &item.message)
+                    && existing.carrier == item.carrier
+            })
         }) {
             existing.consumer_claimed |= item.consumer_claimed;
+            if item.receipt_pending
+                && let Some(scope) = &item.receipt
+            {
+                scope.delivery_merged();
+            }
             let ticket = track_commit.then(|| {
                 state
                     .commit_ticket
@@ -1060,7 +1328,7 @@ impl Client {
             return (None, ticket);
         }
         state.bytes += retained_wire_bytes.unwrap_or_else(|| item.retained_wire_bytes());
-        state.entries.push(item);
+        state.storage_mut().entries.push(item);
         let ticket = track_commit.then(|| {
             state
                 .commit_ticket
@@ -1299,7 +1567,7 @@ impl Client {
             let outcome = self
                 .commit_pending_deliveries(items.clone(), BatchOrigin::Live, None, true)
                 .await;
-            if durable && !outcome.delivered {
+            if durable && !outcome.persisted {
                 for item in items.iter() {
                     self.inbound_commit_batch
                         .live_retention
@@ -1345,7 +1613,7 @@ impl Client {
     /// only when the flush is actually needed.
     pub(crate) fn inbound_commits_over_capacity(&self) -> bool {
         let state = self.inbound_commit_batch.lock();
-        state.entries.len() >= MAX_BATCH_MESSAGES || state.bytes >= MAX_BATCH_BYTES
+        state.entries_len() >= MAX_BATCH_MESSAGES || state.bytes >= MAX_BATCH_BYTES
     }
 
     /// Commit the accumulated drain batch under a freshly acquired quiescence,
@@ -1636,9 +1904,37 @@ impl Client {
                 log::warn!(
                     "Timed out settling the inbound drain during teardown; dropping the dirty Signal cache so no rowless ratchet advance can persist"
                 );
-                self.signal_cache.clear().await;
+                // Bound the clear itself by the same deadline: a stalled
+                // detached durable anchor write keeps holding the flush
+                // gate after its caller was cancelled, and teardown must
+                // not wait for its acknowledgement. The clear's generation
+                // bumps land before it waits on the gate, so dropping it
+                // still fences stale checkouts, and the stalled write
+                // remains ordered ahead of any successor.
+                match wacore::runtime::timeout(&*self.runtime, limit, self.signal_cache.clear())
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(_) => {
+                        log::error!(
+                            "Signal cache clear did not finish within the teardown deadline; \
+                             its generation fence is in effect and detached durable writes \
+                             remain ordered behind the flush gate"
+                        );
+                    }
+                }
                 DrainOutcome::TimedOut
             }
+        }
+    }
+
+    // Bind the poll function here so downstream shutdown callers share the
+    // SDK's Signal flush code while keeping the future in the caller's frame.
+    #[inline(never)]
+    fn inbound_drain(self: &Arc<Self>) -> InboundWork<impl Future<Output = bool> + '_> {
+        InboundWork {
+            work: self.flush_inbound_commits_under_permit(false, None, None),
+            poll: Future::poll,
         }
     }
 
@@ -1652,13 +1948,13 @@ impl Client {
         self: &Arc<Self>,
         limit: std::time::Duration,
     ) -> DrainOutcome {
-        match wacore::runtime::timeout(
-            &*self.runtime,
-            limit,
-            self.flush_inbound_commits_under_permit(false, None, None),
-        )
-        .await
-        {
+        let outcome = {
+            let InboundWork { work, poll } = self.inbound_drain();
+            let mut work = std::pin::pin!(work);
+            let drain = std::future::poll_fn(move |cx| poll(work.as_mut(), cx));
+            wacore::runtime::timeout(&*self.runtime, limit, drain).await
+        };
+        match outcome {
             Ok(true) => DrainOutcome::Completed,
             Ok(false) => DrainOutcome::Failed,
             Err(_) => {
@@ -1853,8 +2149,11 @@ impl Client {
     /// conditional cleanup → ACK. A hook-confirmed event must precede cleanup
     /// so partially deleted rows cannot lose publication. Completed dispatch
     /// claims suppress a second event on cleanup retry or reconnect. The
-    /// no-hook path retains its at-most-once order: flush → ACK → event.
-    /// Nothing is acked or observable before its durability boundary.
+    /// no-hook path is flush → event → ACK. Publication runs inside a
+    /// guaranteed section and drains before cleanup or ACK, so a bounded
+    /// consumer mailbox backpressures this commit instead of dropping an
+    /// event the server will never redeliver once acked. Nothing is acked
+    /// before its durability boundary and mailbox acceptance.
     ///
     /// Drain commits also flush the Signal cache (bulk signal-store commit per
     /// snapshot, WA Web ordering); live commits leave it to the per-stanza
@@ -1949,14 +2248,17 @@ impl Client {
         // acked from `arrived`; only what the hook and the consumer see is
         // reduced to one copy.
         let arrived = items.clone();
+        let journal = self.inbound_journal_enabled();
+        let dispatch_gate = self.dispatch_gate_enabled();
         // A later part of a producer can share a completed payload fingerprint.
         // Keep its original occurrence until publication, so a failed hook
         // cannot turn its replay into cleanup of the earlier part.
-        let producer_recovery = items.iter().any(|entry| {
-            entry.origin.is_some_and(|origin| {
-                self.hook_publication_from_producer(&entry.info, origin.stanza)
-            })
-        });
+        let producer_recovery = journal
+            && items.iter().any(|entry| {
+                entry.origin.is_some_and(|origin| {
+                    self.hook_publication_from_producer(&entry.info, origin.stanza)
+                })
+            });
         if producer_recovery {
             for entry in items.iter().filter(|entry| !entry.consumer_claimed) {
                 let mut entry = entry.clone();
@@ -1980,7 +2282,7 @@ impl Client {
             items
         };
         let items = match items {
-            PendingDeliveries::Shared(items) if self.dispatch_gate_enabled() => {
+            PendingDeliveries::Shared(items) if dispatch_gate => {
                 PendingDeliveries::Shared(self.dedup_batch_by_message(items))
             }
             items => items,
@@ -2004,15 +2306,14 @@ impl Client {
         // whose identical projection is represented by another hook item.
         let pending = arrived;
         let deliveries = items;
-        let producers: smallvec::SmallVec<[Option<DispatchKey>; 1]> =
-            if self.dispatch_gate_enabled() {
-                deliveries
-                    .iter()
-                    .map(|entry| entry.origin.map(|origin| DispatchKey::new(origin.stanza)))
-                    .collect()
-            } else {
-                smallvec::SmallVec::new()
-            };
+        let producers: smallvec::SmallVec<[Option<DispatchKey>; 1]> = if journal && dispatch_gate {
+            deliveries
+                .iter()
+                .map(|entry| entry.origin.map(|origin| DispatchKey::new(origin.stanza)))
+                .collect()
+        } else {
+            smallvec::SmallVec::new()
+        };
         let items: Arc<[InboundMessage]> =
             deliveries.iter().map(|entry| entry.item.clone()).collect();
 
@@ -2020,10 +2321,9 @@ impl Client {
         // fed can skip re-materializing the batch.
         let mut hook_committed = false;
         let mut cleanup = None;
-        let dispatch_gate = self.dispatch_gate_enabled();
         let mut fingerprints =
             smallvec::SmallVec::<[(Option<DispatchFingerprint>, bool); 1]>::new();
-        if self.inbound_journal_enabled() {
+        if journal {
             if dispatch_gate {
                 fingerprints.reserve_exact(items.len());
             }
@@ -2069,7 +2369,7 @@ impl Client {
             // Use every original carrier, before projection deduplication can
             // collapse distinct history notifications to the same empty message.
             // The same journal supplies these bytes on redelivery after restart.
-            if self.history_sync_durability_hook.get().is_some() {
+            if self.history_sync_durability_hook().is_some() {
                 for delivery in pending.iter() {
                     let Some((_, carrier)) = &delivery.carrier else {
                         continue;
@@ -2172,62 +2472,477 @@ impl Client {
         }
         let items = retained.map(Arc::from).unwrap_or(items);
         let mut unpublished = Some(items);
+        // Schedule the acknowledgement before the synchronous event
+        // callback can block or panic, but gate its send on mailbox
+        // acceptance: the tracked task below only acks once this commit
+        // (or the detached drain after a publication timeout) reports
+        // acceptance, and fails the receipt scopes otherwise.
+        let (ack_tx, ack_rx) = futures::channel::oneshot::channel::<Option<bool>>();
+        let mut ack_tx = Some(ack_tx);
+        {
+            let client = Arc::downgrade(self);
+            let connection = self.connection_shutdown_signal();
+            // The ack task must not pin retention charges: admission for
+            // the next stanza retries as soon as this commit returns, and
+            // a queued task holding the batch would keep the budget full.
+            let pending: Arc<[PendingDelivery]> = pending
+                .iter()
+                .map(|item| {
+                    let mut item = item.clone();
+                    item.retention = None;
+                    item
+                })
+                .collect();
+            self.outbound_flush.spawn(&*self.runtime, async move {
+                let accepted = ack_rx.await.unwrap_or(Some(false));
+                if accepted.is_none() {
+                    // The commit acknowledged synchronously.
+                    return;
+                }
+                if accepted == Some(false) {
+                    Self::fail_pending_receipt_scopes(&pending);
+                    return;
+                }
+                let Some(client) = client.upgrade() else {
+                    return;
+                };
+                // Acceptance already completed the dispatch claim, so the
+                // retained plaintext copy is spent even when the receipt
+                // below is withheld for a retired connection: leaving it
+                // would replay an accepted message on redelivery.
+                client
+                    .inbound_commit_batch
+                    .clear_failed_publication(&pending);
+                if connection.is_fired() && !client.shutdown_signal().is_fired() {
+                    Self::fail_pending_receipt_scopes(&pending);
+                    return;
+                }
+                let _children = client.outbound_flush.allow_children();
+                client.acknowledge_pending_batch(&pending, acknowledge);
+                if is_drain {
+                    let infos: Vec<usize> = pending
+                        .iter()
+                        .map(|item| Arc::as_ptr(&item.info) as usize)
+                        .collect();
+                    client.flush_offline_receipts_for(&infos);
+                }
+            });
+        }
+        let had_cleanup = cleanup.is_some();
         if let Some(rows) = cleanup {
             // The hook has committed the complete batch. Publish and finalize
             // its dedup claims before the first destructive await: cleanup may
             // partially apply, return an error, or outlive a cancelled caller.
             // ACK remains gated by every conditional deletion succeeding.
-            if let Some(items) = unpublished.take() {
-                self.publish_pending_messages(items, origin, hook_committed);
-            }
-            self.complete_dispatch_publication(
-                std::mem::take(&mut publication),
-                pending.iter().map(|item| &item.info),
-                false,
-            );
-            self.inbound_commit_batch.live_retention.published(&pending);
-            if let Err(error) = self.cleanup_pending_group(rows, pending.share()).await {
-                log::warn!("Pending occurrence cleanup conflict; suppressing ACK: {error:?}");
+            let (cleanup_tx, cleanup_rx) = futures::channel::oneshot::channel::<Option<bool>>();
+            let (publish_outcome, returned_tx) = match unpublished.take() {
+                Some(items) => {
+                    self.publish_pending_messages_guaranteed(
+                        items,
+                        origin,
+                        hook_committed,
+                        Some(cleanup_tx),
+                        None,
+                    )
+                    .await
+                }
+                None => (
+                    wacore::types::events::SectionDrain::Accepted,
+                    Some(cleanup_tx),
+                ),
+            };
+            if publish_outcome == wacore::types::events::SectionDrain::Waiting
+                && returned_tx.is_none()
+            {
+                // The detached drain owns the acceptance signal; cleanup
+                // and the gated ACK follow it instead of failing the
+                // receipt scope on the publication timeout.
+                let client = Arc::downgrade(self);
+                let pending_share = pending.share();
+                let publication = std::mem::take(&mut publication);
+                let ack_tx = ack_tx.take();
+                let connection = self.connection_shutdown_signal();
+                let guard = self.outbound_flush.try_track();
+                self.runtime.spawn_detached(Box::pin(async move {
+                    let guard = guard;
+                    let mut cleanup_rx = cleanup_rx;
+                    let accepted = {
+                        use futures::FutureExt as _;
+                        let cleanup = (&mut cleanup_rx).fuse();
+                        let ended = wacore::runtime::wait_for_shutdown(&connection).fuse();
+                        futures::pin_mut!(cleanup, ended);
+                        futures::select_biased! {
+                            accepted = cleanup => accepted.unwrap_or(Some(false)),
+                            _ = ended => None,
+                        }
+                    };
+                    if accepted.is_none() {
+                        // The connection ended before acceptance, so the ack
+                        // and journal cleanup are withheld. The retained
+                        // event still drains across reconnects, though:
+                        // keep the publication claim alive until it resolves
+                        // so redelivery cannot publish a second copy.
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Some(false));
+                        }
+                        drop(guard);
+                        if cleanup_rx.await.unwrap_or(Some(false)) == Some(true)
+                            && let Some(client) = client.upgrade()
+                        {
+                            client.complete_dispatch_publication(
+                                publication,
+                                pending_share.iter().map(|item| &item.info),
+                                false,
+                            );
+                            client
+                                .inbound_commit_batch
+                                .live_retention
+                                .published(&pending_share);
+                        }
+                        return;
+                    }
+                    let _guard = guard;
+                    let Some(client) = client.upgrade() else {
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Some(false));
+                        }
+                        return;
+                    };
+                    if accepted != Some(true) {
+                        if let Some(tx) = ack_tx {
+                            let _ = tx.send(Some(false));
+                        }
+                        return;
+                    }
+                    client.complete_dispatch_publication(
+                        publication,
+                        pending_share.iter().map(|item| &item.info),
+                        false,
+                    );
+                    client
+                        .inbound_commit_batch
+                        .live_retention
+                        .published(&pending_share);
+                    let ok = client
+                        .cleanup_pending_group(rows, pending_share.clone())
+                        .await
+                        .is_ok();
+                    if let Some(tx) = ack_tx {
+                        let _ = tx.send(Some(ok));
+                    }
+                }));
                 return PendingCommitOutcome::BUFFERED;
             }
-        }
-        // The no-hook path still schedules receipts before synchronous
-        // consumer code can block or panic.
-        if acknowledge {
-            match &*pending {
-                [] => {}
-                [item] => self.acknowledge_pending_delivery(item),
-                entries => {
-                    let mut acknowledged = std::collections::HashSet::with_capacity(entries.len());
-                    for item in entries {
-                        if acknowledged.insert(Arc::as_ptr(&item.info)) {
-                            self.acknowledge_pending_delivery(item);
+            drop(cleanup_rx);
+            if publish_outcome == wacore::types::events::SectionDrain::Dropped {
+                if let Some(tx) = ack_tx.take() {
+                    let _ = tx.send(Some(false));
+                }
+                return PendingCommitOutcome::BUFFERED;
+            }
+            if publish_outcome == wacore::types::events::SectionDrain::Waiting {
+                drop(rows);
+            } else {
+                self.complete_dispatch_publication(
+                    std::mem::take(&mut publication),
+                    pending.iter().map(|item| &item.info),
+                    false,
+                );
+                self.inbound_commit_batch.live_retention.published(&pending);
+                match self.cleanup_pending_group(rows, pending.share()).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        log::warn!(
+                            "Pending occurrence cleanup conflict; suppressing ACK: {error:?}"
+                        );
+                        if let Some(tx) = ack_tx.take() {
+                            let _ = tx.send(Some(false));
                         }
+                        return PendingCommitOutcome::BUFFERED;
                     }
                 }
             }
         }
-        if is_drain {
-            self.flush_offline_receipts();
+        if !had_cleanup && unpublished.is_some() {
+            self.inbound_commit_batch
+                .retain_failed_publication(&pending);
         }
-        if let Some(items) = unpublished {
-            self.publish_pending_messages(items, origin, hook_committed);
+        let accepted = match unpublished {
+            Some(items) => {
+                // Shutdown is not mailbox acceptance: a retained event
+                // the consumer never took must keep its receipt
+                // withheld so the server redelivers it, instead of the
+                // acknowledgement clearing the failed-publication
+                // plaintext for an event dropped with the client.
+                let (outcome, tx) = self
+                    .publish_pending_messages_guaranteed(
+                        items,
+                        origin,
+                        hook_committed,
+                        ack_tx.take(),
+                        Some((&mut publication, &pending)),
+                    )
+                    .await;
+                ack_tx = tx;
+                outcome == wacore::types::events::SectionDrain::Accepted
+            }
+            None => true,
+        };
+        if let Some(tx) = ack_tx.take() {
+            if accepted {
+                self.acknowledge_pending_batch(&pending, acknowledge);
+                if is_drain {
+                    self.flush_offline_receipts();
+                }
+                let _ = tx.send(None);
+            } else {
+                let _ = tx.send(Some(false));
+            }
         }
-        self.complete_dispatch_publication(
-            publication,
-            pending.iter().map(|item| &item.info),
-            false,
-        );
-        PendingCommitOutcome::DELIVERED
+        if accepted {
+            self.inbound_commit_batch.clear_failed_delivered(&pending);
+            let siblings = self.inbound_commit_batch.take_failed_siblings(&pending);
+            if !siblings.is_empty() {
+                let client = Arc::downgrade(self);
+                let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let completed_guard = Arc::clone(&completed);
+                let guard = scopeguard::guard(siblings.clone(), move |entries| {
+                    if !completed_guard.load(Ordering::Acquire)
+                        && let Some(client) = client.upgrade()
+                    {
+                        client
+                            .inbound_commit_batch
+                            .retain_failed_publication(&entries);
+                    }
+                });
+                Box::pin(self.replay_pending_batch(Arc::from(siblings), true)).await;
+                completed.store(true, Ordering::Release);
+                scopeguard::ScopeGuard::into_inner(guard);
+            }
+            self.complete_dispatch_publication(
+                publication,
+                pending.iter().map(|item| &item.info),
+                false,
+            );
+        } else {
+            // Empty when the detached drain owns the claim; dropping a
+            // live guard abandons it so redelivery can publish again.
+            drop(publication);
+        }
+        if accepted {
+            PendingCommitOutcome::DELIVERED
+        } else {
+            PendingCommitOutcome::BUFFERED
+        }
     }
 
-    fn acknowledge_pending_delivery(self: &Arc<Self>, item: &PendingDelivery) {
+    /// Publish one committed batch inside a guaranteed section and wait for
+    /// every interested mailbox to accept it.
+    ///
+    /// When the bounded wait times out, the detached drain owns both the
+    /// acceptance signal and, if the caller hands it over, the
+    /// publication guard: late acceptance must complete the dispatch
+    /// claim, or a redelivery after a lost receipt duplicates a message
+    /// the consumer already accepted. Synchronous outcomes leave the
+    /// guard with the caller. The journal caller passes `None` because
+    /// its cleanup task completes the claim instead.
+    #[inline(never)]
+    async fn publish_pending_messages_guaranteed(
+        self: &Arc<Self>,
+        items: Arc<[InboundMessage]>,
+        origin: BatchOrigin,
+        hook_committed: bool,
+        ack_tx: Option<futures::channel::oneshot::Sender<Option<bool>>>,
+        publication: Option<(&mut PublicationGuard, &[PendingDelivery])>,
+    ) -> (
+        wacore::types::events::SectionDrain,
+        Option<futures::channel::oneshot::Sender<Option<bool>>>,
+    ) {
+        if items.is_empty() {
+            return (wacore::types::events::SectionDrain::Accepted, ack_tx);
+        }
+        let section = self.core.event_bus.begin_guaranteed_section();
+        self.publish_pending_messages(items, origin, hook_committed);
+        let mut section = section;
+        match section.completed_outcome() {
+            Some(outcome @ wacore::types::events::SectionDrain::Accepted) => (outcome, ack_tx),
+            Some(outcome @ wacore::types::events::SectionDrain::Dropped) => (outcome, ack_tx),
+            _ => {
+                let outcome = self
+                    .drain_guaranteed_section_bounded_outcome(
+                        &mut section,
+                        std::time::Duration::from_secs(1),
+                        true,
+                    )
+                    .await;
+                if outcome == wacore::types::events::SectionDrain::Waiting {
+                    // Weak: a detached drain must not keep the client
+                    // alive past the host dropping its last reference.
+                    let client = Arc::downgrade(self);
+                    let (publication, infos) = match publication {
+                        Some((guard, pending)) => (
+                            Some(std::mem::take(guard)),
+                            pending.iter().map(|item| Arc::clone(&item.info)).collect(),
+                        ),
+                        None => (None, Vec::new()),
+                    };
+                    // Tracked by the outbound flush scope when it
+                    // still accepts work: shutdown must wait this
+                    // drain (and the acknowledgement it gates) before
+                    // closing the socket. A scope already closed by a
+                    // pause or reconnect must not silently drop the
+                    // publisher, so the drain runs detached then.
+                    let guard = self.outbound_flush.try_track();
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        let _guard = guard;
+                        let mut ack_tx = ack_tx;
+                        let mut section = section;
+                        let mut publication = publication;
+                        loop {
+                            let Some(client) = client.upgrade() else {
+                                return;
+                            };
+                            if client.shutdown_signal().is_fired() {
+                                // One final bounded attempt inside
+                                // the shutdown flush window: a
+                                // consumer draining during shutdown
+                                // still accepts, and only a mailbox
+                                // that stays full withholds the
+                                // receipt for redelivery. Shutdown
+                                // itself is not acceptance, so the
+                                // claim completes only on Accepted;
+                                // otherwise the guard drops
+                                // uncompleted and redelivery may
+                                // publish again.
+                                let outcome = client
+                                    .drain_guaranteed_section_bounded_outcome(
+                                        &mut section,
+                                        std::time::Duration::from_secs(1),
+                                        true,
+                                    )
+                                    .await;
+                                if outcome == wacore::types::events::SectionDrain::Accepted
+                                    && let Some(publication) = publication.take()
+                                {
+                                    client.complete_dispatch_publication(
+                                        publication,
+                                        infos.iter(),
+                                        false,
+                                    );
+                                }
+                                if let Some(tx) = ack_tx.take() {
+                                    let _ = tx.send(Some(
+                                        outcome == wacore::types::events::SectionDrain::Accepted,
+                                    ));
+                                }
+                                return;
+                            }
+                            match client
+                                .drain_guaranteed_section_bounded_outcome(
+                                    &mut section,
+                                    std::time::Duration::from_secs(5),
+                                    false,
+                                )
+                                .await
+                            {
+                                wacore::types::events::SectionDrain::Accepted => {
+                                    // Complete before signalling: the
+                                    // receipt and any redelivery race
+                                    // the claim, not the mailbox.
+                                    if let Some(publication) = publication.take() {
+                                        client.complete_dispatch_publication(
+                                            publication,
+                                            infos.iter(),
+                                            false,
+                                        );
+                                    }
+                                    if let Some(tx) = ack_tx.take() {
+                                        let _ = tx.send(Some(true));
+                                    }
+                                    return;
+                                }
+                                wacore::types::events::SectionDrain::Dropped => {
+                                    if let Some(tx) = ack_tx.take() {
+                                        let _ = tx.send(Some(false));
+                                    }
+                                    return;
+                                }
+                                wacore::types::events::SectionDrain::Waiting => {}
+                            }
+                            // Yield between retries: a shutdown
+                            // drain returns immediately, and this
+                            // loop must never spin a worker.
+                            let runtime = client.runtime.clone();
+                            drop(client);
+                            runtime.sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }));
+                    (outcome, None)
+                } else {
+                    (outcome, ack_tx)
+                }
+            }
+        }
+    }
+
+    /// Acknowledge every entry of a committed batch, deduplicating the
+    /// receipt stanzas a multipart batch would otherwise repeat. The
+    /// single-entry batch skips the dedup set entirely.
+    #[inline(never)]
+    fn acknowledge_pending_batch(self: &Arc<Self>, pending: &[PendingDelivery], acknowledge: bool) {
+        match pending {
+            [] => {}
+            [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
+            entries => {
+                let mut sent = Some(std::collections::HashSet::with_capacity(entries.len()));
+                for item in entries {
+                    self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
+                }
+            }
+        }
+    }
+
+    /// Fail the receipt scopes of a batch whose publication was not
+    /// accepted, so no receipt is marshaled for an unseen message.
+    #[inline(never)]
+    fn fail_pending_receipt_scopes(pending: &[PendingDelivery]) {
+        for item in pending {
+            if item.receipt_pending
+                && let Some(scope) = &item.receipt
+            {
+                scope.delivery_dropped();
+            }
+        }
+    }
+
+    fn acknowledge_pending_delivery(
+        self: &Arc<Self>,
+        item: &PendingDelivery,
+        acknowledge: bool,
+        sent: &mut Option<std::collections::HashSet<DispatchKey>>,
+    ) {
         // The scope belongs to this arrival, including after cancellation.
         // Never redirect a late commit into another attempt's scope.
-        match &item.receipt {
-            Some(scope) if scope.defer() => {}
-            Some(_) => self.ack_received_message_unscoped(&item.info),
-            None => self.ack_received_message(&item.info),
+        let send = match &item.receipt {
+            Some(scope) if item.receipt_pending => scope.delivery_committed(acknowledge),
+            Some(scope) => acknowledge && !scope.defer(),
+            None => {
+                if acknowledge
+                    && sent
+                        .as_mut()
+                        .is_none_or(|sent| sent.insert(Self::dispatch_key(&item.info)))
+                {
+                    self.ack_received_message(&item.info);
+                }
+                false
+            }
+        };
+        if send
+            && sent
+                .as_mut()
+                .is_none_or(|sent| sent.insert(Self::dispatch_key(&item.info)))
+        {
+            self.ack_received_message_unscoped(&item.info);
         }
     }
 
@@ -2238,16 +2953,79 @@ impl Client {
         origin: BatchOrigin,
         hook_committed: bool,
     ) {
-        if !items.is_empty() {
-            self.core.event_bus.dispatch(Event::Messages(
-                MessageBatch::builder()
-                    .messages(items)
-                    .origin(origin)
-                    .hook_committed(hook_committed)
-                    .build(),
-            ));
+        if items.is_empty() {
+            return;
+        }
+        self.core.event_bus.dispatch(Event::Messages(
+            MessageBatch::builder()
+                .messages(items.clone())
+                .origin(origin)
+                .hook_committed(hook_committed)
+                .build(),
+        ));
+        // Typed events ride the same commit as `Event::Messages`, so a
+        // duplicate the probe suppresses or a message whose commit failed
+        // never surfaces one. Emitting from the plaintext handler would
+        // publish before either gate.
+        for item in items.iter() {
+            if let Some(update) = chat_theme_update(item) {
+                self.core.event_bus.dispatch(update);
+            }
         }
     }
+}
+
+/// The typed event for a committed `CHAT_THEME_SETTING` protocol message,
+/// or `None` for every other message.
+///
+/// Shared themes exist for DMs and groups only. A status stanza can carry a
+/// group chat in `source.chat`, so it is excluded by the stanza flag rather
+/// than by the chat JID.
+pub(crate) fn chat_theme_update(item: &InboundMessage) -> Option<Event> {
+    let info = &item.info;
+    if info.is_status_stanza {
+        return None;
+    }
+    let chat = &info.source.chat;
+    if !(chat.is_group() || chat.server.is_pn_family() || chat.server.is_lid_family()) {
+        return None;
+    }
+    // The ordinary receive path unwraps `device_sent_message` before the
+    // commit batcher, but PDO recovery hands over the raw recovered message,
+    // so a self-sent theme can still arrive wrapped. Look through the
+    // wrapper instead of requiring every publisher to unwrap first.
+    let protocol = item.message.protocol_message.as_option().or_else(|| {
+        item.message
+            .device_sent_message
+            .as_option()?
+            .message
+            .as_option()?
+            .protocol_message
+            .as_option()
+    });
+    let setting = protocol
+        .filter(|protocol| {
+            protocol.r#type == Some(wa::message::protocol_message::Type::ChatThemeSetting)
+        })?
+        .chat_theme_setting
+        .as_option()?;
+    let clear_theme = setting.clear_theme == Some(true);
+    Some(Event::ChatThemeUpdate(Box::new(
+        wacore::types::events::ChatThemeUpdate::builder()
+            .chat(chat.clone())
+            .sender(info.source.sender.clone())
+            .message_id(info.id.clone())
+            .timestamp(info.timestamp)
+            .maybe_setting_timestamp_ms(setting.setting_timestamp_ms)
+            .clear_theme(clear_theme)
+            .maybe_theme(
+                (!clear_theme)
+                    .then(|| wacore::types::chat_theme::ChatTheme::from_proto(setting))
+                    .flatten(),
+            )
+            .is_from_me(info.source.is_from_me)
+            .build(),
+    )))
 }
 
 #[cfg(test)]
@@ -2257,6 +3035,7 @@ mod tests {
     use crate::types::durability_hook::InboundDurabilityHook;
     use crate::types::message::{MessageInfo, MessageSource};
     use std::sync::Mutex;
+    use std::time::Duration;
     use wacore::types::events::ChannelEventHandler;
 
     struct RecordingHook {
@@ -2295,6 +3074,66 @@ mod tests {
                 ..Default::default()
             }))
             .build()
+    }
+
+    fn chat_theme_item(chat: &str, is_status_stanza: bool) -> InboundMessage {
+        InboundMessage::builder()
+            .message(Arc::new({
+                let mut message = wa::Message::default();
+                message.protocol_message = waproto::protobuf::MessageField::some({
+                    let mut protocol = wa::message::ProtocolMessage::default();
+                    protocol.r#type = Some(wa::message::protocol_message::Type::ChatThemeSetting);
+                    protocol.chat_theme_setting = waproto::protobuf::MessageField::some({
+                        let mut setting = wa::message::ChatThemeSetting::default();
+                        setting.color_scheme_id = Some("Emerald".into());
+                        setting
+                    });
+                    protocol
+                });
+                message
+            }))
+            .info(Arc::new(MessageInfo {
+                id: "THEME".into(),
+                source: MessageSource {
+                    chat: chat.parse().unwrap(),
+                    sender: "200@s.whatsapp.net".parse().unwrap(),
+                    ..Default::default()
+                },
+                is_status_stanza,
+                ..Default::default()
+            }))
+            .build()
+    }
+
+    #[test]
+    fn chat_theme_update_requires_a_dm_or_group_setting() {
+        let Some(Event::ChatThemeUpdate(update)) =
+            chat_theme_update(&chat_theme_item("100@g.us", false))
+        else {
+            panic!("a group setting must dispatch");
+        };
+        assert_eq!(update.message_id.as_str(), "THEME");
+        let group: Jid = "100@g.us".parse().unwrap();
+        assert_eq!(update.chat, group);
+        assert!(!update.clear_theme);
+        assert!(update.theme.is_some());
+
+        // PDO recovery does not unwrap `device_sent_message`, so a self-sent
+        // setting can reach here still wrapped.
+        let mut wrapped = chat_theme_item("100@g.us", false);
+        wrapped.message = Arc::new(wacore::messages::wrap_device_sent(
+            (*wrapped.message).clone(),
+            "100@g.us".into(),
+        ));
+        assert!(matches!(
+            chat_theme_update(&wrapped),
+            Some(Event::ChatThemeUpdate(_))
+        ));
+
+        // A group status carries a group chat but changes no chat's theme.
+        assert!(chat_theme_update(&chat_theme_item("100@g.us", true)).is_none());
+        assert!(chat_theme_update(&chat_theme_item("100@newsletter", false)).is_none());
+        assert!(chat_theme_update(&item("plain text")).is_none());
     }
 
     #[derive(Clone, Copy)]
@@ -2866,7 +3705,7 @@ mod tests {
                     .build()])
                 .build();
             tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                Duration::from_secs(5),
                 client.process_node(node_to_owned_ref(&node)),
             )
             .await
@@ -3147,7 +3986,7 @@ mod tests {
                 }
             });
             if cancel {
-                tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+                tokio::time::timeout(Duration::from_secs(5), gate.wait())
                     .await
                     .unwrap();
                 worker.abort();
@@ -3262,7 +4101,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
             .await
             .unwrap();
         worker.abort();
@@ -3432,7 +4271,7 @@ mod tests {
                         .await
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+            tokio::time::timeout(Duration::from_secs(5), gate.wait())
                 .await
                 .unwrap();
             worker.abort();
@@ -3764,6 +4603,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_dispatch_without_a_journal_keeps_dedup_but_no_producer() {
+        let client = create_test_client_with_failing_http("no_journal_producer").await;
+        assert!(!client.inbound_journal_enabled());
+        let mut delivery = PendingDelivery::from(item("LIVE"));
+        let info = Arc::clone(&delivery.info);
+        delivery.origin = Some(raw_pending::DeliveryOrigin {
+            stanza: raw_pending::StanzaOrigin::new(),
+            position: 0,
+        });
+        let outcome = client
+            .commit_pending_batch_result(vec![delivery].into(), BatchOrigin::Live, None, false)
+            .await;
+        assert!(outcome.delivered);
+        let claim = client
+            .dispatched_messages
+            .get(&Client::dispatch_key(&info))
+            .unwrap();
+        assert!(claim.has_deliveries());
+        assert!(
+            claim
+                .payloads
+                .iter()
+                .all(|payload| payload.producer.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn late_mailbox_acceptance_without_a_journal_completes_the_dispatch_claim() {
+        use wacore::types::events::EventInterest;
+
+        let client = create_test_client_with_failing_http("no_journal_late_accept").await;
+        assert!(!client.inbound_journal_enabled());
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let first = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(item("FIRST"))].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(first.delivered, "first batch fills the mailbox");
+        // The mailbox stays full past the bounded publication wait, so
+        // this commit returns undelivered and the detached drain owns
+        // the acceptance.
+        let late_item = item("LATE");
+        let info = Arc::clone(&late_item.info);
+        let message = Arc::clone(&late_item.message);
+        let late = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(late_item)].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(!late.delivered, "publication timed out on the full mailbox");
+        let event = receiver.recv().await.expect("first event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["FIRST"]
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("detached drain delivers after space frees")
+            .expect("late event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["LATE"]
+        );
+        let mut completed = false;
+        for _ in 0..10_000 {
+            completed = client
+                .dispatched_messages
+                .get(&Client::dispatch_key(&info))
+                .is_some_and(|claim| {
+                    claim
+                        .payloads
+                        .iter()
+                        .all(|payload| payload.publication.state() == PUBLICATION_COMPLETE)
+                });
+            if completed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(completed, "late acceptance completes the dispatch claim");
+        assert!(matches!(
+            client.probe_message_dispatch(&info, &message, None).await,
+            ProbeOutcome::Suppress { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_acceptance_after_reconnect_clears_failed_publication_copy() {
+        use wacore::types::events::EventInterest;
+
+        let client = create_test_client_with_failing_http("no_journal_late_reconnect").await;
+        assert!(!client.inbound_journal_enabled());
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let first = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(item("FIRST"))].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(first.delivered, "first batch fills the mailbox");
+        let late_item = item("LATE");
+        let info = Arc::clone(&late_item.info);
+        let late = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(late_item)].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(!late.delivered, "publication timed out on the full mailbox");
+        let retained = client.inbound_commit_batch.take_failed_publication(&info);
+        assert_eq!(
+            retained.len(),
+            1,
+            "the unaccepted copy is retained for redelivery"
+        );
+        // Taking it above was only the observation; put it back so the
+        // acceptance path below is what has to clear it.
+        client
+            .inbound_commit_batch
+            .retain_failed_publication(&retained);
+        // The reconnect lands before the mailbox frees.
+        client.notify_connection_shutdown();
+        client.reset_connection_shutdown();
+        let event = receiver.recv().await.expect("first event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["FIRST"]
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("detached drain delivers after space frees")
+            .expect("late event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["LATE"]
+        );
+        // The ack task settles after acceptance; its connection check
+        // withholds the receipt, and the copy must already be gone.
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert!(
+            client
+                .inbound_commit_batch
+                .take_failed_publication(&info)
+                .is_empty(),
+            "accepted plaintext must not replay on redelivery"
+        );
+        assert!(
+            !client.ack_or_replay_to_hook(&info).await,
+            "redelivery acks instead of replaying the accepted copy"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "no duplicate publication on redelivery"
+        );
+    }
+
+    #[tokio::test]
     async fn raw_pending_origin_preserves_parts_but_collapses_retry_projection() {
         let client = create_test_client_with_failing_http("raw_origin_dedup").await;
         let first = raw_pending::StanzaOrigin::new();
@@ -3784,6 +4805,7 @@ mod tests {
                 receipt: None,
                 storage_sender: None,
                 consumer_claimed: false,
+                receipt_pending: false,
                 origin: Some(raw_pending::DeliveryOrigin {
                     stanza: origin,
                     position,
@@ -3823,6 +4845,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: claimed,
+            receipt_pending: false,
             origin: None,
         };
         let outcome = client
@@ -4251,7 +5274,7 @@ mod tests {
             if !client.inbound_commit_batch.is_active() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(
             !client.inbound_commit_batch.is_active(),
@@ -4435,7 +5458,7 @@ mod tests {
         );
         assert!(client.inbound_commit_batch.live_transition_pending());
         assert!(client.inbound_commit_batch.is_active());
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 1);
+        assert_eq!(client.offline_receipt_buffer_len(), 1);
         client
             .inbound_commit_batch
             .fail_flushes
@@ -4447,7 +5470,7 @@ mod tests {
         );
         assert!(!client.inbound_commit_batch.live_transition_pending());
         assert!(!client.inbound_commit_batch.is_active());
-        assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
+        assert!(client.offline_receipt_buffer_len() == 0);
     }
 
     // WA Web createSnapshot flushes aggregate offline receipts per snapshot;
@@ -4461,7 +5484,7 @@ mod tests {
         // Batcher active → the receipt buffers instead of going 1:1.
         let buffered = item("R1").info;
         assert!(client.try_buffer_offline_receipt(&buffered));
-        assert_eq!(client.offline_receipt_buffer.lock().expect("buf").len(), 1);
+        assert_eq!(client.offline_receipt_buffer_len(), 1);
 
         client.commit_or_batch_inbound(item("D1"), false).await;
         assert!(
@@ -4471,11 +5494,7 @@ mod tests {
             "the drain batch must commit durably"
         );
         assert!(
-            client
-                .offline_receipt_buffer
-                .lock()
-                .expect("buf")
-                .is_empty(),
+            client.offline_receipt_buffer_len() == 0,
             "a durable drain commit flushes the buffered offline receipts per snapshot"
         );
     }
@@ -4530,6 +5549,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            receipt_pending: false,
             origin: Some(raw_pending::DeliveryOrigin {
                 stanza: raw_pending::StanzaOrigin::new(),
                 position: 0,

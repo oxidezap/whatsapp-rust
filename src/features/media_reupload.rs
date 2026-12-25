@@ -23,7 +23,6 @@ const MEDIA_REUPLOAD_CONCURRENCY: usize = 32;
 
 /// The bounded phase in which a reupload stopped making progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum MediaReuploadPhase {
     /// Sending the receipt and waiting for its correlated ACK share one budget.
     SendAndAck,
@@ -34,7 +33,6 @@ pub enum MediaReuploadPhase {
 /// Failure of a media reupload. Shared operations preserve the original cause
 /// for every subscriber, including transport and parsing failures.
 #[derive(Clone)]
-#[non_exhaustive]
 pub enum MediaReuploadError {
     Client(Arc<ClientError>),
     /// Reupload requires the local account's LID. There is no PN fallback.

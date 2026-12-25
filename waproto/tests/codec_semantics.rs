@@ -122,6 +122,41 @@ fn repeated_message_view_error_preserves_free_and_full_capacity() {
 
 #[test]
 #[allow(clippy::disallowed_methods)]
+fn sparse_message_preserves_nested_lengths_across_field_groups() {
+    use waproto::protobuf::{ViewEncode as _, encoding::put_bytes_field};
+    use waproto::whatsapp::{Message, MessageView};
+
+    let mut wire = Vec::new();
+    put_bytes_field(1, b"", &mut wire);
+    // Each FutureProofMessage contributes two cached sizes. Vary lengths across
+    // the one-byte boundary and spill past the inline cache before the last field.
+    for (number, len) in [
+        (37, 1),
+        (40, 126),
+        (53, 127),
+        (55, 128),
+        (58, 129),
+        (62, 3),
+        (67, 4),
+        (85, 5),
+        (137, 6),
+    ] {
+        let mut inner = Vec::new();
+        put_bytes_field(1, &vec![b'x'; len], &mut inner);
+        let mut wrapper = Vec::new();
+        put_bytes_field(1, &inner, &mut wrapper);
+        put_bytes_field(number, &wrapper, &mut wire);
+    }
+    put_bytes_field(141, b"", &mut wire);
+
+    let message = Message::decode_from_slice(&wire).unwrap();
+    let view = MessageView::decode_view(&wire).unwrap();
+    assert_eq!(message.encode_to_vec(), wire);
+    assert_eq!(view.encode_to_vec(), wire);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
 fn nested_message_maps_encode_with_consistent_size_cache() {
     use waproto::protobuf::{SizeCache, ViewEncode as _};
     use waproto::whatsapp::{Config, ConfigView, Field};

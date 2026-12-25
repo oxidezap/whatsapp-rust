@@ -57,14 +57,16 @@ pub(crate) fn should_rotate_signed_pre_key(last_rotation_ms: i64, now_ms: i64) -
 ///
 /// A rejection the server actually issued costs a round trip it will charge
 /// again on every reconnect, so it consumes the cadence; only a transient fault
-/// earns the shorter retry. An error that never reached the server (transport,
-/// encode, parse) may still have been accepted, so it stays on the per-connect
-/// retry that converges the staged key.
+/// earns the shorter retry. Code 0 is the parser's unknown fallback (absent,
+/// unparseable, or out of range), not a verdict, so it takes the transient
+/// retry instead of silently consuming the cadence. An error that never
+/// reached the server (transport, encode, parse) may still have been accepted,
+/// so it stays on the per-connect retry that converges the staged key.
 pub(crate) fn rotation_timestamp_after_failed_upload(now_ms: i64, error: &IqError) -> Option<i64> {
     let IqError::ServerError { code, .. } = error else {
         return None;
     };
-    let scheduled = if *code < 500 {
+    let scheduled = if (1..500).contains(code) {
         now_ms
     } else {
         // Expressed as a backdated cadence so the retry delay stays a property of
@@ -406,11 +408,12 @@ mod tests {
             );
         }
 
-        // Transient server fault: shorter retry, expressed as a backdated
-        // cadence so `should_rotate_signed_pre_key` needs no second field.
+        // Transient server fault, and the unknown-code fallback: shorter
+        // retry, expressed as a backdated cadence so
+        // `should_rotate_signed_pre_key` needs no second field.
         let backoff_ts =
             NOW - SIGNED_PRE_KEY_ROTATION_INTERVAL_MS + SIGNED_PRE_KEY_SERVER_ERROR_BACKOFF_MS;
-        for code in [500, 503, 599] {
+        for code in [0, 500, 503, 599] {
             assert_eq!(
                 rotation_timestamp_after_failed_upload(NOW, &server_error(code)),
                 Some(backoff_ts),

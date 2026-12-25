@@ -4,12 +4,62 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use wacore::runtime::ShutdownSignal;
 
+/// Account binding a scoped device refresh was claimed under: the
+/// effective paired identity, the pending-sync binding epoch, and the
+/// manager account revision. Carried through send admission so a
+/// query waiting for socket queue capacity cannot enter the queue
+/// after the managed account changed under the same socket.
+#[derive(Clone)]
+pub(crate) struct AccountBinding {
+    pub(crate) account: Option<wacore_binary::Jid>,
+    pub(crate) epoch: u64,
+    pub(crate) account_revision: u64,
+}
+
 /// A socket and shutdown signal captured from one authenticated connection.
 pub(crate) struct BoundConnection<'a> {
     pub(crate) client: &'a Client,
     pub(crate) generation: u64,
     pub(crate) socket: Weak<NoiseSocket>,
     pub(crate) shutdown: ShutdownSignal,
+    pub(crate) account_binding: Option<AccountBinding>,
+}
+
+/// Owned snapshot of one connection's generation, socket, and shutdown
+/// signal, captured at dispatch for detached work. The weak socket
+/// keeps a retired socket from being sent on after replacement.
+#[derive(Clone)]
+pub(crate) struct OwnedBoundConnection {
+    pub(crate) generation: u64,
+    pub(crate) socket: Weak<NoiseSocket>,
+    pub(crate) shutdown: ShutdownSignal,
+    pub(crate) account_binding: Option<AccountBinding>,
+}
+
+impl OwnedBoundConnection {
+    pub(crate) fn capture(
+        client: &Client,
+        generation: u64,
+        shutdown: ShutdownSignal,
+    ) -> Option<Self> {
+        let socket = client.get_noise_socket().ok()?;
+        Some(Self {
+            generation,
+            socket: Arc::downgrade(&socket),
+            shutdown,
+            account_binding: None,
+        })
+    }
+
+    pub(crate) fn bind<'a>(&self, client: &'a Client) -> BoundConnection<'a> {
+        BoundConnection {
+            client,
+            generation: self.generation,
+            socket: self.socket.clone(),
+            shutdown: self.shutdown.clone(),
+            account_binding: self.account_binding.clone(),
+        }
+    }
 }
 
 impl Client {
@@ -25,6 +75,7 @@ impl Client {
             generation,
             socket: Arc::downgrade(&socket),
             shutdown,
+            account_binding: None,
         };
         scope.ensure_current()?;
         Ok(scope)
@@ -44,9 +95,66 @@ impl BoundConnection<'_> {
                 .client
                 .get_noise_socket()
                 .is_ok_and(|current| Arc::ptr_eq(&current, &socket))
+            || !self.account_binding_current()
         {
             return Err(ClientError::StaleConnectionGeneration);
         }
         Ok(())
+    }
+
+    /// Whether the binding still matches the identity and revision
+    /// under a held published-snapshot guard. Send admission checks
+    /// this inside the guard so no paired-identity publication can
+    /// land between the check and the queue insertion it fences.
+    pub(crate) fn account_binding_matches(
+        &self,
+        snapshot: &crate::store::persistence_manager::PublishedSnapshot<'_>,
+    ) -> bool {
+        match &self.account_binding {
+            None => true,
+            Some(binding) => {
+                let account = crate::store::persistence_manager::effective_paired_identity(
+                    snapshot.device().pn.as_ref(),
+                    snapshot.device().lid.as_ref(),
+                )
+                .map(|jid| jid.to_non_ad());
+                account.as_ref() == binding.account.as_ref()
+                    && snapshot.account_revision() == binding.account_revision
+            }
+        }
+    }
+
+    pub(crate) fn account_binding_current(&self) -> bool {
+        match &self.account_binding {
+            None => true,
+            Some(binding) => self.client.device_sync_binding_current(
+                &binding.account,
+                binding.epoch,
+                binding.account_revision,
+            ),
+        }
+    }
+
+    /// Completes when the account binding retires. Each round
+    /// registers on the snapshot publication notification before
+    /// checking, so an account change landing in between is seen by
+    /// that check; unrelated publications rearm and keep waiting.
+    /// Callers race this against socket queue admission: whichever
+    /// completes first decides, so a grant that lands while the
+    /// binding is still current is admitted and a retirement that
+    /// lands first keeps the frame out of the queue. Without a
+    /// binding this never completes.
+    pub(crate) async fn wait_account_binding_retired(&self) {
+        if self.account_binding.is_none() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        loop {
+            let changed = self.client.persistence_manager.save_notification().listen();
+            if !self.account_binding_current() {
+                return;
+            }
+            changed.await;
+        }
     }
 }

@@ -17,15 +17,37 @@ macro_rules! forward_methods {
         where $($lt: 'async_trait,)+ Self: 'async_trait {
             Box::pin(async move {
                 self.before_call(stringify!($method)).await;
-                if let Some((method, failing)) = &self.fail_before_method
-                    && *method == stringify!($method)
-                    && failing.load(std::sync::atomic::Ordering::Relaxed)
+                if self.force_no_device_account_types
+                    && matches!(
+                        stringify!($method),
+                        "get_device_account_type"
+                            | "get_device_account_types"
+                            | "update_device_list_with_account_type"
+                            | "update_device_lists_with_account_types"
+                    )
                 {
+                    self.typed_account_type_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(wacore::store::error::StoreError::Validation(
+                        "typed account-type call on unsupported backend probe".into(),
+                    ));
+                }
+                if stringify!($method) == "get_sent_message" && self.unsupported_get_sent_message {
+                    return Err(wacore::store::error::StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "synthetic take-only backend",
+                    )));
+                }
+                if self.should_fail_before(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
                 }
                 let result = self.backend.$method($($arg),*).await;
                 self.before_call(concat!("after:", stringify!($method))).await;
-                if self.fail_after_method == Some(stringify!($method)) {
+                if self.gate_method == concat!("after:", stringify!($method)) {
+                    self.after_gate_exits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if self.should_fail_after(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
                 }
                 result
@@ -91,6 +113,7 @@ macro_rules! forward_domains {
                 fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;
                 fn put_session<'s, 'a, 'b>(this: &'s Self, address: &'a str, session: &'b [u8]) -> Result<()>;
                 fn put_sessions_batch<'s, 'a>(this: &'s Self, sessions: &'a [(Arc<str>, Bytes)]) -> Result<()>;
+                fn put_sessions_and_retire_kyber_prekeys<'s, 'a, 'b>(this: &'s Self, sessions: &'a [(Arc<str>, Bytes)], consumed: &'b [u32]) -> Result<()>;
                 fn get_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<Vec<(Arc<str>, Bytes)>>;
                 fn delete_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
@@ -114,6 +137,22 @@ macro_rules! forward_domains {
                 fn get_sender_key<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Vec<u8>>>;
                 fn delete_sender_key<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_sender_keys_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
+                fn store_kyber_prekeys<'s, 'a>(this: &'s Self, keys: &'a [KyberPreKeyRow]) -> Result<()>;
+                fn load_kyber_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<KyberPreKeyRow>>;
+                fn mark_kyber_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
+                fn remove_kyber_prekeys<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
+                fn load_latest_kyber_last_resort<'s>(this: &'s Self, uploaded: bool) -> Result<Option<KyberPreKeyRow>>;
+                fn reserve_kyber_prekey_ids<'s>(this: &'s Self, count: u32) -> Result<u32>;
+                fn load_kyber_set_plan<'s>(this: &'s Self) -> Result<Option<wacore::store::traits::KyberSetPlan>>;
+                fn set_kyber_set_plan<'s>(this: &'s Self, plan: Option<wacore::store::traits::KyberSetPlan>) -> Result<()>;
+                fn load_pq_migrated<'s>(this: &'s Self) -> Result<bool>;
+                fn set_pq_migrated<'s>(this: &'s Self, migrated: bool) -> Result<()>;
+            }
+            fn supports_atomic_kyber_retirement(&self) -> bool {
+                self.backend.supports_atomic_kyber_retirement()
+            }
+            fn supports_kyber_prekeys(&self) -> bool {
+                self.backend.supports_kyber_prekeys()
             }
         }
         impl AppSyncStore for $owner {
@@ -134,6 +173,118 @@ macro_rules! forward_domains {
                 fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
                 fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
+                fn read_all_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
+            }
+            fn commit_app_state_with_directory<'s, 'a, 'b, 'c, 'async_trait>(
+                &'s self,
+                name: &'a str,
+                state: HashState,
+                commit: wacore::store::traits::AppStateCommit<'b>,
+                label_commit: Option<wacore::types::labels::LabelCommit<'c>>,
+                directory: Option<Vec<u8>>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                'c: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("commit_app_state_with_directory").await;
+                    if self.should_fail_before("commit_app_state_with_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    // Legacy modelling: cursor and labels advance, the
+                    // directory payload is discarded. The leased commit
+                    // reaches this method through the trait default.
+                    let directory = if self
+                        .drop_directory
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        None
+                    } else {
+                        directory
+                    };
+                    let result = self
+                        .backend
+                        .commit_app_state_with_directory(name, state, commit, label_commit, directory)
+                        .await;
+                    self.before_call("after:commit_app_state_with_directory")
+                        .await;
+                    if self.fail_after_method == Some("commit_app_state_with_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn read_business_directory<'s, 'async_trait>(
+                &'s self,
+            ) -> BoxFuture<'async_trait, Result<Option<Vec<u8>>>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("read_business_directory").await;
+                    if self.should_fail_before("read_business_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if self
+                        .fail_before_reads
+                        .as_ref()
+                        .is_some_and(|failing| failing.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before directory read",
+                        )));
+                    }
+                    if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    self.backend.read_business_directory().await
+                })
+            }
+            fn replace_business_directory_if_match<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                expected: &'a [u8],
+                replacement: &'b [u8],
+            ) -> BoxFuture<'async_trait, Result<bool>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("replace_business_directory_if_match").await;
+                    if self.should_fail_before("replace_business_directory_if_match") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    let result = self
+                        .backend
+                        .replace_business_directory_if_match(expected, replacement)
+                        .await;
+                    self.before_call("after:replace_business_directory_if_match")
+                        .await;
+                    if self.fail_after_method == Some("replace_business_directory_if_match") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
         }
         impl ProtocolStore for $owner {
@@ -141,11 +292,45 @@ macro_rules! forward_domains {
             fn clock(&self) -> Option<&Arc<dyn wacore::time::Clock>> {
                 self.backend.clock()
             }
+            fn supports_device_account_types(&self) -> bool {
+                self.backend.supports_device_account_types()
+                    && !self.force_no_device_account_types
+            }
+            fn supports_signal_address_enumeration(&self) -> bool {
+                self.backend.supports_signal_address_enumeration()
+                    && !self.force_no_signal_enumeration
+            }
+            fn put_group_metadata<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                group_jid: &'a str,
+                blob: &'b [u8],
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("put_group_metadata").await;
+                    if self.should_fail_before("put_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
+                    }
+                    if self.noop_group_metadata_put {
+                        return Ok(());
+                    }
+                    let result = self.backend.put_group_metadata(group_jid, blob).await;
+                    self.before_call("after:put_group_metadata").await;
+                    if self.fail_after_method == Some("put_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
+                    }
+                    result
+                })
+            }
             forward_methods! {
                 fn get_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Vec<(String, bool)>>;
                 fn set_sender_key_status<'s, 'a, 'b, 'c>(this: &'s Self, group_jid: &'a str, entries: &'b [(&'c str, bool)]) -> Result<()>;
                 fn clear_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
-                fn delete_sender_key_device_rows<'s, 'a, 'b>(this: &'s Self, device_jids: &'a [&'b str]) -> Result<()>;
                 fn clear_all_sender_key_devices<'s>(this: &'s Self) -> Result<()>;
                 fn get_lid_mapping<'s, 'a>(this: &'s Self, lid: &'a str) -> Result<Option<LidPnMappingEntry>>;
                 fn get_pn_mapping<'s, 'a>(this: &'s Self, phone: &'a str) -> Result<Option<LidPnMappingEntry>>;
@@ -157,13 +342,15 @@ macro_rules! forward_domains {
                 fn delete_base_key<'s, 'a, 'b>(this: &'s Self, address: &'a str, message_id: &'b str) -> Result<()>;
                 fn delete_expired_base_keys<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
                 fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
-                fn update_device_lists<'s>(this: &'s Self, records: Vec<DeviceListRecord>) -> Result<()>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
-                fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
+                fn get_device_account_type<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<waproto::whatsapp::ADVEncryptionType>>;
+                fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
+                fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
-                fn put_group_metadata<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, blob: &'b [u8]) -> Result<()>;
-                fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
+                fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
+                fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<[u8; 16]>>;
+                fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<bool>;
                 fn get_tc_token<'s, 'a>(this: &'s Self, jid: &'a str) -> Result<Option<TcTokenEntry>>;
                 fn get_tc_tokens<'s, 'a>(this: &'s Self, jids: &'a [String]) -> Result<Vec<Option<TcTokenEntry>>>;
                 fn put_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, entry: &'b TcTokenEntry) -> Result<()>;
@@ -186,14 +373,246 @@ macro_rules! forward_domains {
                 fn store_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, rows: &'a [PendingInboundRow<'b>]) -> Result<()>;
                 fn delete_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, keys: &'a [PendingInboundKey<'b>]) -> Result<()>;
             }
+            fn delete_group_metadata<'s, 'a, 'async_trait>(
+                &'s self,
+                group_jid: &'a str,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_group_metadata").await;
+                    if self.should_fail_before("delete_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = if self
+                        .noop_group_delete
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        Ok(())
+                    } else {
+                        self.backend.delete_group_metadata(group_jid).await
+                    };
+                    self.before_call("after:delete_group_metadata").await;
+                    if self.should_fail_after("delete_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn delete_sender_key_device_rows<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                device_jids: &'a [&'b str],
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_sender_key_device_rows").await;
+                    if self.should_fail_before("delete_sender_key_device_rows") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if let Some((needle, failing)) = &self.fail_sender_key_delete_for
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                        && device_jids.iter().any(|jid| jid.contains(needle.as_str()))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.delete_sender_key_device_rows(device_jids).await;
+                    self.before_call("after:delete_sender_key_device_rows").await;
+                    if self.fail_after_method == Some("delete_sender_key_device_rows") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn delete_devices<'s, 'a, 'async_trait>(
+                &'s self,
+                user: &'a str,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_devices").await;
+                    if self.should_fail_before("delete_devices") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if let Some((needle, failing)) = &self.fail_delete_devices_for
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                        && user.contains(needle.as_str())
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.delete_devices(user).await;
+                    self.before_call("after:delete_devices").await;
+                    if self.fail_after_method == Some("delete_devices") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn update_device_lists<'s, 'async_trait>(
+                &'s self,
+                records: Vec<DeviceListRecord>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let after = self
+                        .fail_device_lists_after_limit
+                        .as_ref()
+                        .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
+                        .or(self.fail_device_lists_after);
+                    // One marker and fail-before shape for both branches,
+                    // once per call rather than per record, so gated
+                    // probes park once here exactly as in the direct
+                    // branch and the partial prefix still lands. The
+                    // after marker below fires on the injected-failure
+                    // exit too, since the loop captures its result
+                    // instead of returning early.
+
+                    self.before_call("update_device_lists").await;
+                    if self.should_fail_before("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = if let Some(after) = after {
+                        let mut result = Ok(());
+                        for (index, record) in records.into_iter().enumerate() {
+                            if index == after {
+                                result = Err(wacore::store::error::StoreError::Io(
+                                    std::io::Error::other("synthetic partial device-list failure"),
+                                ));
+                                break;
+                            }
+                            if let Err(error) = self.backend.update_device_list(record).await {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                        result
+                    } else {
+                        self.backend.update_device_lists(records).await
+                    };
+                    self.before_call("after:update_device_lists").await;
+                    if self.gate_method == "after:update_device_lists" {
+                        self.after_gate_exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if self.fail_after_method == Some("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn update_device_lists_with_account_types<'s, 'async_trait>(
+                &'s self,
+                records: Vec<DeviceListRecord>,
+                updates: Vec<DeviceAccountTypeUpdate>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.force_no_device_account_types {
+                        self.typed_account_type_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(wacore::store::error::StoreError::Validation(
+                            "typed account-type call on unsupported backend probe".into(),
+                        ));
+                    }
+                    if records.len() != updates.len() {
+                        return Err(wacore::store::error::StoreError::Validation(format!(
+                            "device list and account type counts differ (records: {}, updates: {})",
+                            records.len(), updates.len()
+                        )));
+                    }
+                    self.before_call("update_device_lists").await;
+                    self.before_call("update_device_lists_with_account_types").await;
+                    if self.should_fail_before("update_device_lists")
+                        || self.should_fail_before("update_device_lists_with_account_types")
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let after = self.fail_device_lists_after_limit.as_ref()
+                        .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
+                        .or(self.fail_device_lists_after);
+                    let result = if let Some(after) = after {
+                        let mut result = Ok(());
+                        for (index, (record, update)) in records.into_iter().zip(updates).enumerate() {
+                            if index == after {
+                                result = Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                                    "synthetic partial device-list failure",
+                                )));
+                                break;
+                            }
+                            if let Err(error) = self.backend.update_device_list_with_account_type(record, update).await {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                        result
+                    } else {
+                        self.backend.update_device_lists_with_account_types(records, updates).await
+                    };
+                    self.before_call("after:update_device_lists").await;
+                    self.before_call("after:update_device_lists_with_account_types").await;
+                    if matches!(self.gate_method, "after:update_device_lists" | "after:update_device_lists_with_account_types") {
+                        self.after_gate_exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if matches!(self.fail_after_method, Some("update_device_lists" | "update_device_lists_with_account_types"))
+                        && self.fail_after_enabled.as_ref().is_none_or(|enabled| enabled.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
         }
         impl MsgSecretStore for $owner {
+            fn supports_wasa_active_root(&self) -> bool {
+                self.backend.supports_wasa_active_root()
+            }
             forward_methods! {
                 fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecretBytes) -> Result<()>;
                 fn put_msg_secrets<'s>(this: &'s Self, entries: Vec<MsgSecretEntry>) -> Result<usize>;
                 fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
                 fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;
                 fn delete_expired_msg_secrets<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
+                fn get_wasa_active_root_with_secret<'s, 'a>(this: &'s Self, bot_jid: &'a str) -> Result<Option<WasaHydratedRoot>>;
+                fn apply_wasa_root_update<'s, 'a, 'b>(this: &'s Self, bot_jid: &'a str, update: &'b WasaRootUpdate, now: i64) -> Result<WasaApplyResult>;
             }
         }
     };

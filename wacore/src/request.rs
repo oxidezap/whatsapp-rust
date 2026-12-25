@@ -244,11 +244,13 @@ impl RequestUtils {
 
     pub fn generate_request_id(&self) -> String {
         let count = self.id_counter.fetch_add(1, Ordering::Relaxed);
-        format!(
-            "{unique_id}-{count}",
-            unique_id = self.unique_id,
-            count = count
-        )
+        let mut buffer = itoa::Buffer::new();
+        let count = buffer.format(count);
+        let mut id = String::with_capacity(self.unique_id.len() + 1 + count.len());
+        id.push_str(&self.unique_id);
+        id.push('-');
+        id.push_str(count);
+        id
     }
 
     pub fn generate_message_id(&self, user_jid: Option<&Jid>) -> String {
@@ -267,6 +269,21 @@ impl RequestUtils {
     /// `RequestUtils` (and clone the unique id inside it) just to name a
     /// message.
     pub fn message_id_at(user_jid: Option<&Jid>, unix_secs: u64) -> String {
+        String::from_utf8(Self::message_id_bytes(user_jid, unix_secs).to_vec())
+            .expect("generated message IDs contain only ASCII")
+    }
+
+    /// Generate a typed message ID without an intermediate `String`.
+    pub fn typed_message_id_at(
+        user_jid: Option<&Jid>,
+        unix_secs: u64,
+    ) -> crate::types::message_ref::MessageId {
+        let bytes = Self::message_id_bytes(user_jid, unix_secs);
+        let id = std::str::from_utf8(&bytes).expect("generated message IDs contain only ASCII");
+        crate::types::message_ref::MessageId::new(id).expect("generated message IDs are nonempty")
+    }
+
+    fn message_id_bytes(user_jid: Option<&Jid>, unix_secs: u64) -> [u8; 22] {
         // Fed straight into the digest instead of through a staging Vec: this
         // runs once per outgoing message and the input is never needed as a
         // contiguous buffer.
@@ -288,21 +305,23 @@ impl RequestUtils {
         const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
         let hash = hasher.finalize();
-        let truncated = &hash[..9];
-
-        // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash)
-        let mut id = String::with_capacity(22);
-        id.push_str("3EB0");
-        for &b in truncated {
-            id.push(HEX_UPPER[(b >> 4) as usize] as char);
-            id.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash).
+        let mut id = *b"3EB0000000000000000000";
+        let (hex_pairs, _) = id[4..].as_chunks_mut::<2>();
+        for (&byte, pair) in hash.iter().zip(hex_pairs) {
+            pair[0] = HEX_UPPER[(byte >> 4) as usize];
+            pair[1] = HEX_UPPER[(byte & 0x0f) as usize];
         }
         id
     }
 
     pub fn build_iq_node(&self, query: InfoQuery<'_>, req_id: Option<String>) -> Node {
         let id = req_id.unwrap_or_else(|| self.generate_request_id());
+        Self::build_iq_node_with_id(query, id.into())
+    }
 
+    /// Build an IQ stanza with the selected ID.
+    pub fn build_iq_node_with_id(query: InfoQuery<'_>, id: wacore_binary::CompactString) -> Node {
         let mut builder = NodeBuilder::new("iq")
             .attr("id", id)
             .attr("xmlns", query.namespace)
@@ -319,20 +338,31 @@ impl RequestUtils {
     }
 
     pub fn parse_iq_response(&self, response_node: &NodeRef<'_>) -> Result<(), IqError> {
+        Self::parse_iq_response_node(response_node)
+    }
+
+    /// Validate an IQ response envelope without request ID generator state.
+    pub fn parse_iq_response_node(response_node: &NodeRef<'_>) -> Result<(), IqError> {
         if response_node.tag == "stream:error" || response_node.tag == "xmlstreamend" {
             return Err(IqError::Disconnected(Box::new(response_node.to_owned())));
         }
 
-        let response_type = response_node.get_attr("type");
-
-        if response_type
-            .as_ref()
-            .is_some_and(|res_type| res_type.as_str() == "error")
-        {
+        let response_type = response_node.get_attr("type").map(|value| value.as_str());
+        if response_type.as_deref() == Some("result") {
+            return Ok(());
+        }
+        if response_type.as_deref() == Some("error") {
             let error_child = response_node.get_optional_child_by_tag(&["error"]);
             if let Some(error_node) = error_child {
                 let mut parser = error_node.attrs();
-                let code = parser.optional_u64("code").unwrap_or(0) as u16;
+                // Narrowed, not truncated: `65942 as u16` is 406, so a cast would
+                // let an out-of-range code arrive as a status callers act on. A
+                // code that does not fit in a u16 falls back to 0, the same value
+                // used when the attribute is absent or unparseable.
+                let code = parser
+                    .optional_u64("code")
+                    .and_then(|raw| u16::try_from(raw).ok())
+                    .unwrap_or(0);
                 let text = parser
                     .optional_string("text")
                     .as_deref()
@@ -362,12 +392,9 @@ impl RequestUtils {
             });
         }
 
-        let got = response_type.map(|res_type| res_type.to_string());
-        if got.as_deref() != Some("result") {
-            return Err(IqError::UnexpectedResponseType { got });
-        }
-
-        Ok(())
+        Err(IqError::UnexpectedResponseType {
+            got: response_type.map(std::borrow::Cow::into_owned),
+        })
     }
 }
 
@@ -518,6 +545,34 @@ mod iq_error_tests {
                 assert!(backoff.is_none());
             }
             other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_iq_response_out_of_range_code_does_not_alias_a_status() {
+        // 65942 narrows to 406 as a u16, 65940 narrows to 404, and 65536 narrows to 0.
+        for (code, expected) in [
+            ("404", 404u16),
+            ("406", 406),
+            ("65535", 65535),
+            ("65536", 0),
+            ("65940", 0),
+            ("65942", 0),
+            ("not-a-number", 0),
+        ] {
+            let node = NodeBuilder::new("iq")
+                .attr("type", "error")
+                .children([NodeBuilder::new("error").attr("code", code).build()])
+                .build();
+            let err = RequestUtils::new("t".to_string())
+                .parse_iq_response(&node.as_node_ref())
+                .unwrap_err();
+            match err {
+                IqError::ServerError { code: parsed, .. } => {
+                    assert_eq!(parsed, expected, "code={code}");
+                }
+                other => panic!("expected ServerError, got {other:?}"),
+            }
         }
     }
 

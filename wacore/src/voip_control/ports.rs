@@ -38,6 +38,104 @@ pub trait EncodedAudioSink: Send + Sync + 'static {
     fn frames(&self) -> async_channel::Sender<MediaEncodedFrame>;
 }
 
+/// Camera orientation in quarter turns, the one validated value a producer
+/// announces in signaling and stamps on its frames.
+///
+/// Signaling (`device_orientation`) and the RTP rotation bits in
+/// [`VideoFrame::orientation`] count quarter turns in opposite directions.
+/// The two spellings of one device position are:
+///
+/// | signaling | frame rotation |
+/// |---|---|
+/// | 0 | 0 |
+/// | 1 | 3 |
+/// | 2 | 2 |
+/// | 3 | 1 |
+///
+/// WhatsApp's sender writes its `Rotate90` picture rotation as bits 3 and its
+/// `Rotate270` as bits 1, while its signaling counts the other way, and a phone
+/// held still in landscape announced 1 and stamped its pictures 3 for a whole
+/// call. 0 and 2 read the same in both spellings.
+///
+/// Build one with [`from_signaling`](Self::from_signaling) for a device
+/// position about to be announced, or [`from_frame_rotation`](Self::from_frame_rotation)
+/// for rotation bits a received frame carried. Both reject values above 3
+/// instead of folding them into range. Read
+/// [`signaling`](Self::signaling) for `CallHandle::set_video_orientation` and
+/// [`frame_rotation`](Self::frame_rotation) for
+/// [`TimedVideoFrame::orientation`], so one validated value runs through both
+/// without the producer copying a negation or a bit mask.
+///
+/// There is deliberately no `Default`. An absent orientation is not an upright
+/// one, and callers that may have no orientation keep the `Option`. The legacy
+/// upright default lives at the frame level, where a producer that never sets
+/// an orientation stamps 0, and at the receiver fallback, where a stream that
+/// never announced one reads as upright. A received [`VideoFrame`] is a third
+/// thing again: its rotation bits are already in frame spelling, so a relay
+/// copies them into a [`TimedVideoFrame`] unchanged.
+///
+/// ```
+/// use wacore::voip_control::VideoOrientation;
+///
+/// let orientation = VideoOrientation::from_signaling(1).expect("in range");
+/// assert_eq!(orientation.signaling(), 1);
+/// assert_eq!(orientation.frame_rotation(), 3);
+/// assert_eq!(VideoOrientation::from_signaling(4), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VideoOrientation(u8);
+
+impl VideoOrientation {
+    /// Upright, in both spellings.
+    pub const UPRIGHT: Self = Self(0);
+
+    /// The opposite quarter-turn count. Private and total on the validated
+    /// range, because every caller here has already checked 0..=3.
+    const fn opposite(quarter_turns: u8) -> u8 {
+        match quarter_turns {
+            1 => 3,
+            3 => 1,
+            turns => turns,
+        }
+    }
+
+    /// A device position from its signaling value, in quarter turns.
+    /// `None` outside 0..=3.
+    #[must_use]
+    pub const fn from_signaling(signaling: u8) -> Option<Self> {
+        if signaling <= 3 {
+            Some(Self(signaling))
+        } else {
+            None
+        }
+    }
+
+    /// A device position from RTP rotation bits, in quarter turns.
+    /// `None` outside 0..=3.
+    #[must_use]
+    pub const fn from_frame_rotation(rotation: u8) -> Option<Self> {
+        if rotation <= 3 {
+            Some(Self(Self::opposite(rotation)))
+        } else {
+            None
+        }
+    }
+
+    /// The signaling spelling, for `device_orientation` and the
+    /// `set_video_orientation` entry point.
+    #[must_use]
+    pub const fn signaling(self) -> u8 {
+        self.0
+    }
+
+    /// The RTP rotation bits for one encoded picture of this orientation.
+    /// Pass this to [`TimedVideoFrame::orientation`].
+    #[must_use]
+    pub const fn frame_rotation(self) -> u8 {
+        Self::opposite(self.0)
+    }
+}
+
 /// One received access unit, reassembled back into Annex-B form.
 /// External media backends construct it through the builder without depending on an engine.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -48,6 +146,11 @@ pub struct VideoFrame {
     /// The AU carries an IDR/SPS/PPS NAL: safe point to (re)start a decoder.
     pub keyframe: bool,
     /// Frame rotation bits (0..3) from RTP metadata.
+    ///
+    /// These are already in frame spelling. A relay that re-sends a received
+    /// frame copies this value into [`TimedVideoFrame::orientation`] unchanged.
+    /// Convert a signaling value with [`VideoOrientation`] instead of negating
+    /// it here.
     pub orientation: u8,
     /// Group sender identity. Absent on 1:1 video.
     pub sender: Option<wacore_binary::Jid>,
@@ -67,6 +170,25 @@ pub struct VideoFrame {
 pub struct TimedVideoFrame {
     pub data: Vec<u8>,
     pub timestamp: u32,
+    /// RTP rotation in quarter turns, in the same convention as [`VideoFrame::orientation`].
+    /// Defaults to upright.
+    ///
+    /// For a camera position, take this from
+    /// [`VideoOrientation::frame_rotation`] on the same validated value whose
+    /// [`VideoOrientation::signaling`] was announced. Signaling's
+    /// `device_orientation` counts turns in the opposite direction, so a
+    /// producer never negates it by hand.
+    ///
+    /// A relay copies a received [`VideoFrame::orientation`] here unchanged.
+    /// It is already in frame spelling, and converting it a second time would
+    /// turn the picture the wrong way.
+    ///
+    /// This field is a plain `u8` for compatibility. Values above 3 are
+    /// legacy input: the sender masks them to the low two bits on the wire,
+    /// so 0xff stamps rotation 3. New code builds the value through
+    /// [`VideoOrientation`], which rejects out-of-range input at construction.
+    #[builder(default)]
+    pub orientation: u8,
     /// When the picture was captured, on the [`crate::time::Instant`] clock. Optional: with it,
     /// every packet carries the time since capture in its transmission offset extension.
     /// Without video FEC this is measured at departure. With video FEC it is measured at
@@ -86,6 +208,9 @@ pub struct VideoInput {
     pub timestamp: u32,
     /// Source generation assigned by the caller. Stale generations are discarded at the driver.
     pub generation: u64,
+    /// Frame rotation to put on each packet. See [`TimedVideoFrame::orientation`].
+    #[builder(default)]
+    pub orientation: u8,
     /// When the picture was captured; see [`TimedVideoFrame::captured_at`].
     pub captured_at: Option<crate::time::Instant>,
 }
@@ -292,5 +417,39 @@ impl VideoSource for async_channel::Receiver<Vec<u8>> {
 impl VideoSink for async_channel::Sender<VideoFrame> {
     fn playout(&self) -> async_channel::Sender<VideoFrame> {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VideoOrientation;
+
+    #[test]
+    fn signaling_and_frame_rotation_are_opposite_quarter_turns() {
+        for (signaling, rotation) in [(0, 0), (1, 3), (2, 2), (3, 1)] {
+            let orientation =
+                VideoOrientation::from_signaling(signaling).expect("quarter turns in range");
+            assert_eq!(orientation.signaling(), signaling);
+            assert_eq!(orientation.frame_rotation(), rotation);
+            assert_eq!(
+                VideoOrientation::from_frame_rotation(rotation),
+                Some(orientation),
+                "frame bits {rotation} are the same device position as signaling {signaling}"
+            );
+        }
+        assert_eq!(VideoOrientation::UPRIGHT.signaling(), 0);
+        assert_eq!(VideoOrientation::UPRIGHT.frame_rotation(), 0);
+    }
+
+    #[test]
+    fn out_of_range_values_are_rejected_in_both_spellings() {
+        for value in [4u8, 5, 0x7f, 0xff] {
+            assert_eq!(VideoOrientation::from_signaling(value), None, "{value}");
+            assert_eq!(
+                VideoOrientation::from_frame_rotation(value),
+                None,
+                "{value}"
+            );
+        }
     }
 }

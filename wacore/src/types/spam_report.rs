@@ -134,6 +134,11 @@ mod tests {
             SpamFlow::GroupSpamBannerReport.to_string(),
             "GroupSpamBannerReport"
         );
+        assert_eq!(
+            SpamFlow::GroupSpamBannerReport.as_str(),
+            "GroupSpamBannerReport"
+        );
+        assert_eq!(SpamFlow::ContactInfo.as_str(), "ContactInfo");
         assert_eq!(SpamFlow::default(), SpamFlow::MessageMenu);
     }
 

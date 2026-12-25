@@ -3,13 +3,18 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use async_trait::async_trait;
+use rustls::crypto::CryptoProvider;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
+use ureq::tls::{TlsConfig, TlsConfigBuilder};
 use wacore::net::HttpError;
 type Result<T> = std::result::Result<T, HttpError>;
 use wacore::net::{HttpClient, HttpRequest, HttpResponse, StreamingHttpResponse, UploadBody};
 use wacore::stats::HttpResourceReport;
+
+mod link_preview;
+pub use link_preview::UreqLinkPreviewFetcher;
 
 /// Strongly typed HTTP error for the ureq-based client.
 #[derive(Debug, Error)]
@@ -160,8 +165,9 @@ impl UreqHttpClient {
 
     /// Create a client with a pre-configured [`ureq::Agent`].
     ///
-    /// This lets you configure proxy support, custom TLS, timeouts,
-    /// or any other agent-level settings externally.
+    /// The agent retains its own TLS and connection policy. For HTTPS, configure
+    /// its TLS provider explicitly, install a process-wide rustls provider, or
+    /// build its TLS configuration with [`Self::tls_config_builder`].
     pub fn with_agent(agent: ureq::Agent) -> Self {
         Self {
             agent,
@@ -172,12 +178,88 @@ impl UreqHttpClient {
         }
     }
 
+    /// Start from the SDK's TLS settings when building a custom agent.
+    ///
+    /// An application-installed rustls provider takes precedence over AWS-LC
+    /// and Ring, in that order. With neither feature enabled, HTTPS requires
+    /// an application-supplied provider.
+    ///
+    /// ```
+    /// use whatsapp_rust_ureq_http_client::UreqHttpClient;
+    ///
+    /// let agent = ureq::Agent::config_builder()
+    ///     .max_idle_connections(16)
+    ///     .max_idle_connections_per_host(16)
+    ///     .tls_config(UreqHttpClient::tls_config_builder().build())
+    ///     .build()
+    ///     .new_agent();
+    /// let client = UreqHttpClient::with_agent(agent);
+    /// ```
+    pub fn tls_config_builder() -> TlsConfigBuilder {
+        let builder =
+            TlsConfig::builder().disable_verification(cfg!(feature = "danger-skip-tls-verify"));
+        match tls_provider() {
+            Some(provider) => builder.unversioned_rustls_crypto_provider(provider),
+            None => builder,
+        }
+    }
+
     /// Override the per-response cap for [`UreqHttpClient::execute`] and
     /// [`UreqHttpClient::execute_streaming`]. Set to `u64::MAX` to disable; a
     /// hostile server can then exhaust memory.
     pub fn with_max_body_bytes(mut self, max_body_bytes: u64) -> Self {
         self.max_body_bytes = max_body_bytes;
         self
+    }
+
+    /// Typed dispatch entry point for the same exchange the
+    /// [`HttpClient::execute`] impl performs, without the trait-object future
+    /// box. Closed-dispatch holders (`AnyHttpClient` in the SDK crate) call
+    /// this directly; the trait impl below forwards here so both paths share
+    /// one body and cannot drift.
+    pub async fn execute_typed(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let agent = self.agent.clone();
+        let max_body_bytes = self.max_body_bytes;
+        let requested = self.requested.clone();
+        // Since ureq is blocking, we must use spawn_blocking
+        let result = tokio::task::spawn_blocking(
+            move || -> std::result::Result<HttpResponse, UreqHttpError> {
+                let response = match request.method.as_str() {
+                    "GET" => {
+                        let mut req = status_as_response(agent.get(&request.url));
+                        for (key, value) in &request.headers {
+                            req = req.header(key, value);
+                        }
+                        mark_if_dispatchable(&requested, &req, &request.url);
+                        req.call()?
+                    }
+                    "POST" => {
+                        let mut req = status_as_response(agent.post(&request.url));
+                        for (key, value) in &request.headers {
+                            req = req.header(key, value);
+                        }
+                        mark_if_dispatchable(&requested, &req, &request.url);
+                        if let Some(body) = request.body {
+                            req.send(&body[..])?
+                        } else {
+                            req.send(&[])?
+                        }
+                    }
+                    method => {
+                        return Err(UreqHttpError::UnsupportedMethod(method.to_string()));
+                    }
+                };
+
+                let status_code = response.status().as_u16();
+                let body = read_body(response, max_body_bytes)?;
+
+                Ok(HttpResponse::new(status_code, body))
+            },
+        )
+        .await
+        .map_err(UreqHttpError::Join)??;
+
+        Ok(result)
     }
 
     /// The constant report a stored field used to hold: the default agent's
@@ -194,11 +276,33 @@ impl Default for UreqHttpClient {
     }
 }
 
-fn build_agent() -> ureq::Agent {
-    use ureq::config::Config;
+#[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+static BUILT_IN_PROVIDER: std::sync::LazyLock<Arc<CryptoProvider>> =
+    std::sync::LazyLock::new(|| {
+        #[cfg(feature = "aws-lc-rs")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        // rustls deprecated the ring provider for lacking post-quantum
+        // algorithms; ring stays the default here and aws-lc-rs is the
+        // opt-in provider that provides them.
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        Arc::new(provider)
+    });
 
-    #[allow(unused_mut)]
-    let mut builder = Config::builder()
+fn tls_provider() -> Option<Arc<CryptoProvider>> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Some(Arc::clone(provider));
+    }
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    return Some(Arc::clone(&BUILT_IN_PROVIDER));
+
+    #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+    None
+}
+
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         // 16 KB per buffer instead of the 128 KB default.
         // WA API payloads are small JSON; media uses streaming I/O.
         .input_buffer_size(INPUT_BUFFER_BYTES as usize)
@@ -210,15 +314,10 @@ fn build_agent() -> ureq::Agent {
         // the SDK's 20s version-fetch timeout before trying the other family.
         // Leave time for DNS and the response; retain both IP families and
         // avoid racing blocking workers that cannot be cancelled on drop.
-        .timeout_connect(Some(std::time::Duration::from_secs(10)));
-
-    #[cfg(feature = "danger-skip-tls-verify")]
-    {
-        use ureq::tls::TlsConfig;
-        builder = builder.tls_config(TlsConfig::builder().disable_verification(true).build());
-    }
-
-    builder.build().into()
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .tls_config(UreqHttpClient::tls_config_builder().build())
+        .build()
+        .new_agent()
 }
 
 /// Deliver 4xx/5xx as a response instead of `ureq::Error::StatusCode`.
@@ -288,48 +387,7 @@ fn read_body(
 #[async_trait]
 impl HttpClient for UreqHttpClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse> {
-        let agent = self.agent.clone();
-        let max_body_bytes = self.max_body_bytes;
-        let requested = self.requested.clone();
-        // Since ureq is blocking, we must use spawn_blocking
-        let result = tokio::task::spawn_blocking(
-            move || -> std::result::Result<HttpResponse, UreqHttpError> {
-                let response = match request.method.as_str() {
-                    "GET" => {
-                        let mut req = status_as_response(agent.get(&request.url));
-                        for (key, value) in &request.headers {
-                            req = req.header(key, value);
-                        }
-                        mark_if_dispatchable(&requested, &req, &request.url);
-                        req.call()?
-                    }
-                    "POST" => {
-                        let mut req = status_as_response(agent.post(&request.url));
-                        for (key, value) in &request.headers {
-                            req = req.header(key, value);
-                        }
-                        mark_if_dispatchable(&requested, &req, &request.url);
-                        if let Some(body) = request.body {
-                            req.send(&body[..])?
-                        } else {
-                            req.send(&[])?
-                        }
-                    }
-                    method => {
-                        return Err(UreqHttpError::UnsupportedMethod(method.to_string()));
-                    }
-                };
-
-                let status_code = response.status().as_u16();
-                let body = read_body(response, max_body_bytes)?;
-
-                Ok(HttpResponse::new(status_code, body))
-            },
-        )
-        .await
-        .map_err(UreqHttpError::Join)??;
-
-        Ok(result)
+        self.execute_typed(request).await
     }
 
     fn supports_streaming(&self) -> bool {
@@ -1622,5 +1680,26 @@ mod tests {
             3,
         );
         assert!(err.is_err(), "only POST is allowed for upload streaming");
+    }
+
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    #[test]
+    fn default_agent_uses_selected_provider_without_installing_it() {
+        let client = UreqHttpClient::new();
+        let provider = client
+            .agent
+            .config()
+            .tls_config()
+            .unversioned_rustls_crypto_provider()
+            .as_ref()
+            .unwrap();
+        assert!(Arc::ptr_eq(provider, &BUILT_IN_PROVIDER));
+        let expected = if cfg!(feature = "aws-lc-rs") {
+            "AwsLcRs"
+        } else {
+            "Ring"
+        };
+        assert_eq!(format!("{:?}", provider.key_provider), expected);
+        assert!(CryptoProvider::get_default().is_none());
     }
 }

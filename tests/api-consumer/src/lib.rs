@@ -26,11 +26,14 @@ pub mod mex;
 #[cfg(feature = "sdk")]
 pub mod pictures;
 
-#[cfg(feature = "sdk")]
+#[cfg(any(feature = "sdk", feature = "requests"))]
 pub mod requests;
 
 #[cfg(feature = "voip-control")]
 pub mod voip_control;
+
+#[cfg(feature = "voip-control")]
+pub mod voip_builders;
 
 #[cfg(feature = "sdk")]
 pub mod groups_lookup;
@@ -40,6 +43,9 @@ pub mod lifecycle;
 
 #[cfg(feature = "core")]
 pub mod groups;
+
+#[cfg(feature = "core")]
+pub mod core_contracts;
 
 #[cfg(feature = "voip-control")]
 pub mod peer_video;
@@ -63,6 +69,9 @@ pub mod runtime;
 
 #[cfg(feature = "sdk")]
 pub mod retry_policies;
+
+#[cfg(all(feature = "contracts", feature = "sdk"))]
+pub mod send_error_contracts;
 
 pub mod group_notifications;
 

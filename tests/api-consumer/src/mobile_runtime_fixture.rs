@@ -46,6 +46,14 @@ struct SuppliedRuntime {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Runtime for SuppliedRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(
+        &self,
+        future: wacore::runtime::BoxFuture<'static, ()>,
+    ) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn clock(&self) -> Option<&Arc<dyn Clock>> {
         Some(&self.clock)
     }

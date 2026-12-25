@@ -26,6 +26,147 @@ pub const MIN_RETRY_FOR_BASE_KEY_CHECK: u8 = 2;
 
 pub const RECREATE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Admission verdict for a retry receipt's self-declared `count`.
+///
+/// The count is remote-controlled, so it is parsed as a wide integer and
+/// refused at [`MAX_RETRY_COUNT`] before it can narrow to the `u8` the rest
+/// of the retry path carries: a `u8` parse would fail on `count="256"` and
+/// a fallback would resurrect it as a first retry, escaping the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryCount {
+    /// Below the cap; `0` is WA Web's missing-attribute value.
+    Admitted(u8),
+    /// At or above the cap, however large the declared value, or a present
+    /// count with no integer prefix to parse.
+    Refused,
+}
+
+/// Parse a present `count` value the way JS `parseInt(value, 10)` does:
+/// skip leading JS whitespace, take an optional sign, then the longest
+/// ASCII digit run, ignoring the rest. `None` means the value held no
+/// digit run at all, which is where WA Web's `attrInt` throws.
+fn parse_declared_count(raw: &str) -> Option<RetryCount> {
+    // JS whitespace is Rust's Unicode `White_Space` set plus U+FEFF and
+    // minus U+0085.
+    let raw =
+        raw.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}');
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let mut digit_bytes = digits.bytes();
+    let first = digit_bytes.next().filter(|b| b.is_ascii_digit())?;
+    if negative {
+        // WA Web admits a negative count (it is below the cap); every
+        // downstream decision treats it like the missing-attribute `0`.
+        return Some(RetryCount::Admitted(0));
+    }
+    // Saturating accumulation with an early cap exit: a digit run too wide
+    // for any integer is still a declared count far above the cap.
+    let mut count = u32::from(first - b'0');
+    if count >= u32::from(MAX_RETRY_COUNT) {
+        return Some(RetryCount::Refused);
+    }
+    for digit in digit_bytes.take_while(|b| b.is_ascii_digit()) {
+        count = count
+            .saturating_mul(10)
+            .saturating_add(u32::from(digit - b'0'));
+        if count >= u32::from(MAX_RETRY_COUNT) {
+            return Some(RetryCount::Refused);
+        }
+    }
+    // The loop only reaches here below the cap, so narrowing cannot wrap.
+    Some(RetryCount::Admitted(count as u8))
+}
+
+/// Parse a retry receipt `count` the way WA Web's parser does
+/// (`WAWebRetryRequestParser`: `maybeAttrInt("count") ?? 0`; `attrInt` is
+/// `parseInt(value, 10)`, refused at `MAX_RETRY` in
+/// `WAWebHandleRetryRequest`): a missing attribute is `0`, a present value
+/// with no digit run is refused rather than admitted as `0`, and otherwise
+/// the leading digit run decides, so `"1.5"` is `1` and `"5abc"` is refused.
+pub fn parse_retry_count(raw: Option<&str>) -> RetryCount {
+    let Some(raw) = raw else {
+        return RetryCount::Admitted(0);
+    };
+    parse_declared_count(raw).unwrap_or(RetryCount::Refused)
+}
+
+/// An echoed `<enc count>` at or above the cap exhausts the local retry budget.
+///
+/// A present value with no digit run declares no integer. WA Web's message
+/// parser throws on it rather than treating it as an exhausted budget, so
+/// this consumer keeps its established `0` fallback for that case.
+pub fn parse_sender_retry_count(raw: Option<&str>) -> u8 {
+    let Some(raw) = raw else {
+        return 0;
+    };
+    match parse_declared_count(raw) {
+        Some(RetryCount::Admitted(count)) => count,
+        Some(RetryCount::Refused) => MAX_RETRY_COUNT,
+        None => 0,
+    }
+}
+
+/// Closed bucket for a declared `<enc count>` on a received stanza. The
+/// production parser above folds absent, malformed and negative values into
+/// `0`, which is the right budget behaviour and useless for diagnosing one.
+/// This keeps those cases apart for the opt-in diagnostic counters only.
+#[cfg(feature = "metrics")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SenderRetryCountBucket {
+    /// No `count` attribute on the enc node.
+    Absent,
+    /// A `count` attribute was present but held no digit run to parse.
+    Malformed,
+    /// Declared count `0` (including a negative declared value, which the
+    /// parser admits as `0`).
+    Zero,
+    One,
+    Two,
+    Three,
+    Four,
+    /// Declared count at or above [`MAX_RETRY_COUNT`].
+    AtOrAboveCap,
+}
+
+#[cfg(feature = "metrics")]
+impl SenderRetryCountBucket {
+    /// Stable, low-cardinality label for metrics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Malformed => "malformed",
+            Self::Zero => "0",
+            Self::One => "1",
+            Self::Two => "2",
+            Self::Three => "3",
+            Self::Four => "4",
+            Self::AtOrAboveCap => "ge5",
+        }
+    }
+}
+
+/// Classify a raw `<enc count>` attribute value for diagnostic reporting.
+/// Parsing follows [`parse_sender_retry_count`] exactly, except that absent
+/// and malformed stay distinct instead of collapsing to `0`.
+#[cfg(feature = "metrics")]
+pub fn classify_sender_retry_count(raw: Option<&str>) -> SenderRetryCountBucket {
+    let Some(raw) = raw else {
+        return SenderRetryCountBucket::Absent;
+    };
+    match parse_declared_count(raw) {
+        Some(RetryCount::Admitted(0)) => SenderRetryCountBucket::Zero,
+        Some(RetryCount::Admitted(1)) => SenderRetryCountBucket::One,
+        Some(RetryCount::Admitted(2)) => SenderRetryCountBucket::Two,
+        Some(RetryCount::Admitted(3)) => SenderRetryCountBucket::Three,
+        Some(RetryCount::Admitted(4)) => SenderRetryCountBucket::Four,
+        Some(RetryCount::Admitted(_)) => SenderRetryCountBucket::AtOrAboveCap,
+        Some(RetryCount::Refused) => SenderRetryCountBucket::AtOrAboveCap,
+        None => SenderRetryCountBucket::Malformed,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRecreation {
     Missing,
@@ -264,6 +405,32 @@ pub fn build_retry_keys_node_with_device_identity(
     signed_prekey_signature: Vec<u8>,
     device_identity: Option<Vec<u8>>,
 ) -> Node {
+    build_retry_keys_node_with_kyber(
+        identity_pub,
+        prekey_id,
+        prekey_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_signature,
+        None,
+        device_identity,
+    )
+}
+
+/// [`build_retry_keys_node_with_device_identity`] with an optional `<pqkey>`
+/// after `<skey>`, where `WAWebSendRetryReceiptJob` places this device's
+/// Kyber last-resort key so the peer can rebuild a PQXDH session.
+#[allow(clippy::too_many_arguments)]
+pub fn build_retry_keys_node_with_kyber(
+    identity_pub: &PublicKey,
+    prekey_id: u32,
+    prekey_pub: &PublicKey,
+    signed_prekey_id: u32,
+    signed_prekey_pub: &PublicKey,
+    signed_prekey_signature: Vec<u8>,
+    kyber_pre_key: Option<&crate::iq::prekeys::KyberPreKeyNode>,
+    device_identity: Option<Vec<u8>>,
+) -> Node {
     let children = [
         NodeBuilder::new("type").bytes(vec![5u8]).build(),
         NodeBuilder::new("identity")
@@ -279,10 +446,14 @@ pub fn build_retry_keys_node_with_device_identity(
     ];
     NodeBuilder::new("keys")
         .children(
-            children.into_iter().chain(
-                device_identity
-                    .map(|identity| NodeBuilder::new("device-identity").bytes(identity).build()),
-            ),
+            children
+                .into_iter()
+                .chain(kyber_pre_key.map(|kyber| kyber.to_node("pqkey")))
+                .chain(
+                    device_identity.map(|identity| {
+                        NodeBuilder::new("device-identity").bytes(identity).build()
+                    }),
+                ),
         )
         .build()
 }
@@ -292,6 +463,53 @@ mod tests {
     use super::*;
     use std::borrow::Cow;
     use wacore_binary::Attrs;
+
+    #[test]
+    fn a_retry_receipt_puts_the_kyber_key_before_the_device_identity() {
+        use crate::libsignal::protocol::KeyPair;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let key = KeyPair::generate(&mut rng).public_key;
+        let kyber = crate::iq::prekeys::KyberPreKeyNode {
+            id: 201,
+            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
+            signature: [9; 64],
+        };
+        let tags = |node: Node| -> Vec<String> {
+            node.children()
+                .unwrap_or_default()
+                .iter()
+                .map(|child| child.tag.to_string())
+                .collect()
+        };
+        let with = build_retry_keys_node_with_kyber(
+            &key,
+            1,
+            &key,
+            2,
+            &key,
+            vec![0; 64],
+            Some(&kyber),
+            Some(vec![1, 2, 3]),
+        );
+        assert_eq!(
+            tags(with.clone()),
+            [
+                "type",
+                "identity",
+                "key",
+                "skey",
+                "pqkey",
+                "device-identity"
+            ]
+        );
+        assert_eq!(
+            crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(&with.as_node_ref()),
+            Some(kyber)
+        );
+        let without =
+            build_retry_keys_node_with_device_identity(&key, 1, &key, 2, &key, vec![0; 64], None);
+        assert_eq!(tags(without), ["type", "identity", "key", "skey"]);
+    }
 
     #[test]
     fn get_bytes_content_extracts_bytes() {
@@ -500,6 +718,92 @@ mod tests {
         // A known device is always handled, bundle or not.
         assert!(!should_drop_unknown_device_retry(true, true));
         assert!(!should_drop_unknown_device_retry(false, true));
+    }
+
+    #[test]
+    fn retry_count_parse_refuses_at_and_above_the_cap() {
+        for raw in [
+            "5",
+            "6",
+            "255",
+            "256",
+            "99999999999999999999999999",
+            "+5",
+            "5abc",
+            "\u{feff}5",
+        ] {
+            assert_eq!(parse_retry_count(Some(raw)), RetryCount::Refused, "{raw}");
+        }
+        // Present values with no digit run are refused, never the missing `0`.
+        // U+0085 is Rust whitespace but not JS whitespace, so it starts no run.
+        for raw in ["", "abc", " ", "+", "-", "-abc", ".5", "\u{0085}5"] {
+            assert_eq!(parse_retry_count(Some(raw)), RetryCount::Refused, "{raw:?}");
+        }
+        for (raw, admitted) in [
+            (None, 0),
+            (Some("-1"), 0),
+            (Some("-5abc"), 0),
+            (Some("0"), 0),
+            (Some("1"), 1),
+            (Some("1.5"), 1),
+            (Some("4abc"), 4),
+            (Some(" 4 "), 4),
+            (Some("04"), 4),
+        ] {
+            assert_eq!(
+                parse_retry_count(raw),
+                RetryCount::Admitted(admitted),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sender_retry_count_agrees_with_the_receipt_parser_except_on_invalid() {
+        // The `<enc>` echo keeps its established fallback: only a declared
+        // integer at or above the cap exhausts the local budget.
+        for (raw, expected) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("abc"), 0),
+            (Some("-1"), 0),
+            (Some("0"), 0),
+            (Some("1.5"), 1),
+            (Some("4abc"), 4),
+            (Some("5abc"), MAX_RETRY_COUNT),
+            (Some("99999999999999999999999999"), MAX_RETRY_COUNT),
+        ] {
+            assert_eq!(parse_sender_retry_count(raw), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn sender_retry_count_buckets_keep_absent_and_malformed_apart() {
+        use SenderRetryCountBucket as B;
+        for (raw, expected) in [
+            (None, B::Absent),
+            (Some(""), B::Malformed),
+            (Some("abc"), B::Malformed),
+            (Some("+"), B::Malformed),
+            (Some("0"), B::Zero),
+            (Some("-2"), B::Zero),
+            (Some("1"), B::One),
+            (Some("2"), B::Two),
+            (Some("3"), B::Three),
+            (Some("4"), B::Four),
+            (Some("5"), B::AtOrAboveCap),
+            (Some("5abc"), B::AtOrAboveCap),
+            (Some("99999999999999999999999999"), B::AtOrAboveCap),
+            (Some(" 3 "), B::Three),
+        ] {
+            assert_eq!(classify_sender_retry_count(raw), expected, "{raw:?}");
+        }
+        // Labels are metric label values. Drift silently breaks dashboards.
+        assert_eq!(B::Absent.label(), "absent");
+        assert_eq!(B::Malformed.label(), "malformed");
+        assert_eq!(B::Zero.label(), "0");
+        assert_eq!(B::AtOrAboveCap.label(), "ge5");
     }
 
     #[test]

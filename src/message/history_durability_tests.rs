@@ -132,6 +132,13 @@ fn notification() -> wa::message::HistorySyncNotification {
     notification
 }
 
+fn on_demand_notification_for_session(session_id: &str) -> wa::message::HistorySyncNotification {
+    let mut notification = notification();
+    notification.sync_type = Some(wa::message::HistorySyncType::ON_DEMAND);
+    notification.peer_data_request_session_id = Some(session_id.to_string());
+    notification
+}
+
 fn info(id: &str) -> Arc<MessageInfo> {
     Arc::new(MessageInfo {
         id: id.into(),
@@ -233,14 +240,17 @@ async fn client_with_http_and_runtime(
             "15550000001:1@s.whatsapp.net".parse().unwrap(),
         )))
         .await;
+    crate::test_utils::authenticate_iq_test_client(&client);
     let hook = Arc::new(RecordingHistory {
         backend: Some(backend),
         require_journal: AtomicBool::new(true),
         ..Default::default()
     });
     client
-        .history_sync_durability_hook
-        .set(hook.clone())
+        .history_sync_durability_registration
+        .set(Box::new(
+            crate::types::history_sync_durability::HistoryDurabilityRegistration::new(hook.clone()),
+        ))
         .ok()
         .unwrap();
     (client, hook, transport, receiver)
@@ -286,6 +296,11 @@ async fn pending(client: &Client, info: &MessageInfo) -> Option<Vec<u8>> {
         .get_pending_inbound(&key.chat, &key.sender, &key.id)
         .await
         .unwrap()
+}
+
+async fn settle_history(client: &Arc<Client>) {
+    history_idle(client).await;
+    crate::test_utils::wait_for_outbound_tasks(client).await;
 }
 
 async fn history_idle(client: &Client) {
@@ -594,6 +609,510 @@ async fn durable_history_ambiguous_journal_write_replays_the_committed_carrier()
     history_idle(&client).await;
     assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
     assert!(pending(&client, &info).await.is_none());
+}
+
+async fn assert_journal_failure_frees_slot_at_intake(
+    client: &Arc<Client>,
+    hook: &Arc<RecordingHistory>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    arm_failure: &dyn Fn(),
+    disarm_failure: &dyn Fn(),
+    pending_after_failure: bool,
+) {
+    crate::test_utils::seed_peer_session(client, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("JOURNAL_SLOT_X").unwrap();
+    let first_info = info("JOURNAL_SLOT_LIVE");
+    let chat = first_info.source.chat.clone();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    arm_failure();
+    assert!(
+        !receive(
+            client,
+            &first_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await,
+        "the failed journal write withholds delivery"
+    );
+    assert_eq!(
+        pending(client, &first_info).await.is_some(),
+        pending_after_failure
+    );
+    assert_eq!(
+        hook.notifications.load(Ordering::SeqCst),
+        0,
+        "the host hook is not called before the journal write lands"
+    );
+
+    // The valid live answer completed the slot at intake, before the
+    // journal write, so asking again sends immediately, before replay.
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "a fresh ask sends even though the journal write failed"
+    );
+
+    disarm_failure();
+    assert!(client.ack_or_replay_to_hook(&first_info).await);
+    settle_history(client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before,
+        "replay must not clear the newer slot"
+    );
+
+    let second_info = info("JOURNAL_SLOT_LIVE_2");
+    assert!(
+        receive(
+            client,
+            &second_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    settle_history(client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the later live answer completes the fresh ask"
+    );
+}
+
+#[tokio::test]
+async fn journal_write_failure_still_completes_on_demand_slot_at_intake() {
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    backend.fail_before_method = Some(("replace_pending_inbound_if", failing.clone()));
+    let (client, hook, transport) = client(Arc::new(backend)).await;
+    assert_journal_failure_frees_slot_at_intake(
+        &client,
+        &hook,
+        &transport,
+        &|| failing.store(true, Ordering::SeqCst),
+        &|| failing.store(false, Ordering::SeqCst),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ambiguous_journal_write_still_completes_on_demand_slot_at_intake() {
+    let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+    let (client, hook, transport) = client(backend.clone()).await;
+    assert_journal_failure_frees_slot_at_intake(
+        &client,
+        &hook,
+        &transport,
+        &|| backend.fail_next_pending_replace_after_commit(),
+        &|| {},
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retained_raw_replay_slot_does_not_complete_a_fresh_on_demand_slot() {
+    let (client, _hook, transport) = memory_client().await;
+    crate::test_utils::seed_peer_session(&client, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("REPLAY_RAW_X").unwrap();
+    let first_info = info("REPLAY_RAW_LIVE");
+    let chat = first_info.source.chat.clone();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    let answer = |info: &Arc<MessageInfo>, history_replay: bool| {
+        let client = client.clone();
+        let info = info.clone();
+        let session = session.as_str().to_string();
+        async move {
+            let mut protocol = wa::message::ProtocolMessage::default();
+            protocol.r#type = Some(wa::message::protocol_message::Type::HistorySyncNotification);
+            protocol.history_sync_notification =
+                waproto::protobuf::MessageField::some(on_demand_notification_for_session(&session));
+            let mut message = wa::Message::default();
+            message.protocol_message = waproto::protobuf::MessageField::some(protocol);
+            client
+                .handle_decrypted_plaintext_in_scope(
+                    "msg",
+                    wacore::messages::MessageUtils::encode_and_pad(&message).into(),
+                    2,
+                    receive::PlaintextSlot {
+                        index: 0,
+                        annotations: Default::default(),
+                        producer: raw_pending::StanzaOrigin::new(),
+                        receipt: None,
+                        history_replay,
+                    },
+                    &info,
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    answer(&first_info, true).await;
+    settle_history(&client).await;
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before,
+        "a retained raw replay must not complete the fresh ask"
+    );
+
+    let second_info = info("REPLAY_RAW_LIVE_2");
+    answer(&second_info, false).await;
+    settle_history(&client).await;
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "a genuine live answer completes the ask"
+    );
+}
+
+#[tokio::test]
+async fn two_answers_complete_at_intake_when_first_hook_fails_in_one_drain() {
+    let (client, hook, transport) = memory_client().await;
+    crate::test_utils::seed_peer_session(&client, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let chat: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
+    let session_x = crate::MessageId::new("DRAIN_SLOT_X").unwrap();
+    let session_y = crate::MessageId::new("DRAIN_SLOT_Y").unwrap();
+    for session in [&session_x, &session_y] {
+        client
+            .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, session)
+            .await
+            .unwrap();
+    }
+
+    // Both answers are decoded at intake before any commit runs. The host
+    // hook then fails the first carrier in the commit pass, which exits
+    // that pass before the second carrier is processed.
+    hook.fail.store(1, Ordering::SeqCst);
+    let info_x = info("DRAIN_LIVE_X");
+    let info_y = info("DRAIN_LIVE_Y");
+    assert!(
+        !receive(
+            &client,
+            &info_x,
+            on_demand_notification_for_session(session_x.as_str())
+        )
+        .await
+    );
+    assert!(
+        !receive(
+            &client,
+            &info_y,
+            on_demand_notification_for_session(session_y.as_str())
+        )
+        .await
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    hook.fail.store(0, Ordering::SeqCst);
+
+    // Both slots completed at intake, before recovery runs.
+    for session in [&session_x, &session_y] {
+        settle_history(&client).await;
+        let before = transport.sent().len();
+        client
+            .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, session)
+            .await
+            .unwrap();
+        assert_eq!(
+            transport.sent().len(),
+            before + 1,
+            "both answers freed their slots before recovery"
+        );
+    }
+
+    // Replay of either retained carrier must not free either fresh ask.
+    assert!(client.ack_or_replay_to_hook(&info_x).await);
+    assert!(client.ack_or_replay_to_hook(&info_y).await);
+    settle_history(&client).await;
+    for session in [&session_x, &session_y] {
+        let before = transport.sent().len();
+        client
+            .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, session)
+            .await
+            .unwrap();
+        assert_eq!(
+            transport.sent().len(),
+            before,
+            "replay freed neither fresh slot"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auxiliary_skdm_failure_does_not_strand_a_completed_on_demand_slot() {
+    let (client, hook, transport) = memory_client().await;
+    crate::test_utils::seed_peer_session(&client, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("AUX_SKDM_X").unwrap();
+    let first_info = info("AUX_SKDM_LIVE");
+    let chat = first_info.source.chat.clone();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    // A valid own-primary history answer that also carries a malformed
+    // auxiliary sender-key distribution. The auxiliary failure is
+    // warned past, and the slot completed at decode either way.
+    let mut protocol = wa::message::ProtocolMessage::default();
+    protocol.r#type = Some(wa::message::protocol_message::Type::HistorySyncNotification);
+    protocol.history_sync_notification =
+        waproto::protobuf::MessageField::some(on_demand_notification_for_session(session.as_str()));
+    let mut message = wa::Message::default();
+    message.protocol_message = waproto::protobuf::MessageField::some(protocol);
+    message.sender_key_distribution_message = waproto::protobuf::MessageField::some({
+        let mut skdm = wa::message::SenderKeyDistributionMessage::default();
+        skdm.axolotl_sender_key_distribution_message = Some(vec![0xFF, 0xFF, 0xFF]);
+        skdm
+    });
+    let delivered = client
+        .handle_decrypted_plaintext(
+            "msg",
+            wacore::messages::MessageUtils::encode_and_pad(&message),
+            2,
+            0,
+            Default::default(),
+            &first_info,
+        )
+        .await
+        .unwrap()
+        .delivered;
+    assert!(delivered);
+    settle_history(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the answered ask freed its slot despite the auxiliary failure"
+    );
+}
+
+#[tokio::test]
+async fn journal_replay_does_not_complete_a_fresh_on_demand_slot() {
+    let (client, hook, transport) = memory_client().await;
+    crate::test_utils::seed_peer_session(&client, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("REPLAY_SLOT_X").unwrap();
+    let first_info = info("REPLAY_LIVE_1");
+    let chat = first_info.source.chat.clone();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    // The first live answer frees the slot at intake, then the hook fails
+    // and the carrier stays journaled for redelivery.
+    hook.fail.store(1, Ordering::SeqCst);
+    assert!(
+        !receive(
+            &client,
+            &first_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    hook.fail.store(0, Ordering::SeqCst);
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the live answer freed X"
+    );
+
+    // Journal redelivery replays the same carrier. It must not free the
+    // fresh X ask made after the first answer.
+    assert!(client.ack_or_replay_to_hook(&first_info).await);
+    settle_history(&client).await;
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before,
+        "replay must not free the fresh slot"
+    );
+
+    // A later live answer still completes the fresh ask.
+    let second_info = info("REPLAY_LIVE_2");
+    assert!(
+        receive(
+            &client,
+            &second_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    settle_history(&client).await;
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the live answer freed X again"
+    );
+}
+
+#[tokio::test]
+async fn journal_replay_after_restart_does_not_complete_a_fresh_on_demand_slot() {
+    let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+    let (client1, hook, _) = client(backend.clone()).await;
+    crate::test_utils::seed_peer_session(&client1, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client1
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("REPLAY_RESTART_X").unwrap();
+    let first_info = info("REPLAY_RESTART_LIVE");
+    let chat = first_info.source.chat.clone();
+    client1
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    hook.fail.store(1, Ordering::SeqCst);
+    assert!(
+        !receive(
+            &client1,
+            &first_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    client1.signal_shutdown_sync();
+    drop(client1);
+
+    let (client2, _hook2, transport) = client(backend.clone()).await;
+    crate::test_utils::seed_peer_session(&client2, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client2
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    client2
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    assert!(client2.ack_or_replay_to_hook(&first_info).await);
+    settle_history(&client2).await;
+    let before = transport.sent().len();
+    client2
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before,
+        "restart replay must not free the fresh slot"
+    );
+
+    let second_info = info("REPLAY_RESTART_LIVE_2");
+    assert!(
+        receive(
+            &client2,
+            &second_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    settle_history(&client2).await;
+    let before = transport.sent().len();
+    client2
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the live answer freed X again"
+    );
 }
 
 #[tokio::test]
@@ -984,6 +1503,11 @@ async fn durable_history_cancelled_download_keeps_cpu_and_replay_leases() {
 
 #[async_trait::async_trait]
 impl wacore::runtime::Runtime for ParkedEncodingRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: wacore::runtime::BoxFuture<'static, ()>,
@@ -1369,4 +1893,767 @@ async fn durable_history_intake_retains_unknown_notification_fields() {
     assert_eq!(hook.records.lock().unwrap()[0].1, wire);
     drop(receiver.recv().await.unwrap());
     history_idle(&client).await;
+}
+
+fn on_demand_notification(
+    chunk_order: u32,
+    msg_id: &str,
+    text: &str,
+) -> wa::message::HistorySyncNotification {
+    let chat = "15550000002@s.whatsapp.net";
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::ON_DEMAND;
+    history.conversations = vec![{
+        let mut proto_value = wa::Conversation::default();
+        proto_value.id = chat.into();
+        proto_value.messages = vec![{
+            let mut proto_value = wa::HistorySyncMsg::default();
+            proto_value.message = waproto::protobuf::MessageField::some({
+                let mut proto_value = wa::WebMessageInfo::default();
+                proto_value.key = waproto::protobuf::MessageField::some({
+                    let mut proto_value = wa::MessageKey::default();
+                    proto_value.remote_jid = Some(chat.to_string());
+                    proto_value.from_me = Some(false);
+                    proto_value.id = Some(msg_id.to_string());
+                    proto_value
+                });
+                proto_value.message = waproto::protobuf::MessageField::some({
+                    let mut proto_value = wa::Message::default();
+                    proto_value.conversation = Some(text.to_string());
+                    proto_value
+                });
+                proto_value
+            });
+            proto_value.msg_order_id = Some(1);
+            proto_value
+        }];
+        proto_value
+    }];
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&waproto::codec::history_sync_to_vec(&history))
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut notification = wa::message::HistorySyncNotification::default();
+    notification.sync_type = Some(wa::message::HistorySyncType::ON_DEMAND);
+    notification.file_length = Some(compressed.len() as u64);
+    notification.chunk_order = Some(chunk_order);
+    notification.progress = Some(50);
+    notification.peer_data_request_session_id = Some("synthetic-ondemand-session".into());
+    notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+    notification
+}
+
+async fn hist_receipt_count(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    message_id: &str,
+) -> usize {
+    let mut receipts = 0;
+    for index in 0..transport.sent().len() {
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let node = frame.get();
+        let mut attrs = node.attrs();
+        if node.tag.as_ref() == "receipt"
+            && attrs.optional_string("type").as_deref() == Some("hist_sync")
+            && attrs.optional_string("id").as_deref() == Some(message_id)
+        {
+            receipts += 1;
+        }
+    }
+    receipts
+}
+
+#[tokio::test]
+async fn on_demand_exact_duplicate_after_completion_is_coalesced_at_durable_intake() {
+    let (client, hook, transport) = memory_client().await;
+    let third_info = info("ONDEMAND_CHUNK2");
+    let dup_info = info("ONDEMAND_DUP");
+    let first = on_demand_notification(0, "HISTMSG1", "one");
+    assert!(receive(&client, &dup_info, first.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_DUP").await, 1);
+
+    // The exact copy still reaches admission and the durability hook, commits
+    // and acks its carrier, and attempts its completion receipt. The worker
+    // does not download, capture a chunk, or dispatch it again.
+    assert!(receive(&client, &dup_info, first).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_DUP").await, 2);
+    assert!(pending(&client, &dup_info).await.is_none());
+
+    // A second distinct chunk under the same session still processes.
+    let third = on_demand_notification(1, "HISTMSG2", "two");
+    assert!(receive(&client, &third_info, third).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_CHUNK2").await, 1);
+}
+
+#[tokio::test]
+async fn on_demand_same_stanza_from_different_sender_still_processes() {
+    let (client, hook, transport) = memory_client().await;
+    let pn_info = info("ONDEMAND_SENDER");
+    assert!(
+        receive(
+            &client,
+            &pn_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    let mut lid_source = (*pn_info).clone();
+    lid_source.source.sender = "15550000001@lid".parse().unwrap();
+    let lid_info = Arc::new(lid_source);
+    assert!(
+        receive(
+            &client,
+            &lid_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    {
+        let records = hook.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].0.sender, records[1].0.sender);
+    }
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_SENDER").await, 2);
+}
+
+#[tokio::test]
+async fn on_demand_conflicting_copy_still_reaches_the_durability_hook() {
+    let (client, hook, transport) = memory_client().await;
+    let dup_info = info("ONDEMAND_CONFLICT");
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+
+    // Only encHandle differs. The hook contract rejects conflicting bytes
+    // under one key, so this copy must reach the hook and stay unacked.
+    let mut enc_changed = on_demand_notification(0, "HISTMSG1", "one");
+    enc_changed.enc_handle = Some("synthetic-other-handle".to_string());
+    assert!(!receive(&client, &dup_info, enc_changed).await);
+    assert!(pending(&client, &dup_info).await.is_some());
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_CONFLICT").await, 1);
+
+    // An unknown wire field differs. Same expectation through the raw carrier.
+    fn nested(field: u32, body: &[u8]) -> Bytes {
+        let mut wire = Vec::new();
+        waproto::protobuf::encoding::encode_varint(u64::from(field) << 3 | 2, &mut wire);
+        waproto::protobuf::encoding::encode_varint(body.len() as u64, &mut wire);
+        wire.extend_from_slice(body);
+        Bytes::from(wire)
+    }
+    let mut wire = waproto::codec::history_sync_notification_to_vec(&on_demand_notification(
+        0, "HISTMSG1", "one",
+    ));
+    wire.extend_from_slice(&[0xc0, 0x3e, 0x7b]);
+    let protocol = nested(
+        waproto::tags::message::protocol_message::HISTORY_SYNC_NOTIFICATION,
+        &wire,
+    );
+    let carrier = nested(waproto::tags::message::PROTOCOL_MESSAGE, &protocol);
+    assert!(
+        client
+            .commit_history_sync_carrier(&dup_info, carrier)
+            .await
+            .is_err()
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_demand_duplicate_repeats_receipt_attempt_after_first_receipt_fails() {
+    let (client, hook, transport) = memory_client().await;
+    let dup_info = info("ONDEMAND_RECEIPT_RETRY");
+    // No socket: the completion receipt send fails, but inline processing
+    // still completes. Account identity stays put, as it would for a
+    // transport failure on a healthy client.
+    let saved_socket = client.noise_socket.lock().unwrap().take();
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_RECEIPT_RETRY").await,
+        0
+    );
+
+    *client.noise_socket.lock().unwrap() = saved_socket;
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hook.chunks.load(Ordering::SeqCst),
+        1,
+        "the healthy redelivery repeats the receipt, not the processing"
+    );
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_RECEIPT_RETRY").await,
+        1
+    );
+    assert!(pending(&client, &dup_info).await.is_none());
+}
+
+struct CountingHistoryHttp {
+    body: Vec<u8>,
+    requests: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::http::HttpClient for CountingHistoryHttp {
+    async fn execute(
+        &self,
+        _request: crate::http::HttpRequest,
+    ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::http::HttpResponse::new(200, self.body.clone()))
+    }
+}
+
+fn on_demand_external_notification() -> (wa::message::HistorySyncNotification, Vec<u8>) {
+    let mut notification = on_demand_notification(0, "HISTMSG1", "one");
+    let compressed = notification
+        .initial_hist_bootstrap_inline_payload
+        .take()
+        .unwrap();
+    let encrypted =
+        wacore::upload::encrypt_media(&compressed, wacore::download::MediaType::History).unwrap();
+    notification.direct_path = Some("/synthetic-history".to_string());
+    notification.media_key = Some(encrypted.media_key.to_vec());
+    notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
+    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    (notification, encrypted.data_to_upload)
+}
+
+#[tokio::test]
+async fn on_demand_external_duplicate_skips_second_download_but_repeats_receipt() {
+    let (notification_proto, body) = on_demand_external_notification();
+    let http = Arc::new(CountingHistoryHttp {
+        body,
+        requests: AtomicUsize::new(0),
+    });
+    let (client, hook, transport, receiver) = client_with_http_and_runtime(
+        Arc::new(wacore::store::in_memory::InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        http.clone(),
+    )
+    .await;
+    client.start_sync_task_worker(receiver);
+    *client.media_conn.write().await = Some(crate::mediaconn::MediaConn {
+        auth: "synthetic-history-auth".to_string(),
+        ttl: 300,
+        auth_ttl: Some(300),
+        hosts: vec![crate::mediaconn::MediaConnHost::new(
+            "cdn.example.invalid".to_string(),
+        )],
+        fetched_at: wacore::time::Instant::now(),
+    });
+    let dup_info = info("ONDEMAND_EXTERNAL");
+    assert!(receive(&client, &dup_info, notification_proto.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(http.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 1);
+
+    // Exact live copy: the hook runs again per delivery, but the blob is not
+    // downloaded or processed a second time. The receipt attempt repeats.
+    assert!(receive(&client, &dup_info, notification_proto.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(http.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 2);
+
+    // Explicit host replay bypasses coalescing and downloads again.
+    hook.require_journal.store(false, Ordering::SeqCst);
+    let wire = waproto::codec::history_sync_notification_to_vec(&notification_proto);
+    client
+        .replay_history_sync_notification(&key(&dup_info), &wire)
+        .await
+        .unwrap();
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(http.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 3);
+
+    // Admission still runs per delivery and short-circuits before the hook.
+    let notifications_before = hook.notifications.load(Ordering::SeqCst);
+    client.set_skip_history_sync(true);
+    assert!(receive(&client, &dup_info, notification_proto.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        hook.notifications.load(Ordering::SeqCst),
+        notifications_before
+    );
+    assert_eq!(http.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 4);
+}
+
+async fn completed_match_receipt_count_after_permit(shutdown: bool) -> usize {
+    let (client, hook, transport) = memory_client().await;
+    let digest = [7u8; 32];
+    client.record_completed_on_demand(digest);
+    let match_info = info("ONDEMAND_TERMINAL");
+    let mut tracker = client.begin_history_sync_task(0);
+    tracker.set_durable_context(key(&match_info), Some(digest));
+    let permit = client.acquire_history_sync_permit().await.unwrap();
+    if shutdown {
+        client.signal_shutdown_sync();
+    }
+    client
+        .process_history_sync_task_with_permit(
+            "ONDEMAND_TERMINAL".to_string(),
+            on_demand_notification(0, "HISTMSG1", "one").into(),
+            &mut tracker,
+            permit,
+        )
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        hook.chunks.load(Ordering::SeqCst),
+        0,
+        "the completed-match shortcut must not run the inner processor"
+    );
+    hist_receipt_count(&transport, "ONDEMAND_TERMINAL").await
+}
+
+#[tokio::test]
+async fn on_demand_completed_match_attempts_receipt_when_running() {
+    assert_eq!(completed_match_receipt_count_after_permit(false).await, 1);
+}
+
+#[tokio::test]
+async fn on_demand_completed_match_skips_receipt_after_terminal_shutdown() {
+    assert_eq!(completed_match_receipt_count_after_permit(true).await, 0);
+}
+
+#[tokio::test]
+async fn on_demand_failed_chunk_still_processes_on_redelivery() {
+    let (client, hook, transport) = memory_client().await;
+    let dup_info = info("ONDEMAND_CHUNK_RETRY");
+    hook.fail.store(2, Ordering::SeqCst);
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CHUNK_RETRY").await,
+        0
+    );
+
+    hook.fail.store(0, Ordering::SeqCst);
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CHUNK_RETRY").await,
+        1
+    );
+}
+
+struct ToggleCaptureHook {
+    fail: AtomicBool,
+    attempts: AtomicUsize,
+    successes: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::types::durability_hook::HistorySyncCaptureHook for ToggleCaptureHook {
+    async fn on_history_sync(
+        &self,
+        _client: Arc<Client>,
+        _message_id: &str,
+        _sync_type: Option<wa::message::HistorySyncType>,
+        _compressed: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("capture store unavailable".into());
+        }
+        self.successes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn on_demand_failed_capture_with_durability_still_processes_on_redelivery() {
+    let (client, hook, transport) = memory_client().await;
+    let capture = Arc::new(ToggleCaptureHook {
+        fail: AtomicBool::new(true),
+        attempts: AtomicUsize::new(0),
+        successes: AtomicUsize::new(0),
+    });
+    client
+        .history_sync_capture_hook
+        .set(capture.clone())
+        .ok()
+        .unwrap();
+    let dup_info = info("ONDEMAND_CAPTURE_RETRY");
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.successes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CAPTURE_RETRY").await,
+        0
+    );
+
+    capture.fail.store(false, Ordering::SeqCst);
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(capture.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(capture.successes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CAPTURE_RETRY").await,
+        1
+    );
+}
+
+fn on_demand_payload_notification(
+    conversations: Vec<wa::Conversation>,
+) -> wa::message::HistorySyncNotification {
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::ON_DEMAND;
+    history.conversations = conversations;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&waproto::codec::history_sync_to_vec(&history))
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut notification = wa::message::HistorySyncNotification::default();
+    notification.sync_type = Some(wa::message::HistorySyncType::ON_DEMAND);
+    notification.file_length = Some(compressed.len() as u64);
+    notification.chunk_order = Some(0);
+    notification.progress = Some(50);
+    notification.peer_data_request_session_id = Some("synthetic-ondemand-session".into());
+    notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+    notification
+}
+
+fn secret_history_message(chat: &str, msg_id: &str, secret: &[u8; 32]) -> wa::HistorySyncMsg {
+    let mut proto_value = wa::HistorySyncMsg::default();
+    proto_value.message = waproto::protobuf::MessageField::some({
+        let mut proto_value = wa::WebMessageInfo::default();
+        proto_value.key = waproto::protobuf::MessageField::some({
+            let mut proto_value = wa::MessageKey::default();
+            proto_value.remote_jid = Some(chat.to_string());
+            proto_value.from_me = Some(false);
+            proto_value.id = Some(msg_id.to_string());
+            proto_value
+        });
+        proto_value.message = waproto::protobuf::MessageField::some({
+            let mut proto_value = wa::Message::default();
+            proto_value.conversation = Some("historical".to_string());
+            proto_value
+        });
+        proto_value.message_secret = Some(secret.to_vec());
+        proto_value.message_timestamp = Some(wacore::time::now_secs() as u64 - 60);
+        proto_value
+    });
+    proto_value.msg_order_id = Some(1);
+    proto_value
+}
+
+fn secret_conversation(chat: &str, msg_id: &str, secret: &[u8; 32]) -> wa::Conversation {
+    let mut conversation = wa::Conversation::default();
+    conversation.id = chat.into();
+    conversation.messages = vec![secret_history_message(chat, msg_id, secret)];
+    conversation
+}
+
+#[tokio::test]
+async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("put_msg_secrets", failing.clone()));
+    let (client, hook, transport) = client(Arc::new(probe)).await;
+    let backend = client.persistence_manager.backend();
+    let chat = "15550000002@s.whatsapp.net";
+    let secret = [0x44u8; 32];
+    let notification =
+        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let dup_info = info("ONDEMAND_SECRET_FAIL");
+
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        None,
+        "the failed write must not persist"
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_SECRET_FAIL").await,
+        1
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        Some(secret.to_vec()),
+        "the identical redelivery must retry the failed write"
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_SECRET_FAIL").await,
+        2
+    );
+
+    assert!(receive(&client, &dup_info, notification).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_SECRET_FAIL").await,
+        3
+    );
+}
+
+#[tokio::test]
+async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("store_received_tc_token", failing.clone()));
+    let (entered_tx, entered_rx) = async_channel::unbounded::<()>();
+    let (gate_tx, gate_rx) = async_channel::unbounded::<()>();
+    let gate_enabled = Arc::new(AtomicBool::new(true));
+    probe.gate_method = "store_received_tc_token";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(gate_rx);
+    let (client, hook, transport) = client(Arc::new(probe)).await;
+    let backend = client.persistence_manager.backend();
+    let chat_a = "15550000011@s.whatsapp.net";
+    let chat_b = "15550000012@s.whatsapp.net";
+    let secret = [0x55u8; 32];
+    let mut conversation_a = secret_conversation(chat_a, "SECRET_A", &secret);
+    conversation_a.tc_token = Some(vec![0xa1, 0xa2]);
+    conversation_a.tc_token_timestamp = Some(1000);
+    let mut conversation_b = secret_conversation(chat_b, "HIST_B", &[0x66u8; 32]);
+    conversation_b.tc_token = Some(vec![0xb1, 0xb2]);
+    conversation_b.tc_token_timestamp = Some(1001);
+    // The second conversation carries no secret seeding expectation; its
+    // message secret would seed under the same rules, so clear it to keep
+    // this test about tc candidates plus the first conversation's secret.
+    conversation_b.messages[0]
+        .message
+        .as_option_mut()
+        .unwrap()
+        .message_secret = None;
+    let notification = on_demand_payload_notification(vec![conversation_a, conversation_b]);
+    let dup_info = info("ONDEMAND_TC_FAIL");
+
+    let operation = tokio::spawn({
+        let client = client.clone();
+        let dup_info = dup_info.clone();
+        let notification = notification.clone();
+        async move { receive(&client, &dup_info, notification).await }
+    });
+    // Both candidates are attempted even though the first write fails.
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx.recv())
+            .await
+            .expect("tc token write should be attempted")
+            .unwrap();
+        gate_tx.send(()).await.unwrap();
+    }
+    assert!(operation.await.unwrap());
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert!(
+        backend.get_tc_token("15550000011").await.unwrap().is_none(),
+        "the first failed tc write must not persist"
+    );
+    assert!(backend.get_tc_token("15550000012").await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .get_msg_secret(chat_a, chat_a, "SECRET_A")
+            .await
+            .unwrap(),
+        Some(secret.to_vec()),
+        "secret seeding still runs after tc failures in the same delivery"
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_TC_FAIL").await, 1);
+    assert!(entered_rx.try_recv().is_err(), "no third tc write attempt");
+
+    gate_enabled.store(false, Ordering::SeqCst);
+    failing.store(false, Ordering::SeqCst);
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        backend
+            .get_tc_token("15550000011")
+            .await
+            .unwrap()
+            .unwrap()
+            .token,
+        vec![0xa1, 0xa2],
+        "the identical redelivery must retry the failed tc write"
+    );
+    assert_eq!(
+        backend
+            .get_tc_token("15550000012")
+            .await
+            .unwrap()
+            .unwrap()
+            .token,
+        vec![0xb1, 0xb2]
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_TC_FAIL").await, 2);
+
+    assert!(receive(&client, &dup_info, notification).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_TC_FAIL").await, 3);
+}
+
+#[tokio::test]
+async fn on_demand_replay_keeps_best_effort_secret_write_result() {
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("put_msg_secrets", failing.clone()));
+    let (client, hook, _transport) = client(Arc::new(probe)).await;
+    let backend = client.persistence_manager.backend();
+    let chat = "15550000002@s.whatsapp.net";
+    let secret = [0x44u8; 32];
+    let notification =
+        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let dup_info = info("ONDEMAND_REPLAY_BEST_EFFORT");
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        None
+    );
+
+    hook.require_journal.store(false, Ordering::SeqCst);
+    let wire = waproto::codec::history_sync_notification_to_vec(&notification);
+    client
+        .replay_history_sync_notification(&key(&dup_info), &wire)
+        .await
+        .unwrap();
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        None,
+        "replay keeps its best-effort result for ancillary writes"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    client
+        .replay_history_sync_notification(&key(&dup_info), &wire)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        Some(secret.to_vec())
+    );
 }

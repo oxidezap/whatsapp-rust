@@ -891,75 +891,29 @@ async fn test_wait_for_offline_delivery_end_returns_immediately_when_flag_set() 
     info!("✅ test_wait_for_offline_delivery_end_returns_immediately_when_flag_set passed");
 }
 
-/// Test that wait_for_offline_delivery_end times out when the flag is NOT set.
-/// This verifies the 10-second timeout is working.
+/// The wait's timeout bounds the caller, not the drain: WA Web's
+/// `OFFLINE_STANZA_TIMEOUT_MS` is an inactivity timer, so a healthy drain
+/// outlives any total-duration wait. Timing out must leave the sync
+/// uncompleted — only the end marker or the inactivity watchdog completes
+/// it — or continuations are refused and the backlog is truncated.
 #[tokio::test]
-async fn test_wait_for_offline_delivery_end_times_out_when_flag_not_set() {
-    let backend = Arc::new(
-        crate::store::SqliteStore::open("file:memdb_offline_sync_timeout?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create in-memory backend for test"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("persistence manager should initialize"),
-    );
-    let (client, _rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(Arc::new(crate::transport::mock::MockTransportFactory::new()))
-        .with_http_client_arc(Arc::new(MockHttpClient))
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+async fn test_wait_for_offline_delivery_end_timeout_leaves_sync_uncompleted() {
+    let client = create_offline_sync_test_client().await;
 
-    // Flag is false by default, so use a short timeout and verify the helper
-    // marks the sync complete on timeout.
     let start = wacore::time::Instant::now();
     client
         .wait_for_offline_delivery_end_with_timeout(Duration::from_millis(50))
         .await;
 
-    let elapsed = start.elapsed();
-    // The drain finisher runs as a spawned task (off the read loop) and flips
-    // the flag BEFORE swapping the semaphore, so neither the flag nor the
-    // notifier alone proves the swap landed. Poll until the 64-permit
-    // semaphore is observable (counting by non-blocking acquire).
-    let mut permits = 0;
-    for _ in 0..100 {
-        let semaphore = match client.message_processing_semaphore.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-        let mut guards = Vec::new();
-        while let Some(guard) = semaphore.try_acquire() {
-            guards.push(guard);
-        }
-        permits = guards.len();
-        drop(guards);
-        if permits == 64 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
     assert!(
-        elapsed.as_millis() >= 45, // Allow small timing variance
-        "Should have waited for the configured timeout duration, took {:?}",
-        elapsed
+        start.elapsed().as_millis() >= 45,
+        "should have waited for the configured timeout, took {:?}",
+        start.elapsed()
     );
     assert!(
-        client.offline_sync_completed.load(Ordering::Relaxed),
-        "wait_for_offline_delivery_end should mark offline sync complete on timeout"
+        !client.offline_sync_completed.load(Ordering::Relaxed),
+        "a timed-out wait must not mark the offline sync complete"
     );
-    assert_eq!(
-        permits, 64,
-        "timeout completion should restore parallel permits"
-    );
-
-    info!("✅ test_wait_for_offline_delivery_end_times_out_when_flag_not_set passed");
 }
 
 /// Test that wait_for_offline_delivery_end returns when notified.
@@ -3450,6 +3404,16 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
         !client.expected_session_disconnect(Ordering::Relaxed),
         "429 must not mark the disconnect as expected (auto-reconnect path)"
     );
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "429 must retire the rate-limited socket itself, not wait for a peer \
+         that may keep answering pings on the logged-out session"
+    );
+    assert_eq!(
+        client.stream_error_code(),
+        Some(Some(429)),
+        "429 must report as an unexpected disconnect so the reconnect owes its backoff"
+    );
     let after = client.reconnect_errors(Ordering::Relaxed);
     assert_eq!(
         after,
@@ -3549,8 +3513,15 @@ async fn test_stream_error_neighbours_keep_their_events() {
 
 #[tokio::test]
 async fn test_stream_error_503_keeps_reconnect() {
+    use wacore::types::events::{Event, EventHandler};
+
     let client = create_offline_sync_test_client().await;
     client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client
+        .subscribe_handler(collector.clone() as Arc<dyn EventHandler>)
+        .detach();
+
     let node = NodeBuilder::new("stream:error").attr("code", "503").build();
     client.handle_stream_error(&node.as_node_ref()).await;
     assert!(
@@ -3564,6 +3535,158 @@ async fn test_stream_error_503_keeps_reconnect() {
     assert!(
         !client.expected_session_disconnect(Ordering::Relaxed),
         "503 must not mark the disconnect as expected (auto-reconnect path)"
+    );
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "503 must close the socket itself (WA Web CLOSE_SOCKET for 500..600), \
+         not wait for a teardown that may never come"
+    );
+    assert_eq!(
+        client.stream_error_code(),
+        Some(Some(503)),
+        "503 must report as an unexpected disconnect, not swallow the event"
+    );
+    let events = collector.events();
+    let stream_errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &**event {
+            Event::StreamError(stream_error) => Some(stream_error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stream_errors.len(),
+        1,
+        "503 must dispatch exactly one StreamError, got {events:?}"
+    );
+    assert_eq!(stream_errors[0].code, "503");
+    let raw = stream_errors[0]
+        .raw
+        .as_ref()
+        .expect("503 StreamError must include the raw stanza");
+    assert_eq!(raw.tag, "stream:error");
+}
+
+/// Every 5xx outside 515/516 closes the socket; the penalty for a repeated
+/// 429 on one connection is paid once.
+#[tokio::test]
+async fn test_stream_error_500_closes_and_429_penalty_dedupes_per_generation() {
+    let client = create_offline_sync_test_client().await;
+    client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let node = NodeBuilder::new("stream:error").attr("code", "500").build();
+    client.handle_stream_error(&node.as_node_ref()).await;
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "500 must close the socket"
+    );
+    assert!(
+        !client.expected_session_disconnect(Ordering::Relaxed),
+        "500 reconnect owes its backoff, not the expected-disconnect fast path"
+    );
+
+    let client = create_offline_sync_test_client().await;
+    client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let before = client.reconnect_errors(Ordering::Relaxed);
+    let node = NodeBuilder::new("stream:error").attr("code", "429").build();
+    client.handle_stream_error(&node.as_node_ref()).await;
+    client.handle_stream_error(&node.as_node_ref()).await;
+    client.handle_stream_error(&node.as_node_ref()).await;
+    assert_eq!(
+        client.reconnect_errors(Ordering::Relaxed),
+        before + 5,
+        "repeated 429 on one connection pays the penalty once"
+    );
+    // The next attempt re-arms the rate-limit steps (begin_attempt).
+    client.set_backoff_penalty_for_test(false, Ordering::Relaxed);
+    client.handle_stream_error(&node.as_node_ref()).await;
+    assert_eq!(
+        client.reconnect_errors(Ordering::Relaxed),
+        before + 10,
+        "a 429 on the next connection pays again"
+    );
+}
+
+/// A desynced read counter fails every frame, ping replies included. One
+/// failure must not disconnect (injected garbage is not a disconnect
+/// button, and the counter not advancing lets the next legitimate frame
+/// through), but a run of them recycles the connection instead of leaving
+/// a zombie that sends fine and decrypts nothing. Unauthenticated bytes
+/// also must not stamp receive activity, or the dead-socket watchdog
+/// never fires.
+#[tokio::test]
+async fn test_consecutive_decrypt_failures_recycle_the_connection() {
+    use crate::socket::NoiseSocket;
+    use wacore::handshake::NoiseCipher;
+
+    let client = create_offline_sync_test_client().await;
+    let key = [0u8; 32];
+    let noise_socket = NoiseSocket::new(
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        Arc::new(crate::transport::mock::MockTransport),
+        NoiseCipher::new(&key).unwrap(),
+        NoiseCipher::new(&key).unwrap(),
+    );
+    let shutdown = client.connection_shutdown_signal();
+    let mut decoder = wacore::framing::FrameDecoder::new();
+    let mut failures = 0u32;
+    let garbage = |count: usize| {
+        let mut wire = Vec::new();
+        for _ in 0..count {
+            wire.extend(wacore::framing::encode_frame(&[0xDE, 0xAD], None).unwrap());
+        }
+        bytes::Bytes::from(wire)
+    };
+
+    // Four in a row: still connected, and no activity was stamped.
+    let outcome = client
+        .process_received_data(
+            &mut decoder,
+            &noise_socket,
+            &shutdown,
+            &mut failures,
+            garbage(4),
+        )
+        .await;
+    assert!(matches!(outcome, Ok(None)), "below the threshold");
+    assert_eq!(failures, 4);
+    assert!(
+        client.stats.last_data_received().is_none(),
+        "unauthenticated bytes must not cancel the dead-socket watchdog"
+    );
+
+    // A legitimate frame resets the run and stamps activity. Its plaintext
+    // need not decode as a node; authentication is the proof of sync.
+    let cipher = NoiseCipher::new(&key).unwrap();
+    let mut packed = vec![0u8; 4];
+    cipher
+        .encrypt_in_place_with_counter(0, &mut packed)
+        .unwrap();
+    let outcome = client
+        .process_received_data(
+            &mut decoder,
+            &noise_socket,
+            &shutdown,
+            &mut failures,
+            bytes::Bytes::from(wacore::framing::encode_frame(&packed, None).unwrap()),
+        )
+        .await;
+    assert!(matches!(outcome, Ok(None)), "legitimate frame");
+    assert_eq!(failures, 0, "a success resets the consecutive run");
+    assert!(client.stats.last_data_received().is_some());
+
+    // Five in a row now declare the desync.
+    let outcome = client
+        .process_received_data(
+            &mut decoder,
+            &noise_socket,
+            &shutdown,
+            &mut failures,
+            garbage(5),
+        )
+        .await;
+    assert!(
+        matches!(outcome, Err(node_io::ReadLoopError::DecryptDesync(5))),
+        "threshold declares desync"
     );
 }
 
@@ -3740,7 +3863,7 @@ async fn runtime_cache_config_propagates_nondefault_settings() {
     );
     // Lazy init must reuse the retained store, not build a local cache.
     let _ = client.get_group_cache();
-    assert!(client.group_cache.get().is_some());
+    assert!(client.initialized_group_cache().is_some());
 }
 
 #[tokio::test]
@@ -3762,53 +3885,43 @@ async fn runtime_cache_config_honors_disabled_recent_cache() {
     );
 }
 
-/// PR #1482 replaced the per-client `cache_config: CacheConfig` field with
-/// the runtime-retained `RuntimeCacheConfig` (456 B down to 136 B on the
-/// structs). A struct-level delta alone does not prove the per-client saving,
-/// since neighbor-field padding could absorb part of it. The current fixed
-/// client layout is 3256 B after removing the unused Device copy, before
-/// feature-sized fields and the 56 B pending
-/// call-offer tracker. The tracker is needed even without the VoIP subsystem:
-/// a terminate must cancel an offer paused on identity learning. It retains
-/// only in-flight offers, and `memory_report()` exposes their count. The
-/// history-sync admission policy is an immutable optional `Arc`, so it avoids
-/// the synchronization-cell cost of the former `OnceLock` field. Dial admission
-/// adds a two-word optional trait-object Arc: measured 4384 -> 4400 B under
-/// default features at admission's intake, accounted separately without raising
-/// the fixed base.
-///
-/// Rebaseline: the failure message prints the current size; set the base just
-/// above it. Test cfg only: `#[cfg(test)]` fields shift the number versus a
-/// production build. General procedure:
-/// [layout asserts](../../agent_docs/testing.md).
+/// Pin the saving from retaining only `RuntimeCacheConfig` in the whole test
+/// client. Comparing the config types alone misses padding between fields.
+/// See [layout budgets](../../agent_docs/testing.md) before changing the base.
 #[test]
 fn client_size_pins_runtime_cache_config_saving() {
     use std::mem::size_of;
 
-    // Fixed part after removing the duplicate chatstate RwLock<Arc<[handler]>>
-    // table (32 inline bytes on this target); its count remains one pointer.
-    // Every size-varying attachment is measured in this same build and stacked
-    // on top, so only an unaccounted layout move trips the assert.
-    // The original fixed base included a 1032 B Device copy in CoreClient.
-    // PersistenceManager already owns the authoritative device and snapshots;
-    // the SDK now retains only the same event bus. Future core Device layout
-    // changes must not change this SDK budget.
-    #[cfg(target_os = "windows")]
-    let base: usize = 4280;
-    #[cfg(not(target_os = "windows"))]
-    let base: usize = 4288;
-    let mut expected = (base - 1032)
+    fn mutex_overhead<T>() -> usize {
+        size_of::<std::sync::Mutex<T>>() - size_of::<T>()
+    }
+
+    // The old Linux base of 3208 B included two 32 B waiter registries and
+    // 80 B of mutex overhead. Keep the protected data in the fixed budget.
+    let mut expected = 3064
+        + size_of::<Arc<NodeWaiterEntries<OwnedNodeRef>>>()
+        + size_of::<Arc<NodeWaiterEntries<Node>>>()
+        + size_of::<std::sync::Mutex<HashMap<String, crate::features::MediaReuploadInFlight>>>()
         + size_of::<subsystem::Subsystems>()
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
-        + size_of::<Arc<std::sync::Mutex<crate::retry::HistoryPayloadRegistry>>>()
+        + size_of::<crate::retry::HistoryPayloadRegistryCell>()
         + size_of::<Option<Arc<dyn crate::ConnectAdmission>>>();
-    // Coalesced reuploads add a 56 B map on x86_64. Moving the two waiter
-    // mutex/Vec registries behind Arcs removes 48 inline bytes; their counters
-    // stay one word each. Account for the net +8 B without changing the base.
-    expected +=
-        size_of::<std::sync::Mutex<HashMap<String, crate::features::MediaReuploadInFlight>>>()
-            - 2 * (size_of::<NodeWaiterEntries<Node>>()
-                - size_of::<Arc<NodeWaiterEntries<Node>>>());
+    // Eight word-aligned payloads share the same mutex overhead in
+    // connection_shutdown, message_processing_semaphore, offline_receipt_buffer,
+    // inbound_commit_batch, dispatched_messages, pending_device_sync,
+    // pending_group_device_resync and saver_handle. The two 4-byte-aligned
+    // payloads below cost less to wrap on Windows. The pending_device_sync
+    // slot stays at its old Mutex<HashSet<Jid>> size in the base and is
+    // converted to the current representation by the derived term below.
+    expected += 8 * mutex_overhead::<usize>()
+        + mutex_overhead::<Option<ProtocolTerminalReason>>()
+        + mutex_overhead::<Option<wacore::types::events::AppVersionFallback>>();
+    expected = expected
+        .checked_add_signed(
+            size_of::<crate::pending_device_sync::PendingDeviceSync>() as isize
+                - size_of::<std::sync::Mutex<HashSet<Jid>>>() as isize,
+        )
+        .unwrap();
     assert_eq!(
         size_of::<Option<Arc<dyn crate::ConnectAdmission>>>(),
         2 * size_of::<usize>(),
@@ -3816,6 +3929,11 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The dedicated notifier `reconnect_immediately()` wakes a parked
     // reconnect backoff through (#1903).
     expected += size_of::<event_listener::Event>();
+    // The offline receipt buffer slot shrinks below its base
+    // `Mutex<Vec<_>>`: the entries sit behind a pointer that is `None`
+    // outside the offline window, and the requeue epoch word beside it
+    // still leaves the pair one word under the base slot.
+    expected -= size_of::<usize>();
     if cfg!(feature = "client-lifecycle") {
         expected += size_of::<std::sync::Mutex<()>>() + size_of::<Option<Arc<()>>>();
     }
@@ -3826,19 +3944,24 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         // Count the primary/companion discriminant together with its session handle.
         expected += size_of::<Option<crate::mobile_session::MobileSession>>();
+        // Either reader_drain_owners or mobile_handshake_attempts fits in
+        // existing padding. Together they occupy another aligned word.
+        expected += size_of::<[AtomicU32; 2]>();
     }
     #[cfg(feature = "bench-harness")]
     {
-        // Only the benchmark carries this one-pointer attachment (4368 ->
-        // 4376 B on x86_64 defaults). The fixed base and production budgets
-        // stay unchanged, just as for the other feature-sized attachments.
+        // Only the benchmark carries this one-pointer attachment.
         expected += size_of::<Arc<bench_startup::StartupTasks>>();
     }
     expected += size_of::<AppStateDownloads>();
     expected += size_of::<std::sync::OnceLock<Arc<dyn crate::HistorySyncCaptureHook>>>();
     // Opt-in history recovery keeps one additional immutable hook cell.
     // Derive its cost from the representation; do not loosen the fixed base.
-    expected += size_of::<std::sync::OnceLock<Arc<dyn crate::HistorySyncDurabilityHook>>>();
+    expected += size_of::<
+        std::sync::OnceLock<
+            Box<crate::types::history_sync_durability::HistoryDurabilityRegistration>,
+        >,
+    >();
     // Independent group capture adds one immutable hook cell; keep the fixed base.
     expected += size_of::<std::sync::OnceLock<Arc<dyn crate::GroupNotificationDurabilityHook>>>();
     #[cfg(feature = "generated-group-notifications")]
@@ -3901,6 +4024,10 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         expected += size_of::<Option<Arc<dyn wacore::time::Clock>>>();
     }
+    #[cfg(feature = "metrics")]
+    {
+        expected += size_of::<std::sync::OnceLock<crate::diag::RecoveryTracker>>();
+    }
 
     // The static-media allowlist is an empty boxed slice by default. Its two
     // inline words are independent of feature-sensitive cache attachments.
@@ -3918,8 +4045,22 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Pool coordination lives behind an Arc; only the resolved width adds
     // a word to Client compared with the original single-permit design.
     expected += size_of::<usize>();
+    expected += size_of::<std::sync::OnceLock<Box<wasa::WasaRootManager>>>();
     // This checkpoint exists only in test builds and must not raise the production base.
     expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
+    // The fatal-sync outcome gate is test-only too; charge its cell by
+    // representation rather than raising the fixed base.
+    expected += size_of::<std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>>();
+    // Retry admission carries its semaphore and saturation counter inline;
+    // derive their cost from the representations rather than raising the base.
+    expected += size_of::<Arc<async_lock::Semaphore>>() + size_of::<AtomicUsize>();
+    // With ureq-client the typed slot keeps the old 16 B size and the erased
+    // accessor handle adds another 16 B; charge that handle rather than
+    // raising the base. Without the feature there is no direct arm and no
+    // erased handle field, and the enum occupies the old slot exactly.
+    if cfg!(feature = "ureq-client") {
+        expected += size_of::<crate::http::AnyHttpClient>();
+    }
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
@@ -4590,6 +4731,11 @@ struct DropSpawnRuntime;
 
 #[async_trait::async_trait]
 impl Runtime for DropSpawnRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -5532,6 +5678,29 @@ async fn memory_report_display_sections_stay_aligned() {
     assert!(rendered[bounded_start..unbounded_start].contains("chat_lane_backlog:"));
     assert!(!rendered[unbounded_start..signal_start].contains("chat_lane_backlog:"));
 
+    // scheduled_cancel_records is bounded at 64 entries, so it renders
+    // under Capacity-only caches and stays out of unbounded_counts, whose
+    // soak growth check would otherwise flag healthy growth toward the cap.
+    let capacity_start = rendered
+        .find("--- Capacity-only caches ---")
+        .expect("capacity-only section");
+    assert_eq!(rendered.matches("scheduled_cancels:").count(), 1);
+    assert!(
+        rendered[capacity_start..bounded_start].contains("scheduled_cancels:"),
+        "scheduled_cancels must render under the capacity-only heading, got:\n{rendered}"
+    );
+    assert!(
+        !rendered[unbounded_start..signal_start].contains("scheduled_cancels:"),
+        "scheduled_cancels must not render under the unbounded heading, got:\n{rendered}"
+    );
+    assert!(
+        report
+            .unbounded_counts()
+            .iter()
+            .all(|(name, _)| *name != "scheduled_cancel_records"),
+        "a capacity-bounded count must not enter the unbounded growth check"
+    );
+
     // The last two `collections()` entries are transient retention, one section
     // each. Their order is what the two boundary constants encode, so a cache
     // appended to `collections()` without moving them lands here.
@@ -5617,14 +5786,26 @@ async fn memory_report_counts_the_offline_device_sync_queue() {
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 
     let jid: Jid = "559980000002@s.whatsapp.net".parse().expect("a test jid");
-    assert!(client.pending_device_sync.add(&jid));
     assert!(
-        !client.pending_device_sync.add(&jid),
+        client
+            .pending_device_sync
+            .add_offline(&jid, None, 0, || (None, 0))
+    );
+    assert!(
+        !client
+            .pending_device_sync
+            .add_offline(&jid, None, 0, || (None, 0)),
         "the queue dedups per user, so a retry storm from one sender adds one entry"
     );
     assert_eq!(client.memory_report().await.pending_device_sync, 1);
 
-    client.pending_device_sync.take_all();
+    let (queued, epoch, revision) = client
+        .pending_device_sync
+        .queued_binding()
+        .expect("one queued");
+    client
+        .pending_device_sync
+        .take_offline_scoped(queued.as_ref(), epoch, revision, || (None, revision));
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 }
 
@@ -5728,8 +5909,16 @@ async fn online_device_sync_releases_its_dedup_entry() {
         0,
         "the dedup entry must leave with the refresh that took it"
     );
+    let live_generation = client.connection_generation.load(Ordering::SeqCst);
     assert!(
-        client.pending_device_sync.add(&jid),
+        client
+            .pending_device_sync
+            .add_online(&jid, live_generation, None, 0, || (
+                None,
+                0,
+                live_generation
+            ),)
+            .is_some(),
         "a later unknown device from the same user triggers a refresh again"
     );
 }
@@ -5764,7 +5953,17 @@ async fn online_device_sync_releases_its_dedup_entry_when_never_polled() {
         0,
         "a task dropped before its first poll must still release its entry"
     );
-    assert!(client.pending_device_sync.add(&jid));
+    let live_generation = client.connection_generation.load(Ordering::SeqCst);
+    assert!(
+        client
+            .pending_device_sync
+            .add_online(&jid, live_generation, None, 0, || (
+                None,
+                0,
+                live_generation
+            ),)
+            .is_some()
+    );
 }
 
 /// Expired entries leave a quiet cache only when something sweeps: nothing
@@ -6329,7 +6528,7 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
             jid: "13135550100@s.whatsapp.net".parse().expect("valid jid"),
             invalidate_group_cache: false,
             dm_devices: None,
-            dm_unreached: Vec::new(),
+            ack_devices: Vec::new(),
             registered_epoch,
         })
     };
@@ -6341,7 +6540,7 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
 
     // One sweep is not enough: the waiter registered in the current epoch is
     // still within its window, so an ack in flight is not discarded early.
-    map.drop_expired_phash();
+    map.drop_expired_ack_waiters();
     assert!(
         map.remove("first").is_some(),
         "a waiter must survive the sweep of the epoch it registered in"
@@ -6350,8 +6549,8 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
     // Registered before a sweep, then swept again: now it is stale.
     let epoch = map.current_epoch();
     map.insert("stale".to_string(), waiter(epoch));
-    map.drop_expired_phash();
-    map.drop_expired_phash();
+    map.drop_expired_ack_waiters();
+    map.drop_expired_ack_waiters();
     assert!(
         map.remove("stale").is_none(),
         "a waiter that lived through a full sweep must be dropped"
@@ -6447,7 +6646,7 @@ async fn reconnect_cleanup_leaves_the_write_once_cells_installed() {
         "cleanup clears the processor's key cache in place, it does not replace it"
     );
     assert!(
-        client.group_cache.get().is_some() && client.app_state_processor.get().is_some(),
+        client.initialized_group_cache().is_some() && client.app_state_processor.get().is_some(),
         "and neither cell may fall back to uninitialized"
     );
 }
@@ -8651,8 +8850,7 @@ async fn a_terminal_session_ends_the_wait_however_it_became_terminal() {
     );
 }
 
-/// A 429 clears the session and leaves everything else standing: the socket is
-/// open, the generation unchanged, `is_connected` still true. Reading it as
+/// A 429 clears the session and retires its socket: reading the session as
 /// ready would send the very traffic the server just penalised straight back
 /// down the same connection.
 #[tokio::test]
@@ -8663,8 +8861,8 @@ async fn a_rate_limited_session_is_not_a_reachable_one() {
     client.handle_stream_error(&error.as_node_ref()).await;
 
     assert!(
-        client.is_socket_connected(),
-        "the socket the rate limit arrived on is still open"
+        client.connection_shutdown_signal().is_fired(),
+        "the socket the rate limit arrived on is retired, not left answering pings"
     );
     assert!(!client.is_terminal(), "and the session is not over");
     assert_eq!(
@@ -9496,7 +9694,7 @@ async fn offline_resume_inactivity_timeout_completes_the_drain() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    arm_offline_drain(&client, 711, 5).await;
+    arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     offline_resume::spawn_inactivity_watchdog(
         Arc::clone(&client),
@@ -9521,7 +9719,7 @@ async fn offline_resume_inactivity_timer_is_rearmed_by_progress() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    arm_offline_drain(&client, 711, 5).await;
+    arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     let timeout = Duration::from_millis(30);
     offline_resume::spawn_inactivity_watchdog(Arc::clone(&client), generation, timeout);
@@ -9720,6 +9918,73 @@ fn offline_message(chat: &Jid, id: usize) -> Arc<OwnedNodeRef> {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn offline_receipts_wait_for_ack_capacity_before_pulling_a_third_batch() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let (tx, rx) = async_channel::bounded(crate::inbound_queue::ACK_QUEUE_ITEMS);
+    assert!(client.inbound_queues().ack_queue().set(tx).is_ok());
+    let receipt = |id: usize| {
+        const GROUPS: usize = 50;
+        node_to_owned_ref(
+            NodeBuilder::new("receipt")
+                .attr("from", format!("1203630000000{:02}@g.us", id % GROUPS))
+                .attr(
+                    "participant",
+                    format!("1555000{:04}@s.whatsapp.net", id / GROUPS),
+                )
+                .attr("id", format!("OFFLINE-RECEIPT-{id}"))
+                .attr("offline", "1")
+                .build(),
+        )
+    };
+
+    const BATCH: usize = offline_resume::BATCH_SIZE as usize;
+    client
+        .process_node(node_to_owned_ref(offline_preview(3 * BATCH)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    for id in 0..BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    crate::test_utils::poll_until("the second offline batch request", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    for id in BATCH..2 * BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    assert_eq!(rx.len(), 2 * BATCH);
+    assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
+    crate::test_utils::poll_until("the third request to park behind ACK work", || {
+        client.offline_batch.deferred()
+    })
+    .await;
+    assert_eq!(offline_batch_requests(&recorder), vec![BATCH as u32; 2]);
+
+    let in_flight = rx.try_recv().unwrap();
+    for _ in 1..BATCH {
+        drop(rx.try_recv().unwrap());
+    }
+    assert!(client.offline_batch.deferred());
+    drop(in_flight);
+    crate::test_utils::poll_until("ACK completion to release the third request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    for id in 2 * BATCH..3 * BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    assert_eq!(rx.len(), 2 * BATCH);
+    assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
+}
+
 /// The review case of whatsapp-rust#1814: a 1,000-item backlog pulled in
 /// batches of 200 towards one chat whose worker never runs.
 ///
@@ -9849,6 +10114,341 @@ async fn a_lane_that_keeps_up_still_gets_its_continuation() {
         "one continuation for one batch, and no more once nothing else arrives"
     );
     worker.abort();
+}
+
+/// A repeated preview on one connection must not restart the pull: no second
+/// first batch, no reset of the booked or processed counts. An early repeat
+/// adds its count, a repeat after the offline end marker changes nothing, and
+/// the next generation starts fresh.
+#[tokio::test]
+async fn repeated_offline_previews_do_not_restart_the_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000052@g.us".parse().unwrap();
+
+    // A zero preview arms nothing and sends nothing.
+    client
+        .process_node(node_to_owned_ref(offline_preview(0)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(offline_batch_requests(&recorder).is_empty());
+    assert!(!client.offline_sync_metrics.active.load(Ordering::Acquire));
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+
+    // One stanza of the first batch arrives. Its continuation is a legitimate
+    // second request and must stay distinguishable from a preview restart.
+    client.process_node(offline_receipt(&chat, 0)).await;
+    crate::test_utils::poll_until("the first batch's continuation", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    let booked = client.offline_batch.outstanding();
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1
+    );
+
+    // The server repeats the preview with an added count. It adds to the
+    // announcement and leaves the booked and processed counts alone, and it
+    // sends no batch of its own.
+    client
+        .process_node(node_to_owned_ref(offline_preview(400)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200, 200]);
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        1_400
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1,
+        "a repeated preview must not reset processed work"
+    );
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        booked,
+        "a repeated preview must not rebook the announcement"
+    );
+
+    // A preview after the offline end marker cannot restart the pull either.
+    let end = NodeBuilder::new("ib")
+        .children([NodeBuilder::new("offline").attr("count", "1").build()])
+        .build();
+    client.process_node(node_to_owned_ref(end)).await;
+    crate::test_utils::poll_until("the offline sync to complete", || {
+        client.offline_sync_completed.load(Ordering::Acquire)
+    })
+    .await;
+    client
+        .process_node(node_to_owned_ref(offline_preview(500)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        offline_batch_requests(&recorder),
+        vec![200, 200],
+        "a preview after completion sends no batch"
+    );
+
+    // The next connection generation starts its own pull.
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client.offline_batch.reset();
+    client.set_generation_for_test(generation + 1, Ordering::Release);
+    client
+        .offline_sync_completed
+        .store(false, Ordering::Release);
+    client
+        .offline_sync_metrics
+        .active
+        .store(false, Ordering::Release);
+    client
+        .offline_sync_metrics
+        .total_messages
+        .store(0, Ordering::Release);
+    client
+        .offline_sync_metrics
+        .processed_messages
+        .store(0, Ordering::Release);
+    if let Ok(mut start) = client.offline_sync_metrics.start_time.lock() {
+        *start = None;
+    }
+    client
+        .process_node(node_to_owned_ref(offline_preview(300)))
+        .await;
+    crate::test_utils::poll_until("the new generation's first batch request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        200,
+        "the new generation books its own first batch"
+    );
+}
+
+/// A drain small enough to reach its first announced total stops counting
+/// there. An incremental preview adds items whenever it lands, and counting
+/// resumes for them without resetting what was already processed.
+#[tokio::test]
+async fn an_incremental_preview_extends_a_drain_that_reached_its_first_total() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000053@g.us".parse().unwrap();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    client.process_node(offline_receipt(&chat, 0)).await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1
+    );
+    assert!(
+        !client.offline_sync_metrics.active.load(Ordering::Acquire),
+        "reaching the announced total stops counting"
+    );
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(400)))
+        .await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        401
+    );
+    assert!(
+        client.offline_sync_metrics.active.load(Ordering::Acquire),
+        "the added items are counted again"
+    );
+
+    client.process_node(offline_receipt(&chat, 1)).await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        2,
+        "counting resumes from the earlier total, not from zero"
+    );
+}
+
+/// The preview event is dispatched before the first-batch claim. A callback
+/// that retires the connection and replaces it must leave the claim with
+/// nothing to book: the claim binds to the generation noted for this stanza
+/// and never creates pacing for a generation nobody noted.
+#[tokio::test]
+async fn a_preview_callback_that_replaces_the_connection_cannot_start_the_old_pull() {
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use wacore::types::events::{Event, EventHandler};
+
+    struct RetireOnPreview {
+        client: Weak<Client>,
+        retired: Arc<AtomicBool>,
+    }
+
+    impl EventHandler for RetireOnPreview {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::OfflineSyncPreview(_))
+                && !self.retired.swap(true, AtomicOrdering::AcqRel)
+                && let Some(client) = self.client.upgrade()
+            {
+                let generation = client.connection_generation.load(AtomicOrdering::Acquire);
+                client.offline_batch.reset();
+                client.set_generation_for_test(generation + 1, AtomicOrdering::Release);
+            }
+        }
+    }
+
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let retired = Arc::new(AtomicBool::new(false));
+    let _retiring = client.subscribe_handler(Arc::new(RetireOnPreview {
+        client: Arc::downgrade(&client),
+        retired: Arc::clone(&retired),
+    }));
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    // Let every task queued by the preview run. The claim itself was
+    // synchronous, so an empty recorder after the yields is the proof no
+    // send task was spawned for the retired generation.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(retired.load(AtomicOrdering::Acquire), "the callback ran");
+    assert!(
+        offline_batch_requests(&recorder).is_empty(),
+        "no first batch left on either connection"
+    );
+    assert!(!client.offline_batch.is_armed());
+    assert_eq!(client.offline_batch.outstanding(), 0);
+}
+
+/// Completion starting is not completion publishing. The finish stamp is
+/// claimed before the tail commit flips the completed flag, and a preview
+/// arriving in that window must neither note pacing nor claim a batch.
+#[tokio::test]
+async fn a_preview_after_completion_has_started_starts_no_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client
+        .offline_sync_finish_started
+        .store(generation + 1, Ordering::Release);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "only the finish has started"
+    );
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    offline_resume::spawn_first_batch(Arc::clone(&client), generation, 1_000);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(offline_batch_requests(&recorder).is_empty());
+    assert!(!client.offline_batch.is_armed());
+    assert_eq!(client.offline_batch.outstanding(), 0);
+    assert_eq!(client.offline_batch.announced_total(), 0);
+}
+
+/// A continuation already debounced when completion starts finisher work
+/// must not leave while the finisher runs. The completed flag alone does
+/// not cover that window.
+#[tokio::test]
+async fn a_continuation_does_not_leave_while_completion_is_finishing() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000055@g.us".parse().unwrap();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    client.process_node(offline_receipt(&chat, 0)).await;
+    assert!(
+        client.offline_batch.continuation_pending(),
+        "the first arrival scheduled the debounced continuation"
+    );
+
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client
+        .offline_sync_finish_started
+        .store(generation + 1, Ordering::Release);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "completion is finishing, not yet published"
+    );
+
+    // The debounce wakes inside this window. Its pending mark clearing is
+    // the observable that it ran and decided.
+    crate::test_utils::poll_until("the debounced continuation to decide", || {
+        !client.offline_batch.continuation_pending()
+    })
+    .await;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        offline_batch_requests(&recorder),
+        vec![200],
+        "no continuation frame left while finishing"
+    );
+    // The receipt guard settles asynchronously. 200 booked by the first
+    // batch minus that one settlement is the level a suppressed debounce
+    // leaves behind. A wrongly booked continuation would sit 200 higher.
+    crate::test_utils::poll_until("the receipt guard to settle", || {
+        client.offline_batch.outstanding() == 199
+    })
+    .await;
 }
 
 /// S3/S6(b): the pacing follows each queued message, so no path that ends one
@@ -10162,12 +10762,8 @@ async fn group_notifications_queued_in_a_lane_obey_the_same_bound() {
     .await;
 }
 
-/// Review of whatsapp-rust#1814: a watchdog window without a stanza does not
-/// mean the server dropped what it still owes. The resume completes as it did
-/// before pacing, but no request leaves on top of the late responses, so they
-/// can never add up to a third batch in one lane.
 #[tokio::test(start_paused = true)]
-async fn silence_does_not_forgive_responses_the_server_still_owes() {
+async fn silence_with_unbooked_backlog_does_not_complete_the_drain() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
     client.enter_drain_mode_for_tests();
     let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
@@ -10189,14 +10785,21 @@ async fn silence_does_not_forgive_responses_the_server_still_owes() {
         offline_batch_requests(&recorder).len() == 2
     })
     .await;
-    // The second batch's first stanza parks the third request: 398 are owed.
+    // The second batch's first stanza parks the third request: 398 are owed
+    // and 600 are still unbooked.
     client.process_node(offline_receipt(&chat, 1)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(client.offline_batch.unbooked() > 0);
 
     tokio::time::sleep(Duration::from_secs(121)).await;
     assert!(
-        client.offline_sync_completed.load(Ordering::Acquire),
-        "with nothing in a lane, silence still completes the resume"
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "silence must not complete a drain with unbooked backlog"
+    );
+    assert_ne!(
+        client.offline_batch.stanza_activity(),
+        u64::MAX,
+        "a drain held open by unbooked backlog is not claimed as inactive"
     );
     assert_eq!(
         offline_batch_requests(&recorder),
@@ -10204,13 +10807,51 @@ async fn silence_does_not_forgive_responses_the_server_still_owes() {
         "silence must not release a request while 398 stanzas are still owed"
     );
 
-    // The late responses arrive after all; nothing else was asked for.
+    // The late responses arrive after all; nothing else was asked for, and
+    // the drain is still the one silence refused to complete.
     for id in 0..398 {
         client.process_node(offline_message(&chat, id)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(offline_batch_requests(&recorder), vec![200, 200]);
     assert_eq!(lane.queue_tx.len(), 398);
+    assert!(!client.offline_sync_completed.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_watchdog_window_resends_a_failed_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the resume's first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    let booked = client.offline_batch.outstanding();
+    client.offline_batch.mark_failed_pull();
+
+    // Two watchdog windows of silence: the first resends the failed pull.
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    crate::test_utils::poll_until("the watchdog's resend of the failed pull", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        booked,
+        "the resend asks for the batch already booked"
+    );
+    assert_eq!(client.offline_batch.failed_pulls(), 0);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "the watchdog resends instead of completing"
+    );
 }
 
 /// Review of whatsapp-rust#1814: a message a stanza interceptor claims never
@@ -10391,9 +11032,9 @@ async fn stale_stanza_suspension_skips_work_on_the_replacement_pool() {
     let ran = AtomicBool::new(false);
     let mut suspended =
         Box::pin(
-            client.with_stanza_permit_suspended(&mut slot, generation, async {
+            client.with_stanza_permit_suspended(&mut slot, generation, || {
                 ran.store(true, Ordering::Release);
-                true
+                std::future::ready(true)
             }),
         );
     assert!(futures::poll!(suspended.as_mut()).is_pending());

@@ -178,10 +178,16 @@ pub fn extract_envelope(msg: &wa::Message) -> Option<EncryptedEdit<'_>> {
 /// ```
 ///
 /// `inner` is the value returned by [`decrypt`]. Returns `None` if the
-/// decrypted message did not contain `protocol_message.edited_message`
-/// (caller should log + skip).
+/// decrypted message is not a `MESSAGE_EDIT` protocol message carrying
+/// `protocol_message.edited_message` (caller should log + skip): the
+/// projection must never relabel another protocol kind as an edit, or
+/// downstream validation would authenticate a shape the sender did not
+/// send.
 pub fn rewrap_as_legacy_edit(mut inner: wa::Message) -> Option<wa::Message> {
     let mut pm = inner.protocol_message.take()?;
+    if pm.r#type != Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        return None;
+    }
     let edited = pm.edited_message.take()?;
     Some({
         let mut proto_ = wa::Message::default();
@@ -1117,6 +1123,18 @@ mod tests {
             rewrap.protocol_message.as_option().and_then(|pm| pm.r#type),
             Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
         );
+    }
+
+    #[test]
+    fn rewrap_rejects_other_protocol_kinds_carrying_an_edited_message() {
+        // A matching key plus an edited_message must not relabel a
+        // REVOKE (or an untyped protocol message) as a validated edit.
+        for kind in [Some(wa::message::protocol_message::Type::REVOKE), None] {
+            let mut dec = inner("edited");
+            dec.protocol_message.as_option_mut().unwrap().r#type = kind;
+            assert!(rewrap_as_legacy_edit(dec).is_none(), "kind {kind:?}");
+        }
+        assert!(rewrap_as_legacy_edit(inner("edited")).is_some());
     }
 
     #[test]

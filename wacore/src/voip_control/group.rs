@@ -38,6 +38,15 @@ pub struct GroupCallState {
     /// parked when that ack is admitted and answered by the first ordered roster. It is the
     /// outstanding request, never wire state — nothing about it is serialized onto a snapshot.
     owed_rekey: bool,
+    /// The newest transaction whose rekey request this device has claimed for a fan-out. A
+    /// same-transaction update can carry the request after the roster it names was committed
+    /// (a call-link join's `group_update` repeats the ack's roster with `rekey='1'` and the
+    /// relay), so the request is deduplicated by transaction rather than by roster progress.
+    rekey_claimed: Option<u32>,
+    /// A same-transaction rekey request that arrived while a connected device of that roster
+    /// still had no PID. Answered when an update of the same transaction completes the PIDs,
+    /// whether or not that update repeats the flag.
+    deferred_rekey: Option<u32>,
 }
 
 impl GroupCallState {
@@ -51,6 +60,8 @@ impl GroupCallState {
             raised_hands: HashSet::new(),
             screen_shares: HashMap::new(),
             owed_rekey: false,
+            rekey_claimed: None,
+            deferred_rekey: None,
         }
     }
 
@@ -148,11 +159,30 @@ impl GroupCallState {
         {
             // An older roster may supply the first or a newer allocation, after identity
             // validation, but cannot replace the roster or mutate participant controls.
+            // The same transaction may also fill in PIDs the committed roster lacks: a call-link
+            // join ack names the roster without them, and the `group_update` that follows repeats
+            // that transaction with the PIDs and the relay. Without them no device is addressable
+            // for the epoch fan-out.
+            // Built and validated as a candidate: filling PIDs can raise the active-device count
+            // past the limit, and a refused candidate leaves the committed roster untouched.
+            let completes_pids = update.transaction_id == current.transaction_id && {
+                let mut candidate = current.clone();
+                let filled = fill_missing_pids(&mut candidate, &update)
+                    && valid_group_snapshot(&candidate, admission_of(&candidate));
+                if filled {
+                    *current = candidate;
+                }
+                filled
+            };
             if advances_relay {
                 current.relay = update.relay;
                 return GroupStateApply::Applied;
             }
-            return GroupStateApply::Stale;
+            return if completes_pids {
+                GroupStateApply::Applied
+            } else {
+                GroupStateApply::Stale
+            };
         }
         // Roster-only updates omit unchanged PIDs. Stabilize the candidate before validation:
         // an explicit reassignment can collide with an inherited PID (including PID zero).
@@ -253,6 +283,43 @@ impl GroupCallState {
     /// roster that arrives — whether or not that update repeats the flag. Consumed exactly once.
     pub fn take_owed_rekey(&mut self) -> bool {
         std::mem::take(&mut self.owed_rekey)
+    }
+
+    /// Park a rekey request for `transaction_id` until its roster's PIDs are complete.
+    pub fn defer_rekey(&mut self, transaction_id: u32) {
+        self.deferred_rekey = Some(transaction_id);
+    }
+
+    /// Take a request parked by [`Self::defer_rekey`] once a roster at `transaction_id` or newer
+    /// can answer it. A request parked for a newer transaction stays for that roster.
+    pub fn take_deferred_rekey(&mut self, transaction_id: u32) -> bool {
+        match self.deferred_rekey {
+            Some(parked) if parked <= transaction_id => {
+                self.deferred_rekey = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Claim the fan-out that answers a rekey requested at `transaction_id`. True at most once
+    /// per transaction, and never for a transaction older than one already claimed.
+    pub fn claim_rekey(&mut self, transaction_id: u32) -> bool {
+        if self
+            .rekey_claimed
+            .is_some_and(|claimed| claimed >= transaction_id)
+        {
+            return false;
+        }
+        self.rekey_claimed = Some(transaction_id);
+        // A request parked for this or an older transaction is answered by this claim.
+        if self
+            .deferred_rekey
+            .is_some_and(|parked| parked <= transaction_id)
+        {
+            self.deferred_rekey = None;
+        }
+        true
     }
 
     /// Replace waiting-room state when its optional transaction is not stale.
@@ -366,6 +433,16 @@ enum SnapshotAdmission {
     Strict,
     /// The first snapshot of an outgoing group call's `offer` ack, which does not state them yet.
     InitialOfferAck,
+}
+
+/// The admission a committed snapshot was held under: a partial ack leaves the transaction or
+/// the connected limit at zero, which strict admission would refuse.
+fn admission_of(snapshot: &GroupCallUpdate) -> SnapshotAdmission {
+    if snapshot.transaction_id == 0 || snapshot.connected_limit == 0 {
+        SnapshotAdmission::InitialOfferAck
+    } else {
+        SnapshotAdmission::Strict
+    }
 }
 
 fn valid_group_snapshot(update: &GroupCallUpdate, admission: SnapshotAdmission) -> bool {
@@ -531,6 +608,70 @@ pub(crate) fn validate_group_relay_update(update: &GroupCallUpdate) -> Result<()
     let ipv4 = endpoint.ipv4.as_deref().ok_or(())?;
     ipv4.parse::<std::net::Ipv4Addr>().map_err(|_| ())?;
     Ok(())
+}
+
+/// Copy PIDs from a same-transaction `update` onto connected devices of `current` that have
+/// none. Never changes a PID already held or the roster itself. True when any PID was added.
+fn fill_missing_pids(current: &mut GroupCallUpdate, update: &GroupCallUpdate) -> bool {
+    let connected = || {
+        update
+            .participants
+            .iter()
+            .filter(|participant| participant.is_connected())
+    };
+    let offered: HashMap<_, _> = connected()
+        .flat_map(|participant| &participant.devices)
+        .filter_map(|device| device.pid.map(|pid| (device.jid.clone(), pid)))
+        .collect();
+    // The same transaction may spell a device in the other namespace (PN for LID or back).
+    // Kept apart from the exact spellings, which win, as for roster-only updates.
+    let mut aliased: HashMap<_, _> = HashMap::new();
+    for participant in connected() {
+        for device in &participant.devices {
+            if let Some(pid) = device.pid
+                && let Some(alias) =
+                    mapped_group_device(&participant.jid, participant.pn.as_ref(), &device.jid)
+            {
+                aliased.entry(alias).or_insert(pid);
+            }
+        }
+    }
+    let mut held: HashSet<u32> = current
+        .participants
+        .iter()
+        .flat_map(|participant| &participant.devices)
+        .filter_map(|device| device.pid)
+        .collect();
+    let mut filled = false;
+    // Exact spellings first, then aliases, never handing out a PID twice: a participant with
+    // PID-less PN and LID devices of one suffix must not see both take the LID's PID.
+    for exact in [true, false] {
+        for participant in current
+            .participants
+            .iter_mut()
+            .filter(|participant| participant.is_connected())
+        {
+            for device in &mut participant.devices {
+                if device.pid.is_some() {
+                    continue;
+                }
+                let pid = if exact {
+                    offered.get(&device.jid)
+                } else {
+                    mapped_group_device(&participant.jid, participant.pn.as_ref(), &device.jid)
+                        .and_then(|alias| offered.get(&alias))
+                        .or_else(|| aliased.get(&device.jid))
+                };
+                if let Some(&pid) = pid
+                    && held.insert(pid)
+                {
+                    device.pid = Some(pid);
+                    filled = true;
+                }
+            }
+        }
+    }
+    filled
 }
 
 #[cfg(test)]
@@ -926,6 +1067,129 @@ mod tests {
             state.snapshot().expect("snapshot").participants[0].devices[0].pid,
             None,
             "equal user text in different namespaces is not an identity mapping"
+        );
+    }
+
+    #[test]
+    fn same_transaction_pid_completion_follows_the_pn_lid_mapping() {
+        let lid = Jid::new("200002", Server::Lid);
+        let pn = Jid::new("15550002002", Server::Pn);
+        let mut state = GroupCallState::new("CALL", creator());
+        let mut held = without_pid(participant("200002", "connected", 0));
+        held.pn = Some(pn.clone());
+        held.devices[0].jid = pn.with_device(1);
+        assert_eq!(
+            state.apply_update(update(5, vec![held])),
+            GroupStateApply::Applied
+        );
+        let mut completing = participant("200002", "connected", 7);
+        completing.pn = Some(pn.clone());
+        completing.devices[0].jid = lid.with_device(1);
+        assert_eq!(
+            state.apply_update(update(5, vec![completing])),
+            GroupStateApply::Applied
+        );
+        let device = &state.snapshot().expect("snapshot").participants[0].devices[0];
+        assert_eq!(device.pid, Some(7));
+        assert_eq!(
+            device.jid,
+            pn.with_device(1),
+            "completion fills the PID, never the committed spelling"
+        );
+    }
+
+    #[test]
+    fn a_deferred_rekey_is_answered_by_its_transaction_or_a_newer_one_once() {
+        let mut state = GroupCallState::new("CALL", creator());
+        state.defer_rekey(5);
+        assert!(
+            !state.take_deferred_rekey(4),
+            "an older roster does not answer it"
+        );
+        assert!(state.take_deferred_rekey(5), "and does not drop it");
+        assert!(!state.take_deferred_rekey(5), "taken exactly once");
+        state.defer_rekey(5);
+        assert!(state.take_deferred_rekey(6), "a newer roster answers it");
+        assert!(!state.take_deferred_rekey(6), "taken exactly once");
+    }
+
+    #[test]
+    fn claiming_a_transaction_answers_the_request_parked_for_it() {
+        let mut state = GroupCallState::new("CALL", creator());
+        state.defer_rekey(7);
+        assert!(state.claim_rekey(7));
+        assert!(
+            !state.take_deferred_rekey(8),
+            "a later roster must not answer it again"
+        );
+        state.defer_rekey(9);
+        assert!(state.claim_rekey(8));
+        assert!(
+            state.take_deferred_rekey(9),
+            "a claim for an older transaction leaves a newer request parked"
+        );
+    }
+
+    #[test]
+    fn same_transaction_pid_completion_prefers_the_exact_device() {
+        let lid = Jid::new("200002", Server::Lid);
+        let pn = Jid::new("15550002002", Server::Pn);
+        let mut state = GroupCallState::new("CALL", creator());
+        let mut held = without_pid(participant("200002", "connected", 0));
+        held.pn = Some(pn.clone());
+        held.devices[0].jid = pn.with_device(1);
+        let mut lid_device = held.devices[0].clone();
+        lid_device.jid = lid.with_device(1);
+        held.devices.push(lid_device);
+        assert_eq!(
+            state.apply_update(update(5, vec![held])),
+            GroupStateApply::Applied
+        );
+        let mut completing = participant("200002", "connected", 7);
+        completing.pn = Some(pn.clone());
+        assert_eq!(
+            state.apply_update(update(5, vec![completing])),
+            GroupStateApply::Applied
+        );
+        let devices = &state.snapshot().expect("snapshot").participants[0].devices;
+        assert_eq!(
+            devices[0].pid, None,
+            "the PN alias does not take the LID's PID"
+        );
+        assert_eq!(devices[1].pid, Some(7));
+    }
+
+    #[test]
+    fn same_transaction_pid_completion_cannot_exceed_the_active_device_limit() {
+        let mut users: Vec<_> = (1..GROUP_CALL_MAX_PARTICIPANTS as u32)
+            .map(|index| participant(&format!("3{index:05}"), "connected", index))
+            .collect();
+        let mut multi = participant("400000", "connected", 100);
+        multi.devices.push(GroupCallDevice {
+            jid: Jid::new("400000", Server::Lid).with_device(2),
+            platform: Some("web".to_string()),
+            pid: None,
+            capability_version: None,
+            capability: Vec::new(),
+        });
+        users.push(multi.clone());
+        let mut state = GroupCallState::new("CALL", creator());
+        assert_eq!(
+            state.apply_update(update(5, users)),
+            GroupStateApply::Applied
+        );
+        let before = state.snapshot().cloned();
+
+        multi.devices[1].pid = Some(101);
+        assert_eq!(
+            state.apply_update(update(5, vec![multi])),
+            GroupStateApply::Stale,
+            "a 33rd active device is refused"
+        );
+        assert_eq!(
+            state.snapshot().cloned(),
+            before,
+            "and nothing is committed"
         );
     }
 

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use thiserror::Error;
 use wacore_binary::consts::WA_CONN_HEADER;
 
@@ -13,17 +15,22 @@ pub enum EdgeRoutingError {
 /// Builds the edge routing pre-intro header.
 /// Format: `ED\0\1` (4 bytes) + length (3 bytes big-endian) + routing_data
 pub fn build_edge_routing_preintro(routing_info: &[u8]) -> Result<Vec<u8>, EdgeRoutingError> {
+    edge_routing_header(routing_info, &[])
+}
+
+fn edge_routing_header(routing_info: &[u8], suffix: &[u8]) -> Result<Vec<u8>, EdgeRoutingError> {
     let len = routing_info.len();
     if len > MAX_EDGE_ROUTING_LEN {
         return Err(EdgeRoutingError::RoutingInfoTooLarge);
     }
 
-    let mut preintro = Vec::with_capacity(7 + len);
+    let mut preintro = Vec::with_capacity(7 + len + suffix.len());
     preintro.extend_from_slice(b"ED\x00\x01");
     preintro.push((len >> 16) as u8);
     preintro.push((len >> 8) as u8);
     preintro.push(len as u8);
     preintro.extend_from_slice(routing_info);
+    preintro.extend_from_slice(suffix);
     Ok(preintro)
 }
 
@@ -35,20 +42,18 @@ pub fn build_edge_routing_preintro(routing_info: &[u8]) -> Result<Vec<u8>, EdgeR
 /// Returns `(header, used_edge_routing)` where `used_edge_routing` indicates whether
 /// edge routing was successfully applied.
 pub fn build_handshake_header(edge_routing_info: Option<&[u8]>) -> (Vec<u8>, bool) {
-    let Some(routing_info) = edge_routing_info else {
-        return (WA_CONN_HEADER.to_vec(), false);
-    };
+    let (header, used_edge_routing) = handshake_header(edge_routing_info);
+    (header.into_owned(), used_edge_routing)
+}
 
-    match build_edge_routing_preintro(routing_info) {
-        Ok(mut header) => {
-            header.extend_from_slice(&WA_CONN_HEADER);
-            (header, true)
-        }
-        // Intentional silent fallback: edge routing is optional and failures (e.g., oversized
-        // routing info) should not prevent connection. The returned `false` flag allows callers
-        // to detect and log this condition if needed.
-        Err(_) => (WA_CONN_HEADER.to_vec(), false),
+/// Returns a borrowed connection header when no routing pre-intro is needed.
+pub fn handshake_header(edge_routing_info: Option<&[u8]>) -> (Cow<'static, [u8]>, bool) {
+    if let Some(routing_info) = edge_routing_info
+        && let Ok(header) = edge_routing_header(routing_info, &WA_CONN_HEADER)
+    {
+        return (Cow::Owned(header), true);
     }
+    (Cow::Borrowed(&WA_CONN_HEADER), false)
 }
 
 #[cfg(test)]
@@ -110,6 +115,10 @@ mod tests {
 
     #[test]
     fn test_build_handshake_header_without_edge_routing() {
+        let (borrowed, used_routing) = handshake_header(None);
+        assert!(!used_routing);
+        assert!(matches!(borrowed, Cow::Borrowed(bytes) if bytes == WA_CONN_HEADER));
+
         let (header, used) = build_handshake_header(None);
         assert_eq!(header, WA_CONN_HEADER.to_vec());
         assert!(!used);
@@ -117,17 +126,29 @@ mod tests {
 
     #[test]
     fn test_build_handshake_header_with_edge_routing() {
-        let routing = vec![0x01, 0x02, 0x03];
+        let routing = [0x01, 0x02, 0x03];
+        let expected = [
+            b"ED\x00\x01\x00\x00\x03\x01\x02\x03".as_slice(),
+            &WA_CONN_HEADER,
+        ]
+        .concat();
+        let (owned, used_routing) = handshake_header(Some(&routing));
+        assert!(used_routing);
+        assert!(matches!(owned, Cow::Owned(bytes) if bytes == expected));
+
         let (header, used) = build_handshake_header(Some(&routing));
 
         assert!(used);
-        assert!(header.starts_with(b"ED\x00\x01"));
-        assert!(header.ends_with(&WA_CONN_HEADER));
+        assert_eq!(header, expected);
     }
 
     #[test]
     fn test_build_handshake_header_with_oversized_routing() {
         let routing = vec![0x00; MAX_EDGE_ROUTING_LEN + 1];
+        let (borrowed, used_routing) = handshake_header(Some(&routing));
+        assert!(!used_routing);
+        assert!(matches!(borrowed, Cow::Borrowed(bytes) if bytes == WA_CONN_HEADER));
+
         let (header, used) = build_handshake_header(Some(&routing));
 
         assert!(!used);

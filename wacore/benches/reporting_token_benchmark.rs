@@ -2,7 +2,7 @@
 
 use divan::black_box;
 use wacore::reporting_token::{
-    MESSAGE_SECRET_SIZE, REPORTING_TOKEN_KEY_SIZE, calculate_reporting_token,
+    MESSAGE_SECRET_SIZE, REPORTING_TOKEN_KEY_SIZE, ReportingTokenKey, calculate_reporting_token,
     derive_reporting_token_key, generate_reporting_token, generate_reporting_token_content,
 };
 use wacore_binary::jid::Jid;
@@ -83,7 +83,7 @@ fn bench_key_derivation() {
 // Token calculation benchmark
 #[divan::bench]
 fn bench_token_calculation() {
-    let key = [0x55u8; REPORTING_TOKEN_KEY_SIZE];
+    let key = ReportingTokenKey::from_bytes([0x55u8; REPORTING_TOKEN_KEY_SIZE]);
     let content = b"Hello, World! This is test content for HMAC.";
 
     let _ = black_box(calculate_reporting_token(&key, content));

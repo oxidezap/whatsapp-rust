@@ -143,12 +143,39 @@ fn surface_has_no_transparent_error_attribute() {
 
 /// A new variant is a breaking change for anyone matching exhaustively unless
 /// the enum is sealed against it.
+/// Operation errors closed by design: adding a variant is a breaking
+/// change the caller must absorb, and the api-consumer crate proves the
+/// exhaustive matches compile. Breaking changes in these enums ride the
+/// compatibility preparing phase, the same gate every other breaking
+/// change uses, so the closure is recorded here instead of hidden.
+const CLOSED_OPERATION_ERRORS: &[&str] = &[
+    "SendError",
+    "ClientError",
+    "ConnectError",
+    "DownloadCause",
+    "FetchStickerPackError",
+    "MediaDownloadError",
+    "ClientDownloadError",
+    "ClientUploadError",
+    "InvalidSendRequest",
+    "KeyField",
+    "EmptyField",
+    "ChatRequirement",
+    "RecipientRequirement",
+    "MissingMaterial",
+    "InvalidArgument",
+    "GroupHistoryStale",
+];
+
 #[test]
 fn surface_error_enums_are_non_exhaustive() {
     let mut offenders = Vec::new();
     for file in rust_sources() {
         let text = std::fs::read_to_string(&file).expect("read source");
         for name in error_enums_missing_non_exhaustive(&text) {
+            if CLOSED_OPERATION_ERRORS.contains(&name.as_str()) {
+                continue;
+            }
             offenders.push(format!("{} {}", file.display(), name));
         }
     }
@@ -568,6 +595,292 @@ fn internal_anyhow_still_exposes_its_head() {
     let via_anyhow =
         GroupError::Internal(anyhow::Error::new(rejected(403)).context("wrapped").into());
     assert_eq!(code_of(&via_anyhow), Some(403));
+}
+
+// ── Required sender-key distribution ────────────────────────────────────────
+
+fn distribution_send_error(
+    cause: wacore::send::RequiredDistributionCause,
+    stale: Vec<String>,
+) -> SendError {
+    let failure = wacore::send::RequiredSenderKeyDistributionError::new_for_test(cause, stale);
+    SendError::from(wacore::send::GroupStanzaError::RequiredDistribution(
+        wacore::error::BoxedErrorSource::new(failure),
+    ))
+}
+
+/// A group or status refusal reaches callers as its own variant, not the
+/// catch-all, and the typed failure with its stale list survives the
+/// conversion. The fixture comes from the `test-util` constructor, so this
+/// classification is exercisable without a live send.
+#[test]
+fn required_distribution_is_its_own_send_error_variant() {
+    use wacore::send::{RequiredDistributionCause, RequiredSenderKeyDistributionError};
+
+    let error = distribution_send_error(
+        RequiredDistributionCause::PrimaryIncomplete {
+            encrypted: 1,
+            required: 2,
+        },
+        vec!["5511000000099".to_string()],
+    );
+    let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+        panic!("the refusal is its own variant, got {error:?}");
+    };
+    assert_eq!(failure.stale_device_users(), ["5511000000099"]);
+    assert!(matches!(
+        failure.cause(),
+        RequiredDistributionCause::PrimaryIncomplete {
+            encrypted: 1,
+            required: 2
+        }
+    ));
+    assert_source_is::<RequiredSenderKeyDistributionError>(
+        &error,
+        "SendError::RequiredSenderKeyDistribution",
+    );
+    assert_eq!(error.to_string(), "required sender-key distribution failed");
+    let failure: &RequiredSenderKeyDistributionError = StdError::source(&error)
+        .expect("the typed failure is the immediate source")
+        .downcast_ref()
+        .expect("the immediate source is the typed failure");
+    assert_eq!(
+        failure.to_string(),
+        "required sender-key distribution failed"
+    );
+    let immediate = StdError::source(failure).expect("the cause stays immediate in the chain");
+    assert!(
+        matches!(
+            immediate.downcast_ref::<RequiredDistributionCause>(),
+            Some(RequiredDistributionCause::PrimaryIncomplete {
+                encrypted: 1,
+                required: 2
+            })
+        ),
+        "with no concrete primary failure, the cause itself is the immediate source"
+    );
+    assert!(
+        !error.is_transport_unavailable(),
+        "a recipient refusal is not a transport loss"
+    );
+}
+
+/// The combination a real primary refusal carries. The counts stay on the
+/// cause while the concrete primary failure rides in the source chain, so
+/// both halves are reachable from the one conversion.
+#[test]
+fn required_distribution_carries_counts_and_a_concrete_primary_source() {
+    use wacore::libsignal::protocol::SignalProtocolError;
+    use wacore::send::{
+        DeviceEncryptionError, RequiredDistributionCause, RequiredSenderKeyDistributionError,
+    };
+
+    let failure = RequiredSenderKeyDistributionError::new_for_test_with_primary_source(
+        RequiredDistributionCause::PrimaryIncomplete {
+            encrypted: 0,
+            required: 1,
+        },
+        vec!["5511000000099".to_string()],
+        DeviceEncryptionError::Encrypt {
+            address: "5511000000099:0".to_string(),
+            source: SignalProtocolError::InvalidArgument("fixture".to_string()),
+        },
+    );
+    let error = SendError::from(wacore::send::GroupStanzaError::RequiredDistribution(
+        wacore::error::BoxedErrorSource::new(failure),
+    ));
+    let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+        panic!("the refusal is its own variant, got {error:?}");
+    };
+    assert!(matches!(
+        failure.cause(),
+        RequiredDistributionCause::PrimaryIncomplete {
+            encrypted: 0,
+            required: 1
+        }
+    ));
+    assert_eq!(failure.stale_device_users(), ["5511000000099"]);
+    assert_eq!(error.to_string(), "required sender-key distribution failed");
+    assert_eq!(
+        failure.to_string(),
+        "required sender-key distribution failed"
+    );
+    let required: &RequiredSenderKeyDistributionError = StdError::source(&error)
+        .expect("the typed failure is the immediate source")
+        .downcast_ref()
+        .expect("the immediate source is the typed failure");
+    let immediate = required
+        .source()
+        .expect("the concrete primary failure stays immediate");
+    assert!(
+        matches!(
+            immediate.downcast_ref::<DeviceEncryptionError>(),
+            Some(DeviceEncryptionError::Encrypt { address, .. })
+                if address == "5511000000099:0"
+        ),
+        "with a concrete primary failure, it is the immediate source, got {immediate}"
+    );
+    let device_error = error
+        .sources()
+        .find_map(|source| source.downcast_ref::<DeviceEncryptionError>())
+        .expect("the concrete primary failure is in the chain");
+    assert!(
+        matches!(
+            device_error,
+            DeviceEncryptionError::Encrypt { address, .. }
+                if address == "5511000000099:0"
+        ),
+        "the preserved failure names the primary device, got {device_error}"
+    );
+    assert!(
+        error
+            .sources()
+            .any(|source| source.is::<SignalProtocolError>()),
+        "the Signal failure under it stays reachable"
+    );
+}
+
+/// The concrete cause under the refusal classifies the way the caller needs.
+/// A 406 pre-key rejection reads as a server rejection with its code. A
+/// Signal failure reads as the typed crypto error and as no server code.
+#[test]
+fn required_distribution_keeps_406_and_crypto_causes_classified() {
+    use wacore::client::context::SendContextError;
+    use wacore::libsignal::protocol::SignalProtocolError;
+    use wacore::request::ServerErrorCode;
+    use wacore::send::{DeviceEncryptionError, RequiredDistributionCause};
+
+    let refused = distribution_send_error(
+        RequiredDistributionCause::Device(wacore::error::BoxedErrorSource::new(
+            DeviceEncryptionError::Resolver(SendContextError::Server(ServerErrorCode {
+                code: 406,
+                text: "not-acceptable".to_string(),
+                error_type: None,
+                backoff: None,
+            })),
+        )),
+        vec!["5511000000099".to_string()],
+    );
+    assert!(matches!(
+        refused,
+        SendError::RequiredSenderKeyDistribution(_)
+    ));
+    assert_eq!(
+        refused.server_rejection().map(|rejection| rejection.code),
+        Some(406),
+        "the 406 is a recipient prekey rejection, classified as one"
+    );
+    assert_eq!(
+        refused.http_status(),
+        None,
+        "an IQ rejection is not an HTTP status such as a sender rate limit"
+    );
+
+    let crypto = distribution_send_error(
+        RequiredDistributionCause::Device(wacore::error::BoxedErrorSource::new(
+            DeviceEncryptionError::Encrypt {
+                address: "5511000000099:0".to_string(),
+                source: SignalProtocolError::InvalidArgument("fixture".to_string()),
+            },
+        )),
+        Vec::new(),
+    );
+    assert!(matches!(
+        crypto,
+        SendError::RequiredSenderKeyDistribution(_)
+    ));
+    assert_eq!(crypto.server_rejection(), None);
+    assert!(
+        crypto
+            .sources()
+            .any(|source| source.is::<SignalProtocolError>()),
+        "the crypto failure stays typed in the chain"
+    );
+    assert!(
+        crypto
+            .sources()
+            .any(|source| source.is::<DeviceEncryptionError>()),
+        "the device failure stays typed in the chain"
+    );
+}
+
+/// The batch session-setup path keeps its cause and its server code through
+/// the same conversion.
+#[test]
+fn required_distribution_keeps_the_session_setup_cause() {
+    use wacore::client::context::SendContextError;
+    use wacore::request::ServerErrorCode;
+    use wacore::send::{RequiredDistributionCause, SessionSetupError};
+
+    let error = distribution_send_error(
+        RequiredDistributionCause::SessionSetup(wacore::error::BoxedErrorSource::new(
+            SessionSetupError::Resolver(SendContextError::Server(ServerErrorCode {
+                code: 503,
+                text: "service-unavailable".to_string(),
+                error_type: None,
+                backoff: None,
+            })),
+        )),
+        Vec::new(),
+    );
+    assert!(matches!(error, SendError::RequiredSenderKeyDistribution(_)));
+    assert!(matches!(
+        error
+            .sources()
+            .find_map(|source| source.downcast_ref::<RequiredDistributionCause>()),
+        Some(RequiredDistributionCause::SessionSetup(_))
+    ));
+    assert_eq!(
+        error.server_rejection().map(|rejection| rejection.code),
+        Some(503)
+    );
+}
+
+/// Only the distribution refusal leaves the catch-all. A DM with no
+/// reachable device and a transport loss keep the variants and answers they
+/// had before.
+#[test]
+fn dm_and_transport_conversions_keep_their_variants() {
+    let dm = SendError::from(wacore::send::DmStanzaError::NoRecipient(
+        wacore::send::NoRecipientDeviceError::Unresolved,
+    ));
+    assert!(matches!(dm, SendError::NoRecipientDevice(_)));
+    assert_eq!(dm.server_rejection(), None);
+    assert!(!dm.is_transport_unavailable());
+
+    let transport = SendError::from(ClientError::NotConnected);
+    assert!(matches!(
+        transport,
+        SendError::Client(ClientError::NotConnected)
+    ));
+    assert!(transport.is_transport_unavailable());
+
+    let other = SendError::from(wacore::send::GroupStanzaError::GroupEncrypt(
+        wacore::error::BoxedErrorSource::new(
+            wacore::libsignal::protocol::SignalProtocolError::InvalidArgument(
+                "fixture".to_string(),
+            ),
+        ),
+    ));
+    assert!(
+        matches!(other, SendError::GroupStanza(_)),
+        "non-distribution group failures stay typed as group stanza failures"
+    );
+}
+
+/// The distribution variant carries the existing boxed source, one pointer,
+/// so it fits under the payload the pre-existing variants already set. The
+/// bound is the measured size on a 64-bit target.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn send_error_layout_stays_bounded() {
+    assert_eq!(
+        size_of::<wacore::error::BoxedErrorSource<wacore::send::RequiredSenderKeyDistributionError>>(
+        ),
+        size_of::<usize>()
+    );
+    let size = size_of::<SendError>();
+    assert!(size <= 80, "SendError is {size} bytes");
 }
 
 // ── Categories are recovered, never invented ────────────────────────────────

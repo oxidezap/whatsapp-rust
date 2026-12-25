@@ -127,7 +127,7 @@ mod tests {
         .collect();
         for diagnostic in [
             "Received unhandled IQ",
-            "Unknown stream error",
+            "Stream error 599: closing socket",
             "Unknown connect failure",
             "Stream error carrying <ack",
         ] {

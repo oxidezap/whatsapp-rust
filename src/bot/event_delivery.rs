@@ -28,7 +28,11 @@ pub(super) fn combined_interest(handlers: &[RegisteredHandler]) -> EventInterest
 
 /// How asynchronous core-event observers receive events. Dispatch never waits
 /// for mailbox space or user code. These are lossy observations, not a durable
-/// queue: neither overflow nor cancellation implies server redelivery.
+/// queue: neither overflow nor cancellation implies server redelivery. The
+/// one exception is a producer dispatching inside a guaranteed section (the
+/// client does this for events it is about to acknowledge to the server):
+/// overflow there backpressures the producer until this adapter accepts,
+/// instead of dropping the event.
 ///
 /// The default buffers 256 events and runs at most 16 callbacks simultaneously.
 /// Limits are per handler adapter (one adapter for all bot-builder callbacks).
@@ -99,6 +103,24 @@ struct Counters {
     panicked: AtomicU64,
     cancelled: AtomicU64,
     active: AtomicU64,
+    /// Woken whenever a worker frees a mailbox slot (or the adapter is
+    /// cancelled), so a guaranteed producer waiting to retry a refused
+    /// event observes the space without polling. Built on first
+    /// listener registration: notifying an event nobody listens to
+    /// still allocates its listener inner, which an adapter that never
+    /// refused an event would then retain for life. Registration
+    /// precedes the producer's retry, so a slot freed before the
+    /// event exists is seen by that retry instead of needing the
+    /// wakeup. Lives with the counters the workers already share.
+    space: std::sync::OnceLock<Arc<event_listener::Event>>,
+}
+
+impl Counters {
+    fn notify_space(&self) {
+        if let Some(space) = self.space.get() {
+            space.notify(usize::MAX);
+        }
+    }
 }
 
 struct QueuedEvent {
@@ -260,6 +282,7 @@ impl CallbackEventHandler {
                                     _ = terminal => break,
                                     result = receive => match result { Ok(event) => event, Err(_) => break },
                                 };
+                                counters.notify_space();
                                 if cancelled.is_fired() || shutdown.is_fired() { break; }
                                 if !run_queued_event(&weak, &handlers, queued, &counters, &cancelled, &shutdown).await {
                                     return;
@@ -289,6 +312,7 @@ impl CallbackEventHandler {
         if let Delivery::Queued(tx) = &self.delivery {
             tx.close();
         }
+        self.counters.notify_space();
         for worker in &self.workers {
             worker.abort();
         }
@@ -318,17 +342,23 @@ impl Drop for CallbackEventHandler {
 
 impl EventHandler for CallbackEventHandler {
     fn handle_event(&self, event: Arc<Event>) {
+        if !self.try_handle_event(event) {
+            self.on_event_dropped();
+        }
+    }
+
+    fn try_handle_event(&self, event: Arc<Event>) -> bool {
         if !self.interest.wants(event.kind()) {
-            return;
+            return true;
         }
         if self.stop.subscribe().is_fired() || self.shutdown.is_fired() {
             self.counters.closed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return event.kind().absorbs_when_closed();
         }
         match &self.delivery {
             Delivery::ConcurrentUnbounded(handlers) => {
                 let Some(client) = self.client.upgrade() else {
-                    return;
+                    return true;
                 };
                 self.counters.accepted.fetch_add(1, Ordering::Relaxed);
                 for handler in handlers.iter().filter(|h| h.interest.wants(event.kind())) {
@@ -348,8 +378,10 @@ impl EventHandler for CallbackEventHandler {
                         .await;
                     }));
                 }
+                true
             }
             Delivery::Queued(tx) => {
+                let kind = event.kind();
                 let queued = QueuedEvent {
                     event: Some(event),
                     counters: self.counters.clone(),
@@ -357,23 +389,40 @@ impl EventHandler for CallbackEventHandler {
                 match tx.try_send(queued) {
                     Ok(()) => {
                         self.counters.accepted.fetch_add(1, Ordering::Relaxed);
+                        true
                     }
                     Err(error) => {
                         let full = matches!(&error, async_channel::TrySendError::Full(_));
-                        // Rejection is not an accepted-event discard.
                         let mut queued = error.into_inner();
                         queued.event.take();
                         if full {
-                            self.counters.dropped_full.fetch_add(1, Ordering::Relaxed);
-                            if let Some(client) = self.client.upgrade() {
-                                client.stats.record_event_dropped();
-                            }
+                            false
                         } else {
                             self.counters.closed.fetch_add(1, Ordering::Relaxed);
+                            kind.absorbs_when_closed()
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn on_event_dropped(&self) {
+        self.counters.dropped_full.fetch_add(1, Ordering::Relaxed);
+        if let Some(client) = self.client.upgrade() {
+            client.stats.record_event_dropped();
+        }
+    }
+
+    fn space_listener(&self) -> Option<event_listener::EventListener> {
+        match &self.delivery {
+            Delivery::Queued(_) => Some(
+                self.counters
+                    .space
+                    .get_or_init(|| Arc::new(event_listener::Event::new()))
+                    .listen(),
+            ),
+            Delivery::ConcurrentUnbounded(_) => None,
         }
     }
 

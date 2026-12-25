@@ -3,12 +3,23 @@
 use ::waproto::protobuf::Message as _;
 #[allow(unused_imports)]
 use ::waproto::protobuf::{MessageView as _, ViewEncode as _};
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct NoiseCert {
     pub key: ::std::vec::Vec<u8>,
     pub not_before: i64,
     pub not_after: i64,
+}
+impl ::core::clone::Clone for NoiseCert {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            key: ::core::clone::Clone::clone(&self.key),
+            not_before: ::core::clone::Clone::clone(&self.not_before),
+            not_after: ::core::clone::Clone::clone(&self.not_after),
+        }
+    }
 }
 impl ::core::default::Default for NoiseCert {
     fn default() -> Self {
@@ -146,7 +157,7 @@ impl ::waproto::protobuf::Message for NoiseCert {
         self.not_after = 0;
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ServerCertChain {
     pub intermediate: ::waproto::protobuf::MessageField<
@@ -158,6 +169,17 @@ pub struct ServerCertChain {
         ::waproto::protobuf::Inline<crate::wire::proto::NoiseCert>,
     >,
     pub signature_verified: bool,
+}
+impl ::core::clone::Clone for ServerCertChain {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            intermediate: ::core::clone::Clone::clone(&self.intermediate),
+            leaf: ::core::clone::Clone::clone(&self.leaf),
+            signature_verified: ::core::clone::Clone::clone(&self.signature_verified),
+        }
+    }
 }
 impl ::core::default::Default for ServerCertChain {
     fn default() -> Self {
@@ -311,12 +333,23 @@ impl ::waproto::protobuf::Message for ServerCertChain {
         self.signature_verified = false;
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct AppStateSyncKeyWire {
     pub key_data: ::std::vec::Vec<u8>,
     pub fingerprint: ::std::vec::Vec<u8>,
     pub timestamp: i64,
+}
+impl ::core::clone::Clone for AppStateSyncKeyWire {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            key_data: ::core::clone::Clone::clone(&self.key_data),
+            fingerprint: ::core::clone::Clone::clone(&self.fingerprint),
+            timestamp: ::core::clone::Clone::clone(&self.timestamp),
+        }
+    }
 }
 impl ::core::default::Default for AppStateSyncKeyWire {
     fn default() -> Self {
@@ -454,7 +487,7 @@ impl ::waproto::protobuf::Message for AppStateSyncKeyWire {
         self.timestamp = 0;
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HashStateWire {
     pub version: u64,
@@ -465,6 +498,19 @@ pub struct HashStateWire {
     >,
     pub mac_mismatch_fatal: bool,
     pub bootstrapped: bool,
+}
+impl ::core::clone::Clone for HashStateWire {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            version: ::core::clone::Clone::clone(&self.version),
+            hash: ::core::clone::Clone::clone(&self.hash),
+            index_value_map: ::core::clone::Clone::clone(&self.index_value_map),
+            mac_mismatch_fatal: ::core::clone::Clone::clone(&self.mac_mismatch_fatal),
+            bootstrapped: ::core::clone::Clone::clone(&self.bootstrapped),
+        }
+    }
 }
 impl ::core::default::Default for HashStateWire {
     fn default() -> Self {

@@ -63,10 +63,92 @@ pub enum ProtocolNodeError {
     MissingAttribute { name: &'static str },
     #[error("attribute '{name}' value exceeds u32::MAX")]
     AttributeOverflow { name: &'static str },
+    #[error("attribute '{name}' is not a valid integer: {source}")]
+    InvalidInteger {
+        name: &'static str,
+        #[source]
+        source: std::num::ParseIntError,
+    },
     #[error("{0}")]
     Binary(#[from] wacore_binary::error::BinaryError),
     #[error("{0}")]
     UnknownWireValue(#[from] UnknownWireValue),
+}
+
+/// Converts a derive-generated parse failure into a node's error type.
+///
+/// `tag` is the derive's protocol tag. This is the one place a custom error
+/// type records which node a missing attribute belonged to, since
+/// [`ProtocolNodeError::MissingAttribute`] carries only the attribute name.
+pub trait ProtocolNodeErrorFactory: Sized {
+    fn from_node_error(tag: &'static str, error: ProtocolNodeError) -> Self;
+}
+
+impl ProtocolNodeErrorFactory for ProtocolNodeError {
+    fn from_node_error(_tag: &'static str, error: ProtocolNodeError) -> Self {
+        error
+    }
+}
+
+/// Shared error paths for `ProtocolNode` derive expansions. Attribute reads
+/// and builder inserts already call shared outlined methods, so wrapping
+/// them in another helper layer only adds a call per field (measured:
+/// +2,568 B of `.text`). The unexpected-tag error and the strict integer
+/// parse are what an expansion would duplicate per type, so they live here
+/// `#[inline(never)]`, returning `ProtocolNodeError` for the expansion to
+/// map through the node's factory.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn unexpected_tag_error(tag: &'static str, actual: &str) -> ProtocolNodeError {
+    ProtocolNodeError::UnexpectedTag {
+        expected: tag,
+        actual: actual.to_owned(),
+    }
+}
+
+/// Strict integer attribute for `strict` derive fields: absent is
+/// `MissingAttribute`, present but unparseable is `InvalidInteger`, where
+/// the lenient `optional_u64` read folds both into `None`. Parses as the
+/// field type so an overflowing value carries the hand-written parse error.
+#[doc(hidden)]
+#[inline(never)]
+pub fn strict_numeric_attr<T>(
+    node: &NodeRef<'_>,
+    name: &'static str,
+) -> Result<T, ProtocolNodeError>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    node.attrs()
+        .optional_string(name)
+        .ok_or(ProtocolNodeError::MissingAttribute { name })?
+        .parse()
+        .map_err(|source| ProtocolNodeError::InvalidInteger { name, source })
+}
+
+/// Optional `u32` attribute for `lenient` derive fields: malformed or
+/// overflowing reads as absent, matching `parse::<u32>().ok()`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn optional_u32_lenient_attr(node: &NodeRef<'_>, name: &'static str) -> Option<u32> {
+    node.attrs()
+        .optional_string(name)
+        .and_then(|s| s.parse().ok())
+}
+
+/// Text content of the first child with `tag`, when it is present and holds
+/// string content or UTF-8 byte content.
+///
+/// Used by the `ProtocolNode` derive macro for `#[child(..., text)]` fields.
+pub fn optional_child_text(node: &NodeRef<'_>, tag: &str) -> Option<String> {
+    use wacore_binary::NodeContentRef;
+
+    match node.get_optional_child(tag)?.content.as_ref() {
+        Some(NodeContentRef::String(s)) => Some(s.to_string()),
+        Some(NodeContentRef::Bytes(b)) => std::str::from_utf8(b).ok().map(ToString::to_string),
+        _ => None,
+    }
 }
 
 /// Trait for parsing a string enum from a `&str`.

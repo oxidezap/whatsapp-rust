@@ -25,14 +25,10 @@ use wacore::protocol::retry::MAX_RETRY_COUNT as MAX_DECRYPT_RETRIES;
 
 #[inline]
 fn sender_retry_count(enc_node: &NodeRef<'_>) -> u8 {
-    enc_node
-        .get_attr("count")
-        .and_then(|value| match value {
-            ValueRef::String(value) => value.parse::<u64>().ok(),
-            ValueRef::Jid(_) => None,
-        })
-        .map(|count| count.min(MAX_DECRYPT_RETRIES as u64) as u8)
-        .unwrap_or(0)
+    let Some(ValueRef::String(count)) = enc_node.get_attr("count") else {
+        return 0;
+    };
+    wacore::protocol::retry::parse_sender_retry_count(Some(count))
 }
 
 #[inline]
@@ -86,6 +82,11 @@ pub(crate) struct EncPayload {
     /// The node's `session_type` attribute, verbatim. Absent on ordinary
     /// traffic, so the common case allocates nothing.
     pub session_type: Option<String>,
+    /// Declared `<enc count>` bucket for the diagnostic BadMac counters.
+    /// Absent and malformed stay distinct here, unlike the production
+    /// `u8` count. Compiled out unless `metrics` is enabled.
+    #[cfg(feature = "metrics")]
+    pub diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket,
 }
 
 impl EncPayload {
@@ -98,7 +99,11 @@ impl EncPayload {
         // One attribute pass: the caller already classified `type`, so only the
         // remaining attributes are read here, through a single parser.
         let mut attrs = enc_node.attrs();
-        let padding_version = attrs.optional_u64("v").unwrap_or(2) as u8;
+        let padding_version = u8::try_from(attrs.optional_u64("v").unwrap_or(2)).unwrap_or(2);
+        #[cfg(feature = "metrics")]
+        let diag_enc_count = wacore::protocol::retry::classify_sender_retry_count(
+            attrs.optional_string("count").as_deref(),
+        );
         Some(Self {
             ciphertext,
             enc_type,
@@ -108,6 +113,8 @@ impl EncPayload {
             session_type: attrs
                 .optional_string("session_type")
                 .map(|s| s.into_owned()),
+            #[cfg(feature = "metrics")]
+            diag_enc_count,
         })
     }
 
@@ -201,6 +208,7 @@ enum MigrationDecryptResult {
     Decrypted,
     /// Server redelivered an already-processed message.
     Duplicate,
+    Deferred,
     /// Migration didn't apply, or applied and the retry still failed; the
     /// caller sends a retry receipt either way.
     ///
@@ -412,6 +420,7 @@ pub(crate) struct PublicationGuard {
 /// final event handle so the near-kilobyte message never moves through the
 /// receive/dispatch futures again.
 pub(crate) enum ProbeOutcome {
+    Rejected,
     Suppress { decrypted: Option<Arc<wa::Message>> },
     Proceed { decrypted: Option<Arc<wa::Message>> },
 }
@@ -815,9 +824,9 @@ fn session_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
         SignalProtocolError::SessionNotFound(_) => EncDecryptFailureReason::NoSession,
         SignalProtocolError::BadMac(_) => EncDecryptFailureReason::BadMac,
         SignalProtocolError::InvalidMessage(_, _) => EncDecryptFailureReason::InvalidMessage,
-        SignalProtocolError::InvalidPreKeyId | SignalProtocolError::InvalidSignedPreKeyId => {
-            EncDecryptFailureReason::UnknownPreKey
-        }
+        SignalProtocolError::InvalidPreKeyId
+        | SignalProtocolError::InvalidSignedPreKeyId
+        | SignalProtocolError::InvalidKyberPreKeyId => EncDecryptFailureReason::UnknownPreKey,
         SignalProtocolError::UntrustedIdentity(_) => EncDecryptFailureReason::UntrustedIdentity,
         other => signal_error_reason(other),
     }
@@ -848,9 +857,17 @@ fn group_decrypt_retry_reason(e: &SignalProtocolError) -> Option<RetryReason> {
 
 pub(crate) use wacore::protocol::retry::RetryReason;
 
+// Bind polling inside the SDK while the caller owns one copy of the future.
+// Capturing the future in a second async block reserves space for it twice.
+struct InboundWork<F: Future> {
+    work: F,
+    poll: fn(std::pin::Pin<&mut F>, &mut std::task::Context<'_>) -> std::task::Poll<F::Output>,
+}
+
 pub(crate) mod commit_batch;
 mod dispatch;
 mod durability;
+mod edit_revoke;
 mod live_retention;
 mod msg_secret;
 mod raw_pending;

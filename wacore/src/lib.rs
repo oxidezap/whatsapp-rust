@@ -54,6 +54,7 @@ pub mod reaction;
 pub mod reporting_token;
 pub mod request;
 pub mod runtime;
+pub mod scheduled;
 pub mod secret_enc_addon;
 pub mod send;
 mod serde_helpers;

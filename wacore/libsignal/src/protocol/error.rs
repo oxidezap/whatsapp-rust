@@ -20,6 +20,8 @@ pub enum SignalProtocolError {
     InvalidPreKeyId,
     #[error("unknown signed prekey")]
     InvalidSignedPreKeyId,
+    #[error("unknown kyber prekey")]
+    InvalidKyberPreKeyId,
     #[error("no session for {}", .0.observe())]
     SessionNotFound(Box<ProtocolAddress>),
     #[error("untrusted identity {}", .0.observe())]
@@ -84,6 +86,9 @@ pub(crate) fn message_error(
         E::Crypto => SignalProtocolError::Crypto(crate::crypto::CryptoProviderError::BackendFailed),
         E::Encoding(_) => SignalProtocolError::InvalidProtobufEncoding,
         E::Version => SignalProtocolError::UnrecognizedMessageVersion(3),
+        E::NonCanonicalBaseKey => {
+            SignalProtocolError::InvalidMessage(kind, "non-canonical base key")
+        }
         error => error.into(),
     }
 }

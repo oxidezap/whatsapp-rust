@@ -284,7 +284,11 @@ impl VideoControlSender {
                         .marker_queued
                         .swap(true, Ordering::Relaxed)
                 };
-                if !needs_marker {
+                // Not once the receiver is gone: the queued marker can no longer be
+                // consumed, so `marker_queued` would stay set and every later send
+                // would retain entries in `pending` and falsely report success.
+                // Falling through fails `try_send` and clears the pending map instead.
+                if !needs_marker && !self.state.is_closed() {
                     return true;
                 }
                 if self
@@ -660,5 +664,90 @@ impl GroupControlQueue {
                 Err(_) => return false,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wacore_binary::{Jid, Server};
+
+    #[test]
+    fn participant_orientation_send_after_receiver_drop_returns_false_and_clears_pending() {
+        let (tx, rx) = video_control_channel();
+        let p1 = Jid::new("200001", Server::Lid).with_device(1);
+        let p2 = Jid::new("200002", Server::Lid).with_device(2);
+        let p3 = Jid::new("200003", Server::Lid).with_device(3);
+
+        assert!(tx.send(VideoControl::SetParticipantOrientation {
+            participant: p1,
+            orientation: 1,
+        }));
+        drop(rx);
+
+        assert!(!tx.send(VideoControl::SetParticipantOrientation {
+            participant: p2,
+            orientation: 2,
+        }));
+        assert!(
+            tx.participant_orientations
+                .values
+                .lock()
+                .expect("lock")
+                .is_empty()
+        );
+        assert_eq!(tx.participant_orientations.len.load(Ordering::Relaxed), 0);
+        assert!(
+            !tx.participant_orientations
+                .marker_queued
+                .load(Ordering::Relaxed)
+        );
+
+        assert!(!tx.send(VideoControl::SetParticipantOrientation {
+            participant: p3,
+            orientation: 3,
+        }));
+        assert!(
+            tx.participant_orientations
+                .values
+                .lock()
+                .expect("lock")
+                .is_empty()
+        );
+        assert_eq!(tx.participant_orientations.len.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn participant_orientation_send_still_coalesces_while_receiver_is_open() {
+        let (tx, rx) = video_control_channel();
+        let p1 = Jid::new("200001", Server::Lid).with_device(1);
+        let p2 = Jid::new("200002", Server::Lid).with_device(2);
+
+        assert!(tx.send(VideoControl::SetParticipantOrientation {
+            participant: p1.clone(),
+            orientation: 1,
+        }));
+        assert!(tx.send(VideoControl::SetParticipantOrientation {
+            participant: p1.clone(),
+            orientation: 2,
+        }));
+        assert!(tx.send(VideoControl::SetParticipantOrientation {
+            participant: p2.clone(),
+            orientation: 3,
+        }));
+        assert_eq!(tx.state.len(), 1);
+
+        let mut received = HashMap::new();
+        while let Ok(VideoControl::SetParticipantOrientation {
+            participant,
+            orientation,
+        }) = rx.try_recv()
+        {
+            received.insert(participant, orientation);
+        }
+        assert_eq!(received.len(), 2);
+        assert_eq!(received.get(&p1), Some(&2));
+        assert_eq!(received.get(&p2), Some(&3));
+        assert_eq!(rx.try_recv(), Err(async_channel::TryRecvError::Empty));
     }
 }

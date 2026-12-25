@@ -25,7 +25,7 @@ impl Client {
     /// ordering, including when no live-message consumer hook is installed.
     pub(crate) fn inbound_journal_enabled(&self) -> bool {
         self.inbound_durability_hook.get().is_some()
-            || self.history_sync_durability_hook.get().is_some()
+            || self.history_sync_durability_hook().is_some()
     }
 
     /// The registered live-message consumer, independent of history recovery.
@@ -63,6 +63,7 @@ impl Client {
                     },
                     producer: entry.origin.stanza,
                     receipt: self.inbound_commit_batch.live_retention.receipt_for(info),
+                    history_replay: true,
                 },
                 &entry.info,
             ))
@@ -114,6 +115,7 @@ impl Client {
                 (
                     Some(entry.origin),
                     self.inbound_commit_batch.live_retention.receipt_for(info),
+                    None,
                 ),
             )
             .await;
@@ -169,9 +171,24 @@ impl Client {
                         return false;
                     }
                 };
-                let delivered = self.replay_pending_batch(retained.into(), false).await;
+                let mut scopes: Vec<_> = Vec::new();
+                for entry in &retained {
+                    if let Some(scope) = &entry.receipt
+                        && !scopes.iter().any(|kept| Arc::ptr_eq(kept, scope))
+                    {
+                        scopes.push(Arc::clone(scope));
+                    }
+                }
+                let infos: Vec<usize> = retained
+                    .iter()
+                    .map(|entry| Arc::as_ptr(&entry.info) as usize)
+                    .collect();
+                let delivered = self.replay_pending_batch(retained.into(), true).await;
                 if delivered {
-                    self.ack_received_message(info);
+                    let flushed = self.flush_offline_receipts_for(&infos);
+                    if !flushed && scopes.iter().any(|scope| scope.is_failed()) {
+                        self.ack_received_message(info);
+                    }
                 }
                 return delivered;
             }
@@ -223,7 +240,12 @@ impl Client {
                     return true;
                 }
                 // Genuine duplicate (never buffered, or already committed): ack it.
-                Ok(None) => self.ack_received_message(info),
+                Ok(None) => {
+                    if self.any_pending_publication(info) {
+                        return false;
+                    }
+                    self.ack_received_message(info);
+                }
                 // Fail closed: a transient read error must not ack a message whose
                 // hook may not have committed. Leave it unacked for the next replay.
                 Err(e) => log::warn!(
@@ -232,6 +254,70 @@ impl Client {
                 ),
             }
         } else {
+            let failed = self.inbound_commit_batch.take_failed_publication(info);
+            if !failed.is_empty() {
+                // Restore the copy if this redelivery is cancelled or panics
+                // before a terminal outcome below disarms the guard.
+                let client = Arc::clone(self);
+                let restore = failed.clone();
+                let guard = scopeguard::guard((), move |()| {
+                    client
+                        .inbound_commit_batch
+                        .retain_failed_publication(&restore);
+                });
+                // A retained copy can coexist with the original event still
+                // waiting in the capture queue. Replaying now would publish
+                // the same plaintext twice once the mailbox frees, and
+                // waiting here would hold a processing permit behind that
+                // mailbox, so withhold the ack and let a later redelivery
+                // resolve against the completed claim.
+                if failed
+                    .iter()
+                    .any(|entry| self.pending_message_publication(&entry.info, &entry.message))
+                {
+                    return false;
+                }
+                // Completion can land before the failed copy clears. Only
+                // ack on it when every retained part has a distinct
+                // fingerprint: one completed claim cannot prove two
+                // byte-identical parts were both accepted.
+                let mut fingerprints: Vec<_> = failed
+                    .iter()
+                    .map(|entry| MessageDispatch::fingerprint(&entry.message))
+                    .collect();
+                fingerprints.sort_unstable();
+                fingerprints.dedup();
+                if fingerprints.len() == failed.len()
+                    && failed.iter().all(|entry| {
+                        self.completed_message_publication(&entry.info, &entry.message)
+                    })
+                {
+                    scopeguard::ScopeGuard::into_inner(guard);
+                    self.ack_received_message(info);
+                    return true;
+                }
+                let delivered = if self.inbound_commit_batch.is_active() {
+                    let mut delivered = true;
+                    for item in failed {
+                        if matches!(
+                            self.commit_or_batch_pending(item, false).await,
+                            InboundCommitState::Failed
+                        ) {
+                            delivered = false;
+                        }
+                    }
+                    delivered
+                } else {
+                    self.replay_pending_batch(failed.into(), true).await
+                };
+                if delivered {
+                    scopeguard::ScopeGuard::into_inner(guard);
+                }
+                return delivered;
+            }
+            if self.any_pending_publication(info) {
+                return false;
+            }
             self.ack_received_message(info);
         }
         false
@@ -707,6 +793,7 @@ mod tests {
                         annotations: Default::default(),
                         producer: origin,
                         receipt: None,
+                        history_replay: false,
                     },
                     &info,
                 )

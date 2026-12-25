@@ -1,14 +1,15 @@
 //! Direct-call ingress shared by the native dispatcher and external socket adapters.
 
+use super::call_ingress::Ingested;
 use super::direct::DirectCallHost;
 use crate::client::CallError;
 use log::{debug, warn};
 use std::sync::Arc;
 use wacore::stanza::call::{
     CAPABILITY_INDEX_MLOW_V1, CapabilityBit, REJECT_REASON_BUSY, REJECT_REASON_ENC,
-    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_REJECTED_ELSEWHERE, TerminateParams,
-    VideoStateParams, build_offer_ack_receipt, build_terminate, build_video_state, capability_bit,
-    parse_call_stanza,
+    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_REJECTED_ELSEWHERE,
+    TERMINATE_REASON_TIMEOUT, TerminateParams, VideoStateParams, build_offer_ack_receipt,
+    build_terminate, build_video_state, capability_bit, parse_call_stanza,
 };
 use wacore::types::call::{CallAction, CallActionTag, IncomingCall, VideoState};
 use wacore::types::group_call::GroupCallDevice;
@@ -168,6 +169,7 @@ pub(crate) async fn apply_answer(
     nr: &NodeRef<'_>,
     direct_accept: Option<&AuthorizedAnswer>,
     direct_accept_alias: Option<&Jid>,
+    timeout_scope: TimeoutTerminateScope,
 ) -> bool {
     let epoch = client.call_state().epoch();
     let initial_generation = client.call_registry().generation_of(call.action.call_id());
@@ -190,7 +192,7 @@ pub(crate) async fn apply_answer(
             "call: peer selected audio rates {received_rates:?}, expected {}",
             expected.signaling_rate
         );
-        dismiss_outgoing_siblings(&**client, call, epoch, initial_generation).await;
+        dismiss_outgoing_siblings(&**client, call, epoch, initial_generation, timeout_scope).await;
         if !current() {
             return false;
         }
@@ -434,7 +436,7 @@ pub(crate) async fn apply_answer(
     }
     // Caller-side multi-device dismiss: when one of the callee's devices accepts or
     // rejects an outbound call of ours, tell the rest to stop ringing.
-    dismiss_outgoing_siblings(&**client, call, epoch, initial_generation).await;
+    dismiss_outgoing_siblings(&**client, call, epoch, initial_generation, timeout_scope).await;
     if !current() {
         return false;
     }
@@ -501,8 +503,10 @@ pub(crate) async fn canonical_call_identity(
 /// dismiss is caller-driven (the callee never dismisses its own siblings; verified vs WA Web + APK).
 /// The rung device set lives on the registry session (`take_dismiss_targets`), consumed one-shot so a
 /// duplicate accept/reject can't re-dismiss. No-op for any other action, or a call we aren't the
-/// caller of (inbound call, single-device callee, or one already dismissed). A `Terminate` needs no
-/// handling here: the call ends, its registry entry (and the device set with it) goes away.
+/// caller of (inbound call, single-device callee, or one already dismissed). A timeout
+/// `<terminate>` on a still-unanswered outgoing call is terminal like a decline, so it
+/// dismisses the other rung devices with reason `timeout`. Once an answer is recorded,
+/// that reason is out of scope and neither dismiss nor teardown runs for it.
 /// Whether a `<reject>` says the DEVICE is unavailable rather than that the callee declined.
 ///
 /// `busy` is a per-device statement (already in a call, or a companion with no voice support); the
@@ -519,13 +523,74 @@ pub(crate) fn reject_is_device_busy(action: &CallAction) -> bool {
     )
 }
 
+/// How a timeout `<terminate>` relates to the generation it arrived for. Only an
+/// outgoing direct call is in scope for the timeout path: a group generation can
+/// also carry an `answering_device`, and incoming or stale generations keep the
+/// normal terminate handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeoutTerminateScope {
+    DirectOutgoingPending(u64),
+    DirectOutgoingAnswered(u64),
+    Other,
+}
+
+/// Whether `sender` is a late sibling of the answering device: the fields preserved by
+/// `Jid::to_non_ad` match without cloning, and the device differs. Agent is ignored, like
+/// `to_non_ad`, and `server` and `integrator` are preserved by it.
+#[inline]
+pub(crate) fn is_late_sibling_timeout_sender(sender: &Jid, winner: &Jid) -> bool {
+    sender.user == winner.user
+        && sender.server == winner.server
+        && sender.integrator == winner.integrator
+        && sender.device != winner.device
+}
+
+/// Classify a timeout `<terminate>` against one generation, decided once by the
+/// ingress lane and reused for dismiss, teardown and dispatch. An answered scope
+/// requires the late sibling sender: the winner account on a different device.
+/// The winner and service senders stay on normal terminate handling.
+pub(crate) fn timeout_terminate_scope(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    generation: u64,
+    sender: &Jid,
+    action: &CallAction,
+) -> TimeoutTerminateScope {
+    if !matches!(action, CallAction::Terminate { reason, .. }
+        if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT))
+    {
+        return TimeoutTerminateScope::Other;
+    }
+    let registry = host.call_registry();
+    if registry.is_group_call_if_current(call_id, generation)
+        || registry.phase_if_current(call_id, generation).is_none()
+        || !registry.is_outgoing_call(call_id)
+    {
+        return TimeoutTerminateScope::Other;
+    }
+    match registry.answering_device_if_current(call_id, generation) {
+        Some(winner) if is_late_sibling_timeout_sender(sender, &winner) => {
+            TimeoutTerminateScope::DirectOutgoingAnswered(generation)
+        }
+        Some(_) => TimeoutTerminateScope::Other,
+        None => TimeoutTerminateScope::DirectOutgoingPending(generation),
+    }
+}
+
 async fn dismiss_outgoing_siblings(
     client: &dyn DirectCallHost,
     call: &IncomingCall,
     epoch: u64,
     generation: Option<u64>,
+    timeout_scope: TimeoutTerminateScope,
 ) {
     if !operation_current(client, call.action.call_id(), epoch, generation) {
+        return;
+    }
+    if matches!(
+        timeout_scope,
+        TimeoutTerminateScope::DirectOutgoingAnswered(_)
+    ) {
         return;
     }
     let reason = match &call.action {
@@ -535,11 +600,27 @@ async fn dismiss_outgoing_siblings(
         // consuming the rung set here would leave a later genuine accept with nothing to dismiss.
         CallAction::Reject { .. } if reject_is_device_busy(&call.action) => return,
         CallAction::Reject { .. } => TERMINATE_REASON_REJECTED_ELSEWHERE,
+        CallAction::Terminate { reason, .. }
+            if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT)
+                && matches!(
+                    timeout_scope,
+                    TimeoutTerminateScope::DirectOutgoingPending(scope_generation)
+                        if generation == Some(scope_generation)
+                ) =>
+        {
+            TERMINATE_REASON_TIMEOUT
+        }
         _ => return,
     };
     let call_id = call.action.call_id();
 
-    let Some((call_creator, devices)) = client.call_registry().take_dismiss_targets(call_id) else {
+    let taken = match generation {
+        Some(generation) => client
+            .call_registry()
+            .take_dismiss_targets_if_current(call_id, generation),
+        None => client.call_registry().take_dismiss_targets(call_id),
+    };
+    let Some((call_creator, devices)) = taken else {
         // Either not our outgoing call, the call already deregistered, the rung set was already
         // consumed (a duplicate accept), or it rang a single device. If a multi-device callee's
         // sibling is still ringing and we land here, the rung set wasn't there to dismiss from.
@@ -710,7 +791,11 @@ pub(crate) async fn learn_offer_identity(
         .caller_username
         .as_deref()
         .is_some_and(|username| !username.is_empty());
-    host.learn_identity(peer, pn, call.offline, has_username)
+    // Only a stale offline replay, which never rings, stays cache-only. A fresh
+    // offline offer can be answered, and answering decrypts through the LID, so
+    // it needs the same PN-keyed session migration as a live offer.
+    let cache_only = call.offline && call.is_stale_offer();
+    host.learn_identity(peer, pn, cache_only, has_username)
         .await
 }
 
@@ -753,7 +838,348 @@ impl Drop for PendingOffer {
     }
 }
 
-/// Apply a parsed 1:1 stanza without taking ownership of the host's generic transport ACK.
+/// Who acknowledges a `<call>` stanza on the wire.
+///
+/// Most call actions take the transport's generic `<ack>`. A few need a typed one (`type="video"`,
+/// `type="raise_hand"`, ...) whose absence makes the sender assume failure and revert; an untyped
+/// ack for those is just as wrong as none. The engine sends those itself, so a host that acks
+/// every `<call>` must skip its own when this says [`AckOwnership::Engine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AckOwnership {
+    /// The host sends its usual generic `<ack>`.
+    Host,
+    /// The host must not send its own ack: ingress already acknowledged the stanza with the
+    /// typed ack it needs (sent early, before a long epoch fan-out, for a rekey request),
+    /// answered it with a receipt instead (an `<enc_rekey>`), or deliberately withheld the ack.
+    Engine,
+}
+
+/// Outcome of applying an in-call `<video state>`.
+pub(crate) struct VideoStateIngress {
+    /// The transition committed and the stanza may be surfaced.
+    pub(crate) dispatch: bool,
+    pub(crate) ack: AckOwnership,
+}
+
+/// Whether a 1:1 `<video>` stanza comes from the peer of the current direct generation about the
+/// call that peer is in. Participant metadata counts only inside this call's service envelope.
+async fn direct_video_sender_authorized(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    generation: u64,
+) -> bool {
+    let call_id = call.action.call_id();
+    let registry = host.call_registry();
+    if registry.is_group_call_if_current(call_id, generation)
+        || (call.participant.is_some() && !is_call_service_sender(&call.from, call_id))
+    {
+        return false;
+    }
+    let Some(session) = registry.snapshot_if_current(call_id, generation) else {
+        return false;
+    };
+    canonical_call_identity(host, call.action.call_creator(), &session.call_creator)
+        .await
+        .is_some()
+        && canonical_call_identity(host, &routed_call_sender(call), &session.peer_jid)
+            .await
+            .is_some()
+        && registry.is_current(call_id, generation)
+}
+
+/// Apply in-call `<video state>` signaling: send the TYPED ack (`type="video"`) — an untyped ack
+/// makes the upgrade requester assume failure and revert after ~5s — then expose the state only
+/// after that ack commits it. Event publication is serialized on the call's video transition lane.
+/// `epoch` and `check_connection` are the ingress liveness fence: a host that went away while the
+/// typed ACK was on the wire must not commit the transition or start further signaling.
+pub(crate) async fn apply_video_state(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    nr: &NodeRef<'_>,
+    epoch: u64,
+    check_connection: bool,
+) -> VideoStateIngress {
+    use wacore::stanza::call::build_call_video_ack;
+    use wacore::voip_control::control::VideoControl;
+    use wacore::voip_control::registry::PeerVideoTransition;
+
+    let mut outcome = VideoStateIngress {
+        dispatch: false,
+        ack: AckOwnership::Host,
+    };
+    let live = || {
+        host.call_state().ensure_epoch(epoch).is_ok() && (!check_connection || host.is_connected())
+    };
+    let CallAction::VideoState {
+        state, orientation, ..
+    } = &call.action
+    else {
+        return outcome;
+    };
+    let call_id = call.action.call_id();
+    let registry = host.call_registry();
+    let Some((generation, transition_lock)) = registry.current_video_transition(call_id) else {
+        warn!("call: video state has no active call; leaving the transition unacknowledged");
+        return outcome;
+    };
+    let _transition_guard = transition_lock.lock().await;
+    let group_sender = if registry
+        .group_state_if_current(call_id, generation)
+        .is_some()
+    {
+        let sender = routed_call_sender(call);
+        if registry
+            .canonical_group_participant_if_current(
+                call_id,
+                generation,
+                call.action.call_creator(),
+                &sender,
+            )
+            .is_none()
+        {
+            warn!("call: rejected video state from unauthorized group sender for {call_id}");
+            return outcome;
+        }
+        Some(sender)
+    } else {
+        None
+    };
+    if group_sender.is_none() && !direct_video_sender_authorized(host, call, generation).await {
+        // A forged stanza must not draw the typed ack or move the call's video state. The
+        // generic ack stays with the host, as for any other stanza nobody applied.
+        warn!("call: rejected video state from a sender outside the direct call {call_id}");
+        return outcome;
+    }
+    // From here the call is live and the sender is its peer: any ack this stanza gets must be
+    // the typed one, so a missing event slot withholds it rather than handing it to the host.
+    outcome.ack = AckOwnership::Engine;
+    let event_permit = group_sender
+        .is_none()
+        .then(|| {
+            registry
+                .is_current(call_id, generation)
+                .then(|| registry.reserve_call_event(call_id))
+                .flatten()
+                .filter(|permit| permit.generation() == generation)
+        })
+        .flatten();
+    if group_sender.is_none() && event_permit.is_none() {
+        warn!(
+            "call: video state event queue is unavailable; leaving the transition unacknowledged"
+        );
+    }
+    let acked = if group_sender.is_some() || event_permit.is_some() {
+        match build_call_video_ack(call, nr) {
+            Some(ack) => {
+                // A failed write stays engine-owned: a generic ack would be read as a refusal,
+                // which is worse than the sender's own retry on silence.
+                match host.send_node(ack).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("call: failed to send typed video ack: {e}");
+                        false
+                    }
+                }
+            }
+            None => {
+                warn!("call: video stanza has no id; cannot send the typed ack");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if let Some(sender) = group_sender {
+        // Sending the ACK crosses a transport await. Reauthorize the sender
+        // against the current roster before publishing participant-scoped state, and only while
+        // the host that received the stanza is still the live one.
+        let participant = (acked && live())
+            .then(|| {
+                registry.canonical_group_participant_if_current(
+                    call_id,
+                    generation,
+                    call.action.call_creator(),
+                    &sender,
+                )
+            })
+            .flatten();
+        outcome.dispatch = participant.is_some();
+        if let (Some(participant), Some(orientation)) = (participant, orientation) {
+            let orientation_key = (sender.device != 0)
+                .then(|| {
+                    registry.canonical_group_device_if_current(
+                        call_id,
+                        generation,
+                        call.action.call_creator(),
+                        &sender,
+                    )
+                })
+                .flatten()
+                .unwrap_or(participant);
+            // Through the registry rather than straight down
+            // the channel: a rotation the peer states once
+            // has to survive the plane it was stated to.
+            registry.set_peer_video_orientation(
+                call_id,
+                generation,
+                &orientation_key,
+                *orientation,
+            );
+        }
+        // A group participant's `<video>` state describes only that sender.
+        // The authoritative roster owns group media mode; never feed this into
+        // the 1:1 negotiation state machine or tear down the local plane.
+        if outcome.dispatch {
+            registry.send_call_event_if_current(
+                call_id,
+                generation,
+                CallEvent::PeerVideoStateChanged {
+                    source: sender,
+                    call_creator: call.action.call_creator().clone(),
+                    state: *state,
+                    orientation: *orientation,
+                    upgrade_token: None,
+                },
+            );
+        }
+        return outcome;
+    }
+    // Only a terminal state still applies locally (below) once the host is gone: it tears video
+    // down and sends nothing.
+    let mut transition_current = acked && live() && registry.is_current(call_id, generation);
+    let transition = if transition_current
+        || matches!(
+            state,
+            VideoState::UpgradeReject
+                | VideoState::UpgradeRejectByTimeout
+                | VideoState::UpgradeCancel
+                | VideoState::UpgradeCancelByTimeout
+                | VideoState::Disabled
+                | VideoState::Error
+        ) {
+        registry.apply_peer_video_state(call_id, generation, *state)
+    } else {
+        PeerVideoTransition::Ignored
+    };
+
+    let mut upgrade_token = None;
+    match transition {
+        PeerVideoTransition::Ignored => {
+            transition_current = false;
+        }
+        PeerVideoTransition::UpgradeRequested(token) => {
+            upgrade_token = Some(token);
+        }
+        PeerVideoTransition::Applied {
+            enable_plane,
+            teardown_local,
+            answer_upgrade,
+        } => {
+            if teardown_local && !registry.run_video_teardown(call_id, generation) {
+                registry.send_video_ctl(call_id, generation, VideoControl::Disable);
+            }
+            if transition_current && (answer_upgrade || *state == VideoState::UpgradeAccept) {
+                // Armed across the writes: the registry already holds video enabled, so a
+                // failed write or a host dropping this ingest mid-write rolls it back. Disarmed
+                // only right before the gate opens, with no await in between.
+                let mut rollback = super::call_ingress::PromotedVideoRollback {
+                    registry: &registry,
+                    call_id,
+                    generation,
+                    armed: true,
+                };
+                if answer_upgrade {
+                    let accept = build_video_state(&VideoStateParams {
+                        call_id,
+                        to: &call.from,
+                        id: &host.generate_request_id(),
+                        call_creator: call.action.call_creator(),
+                        state: VideoState::UpgradeAccept,
+                        dec: Some("H264,AV1"),
+                        // Ours, not the peer's: accepting an
+                        // upgrade announces a direction, so it
+                        // carries the rotation the app set.
+                        device_orientation: Some(
+                            registry
+                                .local_video_orientation(call_id, generation)
+                                .unwrap_or(0),
+                        ),
+                    });
+                    if let Err(e) = host.send_node(accept).await {
+                        warn!("call: failed to answer concurrent video upgrade: {e}");
+                        transition_current = false;
+                    }
+                    // The write can outlast the host or the generation: stop signaling then.
+                    transition_current &= live() && registry.is_current(call_id, generation);
+                }
+                if transition_current {
+                    let enabled = build_video_state(&VideoStateParams {
+                        call_id,
+                        to: &call.from,
+                        id: &host.generate_request_id(),
+                        call_creator: call.action.call_creator(),
+                        state: VideoState::Enabled,
+                        dec: Some("H264"),
+                        device_orientation: Some(
+                            registry
+                                .local_video_orientation(call_id, generation)
+                                .unwrap_or(0),
+                        ),
+                    });
+                    if let Err(e) = host.send_node(enabled).await {
+                        warn!("call: failed to announce accepted video upgrade: {e}");
+                        transition_current = false;
+                    }
+                    transition_current &= live() && registry.is_current(call_id, generation);
+                }
+                rollback.armed = !transition_current;
+            }
+            if enable_plane && transition_current {
+                registry.send_video_ctl(call_id, generation, VideoControl::Enable);
+            }
+        }
+        _ => {
+            transition_current = false;
+        }
+    }
+
+    transition_current &= registry.is_current(call_id, generation);
+    if transition_current {
+        if let Some(orientation) = orientation {
+            registry.set_peer_video_orientation(
+                call_id,
+                generation,
+                &routed_call_sender(call),
+                *orientation,
+            );
+        }
+        let event_delivered = event_permit.as_ref().is_some_and(|permit| {
+            permit.send(CallEvent::PeerVideoStateChanged {
+                source: routed_call_sender(call),
+                call_creator: call.action.call_creator().clone(),
+                state: *state,
+                orientation: *orientation,
+                upgrade_token,
+            })
+        });
+        if !event_delivered {
+            warn!("call: video state event receiver closed after typed ack");
+        }
+    }
+    outcome.dispatch = transition_current;
+    // Keep the transition serialized through every committed side effect.
+    drop(event_permit);
+    outcome
+}
+
+/// Apply a parsed 1:1 stanza for a host that always sends its own generic `<ack>`.
+///
+/// Kept for hosts written before [`ingest_call`]: stanzas whose ack the engine must own (typed
+/// `<video>`, raise-hand, screen-share and waiting-room acks) and group stanzas are refused
+/// unapplied, as they always were, so such a host never double-acks. Offline-replay and
+/// ended-elsewhere notices are dropped. New hosts call [`ingest_call`] and honour its
+/// [`AckOwnership`].
 pub async fn ingest_direct_call(
     host: Arc<dyn DirectCallHost>,
     node: &NodeRef<'_>,
@@ -761,85 +1187,56 @@ pub async fn ingest_direct_call(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
-    let epoch = host.call_state().epoch();
-    let Some(mut call) =
+    if super::call_ingress::engine_owns_ack(node) {
+        return Err(CallError::Media(
+            "this stanza needs an engine-owned typed ack; use direct::ingest_call",
+        ));
+    }
+    let Some(call) =
         parse_call_stanza(node).map_err(|error| CallError::Setup(error.to_string()))?
     else {
         return Ok(None);
     };
-    if call.group.is_some()
-        || host.call_registry().is_group_call(call.action.call_id())
-        || !matches!(
-            &call.action,
-            CallAction::Offer {
-                is_video: false,
-                group_jid: None,
-                ..
-            } | CallAction::PreAccept { .. }
-                | CallAction::Accept { .. }
-                | CallAction::Reject { .. }
-                | CallAction::Terminate { .. }
-                | CallAction::Transport { .. }
-                | CallAction::RelayLatency { .. }
-        )
-    {
+    if super::call_ingress::needs_group_host(&*host, &call) {
         return Err(CallError::Media(
-            "external call control currently supports 1:1 audio only",
+            "external call control currently supports 1:1 calls only",
         ));
     }
-    let terminal_generation = host.call_registry().generation_of(call.action.call_id());
-    let (answer, alias) = match authorize_answer(&*host, &mut call, node).await {
-        AnswerAuthorization::Continue { answer, alias } => (answer, alias),
-        AnswerAuthorization::Observe => return Ok(Some(call)),
-        AnswerAuthorization::Ignore => return Ok(None),
-    };
-    if host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(None);
+    let ingested = super::call_ingress::ingest_stanza_observed(
+        host,
+        node,
+        true,
+        super::call_ingress::IdentityFailure::DropOffer,
+        &mut |_| {},
+    )
+    .await;
+    match ingested.identity_error {
+        Some(error) => Err(error),
+        None => Ok(ingested.call),
     }
-    let mut offer = if matches!(&call.action, CallAction::Offer { .. }) {
-        if call.offline {
-            return Ok(None);
-        }
-        let Some(token) = host
-            .call_registry()
-            .admit_incoming_offer(call.action.call_id())
-        else {
-            return Ok(None);
-        };
-        call.set_ringing_generation(token);
-        let pending = PendingOffer::new(host.call_registry(), call.action.call_id(), token);
-        if let Err(error) = send_offer_receipt(&*host, &call).await {
-            warn!("call: failed to send offer ack receipt: {error}");
-        }
-        Some(pending)
-    } else {
-        None
-    };
-    learn_offer_identity(&*host, &call).await?;
-    if !host.is_connected() || host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(None);
+}
+
+/// Apply one `<call>` stanza received by the host. The returned [`Ingested::ack`] says whether
+/// the host still owes the stanza its generic `<ack>`.
+///
+/// Group stanzas need a host whose [`DirectCallHost::as_group_host`] returns one; any other host
+/// gets them refused unapplied, with the ack left to it.
+pub async fn ingest_call(
+    host: Arc<dyn DirectCallHost>,
+    node: &NodeRef<'_>,
+) -> Result<Ingested, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
     }
-    if !apply_answer(&host, &call, node, answer.as_ref(), alias.as_ref()).await
-        || host.call_state().ensure_epoch(epoch).is_err()
+    if host.as_group_host().is_none()
+        && let Ok(Some(call)) = parse_call_stanza(node)
+        && super::call_ingress::needs_group_host(&*host, &call)
     {
-        return Ok(None);
+        return Err(CallError::Media(
+            "group call stanzas need a host implementing GroupCallHost",
+        ));
     }
-    if matches!(&call.action, CallAction::Terminate { .. }) {
-        host.call_registry().take_ringing(call.action.call_id());
-    }
-    if (matches!(&call.action, CallAction::Terminate { .. })
-        || matches!(&call.action, CallAction::Reject { .. } if !reject_is_device_busy(&call.action)))
-        && let Some(generation) = terminal_generation
-    {
-        super::direct::terminate_local_if_current(&*host, call.action.call_id(), generation);
-    }
-    if offer.as_ref().is_some_and(|pending| !pending.is_current()) {
-        return Ok(None);
-    }
-    if let Some(pending) = &mut offer {
-        pending.retain();
-    }
-    Ok(Some(call))
+    Ok(super::call_ingress::ingest_stanza(host, node, true).await)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -868,6 +1265,9 @@ mod tests {
         learned: Mutex<Vec<(Jid, Jid, bool, bool)>>,
         receipt_gate: Mutex<Option<Gate>>,
         alias_gate: Mutex<Option<Gate>>,
+        learn_gate: Mutex<Option<Gate>>,
+        fail_next_learn: AtomicBool,
+        ack_transport: AtomicBool,
     }
 
     impl Host {
@@ -880,6 +1280,9 @@ mod tests {
                 learned: Mutex::new(Vec::new()),
                 receipt_gate: Mutex::new(None),
                 alias_gate: Mutex::new(None),
+                learn_gate: Mutex::new(None),
+                fail_next_learn: AtomicBool::new(false),
+                ack_transport: AtomicBool::new(false),
             })
         }
     }
@@ -911,6 +1314,14 @@ mod tests {
             offline: bool,
             has_username: bool,
         ) -> Result<(), CallError> {
+            let gate = self.learn_gate.lock().expect("gate").take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).await.expect("observe learn");
+                gate.release.recv().await.expect("release learn");
+            }
+            if self.fail_next_learn.swap(false, Ordering::AcqRel) {
+                return Err(CallError::Setup("injected learn failure".into()));
+            }
             self.learned.lock().expect("learned").push((
                 lid.clone(),
                 pn.clone(),
@@ -951,8 +1362,14 @@ mod tests {
             }
             Ok(())
         }
-        fn watch_ack(&self, _: &str) -> Result<CallAckFuture, CallError> {
-            panic!("these ingress cases do not send caller transport")
+        fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError> {
+            assert!(self.ack_transport.swap(false, Ordering::SeqCst));
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "call")
+                .attr("type", "transport")
+                .attr("id", id.to_string())
+                .build();
+            Ok(Box::pin(async move { Ok(ack) }))
         }
     }
 
@@ -1181,19 +1598,45 @@ mod tests {
         assert!(sent[0].as_node_ref().get_optional_child("offer").is_some());
     }
 
-    #[tokio::test]
-    async fn offline_offer_never_rings_or_sends_a_receipt() {
-        let host = Host::new();
-        let node = NodeBuilder::new("call")
+    fn offline_offer(queued_secs: &str) -> Node {
+        NodeBuilder::new("call")
             .attr("id", "OFFLINE")
             .attr("from", peer())
             .attr("offline", "1")
             .attr("t", "1766847151")
+            .attr("e", queued_secs)
             .children([NodeBuilder::new("offer")
                 .attr("call-id", "DIRECT-INGRESS")
                 .attr("call-creator", peer())
+                .attr("caller_pn", "15550000002@s.whatsapp.net")
                 .build()])
-            .build();
+            .build()
+    }
+
+    // A fresh offline offer can ring and be answered, and answering decrypts through the LID,
+    // so its identity takes the full migration path. Only a stale replay stays cache-only.
+    #[tokio::test]
+    async fn only_a_stale_offline_offer_learns_identity_cache_only() {
+        let phone = Jid::pn("15550000002");
+        for (queued, cache_only) in [("3", false), ("45", true)] {
+            let host = Host::new();
+            let node = offline_offer(queued);
+            let call = parse_call_stanza(&node.as_node_ref())
+                .expect("parse")
+                .expect("call");
+            learn_offer_identity(&*host, &call).await.expect("learn");
+            assert_eq!(
+                *host.learned.lock().expect("learned"),
+                vec![(peer(), phone.clone(), cache_only, false)],
+                "e={queued}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_offline_offer_never_rings_or_sends_a_receipt() {
+        let host = Host::new();
+        let node = offline_offer("45");
         assert!(
             ingest_direct_call(host.clone(), &node.as_node_ref())
                 .await
@@ -1202,6 +1645,29 @@ mod tests {
         );
         assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
         assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    // WA Web rings an offline-flagged offer that waited under 30 s in the queue
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer reads `e`, not `offline`).
+    #[tokio::test]
+    async fn fresh_offline_offer_rings_and_sends_its_receipt() {
+        let host = Host::new();
+        let node = offline_offer("3");
+        assert!(
+            ingest_direct_call(host.clone(), &node.as_node_ref())
+                .await
+                .expect("offline")
+                .is_some()
+        );
+        assert!(host.call_registry().is_ringing("DIRECT-INGRESS"));
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].tag.as_ref(), "receipt");
+        // It can be answered, so its identity takes the full path, not the cache-only one.
+        assert_eq!(
+            *host.learned.lock().expect("learned"),
+            vec![(peer(), Jid::pn("15550000002"), false, false)]
+        );
     }
 
     #[tokio::test]
@@ -1360,6 +1826,104 @@ mod tests {
             Err(CallError::Connect(_))
         ));
         assert_eq!(host.sent.lock().expect("sent").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_sibling_timeout_preserves_the_answered_call() {
+        let host = Host::new();
+        let winner = peer().with_device(2);
+        let sibling = peer().with_device(3);
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![winner.clone(), sibling.clone()];
+        let generation = host.call_registry().insert(outgoing);
+        host.ack_transport.store(true, Ordering::SeqCst);
+        let accept = stanza("accept", winner.clone(), own(), &[]);
+        ingest_direct_call(host.clone(), &accept.as_node_ref())
+            .await
+            .unwrap()
+            .expect("accepted");
+        let answerer = || {
+            host.call_registry()
+                .answering_device_if_current("DIRECT-INGRESS", generation)
+        };
+        assert_eq!(answerer().as_ref(), Some(&winner));
+        let timeout = |from| stanza("terminate", from, own(), &[("reason", "timeout")]);
+        let mut routed = timeout(Jid::new("DIRECT-INGRESS", Server::Call));
+        routed.attrs.insert("participant", sibling.clone());
+        let phone = Jid::pn("15550000002").with_device(3);
+        host.aliases
+            .lock()
+            .unwrap()
+            .insert(phone.clone(), sibling.clone());
+        for late in [timeout(sibling), routed, timeout(peer()), timeout(phone)] {
+            let result = ingest_call(host.clone(), &late.as_node_ref())
+                .await
+                .unwrap();
+            assert_eq!(answerer().as_ref(), Some(&winner));
+            assert!(result.call.is_none());
+            assert!(result.notices.is_empty());
+            assert!(matches!(result.ack, AckOwnership::Host));
+        }
+        let end = timeout(winner);
+        ingest_direct_call(host.clone(), &end.as_node_ref())
+            .await
+            .unwrap()
+            .expect("winner can terminate");
+        assert!(
+            !host
+                .call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_timeout_rechecks_the_winner_after_waiting_for_the_transition() {
+        let host = Host::new();
+        let generation = register(&host);
+        let registry = host.call_registry();
+        let lock = registry
+            .group_transition_lock("DIRECT-INGRESS", generation)
+            .unwrap();
+        let held = lock.lock().await;
+        let late = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        let node = late.as_node_ref();
+        let mut pending = std::pin::pin!(ingest_direct_call(host.clone(), &node));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        registry.set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        drop(held);
+        assert!(pending.await.unwrap().is_none());
+        assert!(registry.is_current("DIRECT-INGRESS", generation));
+    }
+
+    #[tokio::test]
+    async fn sibling_timeout_guard_preserves_authoritative_terminations() {
+        for (answered, from, reason) in [
+            (false, peer().with_device(3), "timeout"),
+            (true, Jid::new("DIRECT-INGRESS", Server::Call), "timeout"),
+            (true, peer().with_device(3), "hangup"),
+        ] {
+            let host = Host::new();
+            let generation = register(&host);
+            if answered {
+                host.call_registry()
+                    .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+            }
+            let end = stanza("terminate", from, own(), &[("reason", reason)]);
+            ingest_direct_call(host.clone(), &end.as_node_ref())
+                .await
+                .unwrap()
+                .expect("terminal event");
+            assert!(
+                !host
+                    .call_registry()
+                    .is_current("DIRECT-INGRESS", generation)
+            );
+        }
     }
 
     #[tokio::test]
@@ -1523,6 +2087,363 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sibling_timeout_after_answer_keeps_the_session_and_winner_timeout_ends_it() {
+        use wacore::voip_control::CallPhase;
+
+        let host = Host::new();
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![peer().with_device(2), peer().with_device(3)];
+        let _ = outgoing.transition_to(CallPhase::Calling);
+        let generation = host.call_registry().insert(outgoing);
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert!(
+            host.call_registry()
+                .transition("DIRECT-INGRESS", CallPhase::Connecting)
+        );
+
+        let sibling_timeout = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        assert!(
+            ingest_direct_call(host.clone(), &sibling_timeout.as_node_ref())
+                .await
+                .expect("sibling timeout terminate")
+                .is_none(),
+            "a late sibling timeout must not surface as a terminal call event"
+        );
+        assert_eq!(
+            host.call_registry()
+                .answering_device_if_current("DIRECT-INGRESS", generation),
+            Some(peer().with_device(2))
+        );
+        assert!(
+            host.call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
+        assert_eq!(
+            host.call_registry()
+                .snapshot("DIRECT-INGRESS")
+                .expect("answered session")
+                .ring_devices,
+            vec![peer().with_device(2), peer().with_device(3)]
+        );
+        assert!(host.sent.lock().expect("sent").is_empty());
+
+        let winner_timeout = stanza(
+            "terminate",
+            peer().with_device(2),
+            own(),
+            &[("reason", "timeout")],
+        );
+        assert!(
+            ingest_direct_call(host.clone(), &winner_timeout.as_node_ref())
+                .await
+                .expect("winner timeout terminate")
+                .is_some()
+        );
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none()
+        );
+        assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn timeout_terminate_before_answer_dismisses_the_other_rung_device_and_ends_the_call() {
+        use wacore::voip_control::CallPhase;
+
+        let host = Host::new();
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![peer().with_device(2), peer().with_device(3)];
+        let _ = outgoing.transition_to(CallPhase::Calling);
+        host.call_registry().insert(outgoing);
+
+        let timeout = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        assert!(
+            ingest_direct_call(host.clone(), &timeout.as_node_ref())
+                .await
+                .expect("timeout terminate")
+                .is_some()
+        );
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none()
+        );
+
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        let node = sent[0].as_node_ref();
+        assert_eq!(
+            node.get_attr("to").map(|value| value.as_str().into_owned()),
+            Some(peer().with_device(2).to_string())
+        );
+        let terminate = node
+            .get_optional_child("terminate")
+            .expect("dismiss terminate");
+        assert_eq!(
+            terminate
+                .get_attr("reason")
+                .map(|value| value.as_str().into_owned()),
+            Some("timeout".to_owned())
+        );
+        assert_eq!(
+            terminate
+                .get_attr("call-id")
+                .map(|value| value.as_str().into_owned()),
+            Some("DIRECT-INGRESS".to_owned())
+        );
+        assert_eq!(
+            terminate
+                .get_attr("call-creator")
+                .map(|value| value.as_str().into_owned()),
+            Some(own().to_string())
+        );
+    }
+
+    async fn gated_timeout_dismissal(
+        host: &Arc<Host>,
+    ) -> (
+        u64,
+        Arc<AtomicBool>,
+        tokio::task::JoinHandle<Result<Option<IncomingCall>, CallError>>,
+    ) {
+        use wacore::voip_control::CallPhase;
+
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![peer().with_device(2), peer().with_device(3)];
+        let _ = outgoing.transition_to(CallPhase::Calling);
+        let generation = host.call_registry().insert(outgoing);
+        let ended = Arc::new(AtomicBool::new(false));
+        {
+            let ended = ended.clone();
+            host.call_registry()
+                .set_ended_notify("DIRECT-INGRESS", generation, move || {
+                    ended.store(true, Ordering::SeqCst);
+                });
+        }
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (_release, release_rx) = async_channel::bounded(1);
+        *host.receipt_gate.lock().expect("gate") = Some(Gate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let timeout = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        let ingesting_host = Arc::clone(host);
+        let ingesting = tokio::spawn(async move {
+            ingest_direct_call(ingesting_host, &timeout.as_node_ref()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.recv())
+            .await
+            .expect("dismiss checkpoint timed out")
+            .expect("dismiss write entered");
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]
+                .as_node_ref()
+                .get_attr("to")
+                .map(|value| value.as_str().into_owned()),
+            Some(peer().with_device(2).to_string()),
+            "the gate must hold the sibling fanout write, not another callback"
+        );
+        drop(sent);
+        (generation, ended, ingesting)
+    }
+
+    #[tokio::test]
+    async fn cancelling_timeout_dismissal_retires_the_authorized_generation() {
+        let host = Host::new();
+        let (generation, ended, ingesting) = gated_timeout_dismissal(&host).await;
+        ingesting.abort();
+        assert!(ingesting.await.expect_err("cancelled").is_cancelled());
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none(),
+            "without a replacement the cancelled dismissal must retire its generation"
+        );
+        assert!(
+            !host
+                .call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "cleanup must signal terminal completion for the authorized generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_timeout_dismissal_preserves_a_replacement_generation() {
+        let host = Host::new();
+        let (generation, _ended, ingesting) = gated_timeout_dismissal(&host).await;
+        let replacement =
+            host.call_registry()
+                .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        ingesting.abort();
+        assert!(ingesting.await.expect_err("cancelled").is_cancelled());
+        assert_eq!(
+            host.call_registry().generation_of("DIRECT-INGRESS"),
+            Some(replacement),
+            "cleanup for the authorized generation must not retire its replacement"
+        );
+        assert!(
+            !host
+                .call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminate_after_answer_does_not_report_a_stale_marker_as_missed() {
+        let host = Host::new();
+        host.call_registry()
+            .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), peer()));
+        let stale = host
+            .call_registry()
+            .admit_incoming_offer("DIRECT-INGRESS")
+            .expect("stale marker admitted");
+        assert_ne!(
+            Some(stale),
+            host.call_registry().generation_of("DIRECT-INGRESS")
+        );
+
+        let terminate = stanza("terminate", peer().with_device(2), peer(), &[]);
+        let ingested = ingest_call(host.clone(), &terminate.as_node_ref())
+            .await
+            .expect("terminate");
+        assert!(ingested.notices.is_empty());
+        assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_terminate_scope_only_matches_direct_outgoing_generations() {
+        let action = CallAction::Terminate {
+            call_id: "DIRECT-INGRESS".to_owned(),
+            call_creator: own(),
+            reason: Some("timeout".to_owned()),
+            duration: None,
+            audio_duration: None,
+        };
+        let decide = |host: &Host, generation: u64, sender: &Jid| {
+            timeout_terminate_scope(host, "DIRECT-INGRESS", generation, sender, &action)
+        };
+        let sibling = peer().with_device(3);
+
+        let host = Host::new();
+        let direct =
+            host.call_registry()
+                .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        assert_eq!(
+            decide(&host, direct, &sibling),
+            TimeoutTerminateScope::DirectOutgoingPending(direct)
+        );
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(
+            decide(&host, direct, &sibling),
+            TimeoutTerminateScope::DirectOutgoingAnswered(direct)
+        );
+        assert_eq!(
+            decide(&host, direct, &peer().with_device(2)),
+            TimeoutTerminateScope::Other
+        );
+        assert_eq!(
+            decide(&host, direct, &Jid::new("DIRECT-INGRESS", Server::Call)),
+            TimeoutTerminateScope::Other
+        );
+        let replacement =
+            host.call_registry()
+                .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        assert_eq!(
+            decide(&host, direct, &sibling),
+            TimeoutTerminateScope::Other
+        );
+        assert_eq!(
+            decide(&host, replacement, &sibling),
+            TimeoutTerminateScope::DirectOutgoingPending(replacement)
+        );
+
+        let host = Host::new();
+        let group_outgoing = host.call_registry().insert_group(CallSession::new_outgoing(
+            "DIRECT-INGRESS",
+            Jid::new("DIRECT-INGRESS", Server::Call),
+            own(),
+        ));
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(
+            decide(&host, group_outgoing, &sibling),
+            TimeoutTerminateScope::Other
+        );
+
+        let host = Host::new();
+        let group_incoming = host.call_registry().insert_group(CallSession::new_incoming(
+            "DIRECT-INGRESS",
+            Jid::new("DIRECT-INGRESS", Server::Call),
+            own(),
+        ));
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(
+            decide(&host, group_incoming, &sibling),
+            TimeoutTerminateScope::Other
+        );
+
+        let host = Host::new();
+        let direct_incoming =
+            host.call_registry()
+                .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), own()));
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(
+            decide(&host, direct_incoming, &sibling),
+            TimeoutTerminateScope::Other
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let host = Host::new();
+        let generation = host.call_registry().insert(CallSession::new_incoming(
+            "DIRECT-INGRESS",
+            peer().with_device(1),
+            peer(),
+        ));
+        let sibling = Jid::lid("100000000000001").with_device(5);
+        let declined = stanza("reject", sibling, peer(), &[("reason", "unavailable")]);
+        ingest_direct_call(host.clone(), &declined.as_node_ref())
+            .await
+            .expect("sibling reject");
+        assert!(
+            host.call_registry()
+                .is_current("DIRECT-INGRESS", generation),
+            "another device's reject must not end an incoming call"
+        );
+    }
+
+    #[tokio::test]
     async fn typed_video_and_group_offers_are_rejected_without_ack_or_state_mutation() {
         let host = Host::new();
         let generation = register(&host);
@@ -1549,5 +2470,262 @@ mod tests {
                 .is_current("DIRECT-INGRESS", generation)
         );
         assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn generic_ingest_reports_offline_and_elsewhere_outcomes_as_notices() {
+        use crate::voip::call_ingress::CallNotice;
+        let host = Host::new();
+        let offline = NodeBuilder::new("call")
+            .attr("id", "OFFLINE-NOTICE")
+            .attr("from", peer())
+            .attr("offline", "1")
+            // A minute in the offline queue: stale, so it never rings.
+            .attr("e", "60")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("offer")
+                .attr("call-id", "DIRECT-INGRESS")
+                .attr("call-creator", peer())
+                .build()])
+            .build();
+        let ingested = ingest_call(host.clone(), &offline.as_node_ref())
+            .await
+            .expect("offline offer");
+        assert!(ingested.call.is_none());
+        assert_eq!(ingested.ack, AckOwnership::Host);
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+
+        let offer = stanza("offer", peer().with_device(2), peer(), &[]);
+        assert!(
+            ingest_call(host.clone(), &offer.as_node_ref())
+                .await
+                .expect("offer")
+                .call
+                .is_some()
+        );
+        let elsewhere = stanza(
+            "terminate",
+            peer().with_device(2),
+            peer(),
+            &[("reason", "accepted_elsewhere")],
+        );
+        let ingested = ingest_call(host.clone(), &elsewhere.as_node_ref())
+            .await
+            .expect("terminate");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::EndedElsewhere(_)]
+        ));
+        assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
+    }
+
+    // WA Web dedups its stale missed log only by enc fingerprint, and only for a
+    // nonempty direct `<enc>` child. A repeated encrypted stale offer surfaces one
+    // notice per host; an enc-less redelivery surfaces every time. Learning stays
+    // per delivery. The fingerprint set survives a reconnect, and a second host
+    // (another account scope) makes its own claim.
+    #[tokio::test]
+    async fn duplicate_stale_offer_dedups_by_enc_fingerprint() {
+        use crate::voip::call_ingress::CallNotice;
+
+        let stale = |stanza_id: &str, enc: Option<&[u8]>| {
+            let mut children = Vec::new();
+            if let Some(enc) = enc {
+                children.push(NodeBuilder::new("enc").bytes(enc.to_vec()).build());
+            }
+            NodeBuilder::new("call")
+                .attr("id", stanza_id)
+                .attr("from", peer())
+                .attr("offline", "1")
+                .attr("e", "45")
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("offer")
+                    .attr("call-id", "DIRECT-STALE-DUP")
+                    .attr("call-creator", peer())
+                    .attr("caller_pn", "15550000002@s.whatsapp.net")
+                    .children(children)
+                    .build()])
+                .build()
+        };
+        let enc_a = Some(&b"synthetic-enc-a"[..]);
+        let host = Host::new();
+        let mut missed = 0;
+        for (stanza_id, enc) in [
+            ("OFFLINE-DUP-1", enc_a),
+            ("OFFLINE-DUP-1", enc_a),
+            ("OFFLINE-DUP-2", enc_a),
+            ("OFFLINE-DUP-3", Some(&b"synthetic-enc-b"[..])),
+            ("OFFLINE-LESS-1", None),
+            ("OFFLINE-LESS-2", None),
+        ] {
+            let ingested = ingest_call(host.clone(), &stale(stanza_id, enc).as_node_ref())
+                .await
+                .expect("stale offer");
+            assert!(ingested.call.is_none());
+            assert_eq!(
+                ingested.ack,
+                AckOwnership::Host,
+                "each delivery keeps its own ack ownership"
+            );
+            missed += ingested
+                .notices
+                .iter()
+                .filter(|notice| matches!(notice, CallNotice::Missed(_)))
+                .count();
+        }
+        assert_eq!(
+            missed, 4,
+            "one notice per enc payload, plus every enc-less delivery"
+        );
+        assert_eq!(
+            host.learned.lock().expect("learned").len(),
+            6,
+            "learning stays per delivery; only the notice dedups"
+        );
+
+        crate::voip::direct::disconnect(&*host);
+        let ingested = ingest_call(host.clone(), &stale("OFFLINE-DUP-4", enc_a).as_node_ref())
+            .await
+            .expect("stale offer after reconnect");
+        assert!(ingested.notices.is_empty());
+        assert_eq!(host.learned.lock().expect("learned").len(), 7);
+
+        let other_host = Host::new();
+        let ingested = ingest_call(
+            other_host.clone(),
+            &stale("OFFLINE-DUP-1", enc_a).as_node_ref(),
+        )
+        .await
+        .expect("stale offer on another host");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+    }
+
+    // The claim lands after learning, with no await in between. A delivery
+    // cancelled while learning claims nothing, so its redelivery surfaces. A
+    // transient learn failure still surfaces and claims, and the next duplicate
+    // learns again without surfacing a second notice.
+    #[tokio::test]
+    async fn stale_claim_survives_cancellation_during_learning() {
+        use crate::voip::call_ingress::CallNotice;
+
+        let stale = |stanza_id: &str| {
+            NodeBuilder::new("call")
+                .attr("id", stanza_id)
+                .attr("from", peer())
+                .attr("offline", "1")
+                .attr("e", "45")
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("offer")
+                    .attr("call-id", "DIRECT-STALE-CANCEL")
+                    .attr("call-creator", peer())
+                    .attr("caller_pn", "15550000002@s.whatsapp.net")
+                    .children([NodeBuilder::new("enc")
+                        .bytes(b"synthetic-enc-a".to_vec())
+                        .build()])
+                    .build()])
+                .build()
+        };
+        let host = Host::new();
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (release, release_rx) = async_channel::bounded(1);
+        *host.learn_gate.lock().expect("gate") = Some(Gate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let cancelled_host = host.clone();
+        let node = stale("OFFLINE-CANCEL-1");
+        let task =
+            tokio::spawn(async move { ingest_call(cancelled_host, &node.as_node_ref()).await });
+        entered.recv().await.expect("learn entered");
+        task.abort();
+        assert!(task.await.is_err(), "delivery cancelled during learning");
+        assert!(host.learned.lock().expect("learned").is_empty());
+
+        host.fail_next_learn.store(true, Ordering::Release);
+        let ingested = ingest_call(host.clone(), &stale("OFFLINE-CANCEL-2").as_node_ref())
+            .await
+            .expect("redelivery after cancellation");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+        assert!(
+            host.learned.lock().expect("learned").is_empty(),
+            "learn failed transiently on the redelivery"
+        );
+
+        let ingested = ingest_call(host.clone(), &stale("OFFLINE-CANCEL-3").as_node_ref())
+            .await
+            .expect("duplicate after failed learn");
+        assert!(ingested.notices.is_empty());
+        assert_eq!(
+            host.learned.lock().expect("learned").len(),
+            1,
+            "the duplicate learns again and recovers the mapping"
+        );
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn typed_controls_are_acked_by_the_engine_even_without_a_call() {
+        let host = Host::new();
+        let mut node = wacore::stanza::group_call::build_screen_share(
+            "DIRECT-INGRESS",
+            &own(),
+            &peer(),
+            "SHARE-IN",
+            wacore::types::group_call::ScreenShareState::Started,
+            None,
+        )
+        .expect("screen share");
+        node.attrs.insert("from", peer().with_device(2));
+        node.attrs.insert("t", "1766847151");
+        let ingested = ingest_call(host.clone(), &node.as_node_ref())
+            .await
+            .expect("screen share");
+        assert_eq!(ingested.ack, AckOwnership::Engine);
+        assert!(ingested.call.is_none());
+        let sent = host.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].tag.as_ref(), "ack");
+        assert_eq!(
+            sent[0]
+                .as_node_ref()
+                .get_attr("type")
+                .map(|value| value.as_str().into_owned()),
+            Some("screen_share".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_without_group_support_refuses_group_stanzas_unapplied() {
+        let host = Host::new();
+        let mut node = wacore::stanza::group_call::build_raise_hand(
+            "DIRECT-INGRESS",
+            &own(),
+            &peer(),
+            "HAND-IN",
+            true,
+        )
+        .expect("raise hand");
+        node.attrs
+            .insert("from", Jid::new("DIRECT-INGRESS", Server::Call));
+        node.attrs.insert("t", "1766847151");
+        assert!(
+            parse_call_stanza(&node.as_node_ref())
+                .expect("parses")
+                .is_some()
+        );
+        assert!(matches!(
+            ingest_call(host.clone(), &node.as_node_ref()).await,
+            Err(CallError::Media(_))
+        ));
+        assert!(host.sent.lock().unwrap().is_empty());
     }
 }

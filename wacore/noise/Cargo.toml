@@ -1,6 +1,6 @@
 [package]
 name = "wacore-noise"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -19,6 +19,7 @@ test-util = []
 [dependencies]
 bytes = { workspace = true }
 hkdf = { workspace = true }
+libcrux-ml-kem = { workspace = true, features = ["mlkem512"] }
 log = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
@@ -27,6 +28,10 @@ wacore-binary = { workspace = true }
 wacore-libsignal = { workspace = true }
 waproto = { workspace = true }
 zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# PQ Noise's portable path must reproduce the same key pair from the seed.
+ml-kem = { version = "=0.3.7", default-features = false, features = ["zeroize", "hazmat"] }
 
 [dev-dependencies]
 divan = { workspace = true }

@@ -4,7 +4,7 @@ pub use wacore::appstate_sync::{AppStateProcessor, AppStateSyncError};
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_lock::Mutex;
     use async_trait::async_trait;
@@ -16,8 +16,8 @@ mod tests {
     use wacore::appstate::keys::{ExpandedAppStateKeys, expand_app_state_keys};
     use wacore::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
     use wacore::appstate::processor::AppStateMutationMAC;
-    use wacore::appstate_sync::AppStateMutationPersistence;
     use wacore::appstate_sync::RecoveryOutcome;
+    use wacore::appstate_sync::{AppStateMutationPersistence, PreparedBusinessAssignments};
     use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
     use wacore::store::error::Result as StoreResult;
     use wacore::store::traits::{
@@ -30,7 +30,7 @@ mod tests {
     type MockMacMap = Arc<Mutex<HashMap<(String, Vec<u8>), Vec<u8>>>>;
 
     #[derive(Default, Clone)]
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         token_store: Arc<wacore::store::InMemoryBackend>,
         versions: Arc<Mutex<HashMap<String, HashState>>>,
         macs: MockMacMap,
@@ -579,21 +579,24 @@ mod tests {
                 name: WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(version);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(version);
+                            proto
+                        });
+                        proto.records = vec![mutation.record.expect("status record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![mutation.record.expect("status record")];
-                    proto.key_id = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -690,21 +693,24 @@ mod tests {
                 name: WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(version);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(version);
+                            proto
+                        });
+                        proto.records = vec![mutation.record.expect("status record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![mutation.record.expect("status record")];
-                    proto.key_id = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -915,21 +921,24 @@ mod tests {
                 name: WAPatchName::RegularHigh,
                 has_more_patches: false,
                 patches: vec![status_patch],
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(1);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(1);
+                            proto
+                        });
+                        proto.records = vec![nct.record.expect("nct snapshot record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![nct.record.expect("nct snapshot record")];
-                    proto.key_id = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -2258,21 +2267,24 @@ mod tests {
             name: collection_name,
             has_more_patches: false,
             patches: vec![],
-            snapshot: Some({
-                let mut proto = wa::SyncdSnapshot::default();
-                proto.version = waproto::protobuf::MessageField::some({
-                    let mut proto = wa::SyncdVersion::default();
-                    proto.version = Some(2);
+            snapshot: Some(
+                {
+                    let mut proto = wa::SyncdSnapshot::default();
+                    proto.version = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::SyncdVersion::default();
+                        proto.version = Some(2);
+                        proto
+                    });
+                    proto.records = vec![record];
+                    proto.key_id = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::KeyId::default();
+                        proto.id = Some(key_id_bytes);
+                        proto
+                    });
                     proto
-                });
-                proto.records = vec![record];
-                proto.key_id = waproto::protobuf::MessageField::some({
-                    let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes);
-                    proto
-                });
-                proto
-            }),
+                }
+                .into(),
+            ),
             snapshot_ref: None,
             error: None,
         };
@@ -2355,11 +2367,11 @@ mod tests {
 
         let snapshot = pl.snapshot.as_ref().expect("snapshot handed back");
         assert_eq!(
-            snapshot.version.as_option().and_then(|v| v.version),
+            snapshot.version(),
             Some(2),
             "the same snapshot must come back, not a substitute"
         );
-        assert_eq!(snapshot.records.len(), 1, "snapshot records preserved");
+        assert_eq!(snapshot.record_count(), 1, "snapshot records preserved");
 
         let patch_versions: Vec<_> = pl
             .patches
@@ -2713,6 +2725,294 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct DirectoryCalls(std::sync::Mutex<Vec<&'static str>>);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl AppStateMutationPersistence for DirectoryCalls {
+        async fn prepare_business_assignments(
+            &self,
+            _: &[Mutation],
+            replace: bool,
+            _: &HashState,
+        ) -> wacore::store::error::Result<Option<PreparedBusinessAssignments>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(if replace { "replace" } else { "extend" });
+            Ok(Some(PreparedBusinessAssignments {
+                bytes: Vec::new(),
+                attempt: 0,
+                replace,
+                lease: None,
+            }))
+        }
+        async fn persist_status_privacy(
+            &self,
+            _: &wa::sync_action_value::StatusPrivacyAction,
+        ) -> wacore::store::error::Result<()> {
+            Ok(())
+        }
+        async fn publish_business_replacement(&self, _attempt: u64) {
+            self.0.lock().unwrap().push("publish");
+        }
+    }
+
+    #[tokio::test]
+    async fn genesis_patch_replaces_the_business_directory_once() {
+        let calls = Arc::new(DirectoryCalls::default());
+        let processor = AppStateProcessor::new(
+            Arc::new(MockBackend::default()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        )
+        .with_mutation_persistence(calls.clone());
+        let patch = |version| {
+            let mut patch = wa::SyncdPatch::default();
+            patch.version.get_or_insert_default().version = Some(version);
+            patch
+        };
+        let list = PatchList {
+            name: WAPatchName::Regular,
+            has_more_patches: false,
+            patches: vec![patch(1), patch(2)],
+            snapshot: None,
+            snapshot_ref: None,
+            error: None,
+        };
+
+        processor.process_patch_list(list, false).await.unwrap();
+
+        assert_eq!(*calls.0.lock().unwrap(), ["replace", "publish"]);
+    }
+
+    #[derive(Default)]
+    struct DeliveryCalls {
+        prepares: Mutex<Vec<(u32, bool, u64)>>,
+        confirms: Mutex<Vec<(u64, u32)>>,
+        fail_prepare_on: Mutex<Option<usize>>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl AppStateMutationPersistence for DeliveryCalls {
+        async fn prepare_business_assignments_at(
+            &self,
+            _: &[Mutation],
+            replace: bool,
+            state: &HashState,
+            delivery_offset: u32,
+        ) -> StoreResult<Option<PreparedBusinessAssignments>> {
+            let mut prepares = self.prepares.lock().await;
+            prepares.push((delivery_offset, replace, state.version));
+            if *self.fail_prepare_on.lock().await == Some(prepares.len()) {
+                return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                    "injected prepare failure",
+                )));
+            }
+            Ok(Some(PreparedBusinessAssignments {
+                bytes: Vec::new(),
+                attempt: 0,
+                replace,
+                lease: None,
+            }))
+        }
+
+        async fn confirm_business_assignments(&self, version: u64, total: u32) {
+            self.confirms.lock().await.push((version, total));
+        }
+
+        async fn persist_status_privacy(
+            &self,
+            _: &wa::sync_action_value::StatusPrivacyAction,
+        ) -> StoreResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Four segments: assignment, foreign, assignment, foreign. The
+    /// foreign segments prepare no directory, but once the batch is
+    /// active their commits still confirm the combined prefix.
+    async fn delivery_scenario(
+        snapshot_first: bool,
+    ) -> (AppStateProcessor, Arc<DeliveryCalls>, PatchList) {
+        let backend = Arc::new(MockBackend::default());
+        let calls = Arc::new(DeliveryCalls::default());
+        let processor =
+            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
+                .with_mutation_persistence(calls.clone());
+        let key_id = b"delivery_key".to_vec();
+        let master_key = [21u8; 32];
+        let keys = expand_app_state_keys(&master_key);
+        backend
+            .set_sync_key(
+                &key_id,
+                AppStateSyncKey {
+                    key_data: master_key.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let assignment = |mac: u8| {
+            let mut value = wa::SyncActionValue::default();
+            value
+                .chat_assignment
+                .get_or_insert_default()
+                .device_agent_id = Some("b".into());
+            let plaintext = {
+                let mut proto = wa::SyncActionData::default();
+                proto.index = Some(br#"["agentChatAssignment","100000001@lid"]"#.to_vec());
+                proto.value = waproto::protobuf::MessageField::some(value);
+                proto
+            }
+            .encode_to_vec();
+            create_encrypted_mutation(
+                wa::syncd_mutation::SyncdOperation::Set,
+                &[mac; 32],
+                &plaintext,
+                &keys,
+                &key_id,
+            )
+        };
+        let foreign = |mac: u8| {
+            let plaintext = {
+                let mut proto = wa::SyncActionData::default();
+                proto.index = Some(br#"["somethingElse"]"#.to_vec());
+                proto.value = waproto::protobuf::MessageField::some(wa::SyncActionValue::default());
+                proto
+            }
+            .encode_to_vec();
+            create_encrypted_mutation(
+                wa::syncd_mutation::SyncdOperation::Set,
+                &[mac; 32],
+                &plaintext,
+                &keys,
+                &key_id,
+            )
+        };
+        let patch = |version: u64, mutations: Vec<wa::SyncdMutation>| {
+            let mut proto = wa::SyncdPatch::default();
+            proto.mutations = mutations;
+            proto.version = waproto::protobuf::MessageField::some({
+                let mut version_proto = wa::SyncdVersion::default();
+                version_proto.version = Some(version);
+                version_proto
+            });
+            proto.key_id = waproto::protobuf::MessageField::some({
+                let mut proto = wa::KeyId::default();
+                proto.id = Some(key_id.clone());
+                proto
+            });
+            proto.snapshot_mac = Some(Vec::new());
+            proto.patch_mac = Some(Vec::new());
+            proto
+        };
+        let (snapshot, first_version) = if snapshot_first {
+            let record = assignment(0x41).record.expect("assignment record");
+            (
+                Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut version_proto = wa::SyncdVersion::default();
+                            version_proto.version = Some(1);
+                            version_proto
+                        });
+                        proto.records = vec![record];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id.clone());
+                            proto
+                        });
+                        proto
+                    }
+                    .into(),
+                ),
+                2,
+            )
+        } else {
+            (None, 1)
+        };
+        let genesis = !snapshot_first;
+        let patches = if genesis {
+            vec![
+                patch(1, vec![assignment(0x41)]),
+                patch(2, vec![foreign(0x42)]),
+                patch(3, vec![assignment(0x43)]),
+                patch(4, vec![foreign(0x44)]),
+            ]
+        } else {
+            vec![
+                patch(first_version, vec![foreign(0x42)]),
+                patch(first_version + 1, vec![assignment(0x43)]),
+                patch(first_version + 2, vec![foreign(0x44)]),
+            ]
+        };
+        let list = PatchList {
+            name: WAPatchName::Regular,
+            has_more_patches: false,
+            patches,
+            snapshot,
+            snapshot_ref: None,
+            error: None,
+        };
+        (processor, calls, list)
+    }
+
+    #[tokio::test]
+    async fn delivery_offsets_and_confirms_follow_committed_segments() {
+        for snapshot_first in [false, true] {
+            let (processor, calls, list) = delivery_scenario(snapshot_first).await;
+            let (mutations, state, _) = processor
+                .process_patch_list(list, false)
+                .await
+                .expect("delivery scenario applies");
+            assert_eq!(mutations.len(), 4, "snapshot_first={snapshot_first}");
+            assert_eq!(state.version, 4);
+            let prepares = calls.prepares.lock().await;
+            if snapshot_first {
+                assert_eq!(
+                    *prepares,
+                    [(0, true, 1), (2, false, 3)],
+                    "snapshot segment at offset zero, assignment patch displaced by the foreign patch"
+                );
+            } else {
+                assert_eq!(*prepares, [(0, true, 1), (2, false, 3)]);
+            }
+            let confirms = calls.confirms.lock().await;
+            assert_eq!(
+                *confirms,
+                [(1, 1), (2, 2), (3, 3), (4, 4)],
+                "every committed segment confirms the combined prefix, foreign or not"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_prepare_confirms_only_the_committed_prefix() {
+        let (processor, calls, list) = delivery_scenario(false).await;
+        *calls.fail_prepare_on.lock().await = Some(2);
+        let error = processor
+            .process_patch_list(list, false)
+            .await
+            .expect_err("second assignment preparation fails");
+        let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(committed) =
+            error.into_kind()
+        else {
+            panic!("committed prefix should travel with the error");
+        };
+        let (mutations, state, _, _) = committed.into_parts();
+        assert_eq!(mutations.len(), 2, "prefix keeps assignment and foreign");
+        assert_eq!(state.version, 2);
+        assert_eq!(
+            *calls.confirms.lock().await,
+            [(1, 1), (2, 2)],
+            "the failed segment was never confirmed"
+        );
+        assert_eq!(*calls.prepares.lock().await, [(0, true, 1), (2, false, 3)]);
+    }
+
     // The SNAPSHOT's key_id lives INSIDE its external blob, so get_missing_key_ids on
     // the un-inlined list can't see it. missing_key_ids_after_inline must download and
     // inline the blob first, so an absent snapshot key is requested up front instead of
@@ -3034,7 +3334,7 @@ mod tests {
             name,
             has_more_patches: false,
             patches: vec![trailing],
-            snapshot: Some(snapshot),
+            snapshot: Some(snapshot.into()),
             snapshot_ref: None,
             error: None,
         };
@@ -3115,7 +3415,7 @@ mod tests {
                 .process_patch_list(
                     PatchList {
                         has_more_patches,
-                        snapshot: Some(stale),
+                        snapshot: Some(stale.into()),
                         ..tip_answer(name)
                     },
                     true,

@@ -67,6 +67,11 @@ struct ParkedWorker {
 
 #[async_trait]
 impl Runtime for ParkedWorker {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(&self, _: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
         panic!("unexpected background task");
     }
@@ -180,6 +185,11 @@ fn allocation_failure_is_a_terminal_error() {
     struct ImmediateWorker;
     #[async_trait]
     impl Runtime for ImmediateWorker {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: Pin<Box<dyn Future<Output = ()> + Send>>) -> AbortHandle {
             unreachable!()
         }

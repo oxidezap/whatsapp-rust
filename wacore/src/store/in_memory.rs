@@ -19,12 +19,14 @@ use crate::store::Device;
 use crate::store::error::Result;
 use crate::store::traits::*;
 use crate::types::labels::{
-    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_chat_labels_view,
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_all_chat_labels_view,
+    build_chat_labels_view,
 };
 use async_lock::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
 use wacore_appstate::processor::AppStateMutationMAC;
+use waproto::whatsapp::ADVEncryptionType;
 
 /// Key for the sent-message store: `(chat_jid, message_id)`.
 type SentMessageKey = (String, String);
@@ -438,8 +440,16 @@ impl Equivalent<MsgGroupKey> for MsgGroupKeyRef<'_> {
     }
 }
 
+/// Materialized `regular` projections behind the one lazy pointer in
+/// [`InMemoryState`]: the label projection and the prepared business
+/// directory. Either can exist without the other (label commits never
+/// touch the directory, directory commits never touch labels), so the
+/// container is dropped only when both are absent. Labels are present
+/// exactly when `sync_state` is `Some`, which every operation that
+/// installs label rows also sets.
 #[derive(Default)]
-struct InMemoryLabelProjection {
+struct InMemoryRegularProjection {
+    business_directory: Option<Box<[u8]>>,
     /// Materialized `label_edit` definitions from `regular`.
     chat_labels: HashMap<String, ChatLabel>,
     /// Materialized `(label_id, chat_jid) -> action_timestamp_ms` from `regular`.
@@ -448,25 +458,102 @@ struct InMemoryLabelProjection {
     sync_state: Option<(u64, bool)>,
 }
 
+impl InMemoryRegularProjection {
+    fn labels_present(&self) -> bool {
+        self.sync_state.is_some()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.business_directory.is_none()
+            && !self.labels_present()
+            && self.chat_labels.is_empty()
+            && self.chat_label_memberships.is_empty()
+    }
+
+    /// Release label rows and their table allocations, leaving any
+    /// business directory untouched.
+    fn clear_labels(&mut self) {
+        self.chat_labels = HashMap::new();
+        self.chat_label_memberships = HashMap::new();
+        self.sync_state = None;
+    }
+}
+
+#[derive(Default)]
+struct InMemoryMessageSecrets {
+    rows: MsgSecretMap,
+    // Next length at which an eviction scan can find enough expiring rows.
+    rescan_at: usize,
+    // Ordinary secret writes should never allocate the WASA table header.
+    #[allow(clippy::box_collection)]
+    wasa_roots: Option<Box<HashMap<String, WasaRootState>>>,
+}
+
+impl InMemoryMessageSecrets {
+    fn active_wasa_secret(&self, bot_jid: &str, state: &WasaRootState) -> Option<MessageSecret> {
+        let active = state.active.as_ref()?;
+        self.rows
+            .get(&MsgSecretKeyRef {
+                chat: bot_jid,
+                sender: &active.sender_jid,
+                msg_id: &active.root_id,
+            })
+            .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
+    }
+}
+
 /// Inner state protected by the mutex.
+#[derive(Default)]
+struct InMemoryKyberState {
+    keys: HashMap<u32, KyberPreKeyRow>,
+    next_id: u32,
+    migrated: bool,
+    set_plan: Option<KyberSetPlan>,
+    /// Whether the SQLite kyber_state row would exist. A reservation or
+    /// setting migration creates it (and wrapping next_id back to zero
+    /// does not remove it); storing and removing the only key does not.
+    /// The mobile-init guard reads this instead of the counter value.
+    state_row: bool,
+}
+
+/// Stored device row with its verified account type paired in the
+/// same map entry. The public record shape stays unchanged.
+struct StoredDeviceList {
+    record: DeviceListRecord,
+    account_type: Option<ADVEncryptionType>,
+}
+
+#[derive(Default)]
+struct GroupMetadataEntry {
+    blob: Option<Vec<u8>>,
+    retirement_token: Option<[u8; 16]>,
+}
+
 #[derive(Default)]
 struct InMemoryState {
     // --- Signal ---
     identities: HashMap<String, [u8; 32]>,
     sessions: HashMap<String, Bytes>,
     prekeys: PreKeyTable,
-    signed_prekeys: HashMap<u32, Vec<u8>>,
+    // A device holds one or two signed prekeys (the current one and the one
+    // being rotated out), so a Vec scanned by id is enough. It is 24 B
+    // smaller than a HashMap, which pays for `kyber` below and keeps
+    // `InMemoryState` from growing.
+    signed_prekeys: Vec<(u32, Vec<u8>)>,
     sender_keys: HashMap<String, Vec<u8>>,
+    /// Boxed so a client that never uploads Kyber keys pays one pointer.
+    kyber: Option<Box<InMemoryKyberState>>,
 
     // --- AppSync ---
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
-    // Box<[u8]> is 16B vs Vec's 24B so adding `labels: Option<Box<...>>` (8B) keeps
-    // `InMemoryState` at zero net size growth for sessions without label state.
     latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
-    labels: Option<Box<InMemoryLabelProjection>>,
+    // One lazy pointer for every materialized `regular` projection
+    // (labels and business directory), so sessions with neither pay the
+    // same single pointer they paid for labels alone.
+    regular: Option<Box<InMemoryRegularProjection>>,
 
     // --- Protocol ---
     /// Unified per-device sender key tracking: group_jid -> (device_jid -> has_key)
@@ -479,8 +566,11 @@ struct InMemoryState {
     /// probes can borrow (`BaseKeyKeyRef`) instead of allocating a key.
     base_keys: HbHashMap<BaseKeyKey, (Vec<u8>, i64), RandomState>,
     /// Keyed by `Arc<str>`, shared with each record's own `user`.
-    device_lists: HashMap<Arc<str>, DeviceListRecord>,
-    group_metadata: HashMap<String, Vec<u8>>,
+    device_lists: HashMap<Arc<str>, StoredDeviceList>,
+    /// Group metadata blobs plus typed retirement-intent state in one
+    /// entry per group. Entries drop when both parts are empty, and blob
+    /// and intent clearing stay independent.
+    group_metadata: HashMap<String, GroupMetadataEntry>,
     tc_tokens: HashMap<String, TcTokenEntry>,
     sent_messages: HashMap<SentMessageKey, SentMessageEntry>,
     /// Pending inbound durability buffer keyed by (chat, sender, id).
@@ -489,14 +579,125 @@ struct InMemoryState {
     // --- MsgSecret ---
     /// `expires_at = 0` means never expire; `message_ts = 0` means the parent
     /// event time is unknown. The keepalive cleanup prunes expired rows.
-    msg_secrets: MsgSecretMap,
-    /// Map length at which `trim_msg_secrets` is next allowed to do its O(n)
-    /// evictable-row scan. Purely an optimisation: a stale value can only cause
-    /// an extra scan, never a missed eviction.
-    msg_secrets_rescan_at: usize,
+    message_secrets: Option<Box<InMemoryMessageSecrets>>,
 
     // --- Device ---
     device: Option<Device>,
+    link_preview_settings: Option<Box<StoredLinkPreviewSettings>>,
+}
+
+impl InMemoryState {
+    fn drop_regular_if_empty(&mut self) {
+        if self
+            .regular
+            .as_deref()
+            .is_some_and(InMemoryRegularProjection::is_empty)
+        {
+            self.regular = None;
+        }
+    }
+
+    /// Clear only the label projection, dropping the shared container
+    /// when no business directory remains.
+    fn clear_labels(&mut self) {
+        if let Some(proj) = self.regular.as_deref_mut() {
+            proj.clear_labels();
+        }
+        self.drop_regular_if_empty();
+    }
+
+    fn business_directory(&self) -> Option<&[u8]> {
+        self.regular
+            .as_deref()
+            .and_then(|proj| proj.business_directory.as_deref())
+    }
+
+    fn set_business_directory(&mut self, data: Box<[u8]>) {
+        self.regular
+            .get_or_insert_with(|| Box::new(InMemoryRegularProjection::default()))
+            .business_directory = Some(data);
+    }
+
+    fn put_macs(&mut self, name: &str, rows: &[AppStateMutationMAC]) {
+        for row in rows {
+            self.mutation_macs.insert(
+                MutationMacKey {
+                    collection: name.into(),
+                    index_mac: row.index_mac.as_slice().into(),
+                },
+                row.value_mac.as_slice().into(),
+            );
+        }
+    }
+
+    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<Vec<u8>> {
+        self.mutation_macs
+            .get(&MutationMacKeyRef {
+                collection: name,
+                index_mac,
+            })
+            .map(|mac| mac.to_vec())
+    }
+
+    fn commit_snapshot_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        self.mutation_macs
+            .retain(|k, _| k.collection.as_ref() != name);
+        self.put_macs(name, mutation_macs);
+        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
+        {
+            self.clear_labels();
+        } else {
+            apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        }
+        self.versions.insert(name.to_string(), state);
+    }
+
+    fn commit_patch_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        self.versions.insert(name.to_string(), state);
+        self.delete_macs(name, removed_index_macs);
+        self.put_macs(name, added);
+    }
+
+    fn commit_version_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        self.versions.insert(name.to_string(), state);
+    }
+
+    fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
+        for index_mac in keys {
+            self.mutation_macs.remove(&MutationMacKeyRef {
+                collection: name,
+                index_mac,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn msg_secrets(&self) -> &MsgSecretMap {
+        &self.message_secrets.as_deref().unwrap().rows
+    }
 }
 
 /// Hard cap on retained sent messages, bounding memory regardless of the
@@ -524,6 +725,16 @@ const MAX_SENT_MESSAGES: usize = 4096;
 /// write-behind high-water mark, so a burst that fills both still fits.
 const MAX_MSG_SECRETS: usize = 8192;
 
+/// One-shot parking point for settings saves under test. The save
+/// applies its write, signals `entered`, then waits for `release`, so a
+/// test can cancel the caller between the storage commit and the
+/// manager-side publication that follows the save returning.
+#[cfg(any(test, feature = "test-util"))]
+pub struct LinkPreviewSettingsSaveGate {
+    pub entered: event_listener::Event,
+    pub release: event_listener::Event,
+}
+
 /// In-memory implementation of the full [`Backend`] trait.
 ///
 /// Thread-safe and runtime-agnostic (uses [`async_lock::Mutex`]).
@@ -541,12 +752,25 @@ pub struct InMemoryBackend {
     skip_pending_delete_failures: AtomicU32,
     #[cfg(any(test, feature = "test-util"))]
     pending_delete_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    link_preview_settings_save_gate: std::sync::Mutex<Option<Arc<LinkPreviewSettingsSaveGate>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    link_preview_settings_load_gate: std::sync::Mutex<Option<Arc<LinkPreviewSettingsSaveGate>>>,
     /// Count of `put_sessions_batch` calls. Test hook (see `test-util`): lets a
     /// harness prove receive-path flush coalescing (N receives collapse to fewer
     /// batch writes). Gated so normal builds carry neither the field nor the
     /// per-call bookkeeping.
     #[cfg(any(test, feature = "test-util"))]
     session_batch_writes: AtomicU32,
+    /// Counts of single vs batch identity writes, for the batch
+    /// persistence tests in this crate. `cfg(test)` only, unlike the
+    /// `test-util` hooks around it: nothing outside wacore's own tests
+    /// reads them, and a retained counter in the bench harness build
+    /// would cost Connected-retention bytes for no signal.
+    #[cfg(test)]
+    identity_single_writes: AtomicU32,
+    #[cfg(test)]
+    identity_batch_writes: AtomicU32,
     /// Count of `put_sender_keys_batch` calls. Test hook for sender-key lease
     /// boundaries; absent from normal builds.
     #[cfg(any(test, feature = "test-util"))]
@@ -567,14 +791,128 @@ pub struct InMemoryBackend {
     fail_sender_key_writes: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     fail_sender_key_reads: AtomicBool,
-    /// Parks the next `load_signed_prekey` on a barrier. Test hook: lets a
-    /// harness promote a rotated key while a lookup is already in flight,
-    /// which is the window a caller's re-read exists to close.
+    /// Test hooks parking the next `load_signed_prekey` or `get_version`
+    /// on a barrier (one slot each in `TestReadGates`). The signed-prekey
+    /// gate lets a harness promote a rotated key while a lookup is
+    /// already in flight, which is the window a caller's re-read exists
+    /// to close. The version gate lets a harness retire a connection
+    /// while a batch is between its scope check and its send, which is
+    /// the window the bound-send checks exist to close. Both share this
+    /// one boxed slot: arming allocates, but the unarmed hooks cost the
+    /// single mutex the signed-prekey hook already had, so the retained
+    /// layout does not grow.
     #[cfg(any(test, feature = "test-util"))]
-    signed_prekey_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    read_gates: std::sync::Mutex<Option<Box<TestReadGates>>>,
+}
+
+/// Armed read gates behind `InMemoryBackend::read_gates`. Allocated only
+/// when a harness arms one, so the unarmed backend carries no gate bytes
+/// beyond the slot pointer inside its mutex.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct TestReadGates {
+    signed_prekey: Option<Arc<async_lock::Barrier>>,
+    version: Option<TestVersionGate>,
+}
+
+/// A version-read gate. `name` restricts it to one collection. `skips`
+/// lets that many matching reads through first, so a harness can park a
+/// later read (a page-two request construction) instead of the first
+/// matching read it arms behind (page-one application).
+#[cfg(any(test, feature = "test-util"))]
+struct TestVersionGate {
+    name: Option<String>,
+    skips: usize,
+    barrier: Arc<async_lock::Barrier>,
 }
 
 impl InMemoryBackend {
+    fn apply_device_list(
+        state: &mut InMemoryState,
+        record: DeviceListRecord,
+        update: DeviceAccountTypeUpdate,
+    ) {
+        let account_type = match update {
+            DeviceAccountTypeUpdate::Preserve => state
+                .device_lists
+                .get(record.user.as_ref())
+                .and_then(|stored| stored.account_type),
+            DeviceAccountTypeUpdate::Store(value) => Some(value),
+            DeviceAccountTypeUpdate::Clear => None,
+        };
+        state.device_lists.insert(
+            Arc::clone(&record.user),
+            StoredDeviceList {
+                record,
+                account_type,
+            },
+        );
+    }
+
+    async fn insert_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        timestamp: i64,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+
+        // Memory bound only: when the map hits the cap, drop the oldest entries
+        // (by timestamp) down to 3/4 of it so this scan amortizes across many
+        // inserts. Time-based pruning is the caller's keepalive sweep.
+        //
+        // Only the timestamps are collected: cloning every key to sort them
+        // allocated two Strings per retained entry on each eviction (4096 keys
+        // per 1024 inserts under load) while holding the state lock, which
+        // showed up both as per-message churn and as a latency spike.
+        // `select_nth_unstable` finds the cutoff in O(n) without ordering the
+        // rest, then two passes apply it: everything strictly older goes, and
+        // the cutoff's own bucket tops the removal up to the exact count. The
+        // split is what keeps the policy oldest-first, since map iteration
+        // order is arbitrary and a single pass could evict an entry AT the
+        // cutoff while keeping one below it. The exact count matters because a
+        // flood puts every entry in the same second: with one bucket for the
+        // whole map, dropping all of "timestamp <= cutoff" would clear it.
+        if s.sent_messages.len() >= MAX_SENT_MESSAGES {
+            let target = MAX_SENT_MESSAGES * 3 / 4;
+            let drop_count = s.sent_messages.len().saturating_sub(target);
+            if drop_count > 0 {
+                let mut ages: Vec<i64> = s.sent_messages.values().map(|e| e.timestamp).collect();
+                let (_, &mut cutoff, _) = ages.select_nth_unstable(drop_count - 1);
+                let mut removed = 0usize;
+                s.sent_messages.retain(|_, e| {
+                    if e.timestamp < cutoff {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let mut remaining = drop_count.saturating_sub(removed);
+                if remaining > 0 {
+                    s.sent_messages.retain(|_, e| {
+                        if remaining > 0 && e.timestamp == cutoff {
+                            remaining -= 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+
+        s.sent_messages.insert(
+            (chat_jid.to_string(), message_id.to_string()),
+            SentMessageEntry {
+                payload: payload.to_vec(),
+                timestamp,
+            },
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "instance-clock")]
     pub fn with_clock(mut self, clock: Arc<dyn crate::time::Clock>) -> Self {
         self.clock = Some(clock);
@@ -630,6 +968,27 @@ impl InMemoryBackend {
         self.fail_pending_delete.store(3, Ordering::Relaxed);
     }
 
+    /// Park the next settings save after it applies, so a test can
+    /// hold one writer between its storage commit and its return
+    /// while another writer attempts to run.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn park_link_preview_settings_save(&self, gate: Arc<LinkPreviewSettingsSaveGate>) {
+        *self
+            .link_preview_settings_save_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
+    /// Park the next settings load after it reads, so a test can
+    /// cancel a reload while it is still in flight.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn park_link_preview_settings_load(&self, gate: Arc<LinkPreviewSettingsSaveGate>) {
+        *self
+            .link_preview_settings_load_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
     /// Create a new, empty in-memory store.
     pub fn new() -> Self {
         Self {
@@ -644,9 +1003,17 @@ impl InMemoryBackend {
             skip_pending_delete_failures: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             pending_delete_gate: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            link_preview_settings_save_gate: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            link_preview_settings_load_gate: std::sync::Mutex::new(None),
             next_device_id: AtomicI32::new(1),
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
+            #[cfg(test)]
+            identity_single_writes: AtomicU32::new(0),
+            #[cfg(test)]
+            identity_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             sender_key_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
@@ -658,7 +1025,7 @@ impl InMemoryBackend {
             #[cfg(any(test, feature = "test-util"))]
             fail_sender_key_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
-            signed_prekey_read_gate: std::sync::Mutex::new(None),
+            read_gates: std::sync::Mutex::new(None),
         }
     }
 
@@ -667,6 +1034,18 @@ impl InMemoryBackend {
     #[cfg(any(test, feature = "test-util"))]
     pub fn session_batch_write_count(&self) -> u32 {
         self.session_batch_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identity` calls since construction.
+    #[cfg(test)]
+    pub fn identity_single_write_count(&self) -> u32 {
+        self.identity_single_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identities_batch` calls since construction.
+    #[cfg(test)]
+    pub fn identity_batch_write_count(&self) -> u32 {
+        self.identity_batch_writes.load(Ordering::Relaxed)
     }
 
     /// Number of `put_sender_keys_batch` attempts since construction, including
@@ -702,14 +1081,59 @@ impl InMemoryBackend {
         self.fail_sender_key_reads.store(fail, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    fn take_read_gate(
+        &self,
+        take: impl FnOnce(&mut TestReadGates) -> Option<Arc<async_lock::Barrier>>,
+    ) -> Option<Arc<async_lock::Barrier>> {
+        let mut slot = self
+            .read_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gates = slot.as_deref_mut()?;
+        let gate = take(gates);
+        if gates.signed_prekey.is_none() && gates.version.is_none() {
+            *slot = None;
+        }
+        gate
+    }
+
     /// Park the next `load_signed_prekey` on `gate`, which it waits on twice:
     /// once to signal it has arrived, once to be released.
     #[cfg(any(test, feature = "test-util"))]
     pub fn gate_next_signed_prekey_read(&self, gate: Arc<async_lock::Barrier>) {
-        *self
-            .signed_prekey_read_gate
+        let mut gates = self
+            .read_gates
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.get_or_insert_default().signed_prekey = Some(gate);
+    }
+
+    /// Park the next `get_version` on `gate`, which it waits on twice:
+    /// once to signal it has arrived, once to be released.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_next_version_read(&self, gate: Arc<async_lock::Barrier>) {
+        self.gate_version_read_after(None, 0, gate);
+    }
+
+    /// Park the version read for `name` after `skips` matching reads
+    /// have passed. `None` matches every collection.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_version_read_after(
+        &self,
+        name: Option<&str>,
+        skips: usize,
+        gate: Arc<async_lock::Barrier>,
+    ) {
+        let mut gates = self
+            .read_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.get_or_insert_default().version = Some(TestVersionGate {
+            name: name.map(str::to_owned),
+            skips,
+            barrier: gate,
+        });
     }
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
@@ -739,6 +1163,8 @@ impl Default for InMemoryBackend {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
     async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+        #[cfg(test)]
+        self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
             .lock()
             .await
@@ -747,8 +1173,37 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    /// One lock acquisition for the whole batch instead of one per anchor.
+    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+        #[cfg(test)]
+        self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().await;
+        for (address, key) in identities {
+            state.identities.insert(address.to_string(), *key);
+        }
+        Ok(())
+    }
+
     async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
         Ok(self.state.lock().await.identities.get(address).copied())
+    }
+
+    async fn load_identities_batch(
+        &self,
+        addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        let state = self.state.lock().await;
+        Ok(Some(
+            addresses
+                .iter()
+                .filter_map(|address| {
+                    state
+                        .identities
+                        .get(address.as_ref())
+                        .map(|key| (address.clone(), *key))
+                })
+                .collect(),
+        ))
     }
 
     async fn delete_identity(&self, address: &str) -> Result<()> {
@@ -809,6 +1264,37 @@ impl SignalStore for InMemoryBackend {
                 state.sessions.insert(address.to_string(), session.clone());
             }
             let _ = index;
+        }
+        Ok(())
+    }
+
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        true
+    }
+
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.fail_session_writes.load(Ordering::Relaxed)
+            || self.fail_session_after.load(Ordering::Relaxed) < sessions.len()
+        {
+            return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                "atomic session and Kyber write failing (test hook)",
+            )));
+        }
+        let mut state = self.state.lock().await;
+        for (address, session) in sessions {
+            state.sessions.insert(address.to_string(), session.clone());
+        }
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in consumed {
+                if kyber.keys.get(id).is_some_and(|key| !key.last_resort) {
+                    kyber.keys.remove(id);
+                }
+            }
         }
         Ok(())
     }
@@ -906,45 +1392,40 @@ impl SignalStore for InMemoryBackend {
     }
 
     async fn store_signed_prekey(&self, id: u32, record: &[u8]) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .signed_prekeys
-            .insert(id, record.to_vec());
+        let mut state = self.state.lock().await;
+        match state.signed_prekeys.iter_mut().find(|(key, _)| *key == id) {
+            Some((_, stored)) => *stored = record.to_vec(),
+            None => state.signed_prekeys.push((id, record.to_vec())),
+        }
         Ok(())
     }
 
     async fn load_signed_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
         #[cfg(any(test, feature = "test-util"))]
-        {
-            // Taken, not borrowed, so the guard never crosses the await and
-            // only the first read after arming is gated.
-            let gate = self
-                .signed_prekey_read_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(gate) = gate {
-                gate.wait().await;
-                gate.wait().await;
-            }
+        if let Some(gate) = self.take_read_gate(|gates| gates.signed_prekey.take()) {
+            gate.wait().await;
+            gate.wait().await;
         }
-        Ok(self.state.lock().await.signed_prekeys.get(&id).cloned())
-    }
-
-    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
         Ok(self
             .state
             .lock()
             .await
             .signed_prekeys
             .iter()
-            .map(|(id, rec)| (*id, rec.clone()))
-            .collect())
+            .find(|(key, _)| *key == id)
+            .map(|(_, record)| record.clone()))
+    }
+
+    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
+        Ok(self.state.lock().await.signed_prekeys.clone())
     }
 
     async fn remove_signed_prekey(&self, id: u32) -> Result<()> {
-        self.state.lock().await.signed_prekeys.remove(&id);
+        self.state
+            .lock()
+            .await
+            .signed_prekeys
+            .retain(|(key, _)| *key != id);
         Ok(())
     }
 
@@ -1002,6 +1483,170 @@ impl SignalStore for InMemoryBackend {
         self.state.lock().await.sender_keys.remove(address);
         Ok(())
     }
+
+    fn supports_kyber_prekeys(&self) -> bool {
+        true
+    }
+
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let conflict = |id: u32| {
+            crate::store::error::StoreError::Io(std::io::Error::other(format!(
+                "kyber prekey id {id} is still in use"
+            )))
+        };
+        // Check every key, against the store and against the rest of the
+        // batch, before inserting any, so a conflict stores nothing. SQLite
+        // rejects the same batch through its transaction.
+        let mut incoming = HashMap::<u32, &Bytes>::with_capacity(keys.len());
+        for key in keys {
+            if let Some(previous) = incoming.insert(key.id, &key.record)
+                && previous != &key.record
+            {
+                return Err(conflict(key.id));
+            }
+        }
+        let mut state = self.state.lock().await;
+        let kyber = state.kyber.get_or_insert_with(Default::default);
+        for key in keys {
+            if let Some(existing) = kyber.keys.get(&key.id)
+                && existing.record != key.record
+            {
+                return Err(conflict(key.id));
+            }
+        }
+        for key in keys {
+            kyber.keys.entry(key.id).or_insert_with(|| KyberPreKeyRow {
+                uploaded: false,
+                ..key.clone()
+            });
+        }
+        Ok(())
+    }
+
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let state = self.state.lock().await;
+        Ok(state.kyber.as_ref().and_then(|k| k.keys.get(&id).cloned()))
+    }
+
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in ids {
+                if let Some(key) = kyber.keys.get_mut(id) {
+                    key.uploaded = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in ids {
+                kyber.keys.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let state = self.state.lock().await;
+        Ok(state.kyber.as_ref().and_then(|kyber| {
+            kyber
+                .keys
+                .values()
+                .filter(|key| key.last_resort && key.uploaded == uploaded)
+                .max_by_key(|key| (key.created_at_ms, key.id))
+                .cloned()
+        }))
+    }
+
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        let limit = wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        if count == 0 || count >= limit {
+            return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                format!("invalid kyber prekey reservation size {count}"),
+            )));
+        }
+        let mut state = self.state.lock().await;
+        let kyber = state.kyber.get_or_insert_with(Default::default);
+        kyber.state_row = true;
+        let start = if kyber.next_id == 0 { 1 } else { kyber.next_id };
+        kyber.next_id = (start + count) % limit;
+        Ok(start)
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .kyber
+            .as_ref()
+            .and_then(|kyber| kyber.set_plan))
+    }
+
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        match plan {
+            Some(plan) => {
+                // The SQLite update requires the reservation's state row
+                // and creates nothing without it. Mirror that here: a
+                // key-only box is not a row either.
+                match state.kyber.as_mut() {
+                    Some(kyber) if kyber.state_row => {
+                        kyber.set_plan = Some(plan);
+                        Ok(())
+                    }
+                    _ => Err(crate::store::error::StoreError::Io(std::io::Error::from(
+                        std::io::ErrorKind::NotFound,
+                    ))),
+                }
+            }
+            None => {
+                if let Some(kyber) = state.kyber.as_mut() {
+                    kyber.set_plan = None;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        let state = self.state.lock().await;
+        Ok(state.kyber.as_ref().is_some_and(|kyber| kyber.migrated))
+    }
+
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let mut state = self.state.lock().await;
+        // Every classic SET clears the flag; a store that never held Kyber
+        // state needs no allocation to record "not migrated".
+        match state.kyber.as_mut() {
+            Some(kyber) => {
+                kyber.migrated = migrated;
+                kyber.set_plan = None;
+                if migrated {
+                    kyber.state_row = true;
+                }
+            }
+            None if migrated => {
+                state.kyber = Some(Box::new(InMemoryKyberState {
+                    migrated,
+                    state_row: true,
+                    ..Default::default()
+                }));
+            }
+            None => {}
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,23 +1669,23 @@ fn apply_in_memory_label_commit(
     let fresh_genesis =
         prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
     if commit.replace || fresh_genesis {
-        if let Some(proj) = s.labels.as_deref_mut() {
+        if let Some(proj) = s.regular.as_deref_mut() {
             proj.chat_labels.clear();
             proj.chat_label_memberships.clear();
             proj.sync_state = None;
         }
     } else if s
-        .labels
+        .regular
         .as_deref()
         .and_then(|proj| proj.sync_state.map(|(version, _)| version))
         != prev_version.map(|prev| prev.version)
     {
-        s.labels = None;
+        s.clear_labels();
         return;
     }
     let proj = s
-        .labels
-        .get_or_insert_with(|| Box::new(InMemoryLabelProjection::default()));
+        .regular
+        .get_or_insert_with(|| Box::new(InMemoryRegularProjection::default()));
     for op in commit.ops {
         match op {
             LabelMutationOp::UpsertLabel(label) => {
@@ -1078,6 +1723,31 @@ fn apply_in_memory_label_commit(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for InMemoryBackend {
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .business_directory()
+            .map(<[u8]>::to_vec))
+    }
+
+    async fn replace_business_directory_if_match(
+        &self,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        if state
+            .business_directory()
+            .is_some_and(|current| current == expected)
+        {
+            state.set_business_directory(replacement.into());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
@@ -1090,6 +1760,21 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn get_version(&self, name: &str) -> Result<Option<HashState>> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = self.take_read_gate(|gates| {
+            let slot = gates
+                .version
+                .as_mut()
+                .filter(|slot| slot.name.as_deref().is_none_or(|n| n == name))?;
+            if slot.skips > 0 {
+                slot.skips -= 1;
+                return None;
+            }
+            gates.version.take().map(|slot| slot.barrier)
+        }) {
+            gate.wait().await;
+            gate.wait().await;
+        }
         Ok(self.state.lock().await.versions.get(name).cloned())
     }
 
@@ -1097,7 +1782,7 @@ impl AppSyncStore for InMemoryBackend {
         let mut s = self.state.lock().await;
         s.versions.remove(name);
         if name == crate::appstate::schemas::WAPatchName::Regular.as_str() {
-            s.labels = None;
+            s.clear_labels();
         }
         Ok(())
     }
@@ -1117,42 +1802,34 @@ impl AppSyncStore for InMemoryBackend {
         _version: u64,
         mutations: &[AppStateMutationMAC],
     ) -> Result<()> {
-        let mut s = self.state.lock().await;
-        for m in mutations {
-            // Straight from the borrowed rows: no intermediate `Vec`, so the
-            // stored buffers carry length but no spare capacity.
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        self.state.lock().await.put_macs(name, mutations);
         Ok(())
     }
 
     async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .mutation_macs
-            .get(&MutationMacKeyRef {
-                collection: name,
-                index_mac,
-            })
-            .map(|mac| mac.to_vec()))
+        Ok(self.state.lock().await.mutation_mac(name, index_mac))
+    }
+
+    async fn get_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[[u8; 32]],
+    ) -> Result<HashMap<[u8; 32], Vec<u8>>> {
+        if index_macs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let state = self.state.lock().await;
+        let mut found = HashMap::with_capacity(index_macs.len().min(state.mutation_macs.len()));
+        for index in index_macs {
+            if let Some(mac) = state.mutation_mac(name, index) {
+                found.insert(*index, mac);
+            }
+        }
+        Ok(found)
     }
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
-        let mut s = self.state.lock().await;
-        for im in index_macs {
-            s.mutation_macs.remove(&MutationMacKeyRef {
-                collection: name,
-                index_mac: im,
-            });
-        }
+        self.state.lock().await.delete_macs(name, index_macs);
         Ok(())
     }
 
@@ -1196,23 +1873,14 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        s.versions.insert(name.to_string(), state);
-        for index_mac in removed_index_macs {
-            s.mutation_macs.remove(&MutationMacKeyRef {
-                collection: name,
-                index_mac,
-            });
-        }
-        for m in added {
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        s.commit_patch_locked(
+            name,
+            state,
+            prev.as_ref(),
+            removed_index_macs,
+            added,
+            label_commit,
+        );
         Ok(())
     }
 
@@ -1225,23 +1893,7 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
-        for m in mutation_macs {
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
-        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
-        {
-            s.labels = None;
-        } else {
-            apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        }
-        s.versions.insert(name.to_string(), state);
+        s.commit_snapshot_locked(name, state, prev.as_ref(), mutation_macs, label_commit);
         Ok(())
     }
 
@@ -1253,14 +1905,60 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        s.versions.insert(name.to_string(), state);
+        s.commit_version_locked(name, state, prev.as_ref(), label_commit);
+        Ok(())
+    }
+
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                s.commit_patch_locked(
+                    name,
+                    state,
+                    prev.as_ref(),
+                    removed_index_macs,
+                    added,
+                    label_commit,
+                );
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                s.commit_snapshot_locked(name, state, prev.as_ref(), mutation_macs, label_commit);
+            }
+            AppStateCommit::Version => {
+                s.commit_version_locked(name, state, prev.as_ref(), label_commit);
+            }
+        }
+        if let Some(data) = directory {
+            s.set_business_directory(data.into_boxed_slice());
+        }
         Ok(())
     }
 
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_filtered(true).await
+    }
+
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_filtered(false).await
+    }
+}
+
+impl InMemoryBackend {
+    async fn read_chat_labels_filtered(&self, custom_only: bool) -> Result<ChatLabelsView> {
         let s = self.state.lock().await;
-        let Some(proj) = s.labels.as_deref() else {
+        let Some(proj) = s.regular.as_deref().filter(|proj| proj.labels_present()) else {
             return Ok(ChatLabelsView::uninitialized());
         };
         let hash_state = s
@@ -1272,12 +1970,21 @@ impl AppSyncStore for InMemoryBackend {
             .iter()
             .map(|((label_id, chat_jid), ts)| (label_id.clone(), chat_jid.clone(), *ts))
             .collect();
-        Ok(build_chat_labels_view(
-            hash_state,
-            proj.sync_state,
-            raw_labels,
-            raw_memberships,
-        ))
+        if custom_only {
+            Ok(build_chat_labels_view(
+                hash_state,
+                proj.sync_state,
+                raw_labels,
+                raw_memberships,
+            ))
+        } else {
+            Ok(build_all_chat_labels_view(
+                hash_state,
+                proj.sync_state,
+                raw_labels,
+                raw_memberships,
+            ))
+        }
     }
 }
 
@@ -1431,25 +2138,104 @@ impl ProtocolStore for InMemoryBackend {
 
     // --- Device Registry ---
 
+    fn supports_device_account_types(&self) -> bool {
+        true
+    }
+
+    fn supports_signal_address_enumeration(&self) -> bool {
+        true
+    }
+
     async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .device_lists
-            .insert(Arc::clone(&record.user), record);
+        let mut state = self.state.lock().await;
+        Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
+        Ok(())
+    }
+
+    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        for record in records {
+            Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
+        }
         Ok(())
     }
 
     async fn get_devices(&self, user: &str) -> Result<Option<DeviceListRecord>> {
-        Ok(self.state.lock().await.device_lists.get(user).cloned())
+        Ok(self
+            .state
+            .lock()
+            .await
+            .device_lists
+            .get(user)
+            .map(|stored| stored.record.clone()))
     }
 
     async fn get_devices_batch(&self, users: &[&str]) -> Result<Vec<DeviceListRecord>> {
         let state = self.state.lock().await;
         Ok(users
             .iter()
-            .filter_map(|user| state.device_lists.get(*user).cloned())
+            .filter_map(|user| {
+                state
+                    .device_lists
+                    .get(*user)
+                    .map(|stored| stored.record.clone())
+            })
             .collect())
+    }
+
+    async fn get_device_account_type(&self, user: &str) -> Result<Option<ADVEncryptionType>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .device_lists
+            .get(user)
+            .and_then(|stored| stored.account_type))
+    }
+
+    async fn get_device_account_types(
+        &self,
+        users: &[&str],
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        let state = self.state.lock().await;
+        Ok(users
+            .iter()
+            .map(|user| {
+                state
+                    .device_lists
+                    .get(*user)
+                    .and_then(|stored| stored.account_type)
+            })
+            .collect())
+    }
+
+    async fn update_device_list_with_account_type(
+        &self,
+        record: DeviceListRecord,
+        update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        Self::apply_device_list(&mut state, record, update);
+        Ok(())
+    }
+
+    async fn update_device_lists_with_account_types(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: Vec<DeviceAccountTypeUpdate>,
+    ) -> Result<()> {
+        if records.len() != updates.len() {
+            return Err(crate::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
+        }
+        let mut state = self.state.lock().await;
+        for (record, update) in records.into_iter().zip(updates) {
+            Self::apply_device_list(&mut state, record, update);
+        }
+        Ok(())
     }
 
     async fn delete_devices(&self, user: &str) -> Result<()> {
@@ -1464,21 +2250,67 @@ impl ProtocolStore for InMemoryBackend {
             .await
             .group_metadata
             .get(group_jid)
-            .cloned())
+            .and_then(|entry| entry.blob.clone()))
     }
 
     async fn put_group_metadata(&self, group_jid: &str, blob: &[u8]) -> Result<()> {
-        self.state
-            .lock()
-            .await
+        let mut state = self.state.lock().await;
+        state
             .group_metadata
-            .insert(group_jid.to_string(), blob.to_vec());
+            .entry(group_jid.to_string())
+            .or_default()
+            .blob = Some(blob.to_vec());
         Ok(())
     }
 
     async fn delete_group_metadata(&self, group_jid: &str) -> Result<()> {
-        self.state.lock().await.group_metadata.remove(group_jid);
+        let mut state = self.state.lock().await;
+        if let Some(entry) = state.group_metadata.get_mut(group_jid) {
+            entry.blob = None;
+            if entry.retirement_token.is_none() {
+                state.group_metadata.remove(group_jid);
+            }
+        }
         Ok(())
+    }
+
+    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        state
+            .group_metadata
+            .entry(group_jid.to_string())
+            .or_default()
+            .retirement_token = Some(*token);
+        Ok(())
+    }
+
+    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .group_metadata
+            .get(group_jid)
+            .and_then(|entry| entry.retirement_token))
+    }
+
+    async fn clear_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &[u8; 16],
+    ) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.group_metadata.get_mut(group_jid) else {
+            return Ok(false);
+        };
+        if entry.retirement_token != Some(*token) {
+            return Ok(false);
+        }
+        entry.retirement_token = None;
+        if entry.blob.is_none() {
+            state.group_metadata.remove(group_jid);
+        }
+        Ok(true)
     }
 
     // --- TcToken Storage ---
@@ -1585,62 +2417,24 @@ impl ProtocolStore for InMemoryBackend {
         message_id: &str,
         payload: &[u8],
     ) -> Result<()> {
-        let now = self.wall_time_secs();
-        let mut s = self.state.lock().await;
+        self.insert_sent_message(chat_jid, message_id, payload, self.wall_time_secs())
+            .await
+    }
 
-        // Memory bound only: when the map hits the cap, drop the oldest entries
-        // (by timestamp) down to 3/4 of it so this scan amortizes across many
-        // inserts. Time-based pruning is the caller's keepalive sweep.
-        //
-        // Only the timestamps are collected: cloning every key to sort them
-        // allocated two Strings per retained entry on each eviction (4096 keys
-        // per 1024 inserts under load) while holding the state lock, which
-        // showed up both as per-message churn and as a latency spike.
-        // `select_nth_unstable` finds the cutoff in O(n) without ordering the
-        // rest, then two passes apply it: everything strictly older goes, and
-        // the cutoff's own bucket tops the removal up to the exact count. The
-        // split is what keeps the policy oldest-first, since map iteration
-        // order is arbitrary and a single pass could evict an entry AT the
-        // cutoff while keeping one below it. The exact count matters because a
-        // flood puts every entry in the same second: with one bucket for the
-        // whole map, dropping all of "timestamp <= cutoff" would clear it.
-        if s.sent_messages.len() >= MAX_SENT_MESSAGES {
-            let target = MAX_SENT_MESSAGES * 3 / 4;
-            let drop_count = s.sent_messages.len().saturating_sub(target);
-            if drop_count > 0 {
-                let mut ages: Vec<i64> = s.sent_messages.values().map(|e| e.timestamp).collect();
-                let (_, &mut cutoff, _) = ages.select_nth_unstable(drop_count - 1);
-                let mut removed = 0usize;
-                s.sent_messages.retain(|_, e| {
-                    if e.timestamp < cutoff {
-                        removed += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let mut remaining = drop_count.saturating_sub(removed);
-                if remaining > 0 {
-                    s.sent_messages.retain(|_, e| {
-                        if remaining > 0 && e.timestamp == cutoff {
-                            remaining -= 1;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-            }
-        }
-
-        s.sent_messages.insert(
-            (chat_jid.to_string(), message_id.to_string()),
-            SentMessageEntry {
-                payload: payload.to_vec(),
-                timestamp: now,
-            },
-        );
-        Ok(())
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: i64,
+    ) -> Result<()> {
+        self.insert_sent_message(
+            chat_jid,
+            message_id,
+            payload,
+            self.wall_time_secs().max(scheduled_at),
+        )
+        .await
     }
 
     async fn get_sent_message(&self, chat_jid: &str, message_id: &str) -> Result<Option<Vec<u8>>> {
@@ -1708,7 +2502,9 @@ impl ProtocolStore for InMemoryBackend {
 
     async fn delete_pending_inbound(&self, chat: &str, sender: &str, id: &str) -> Result<()> {
         let key = PendingInboundKey { chat, sender, id };
-        self.state.lock().await.pending_inbound.remove(&key);
+        let mut state = self.state.lock().await;
+        state.pending_inbound.remove(&key);
+        release_pending_inbound_capacity(&mut state);
         Ok(())
     }
 
@@ -1872,6 +2668,7 @@ impl ProtocolStore for InMemoryBackend {
         if let EntryRef::Occupied(entry) = slot {
             entry.remove();
         }
+        release_pending_inbound_capacity(&mut state);
         #[cfg(any(test, feature = "test-util"))]
         if fail == 2 {
             return Err(crate::store::error::StoreError::Io(std::io::Error::other(
@@ -1886,7 +2683,17 @@ impl ProtocolStore for InMemoryBackend {
         let before = s.pending_inbound.len();
         s.pending_inbound
             .retain(|_, entry| entry.inserted_at >= cutoff_timestamp);
+        release_pending_inbound_capacity(&mut s);
         Ok((before - s.pending_inbound.len()) as u32)
+    }
+}
+
+/// The pending journal is transient: once a burst drains, its table
+/// capacity is idle retention. Release only burst-sized tables so the
+/// steady one-row live path keeps its small allocation.
+fn release_pending_inbound_capacity(state: &mut InMemoryState) {
+    if state.pending_inbound.is_empty() && state.pending_inbound.capacity() > 32 {
+        state.pending_inbound.shrink_to_fit();
     }
 }
 
@@ -1909,6 +2716,9 @@ impl MsgSecretStore for InMemoryBackend {
     async fn put_msg_secrets(&self, mut entries: Vec<MsgSecretEntry>) -> Result<usize> {
         use crate::store::traits::{merge_msg_secret_expiry, merge_msg_secret_message_ts};
         let stored = entries.len();
+        if stored == 0 {
+            return Ok(0);
+        }
         // Only a batch long enough to be chunked below can have a chunk boundary
         // fall inside a message, and only then does the order matter. Sorting
         // groups a message's sender alias rows together so the boundary check
@@ -1923,13 +2733,14 @@ impl MsgSecretStore for InMemoryBackend {
             });
         }
         let mut state = self.state.lock().await;
+        let secrets = state.message_secrets.get_or_insert_with(Box::default);
         // Initial history batches are overwhelmingly new rows, so reserve
         // once. Once populated, a batch may be mostly overwrites; reserving its
         // full length then would grow the table without adding any rows.
         // Clamped to the cap: a seed batch larger than it would otherwise size
         // the table for rows this store is about to evict anyway.
-        if state.msg_secrets.is_empty() {
-            state.msg_secrets.reserve(stored.min(MAX_MSG_SECRETS));
+        if secrets.rows.is_empty() {
+            secrets.rows.reserve(stored.min(MAX_MSG_SECRETS));
         }
         // Evict between chunks rather than once at the end. A batch bigger than
         // the cap -- a history-sync seed goes straight to the backend, skipping
@@ -1966,7 +2777,7 @@ impl MsgSecretStore for InMemoryBackend {
                     #[cfg(not(target_pointer_width = "64"))]
                     msg_id: entry.msg_id,
                 };
-                match state.msg_secrets.entry(key) {
+                match secrets.rows.entry(key) {
                     Entry::Occupied(mut occupied) => {
                         let (secret, expires_at, message_ts) = occupied.get_mut();
                         *secret = entry.secret;
@@ -1988,8 +2799,7 @@ impl MsgSecretStore for InMemoryBackend {
             if inserted == 0 {
                 break;
             }
-            let state = &mut *state;
-            trim_msg_secrets(&mut state.msg_secrets, &mut state.msg_secrets_rescan_at);
+            trim_msg_secrets(&mut secrets.rows, &mut secrets.rescan_at);
         }
         Ok(stored)
     }
@@ -2000,11 +2810,12 @@ impl MsgSecretStore for InMemoryBackend {
         sender: &str,
         msg_id: &str,
     ) -> Result<Option<StoredMessageSecret>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .msg_secrets
+        let state = self.state.lock().await;
+        let Some(secrets) = state.message_secrets.as_deref() else {
+            return Ok(None);
+        };
+        Ok(secrets
+            .rows
             .get(&MsgSecretKeyRef {
                 chat,
                 sender,
@@ -2017,12 +2828,102 @@ impl MsgSecretStore for InMemoryBackend {
 
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32> {
         let mut state = self.state.lock().await;
-        let before = state.msg_secrets.len();
+        let Some(secrets) = state.message_secrets.as_deref_mut() else {
+            return Ok(0);
+        };
+        let before = secrets.rows.len();
         // Keep rows with no deadline (0 = never) or a deadline still in the future.
-        state
-            .msg_secrets
+        secrets
+            .rows
             .retain(|_, (_, expires_at, _)| *expires_at == 0 || *expires_at > cutoff_timestamp);
-        Ok((before - state.msg_secrets.len()) as u32)
+        Ok((before - secrets.rows.len()) as u32)
+    }
+
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        let state = self.state.lock().await;
+        let Some(secrets) = state.message_secrets.as_deref() else {
+            return Ok(None);
+        };
+        let Some(root_state) = secrets
+            .wasa_roots
+            .as_deref()
+            .and_then(|roots| roots.get(bot_jid))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let active_secret = secrets.active_wasa_secret(bot_jid, &root_state);
+        Ok(Some(WasaHydratedRoot {
+            state: root_state,
+            active_secret,
+        }))
+    }
+
+    async fn apply_wasa_root_update(
+        &self,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> Result<WasaApplyResult> {
+        let mut state = self.state.lock().await;
+        let secrets = state.message_secrets.as_deref();
+        let existing = secrets
+            .and_then(|secrets| secrets.wasa_roots.as_deref())
+            .and_then(|roots| roots.get(bot_jid));
+        let outcome = WasaRootState::apply_transition(existing, update);
+        if !outcome.accepted {
+            let root_state = existing.cloned().unwrap_or_default();
+            let active_secret =
+                secrets.and_then(|secrets| secrets.active_wasa_secret(bot_jid, &root_state));
+            return Ok(WasaApplyResult {
+                accepted: false,
+                hydrated: WasaHydratedRoot {
+                    state: root_state,
+                    active_secret,
+                },
+            });
+        }
+
+        let secrets = state.message_secrets.get_or_insert_with(Box::default);
+        for (sender, root_id) in &outcome.retire_secrets {
+            secrets.rows.remove(&MsgSecretKeyRef {
+                chat: bot_jid,
+                sender,
+                msg_id: root_id,
+            });
+        }
+        for (sender, root_id, secret) in &outcome.upsert_secrets {
+            let key = MsgSecretKey {
+                chat: Arc::from(bot_jid),
+                sender: Arc::from(sender.as_str()),
+                msg_id: root_id.as_str().into(),
+            };
+            let next = secrets.rows.get(&key).map_or(now, |(_, _, existing_ts)| {
+                merge_msg_secret_message_ts(*existing_ts, now)
+            });
+            secrets.rows.insert(key, (*secret.as_bytes(), 0, next));
+        }
+
+        let new_state = outcome.new_state.unwrap_or_default();
+        secrets
+            .wasa_roots
+            .get_or_insert_with(Box::default)
+            .insert(bot_jid.to_owned(), new_state.clone());
+
+        Ok(WasaApplyResult {
+            accepted: true,
+            hydrated: WasaHydratedRoot {
+                state: new_state,
+                active_secret: outcome.active_secret,
+            },
+        })
     }
 }
 
@@ -2049,10 +2950,22 @@ impl DeviceStore for InMemoryBackend {
             || !state.sessions.is_empty()
             || !state.prekeys.is_empty()
             || !state.signed_prekeys.is_empty()
+            // A key-only box emptied again (stored then removed, with no
+            // reservation, plan, or migration) holds no Kyber state, the
+            // same answer the SQLite namespace gives for that sequence.
+            || state.kyber.as_ref().is_some_and(|kyber| {
+                !kyber.keys.is_empty()
+                    || kyber.state_row
+                    || kyber.migrated
+                    || kyber.set_plan.is_some()
+            })
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
-            || state.labels.is_some()
+            || state
+                .regular
+                .as_deref()
+                .is_some_and(|proj| !proj.is_empty())
             || !state.mutation_macs.is_empty()
             || !state.sender_key_devices.is_empty()
             || !state.lid_mappings.is_empty()
@@ -2063,7 +2976,14 @@ impl DeviceStore for InMemoryBackend {
             || !state.tc_tokens.is_empty()
             || !state.sent_messages.is_empty()
             || !state.pending_inbound.is_empty()
-            || !state.msg_secrets.is_empty()
+            || state.link_preview_settings.is_some()
+            || state.message_secrets.as_deref().is_some_and(|secrets| {
+                !secrets.rows.is_empty()
+                    || secrets
+                        .wasa_roots
+                        .as_deref()
+                        .is_some_and(|roots| !roots.is_empty())
+            })
         {
             return Err(crate::store::error::StoreError::InvalidConfig(
                 "mobile initialization requires an empty namespace".into(),
@@ -2080,6 +3000,46 @@ impl DeviceStore for InMemoryBackend {
 
     async fn load(&self) -> Result<Option<Device>> {
         Ok(self.state.lock().await.device.clone())
+    }
+
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        let loaded = self
+            .state
+            .lock()
+            .await
+            .link_preview_settings
+            .as_deref()
+            .cloned();
+        #[cfg(any(test, feature = "test-util"))]
+        let gate = self
+            .link_preview_settings_load_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = gate {
+            let release = gate.release.listen();
+            gate.entered.notify(1);
+            release.await;
+        }
+        Ok(loaded)
+    }
+
+    async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
+        self.state.lock().await.link_preview_settings = Some(Box::new(settings.clone()));
+        #[cfg(any(test, feature = "test-util"))]
+        let gate = self
+            .link_preview_settings_save_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = gate {
+            let release = gate.release.listen();
+            gate.entered.notify(1);
+            release.await;
+        }
+        Ok(())
     }
 
     async fn exists(&self) -> Result<bool> {
@@ -2135,7 +3095,20 @@ impl DeviceStore for InMemoryBackend {
         // summing the slice lengths reproduces that buffer exactly once.
         bytes += state.prekeys.heap_bytes();
         rows += state.prekeys.len() as u64;
-        account!(state.signed_prekeys, |_: &u32, v: &Vec<u8>| v.capacity());
+        bytes += state.signed_prekeys.capacity() * size_of::<(u32, Vec<u8>)>();
+        rows += state.signed_prekeys.len() as u64;
+        for (_, record) in &state.signed_prekeys {
+            bytes += record.capacity();
+        }
+        if let Some(kyber) = state.kyber.as_deref() {
+            bytes += size_of::<InMemoryKyberState>();
+            // Only an existing state row counts as a stored row; a
+            // key-only box has none.
+            if kyber.state_row {
+                rows += 1;
+            }
+            account!(kyber.keys, |_: &u32, v: &KyberPreKeyRow| v.record.len());
+        }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
             + v.capacity());
         account!(state.sync_keys, |k: &Vec<u8>, v: &AppStateSyncKey| k
@@ -2155,8 +3128,12 @@ impl DeviceStore for InMemoryBackend {
         for (k, v) in &state.mutation_macs {
             bytes += k.collection.len() + k.index_mac.len() + v.len();
         }
-        if let Some(proj) = state.labels.as_deref() {
-            bytes += size_of::<InMemoryLabelProjection>();
+        if let Some(proj) = state.regular.as_deref() {
+            bytes += size_of::<InMemoryRegularProjection>();
+            if let Some(directory) = proj.business_directory.as_deref() {
+                bytes += directory.len();
+                rows += 1;
+            }
             account!(proj.chat_labels, |k: &String, v: &ChatLabel| {
                 k.capacity() + v.id.capacity() + v.name.capacity()
             });
@@ -2188,13 +3165,18 @@ impl DeviceStore for InMemoryBackend {
             bytes += k.address.capacity() + k.message_id.capacity() + v.0.capacity();
         }
         // The key and the record's `user` are one allocation, counted once.
-        account!(state.device_lists, |_k: &Arc<str>, v: &DeviceListRecord| {
-            v.user.len()
-                + v.devices.len() * size_of::<DeviceInfo>()
-                + v.phash.as_ref().map_or(0, |p| p.len())
+        // Inline pair bytes, including the paired account type, are
+        // already charged through table_bytes above.
+        account!(state.device_lists, |_k: &Arc<str>, v: &StoredDeviceList| {
+            v.record.user.len()
+                + v.record.devices.len() * size_of::<DeviceInfo>()
+                + v.record.phash.as_ref().map_or(0, |p| p.len())
         });
-        account!(state.group_metadata, |k: &String, v: &Vec<u8>| k.capacity()
-            + v.capacity());
+        account!(
+            state.group_metadata,
+            |k: &String, v: &GroupMetadataEntry| k.capacity()
+                + v.blob.as_ref().map_or(0, Vec::capacity)
+        );
         account!(state.tc_tokens, |k: &String, v: &TcTokenEntry| k.capacity()
             + v.token.capacity());
         account!(
@@ -2214,23 +3196,42 @@ impl DeviceStore for InMemoryBackend {
         // a per-row sum would bill one allocation once per message. Dedup those
         // two by data pointer; the set grows with distinct conversations, not
         // with rows. `msg_id` names one message, so it is counted where found.
-        bytes += hb_table_bytes(&state.msg_secrets);
-        rows += state.msg_secrets.len() as u64;
-        let mut conversations: std::collections::HashSet<*const u8> =
-            std::collections::HashSet::new();
-        for key in state.msg_secrets.keys() {
-            #[cfg(target_pointer_width = "64")]
-            if key.msg_id.is_heap_allocated() {
-                bytes += key.msg_id.capacity();
-            }
-            #[cfg(not(target_pointer_width = "64"))]
-            {
-                bytes += key.msg_id.len();
-            }
-            for shared in [&key.chat, &key.sender] {
-                if conversations.insert(shared.as_ptr()) {
-                    bytes += shared.len();
+        if let Some(secrets) = state.message_secrets.as_deref() {
+            bytes += size_of::<InMemoryMessageSecrets>() + hb_table_bytes(&secrets.rows);
+            rows += secrets.rows.len() as u64;
+            let mut conversations: std::collections::HashSet<*const u8> =
+                std::collections::HashSet::new();
+            for key in secrets.rows.keys() {
+                #[cfg(target_pointer_width = "64")]
+                if key.msg_id.is_heap_allocated() {
+                    bytes += key.msg_id.capacity();
                 }
+                #[cfg(not(target_pointer_width = "64"))]
+                {
+                    bytes += key.msg_id.len();
+                }
+                for shared in [&key.chat, &key.sender] {
+                    if conversations.insert(shared.as_ptr()) {
+                        bytes += shared.len();
+                    }
+                }
+            }
+
+            if let Some(roots) = secrets.wasa_roots.as_deref() {
+                bytes += size_of_val(roots);
+                account!(roots, |k: &String, v: &WasaRootState| k.capacity()
+                    + v.active.as_ref().map_or(0, |a| a.root_id.capacity()
+                        + a.sender_jid.capacity())
+                    + v.history
+                        .known
+                        .iter()
+                        .map(|(id, sender)| id.capacity() + sender.capacity())
+                        .sum::<usize>()
+                    + v.history
+                        .retired
+                        .iter()
+                        .map(|id| id.capacity())
+                        .sum::<usize>());
             }
         }
 
@@ -2413,6 +3414,201 @@ fn hb_table_bytes<K, V, S>(map: &HbHashMap<K, V, S>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn last_read_gate_releases_the_shared_slot() {
+        for version_first in [false, true] {
+            let store = InMemoryBackend::new();
+            let gate = || Arc::new(async_lock::Barrier::new(1));
+            store.gate_next_signed_prekey_read(gate());
+            store.gate_version_read_after(Some("regular"), 1, gate());
+            store.get_version("regular_high").await.unwrap();
+            store.get_version("regular").await.unwrap();
+            {
+                let slot = store.read_gates.lock().unwrap();
+                let gates = slot.as_ref().unwrap();
+                assert_eq!(gates.version.as_ref().unwrap().skips, 0);
+                assert!(gates.signed_prekey.is_some());
+            }
+            if version_first {
+                store.get_version("regular").await.unwrap();
+            } else {
+                store.load_signed_prekey(1).await.unwrap();
+            }
+            {
+                let slot = store.read_gates.lock().unwrap();
+                let gates = slot.as_ref().unwrap();
+                assert_eq!(gates.signed_prekey.is_some(), version_first);
+                assert_eq!(gates.version.is_some(), !version_first);
+            }
+            if version_first {
+                store.load_signed_prekey(1).await.unwrap();
+            } else {
+                store.get_version("regular").await.unwrap();
+            }
+            assert!(store.read_gates.lock().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn device_account_type_preserves_on_plain_writes_and_clears_on_delete() {
+        let backend = InMemoryBackend::new();
+        let record = |timestamp: i64| DeviceListRecord {
+            user: "15550000001".into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp,
+            phash: None,
+            raw_id: Some(1),
+        };
+
+        backend.update_device_list(record(1)).await.unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            None,
+            "a plain legacy write stores no verified type"
+        );
+
+        backend
+            .update_device_list_with_account_type(
+                record(2),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            Some(ADVEncryptionType::HOSTED)
+        );
+
+        backend.update_device_list(record(3)).await.unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            Some(ADVEncryptionType::HOSTED),
+            "a plain rewrite must preserve the stored type"
+        );
+
+        backend
+            .update_device_lists_with_account_types(
+                vec![record(4)],
+                vec![DeviceAccountTypeUpdate::Store(ADVEncryptionType::NON_E2EE)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_types(&["15550000001", "missing"])
+                .await
+                .unwrap(),
+            vec![Some(ADVEncryptionType::NON_E2EE), None]
+        );
+
+        backend
+            .update_device_list_with_account_type(record(5), DeviceAccountTypeUpdate::Clear)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            None,
+            "Clear stores unknown while keeping the record"
+        );
+        assert_eq!(
+            backend
+                .get_devices("15550000001")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            5
+        );
+
+        // Ordered same-key batches must land in caller order.
+        for (updates, expected) in [
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Clear,
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+                ],
+                Some(ADVEncryptionType::HOSTED),
+            ),
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::E2EE),
+                    DeviceAccountTypeUpdate::Clear,
+                ],
+                None,
+            ),
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::NON_E2EE),
+                    DeviceAccountTypeUpdate::Preserve,
+                ],
+                Some(ADVEncryptionType::NON_E2EE),
+            ),
+        ] {
+            let count = updates.len();
+            backend
+                .update_device_lists_with_account_types(
+                    (0..count).map(|index| record(10 + index as i64)).collect(),
+                    updates,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                backend
+                    .get_device_account_type("15550000001")
+                    .await
+                    .unwrap(),
+                expected,
+                "ordered same-key batch {expected:?}"
+            );
+        }
+
+        let mismatch = backend
+            .update_device_lists_with_account_types(vec![record(20)], vec![])
+            .await
+            .expect_err("a count mismatch must fail before writing");
+        let crate::store::error::StoreError::Validation(message) = mismatch else {
+            panic!("a count mismatch must fail validation");
+        };
+        assert!(message.contains("records: 1"), "{message}");
+        assert!(message.contains("updates: 0"), "{message}");
+        assert!(
+            !message.contains("15550000001"),
+            "the error carries counts only, never user ids: {message}"
+        );
+        assert_eq!(
+            backend
+                .get_devices("15550000001")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            11,
+            "the rejected mismatch batch must not overwrite the ordered writes"
+        );
+
+        backend.delete_devices("15550000001").await.unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(backend.get_devices("15550000001").await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn mobile_initializer_rejects_stale_signal_and_invalid_binding() {
@@ -3219,6 +4415,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_intent_is_independent_of_the_blob() {
+        use crate::store::traits::ProtocolStore;
+
+        let backend = InMemoryBackend::new();
+        let jid = "120363000000000001@g.us";
+        let other = "120363000000000099@g.us";
+
+        assert_eq!(backend.group_retirement_intent(jid).await.unwrap(), None);
+        backend
+            .put_group_retirement_intent(jid, &[7u8; 16])
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.group_retirement_intent(jid).await.unwrap(),
+            Some([7u8; 16])
+        );
+        assert_eq!(backend.group_retirement_intent(other).await.unwrap(), None);
+
+        backend.put_group_metadata(jid, b"blob").await.unwrap();
+        backend.delete_group_metadata(jid).await.unwrap();
+        assert_eq!(
+            backend.group_retirement_intent(jid).await.unwrap(),
+            Some([7u8; 16]),
+            "deleting the blob must not clear the intent"
+        );
+
+        assert!(
+            !backend
+                .clear_group_retirement_intent(jid, &[9u8; 16])
+                .await
+                .unwrap(),
+            "a stale token must not clear a newer intent"
+        );
+        assert_eq!(
+            backend.group_retirement_intent(jid).await.unwrap(),
+            Some([7u8; 16])
+        );
+        assert!(
+            backend
+                .clear_group_retirement_intent(jid, &[7u8; 16])
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.group_retirement_intent(jid).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn batch_mac_read_matches_individual_lookups_across_collections() {
+        let backend = InMemoryBackend::new();
+        for (name, value) in [("regular", 3), ("critical", 4)] {
+            let rows = [1, 2].map(|key| AppStateMutationMAC {
+                index_mac: vec![key; 32],
+                value_mac: vec![value; key as usize],
+            });
+            backend.put_mutation_macs(name, 1, &rows).await.unwrap();
+        }
+        let keys = [[2; 32], [1; 32], [2; 32], [9; 32]];
+        for name in ["regular", "critical", "missing"] {
+            let mut expected = HashMap::new();
+            for key in keys {
+                if let Some(value) = backend.get_mutation_mac(name, &key).await.unwrap() {
+                    expected.insert(key, value);
+                }
+            }
+            assert_eq!(
+                backend.get_mutation_macs(name, &keys).await.unwrap(),
+                expected
+            );
+        }
+        assert!(
+            backend
+                .get_mutation_macs("regular", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn clear_mutation_macs_wipes_only_named_collection() {
         use crate::store::traits::AppSyncStore;
         let backend = InMemoryBackend::new();
@@ -3738,6 +5013,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_message_secret_operations_leave_storage_uninitialized() {
+        let backend = InMemoryBackend::new();
+        assert_eq!(backend.put_msg_secrets(Vec::new()).await.unwrap(), 0);
+        assert_eq!(backend.delete_expired_msg_secrets(100).await.unwrap(), 0);
+        assert!(
+            backend
+                .get_stored_msg_secret("c", "s", "m")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_wasa_active_root_with_secret("1@bot")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.state.lock().await.message_secrets.is_none());
+    }
+
+    #[tokio::test]
     async fn delete_expired_msg_secrets_removes_only_old_rows() {
         let backend = InMemoryBackend::new();
         backend
@@ -3748,7 +5045,10 @@ mod tests {
         {
             let mut state = backend.state.lock().await;
             let entry = state
-                .msg_secrets
+                .message_secrets
+                .as_deref_mut()
+                .unwrap()
+                .rows
                 .get_mut(&MsgSecretKeyRef {
                     chat: "c",
                     sender: "s",
@@ -3807,13 +5107,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+                backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
                 "msg_secrets exceeded the cap at insert {i}"
             );
         }
 
         // The survivors are the latest deadlines, i.e. the most recent sends.
-        let len = backend.state.lock().await.msg_secrets.len();
+        let len = backend.state.lock().await.msg_secrets().len();
         assert!(len > MAX_MSG_SECRETS * 3 / 4 - 1 && len <= MAX_MSG_SECRETS);
         assert!(
             backend
@@ -3868,7 +5168,7 @@ mod tests {
         let trickled = InMemoryBackend::new();
         for i in 0..total {
             trickled.put_msg_secrets(vec![row(i)]).await.unwrap();
-            let len = trickled.state.lock().await.msg_secrets.len();
+            let len = trickled.state.lock().await.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "trickled secrets exceeded the cap at insert {i}"
@@ -3881,7 +5181,7 @@ mod tests {
 
         for (strategy, backend) in [("batched", &batched), ("trickled", &trickled)] {
             let state = backend.state.lock().await;
-            let len = state.msg_secrets.len();
+            let len = state.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "{strategy} secrets exceeded the cap"
@@ -3891,7 +5191,7 @@ mod tests {
                 "{strategy} eviction removed more than its low-water target"
             );
             let mut retained: Vec<_> = state
-                .msg_secrets
+                .msg_secrets()
                 .keys()
                 .map(|key| key.msg_id.as_str())
                 .collect();
@@ -3945,7 +5245,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let len = backend.state.lock().await.msg_secrets.len();
+            let len = backend.state.lock().await.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "msg_secrets exceeded the cap after message {i}"
@@ -4050,7 +5350,7 @@ mod tests {
         }
         assert!(survivors > 0, "eviction removed every paired message");
         assert!(
-            backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+            backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
             "the oversized batch escaped the cap"
         );
     }
@@ -4099,7 +5399,7 @@ mod tests {
         }
         assert!(survivors > 0, "eviction removed every message");
         assert!(
-            backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+            backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
             "the scattered batch escaped the cap"
         );
     }
@@ -4171,7 +5471,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(backend.state.lock().await.msg_secrets.len(), total);
+        assert_eq!(backend.state.lock().await.msg_secrets().len(), total);
         assert!(
             backend
                 .get_msg_secret(&c, &c, "m0000000")
@@ -4591,7 +5891,7 @@ mod tests {
             .unwrap();
 
         let populated = backend.resource_report().await;
-        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryLabelProjection>() as u64);
+        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryRegularProjection>() as u64);
         assert!(populated.pages.unwrap() >= 4);
 
         backend.delete_version("regular").await.unwrap();
@@ -4599,7 +5899,632 @@ mod tests {
         assert_eq!(cleared.pages, Some(0));
         assert!(
             populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
-                >= size_of::<InMemoryLabelProjection>() as u64
+                >= size_of::<InMemoryRegularProjection>() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn regular_projection_labels_and_directory_clear_independently() {
+        use wacore::store::traits::AppSyncStore as _;
+        let backend = InMemoryBackend::new();
+        let state = || HashState {
+            version: 1,
+            hash: [1; 128],
+            bootstrapped: true,
+            ..Default::default()
+        };
+
+        // Directory only: labels stay uninitialized, and clearing them
+        // does not drop the container or the directory.
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state(),
+                AppStateCommit::Version,
+                None,
+                Some(vec![1, 2, 3]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice())
+        );
+        assert!(!backend.read_chat_labels().await.unwrap().is_synced());
+        backend.delete_version("regular").await.unwrap();
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice()),
+            "clearing labels must not clear the directory"
+        );
+        assert!(backend.state.lock().await.regular.is_some());
+
+        // Labels only on top: the directory survives a label commit, and
+        // clearing labels afterwards still leaves it in place.
+        let label = ChatLabel::new("10", "Customers");
+        let ops = [LabelMutationOp::UpsertLabel(label)];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                state(),
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(backend.read_chat_labels().await.unwrap().is_synced());
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice())
+        );
+        let with_both = backend.resource_report().await;
+        assert!(with_both.pages.unwrap() >= 3);
+
+        backend.delete_version("regular").await.unwrap();
+        assert!(!backend.read_chat_labels().await.unwrap().is_synced());
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice()),
+            "deleting the regular version clears labels, not the directory"
+        );
+
+        // CAS on the grouped directory still compares exact bytes.
+        assert!(
+            !backend
+                .replace_business_directory_if_match(&[9], &[7])
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend
+                .replace_business_directory_if_match(&[1, 2, 3], &[7])
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([7].as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_regular_projection_is_not_retained() {
+        let backend = InMemoryBackend::new();
+        assert_eq!(backend.resource_report().await.memory_bytes, Some(0));
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        // A snapshot commit without a label commit clears labels. With no
+        // directory either, the shared container must drop again.
+        assert!(backend.state.lock().await.regular.is_none());
+    }
+
+    fn kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+        KyberPreKeyRow {
+            id,
+            record: Bytes::from(vec![id as u8; 4]),
+            last_resort,
+            uploaded: true,
+            created_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_kyber_batch_keeps_the_namespace_empty() {
+        let backend = InMemoryBackend::new();
+        backend.store_kyber_prekeys(&[]).await.unwrap();
+        assert!(backend.state.lock().await.kyber.is_none());
+    }
+
+    #[tokio::test]
+    async fn kyber_prekeys_store_mark_and_remove() {
+        let store = InMemoryBackend::new();
+        assert!(store.supports_kyber_prekeys());
+        store
+            .store_kyber_prekeys(&[kyber_row(1, false, 10), kyber_row(2, false, 10)])
+            .await
+            .unwrap();
+        // A fresh row is stored as not uploaded until the server accepts it.
+        assert!(!store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        // Storing the same record again is a no-op; a different record under a
+        // live id is refused and leaves the batch unstored.
+        store
+            .store_kyber_prekeys(&[kyber_row(1, false, 10)])
+            .await
+            .unwrap();
+        let conflict = KyberPreKeyRow {
+            record: Bytes::from_static(b"other"),
+            ..kyber_row(2, false, 10)
+        };
+        assert!(
+            store
+                .store_kyber_prekeys(&[kyber_row(3, false, 10), conflict])
+                .await
+                .is_err()
+        );
+        assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
+
+        store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_latest_uploaded_last_resort_key_wins_by_creation_time() {
+        let store = InMemoryBackend::new();
+        assert!(
+            store
+                .load_latest_kyber_last_resort(true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .store_kyber_prekeys(&[
+                kyber_row(900, true, 10),
+                kyber_row(5, true, 20),
+                kyber_row(7, true, 30),
+                kyber_row(8, false, 40),
+            ])
+            .await
+            .unwrap();
+        // Ids wrap, so the newer key 5 beats the older key 900. Key 7 was
+        // never accepted by the server and must not be advertised.
+        store
+            .mark_kyber_prekeys_uploaded(&[900, 5, 8])
+            .await
+            .unwrap();
+        let latest = store
+            .load_latest_kyber_last_resort(true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, 5);
+        let pending = store
+            .load_latest_kyber_last_resort(false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.id, 7);
+    }
+
+    #[tokio::test]
+    async fn kyber_id_reservations_start_at_one_and_wrap_below_the_limit() {
+        let store = InMemoryBackend::new();
+        let limit = wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        assert_eq!(store.reserve_kyber_prekey_ids(10).await.unwrap(), 1);
+        assert_eq!(store.reserve_kyber_prekey_ids(5).await.unwrap(), 11);
+        assert!(store.reserve_kyber_prekey_ids(0).await.is_err());
+        assert!(store.reserve_kyber_prekey_ids(limit).await.is_err());
+        let rest = limit - 16;
+        assert_eq!(store.reserve_kyber_prekey_ids(rest).await.unwrap(), 16);
+        // 16 + (limit - 16) wraps to 0, which is never a valid id.
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_pq_migration_flag_round_trips() {
+        let store = InMemoryBackend::new();
+        assert!(!store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(true).await.unwrap();
+        assert!(store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_merge_and_mobile_guard_in_memory() {
+        let backend = InMemoryBackend::new();
+        assert!(backend.supports_wasa_active_root());
+        let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
+
+        // Unrelated prompt msg_secret for the same bot must never be deleted by WASA reconciliation.
+        backend
+            .put_msg_secrets(vec![MsgSecretEntry::new(
+                &bot.parse().unwrap(),
+                &sender.parse().unwrap(),
+                "PROMPT-MSG-1",
+                [0x99; 32],
+                1_900_000_000,
+                100,
+            )])
+            .await
+            .unwrap();
+
+        let live_200 = WasaRootUpdate::Live {
+            root_id: "live-200".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x11; 32]),
+            live_ts: 200,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &live_200, 200)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-200")
+        );
+
+        // Older and equal live resends must be rejected.
+        for ts in [100, 200] {
+            let stale_live = WasaRootUpdate::Live {
+                root_id: format!("live-{ts}"),
+                sender_jid: sender.into(),
+                secret: MessageSecret::from_bytes([0x12; 32]),
+                live_ts: ts,
+            };
+            let res = backend
+                .apply_wasa_root_update(bot, &stale_live, ts)
+                .await
+                .unwrap();
+            assert!(!res.accepted);
+            assert_eq!(
+                res.hydrated
+                    .state
+                    .active
+                    .as_ref()
+                    .map(|a| a.root_id.as_str()),
+                Some("live-200")
+            );
+        }
+
+        // AppState selects only explicit ACTIVE, chooses first on equal epoch (>),
+        // preserves inactive roots still listed, and retains live_ts.
+        let app_5 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(5),
+            sender_jid: sender.into(),
+            entries: vec![
+                WasaAppStateRootEntry {
+                    id: "".into(),
+                    secret: MessageSecret::from_bytes([0x01; 32]),
+                    epoch: 99,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-unspec".into(),
+                    secret: MessageSecret::from_bytes([0x02; 32]),
+                    epoch: 99,
+                    is_active: false,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-first".into(),
+                    secret: MessageSecret::from_bytes([0x21; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-second".into(),
+                    secret: MessageSecret::from_bytes([0x22; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-inactive-kept".into(),
+                    secret: MessageSecret::from_bytes([0x23; 32]),
+                    epoch: 4,
+                    is_active: false,
+                },
+            ],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_5, 500)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("app-5-first")
+        );
+        assert_eq!(res.hydrated.state.epoch, Some(99));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Older AppState epoch=3 must be rejected.
+        let app_3 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(6),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-3".into(),
+                secret: MessageSecret::from_bytes([0x30; 32]),
+                epoch: 3,
+                is_active: true,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_3, 501)
+            .await
+            .unwrap();
+        assert!(!res.accepted);
+
+        // Active -> Revoked (all inactive) retains ordering state and retires omitted IDs.
+        let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(7),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-5-first".into(),
+                secret: MessageSecret::from_bytes([0x21; 32]),
+                epoch: 100,
+                is_active: false,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &revoke, 600)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.active, None);
+        assert_eq!(res.hydrated.state.epoch, Some(100));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        // Omitted WASA IDs were retired, while unrelated prompt secret remains intact!
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-5-second")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "PROMPT-MSG-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Replaying old live (ts=150 <= 200) or old AppState (epoch=5 < 6) or known-inactive
+        // root cannot restore revoked selection.
+        let replay_live = WasaRootUpdate::Live {
+            root_id: "live-old".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x40; 32]),
+            live_ts: 150,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_live, 601)
+                .await
+                .unwrap()
+                .accepted
+        );
+        let replay_known_inactive = WasaRootUpdate::Live {
+            root_id: "app-5-first".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x21; 32]),
+            live_ts: 999,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_known_inactive, 602)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // Valid new rotation succeeds.
+        let valid_new = WasaRootUpdate::Live {
+            root_id: "live-300".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x55; 32]),
+            live_ts: 300,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &valid_new, 700)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-300")
+        );
+
+        // Mobile init must reject non-empty wasa_active_roots.
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+
+        {
+            let mut state = backend.state.lock().await;
+            state.message_secrets = None;
+        }
+        backend.initialize_mobile_device(&device).await.unwrap();
+    }
+
+    /// A Kyber box that only ever held keys, all since removed, is an
+    /// empty namespace for mobile init; a remaining key or a reserved
+    /// counter is not.
+    #[tokio::test]
+    async fn mobile_init_treats_an_emptied_kyber_key_box_as_empty() {
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+
+        let backend = InMemoryBackend::new();
+        let row = KyberPreKeyRow {
+            id: 7,
+            record: Bytes::from_static(b"kyber-row"),
+            last_resort: false,
+            uploaded: false,
+            created_at_ms: 1,
+        };
+        backend.store_kyber_prekeys(&[row]).await.unwrap();
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+        backend.remove_kyber_prekeys(&[7]).await.unwrap();
+        backend.initialize_mobile_device(&device).await.unwrap();
+
+        let reserved = InMemoryBackend::new();
+        reserved.reserve_kyber_prekey_ids(2).await.unwrap();
+        assert!(reserved.initialize_mobile_device(&device).await.is_err());
+
+        // A reservation that wraps the counter back to zero still created
+        // the state row, matching the SQLite namespace answer.
+        let wrapped = InMemoryBackend::new();
+        wrapped
+            .reserve_kyber_prekey_ids(wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT - 1)
+            .await
+            .unwrap();
+        assert!(wrapped.initialize_mobile_device(&device).await.is_err());
+
+        // Setting migration on and back off leaves the state row behind.
+        let migrated = InMemoryBackend::new();
+        migrated.set_pq_migrated(true).await.unwrap();
+        migrated.set_pq_migrated(false).await.unwrap();
+        assert!(migrated.initialize_mobile_device(&device).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_all_chat_labels_returns_predefined_and_favorites_while_read_chat_labels_stays_custom_only()
+     {
+        use waproto::whatsapp::sync_action_value::label_edit_action::ListType;
+
+        let backend = InMemoryBackend::new();
+        let chat_a: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let chat_b: wacore_binary::Jid = "12025550112@s.whatsapp.net".parse().unwrap();
+
+        let custom = ChatLabel::custom("10", "Customers");
+        let mut predefined = ChatLabel::new("1", "New Customer");
+        predefined.predefined_id = Some(1);
+        predefined.list_type = Some(ListType::PREDEFINED as i32);
+        let mut favorites = ChatLabel::new("3", "Favorites");
+        favorites.list_type = Some(ListType::FAVORITES as i32);
+
+        let ops = [
+            LabelMutationOp::UpsertLabel(custom),
+            LabelMutationOp::UpsertLabel(predefined),
+            LabelMutationOp::UpsertLabel(favorites),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "10",
+                chat_a.clone(),
+            )),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "1",
+                chat_a.clone(),
+            )),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "3",
+                chat_b.clone(),
+            )),
+        ];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let custom_view = backend.read_chat_labels().await.unwrap();
+        assert_eq!(custom_view.verified_version(), Some(1));
+        assert_eq!(
+            custom_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10"]
+        );
+        assert_eq!(custom_view.memberships.len(), 1);
+        assert_eq!(custom_view.memberships[0].label_id, "10");
+
+        let all_view = backend.read_all_chat_labels().await.unwrap();
+        assert_eq!(all_view.verified_version(), Some(1));
+        assert_eq!(
+            all_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "3", "10"]
+        );
+        assert_eq!(
+            all_view.labels[0].list_type_enum(),
+            Some(ListType::PREDEFINED)
+        );
+        assert_eq!(
+            all_view.labels[1].list_type_enum(),
+            Some(ListType::FAVORITES)
+        );
+        assert_eq!(all_view.memberships.len(), 3);
+        assert_eq!(
+            all_view.chats_for_label("1").collect::<Vec<_>>(),
+            vec![&chat_a]
+        );
+        assert_eq!(
+            all_view.chats_for_label("3").collect::<Vec<_>>(),
+            vec![&chat_b]
         );
     }
 }

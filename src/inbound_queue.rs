@@ -1,7 +1,8 @@
 //! Receive queue budgets cover queued and in-flight backing bytes, including
 //! escaped zero-copy slices. Chat payload storage is compacted on admission.
-//! Charges are max(1024, encoded node length): 32 MiB across chats, 16 MiB per
-//! chat, and 256 KiB separately for encoded ACKs. Channels also bound item count.
+//! Chat charges are max(1024, encoded node length): 32 MiB across chats and
+//! 16 MiB per chat. ACKs have a separate budget, 256 KiB by default, for encoded
+//! buffers and their queue records. Channels also bound item count.
 //! These are payload budgets, not bounds on total RSS: decoded tree containers,
 //! transient frame/decompression buffers, processing outputs, observers and host
 //! storage have separate lifetimes. The per-chat byte limit accommodates the
@@ -253,8 +254,33 @@ impl Drop for ChatQueueReceiver {
 pub(crate) const CHAT_QUEUE_ITEMS: usize = 512;
 pub(crate) const CHAT_BYTES: usize = 16 * 1024 * 1024;
 const GLOBAL_CHAT_BYTES: usize = 32 * 1024 * 1024;
-pub(crate) const ACK_QUEUE_ITEMS: usize = 256;
-const ACK_BYTES: usize = 256 * 1024;
+pub(crate) const ACK_QUEUE_ITEMS: usize = crate::client::offline_resume::MAX_PULL_WINDOW;
+pub(crate) const ACK_BYTES: usize = 256 * 1024;
+/// The ACK channel allocates every slot up front, so an unbounded item limit
+/// would panic or exhaust memory when the worker starts.
+pub(crate) const MAX_ACK_QUEUE_ITEMS: usize = 64 * 1024;
+
+/// Limits of the deferred transport ACK queue. Filling either one recycles the
+/// connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AckQueueLimits {
+    /// ACKs queued at once. At least two offline pull batches (400), at most
+    /// 65,536.
+    pub items: usize,
+    /// Byte budget for queued ACKs and their queue records.
+    pub bytes: usize,
+}
+
+impl Default for AckQueueLimits {
+    fn default() -> Self {
+        Self {
+            items: ACK_QUEUE_ITEMS,
+            bytes: ACK_BYTES,
+        }
+    }
+}
+
 // Allow the worker, socket sender and completion wakeups to run. This is a
 // fixed scheduling allowance, never a wait for capacity or a processing result.
 pub(crate) const SATURATION_RETRY_TURNS: usize = 4;
@@ -282,6 +308,7 @@ pub(crate) async fn yield_for_capacity(runtime: &dyn wacore::runtime::Runtime) {
 /// Share their lazy attachment so unused services do not enlarge its controller.
 #[derive(Default)]
 struct QueueTasks {
+    ack_limits: AckQueueLimits,
     ack_queue: std::sync::OnceLock<async_channel::Sender<Box<QueuedAck>>>,
     adv_bootstrap: std::sync::OnceLock<Arc<crate::prekeys::AdvBootstrapRegistry>>,
 }
@@ -307,6 +334,26 @@ impl Default for QueueBudgets {
     }
 }
 impl QueueBudgets {
+    /// Non-default limits live in the lazy sidecar, so the controller keeps its
+    /// size and clients on the defaults allocate nothing extra.
+    pub(crate) fn with_ack_limits(limits: AckQueueLimits) -> Self {
+        let tasks = QueueTasks {
+            ack_limits: limits,
+            ..QueueTasks::default()
+        };
+        Self {
+            tasks: std::sync::OnceLock::from(Box::new(tasks)),
+            ack: Arc::new(ByteBudget::new(limits.bytes)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn ack_limits(&self) -> AckQueueLimits {
+        self.tasks
+            .get()
+            .map_or_else(AckQueueLimits::default, |tasks| tasks.ack_limits)
+    }
+
     /// Attach the ACK queue only when a stanza actually needs deferred delivery.
     pub(crate) fn ack_queue(&self) -> &std::sync::OnceLock<async_channel::Sender<Box<QueuedAck>>> {
         &self.tasks.get_or_init(Box::default).ack_queue
@@ -323,6 +370,14 @@ impl QueueBudgets {
             .get_or_init(Box::default)
             .adv_bootstrap
             .get_or_init(Arc::default)
+    }
+
+    /// Observe the registry without allocating it, for checks and drops
+    /// that must stay free on clients that never needed cold discovery.
+    pub(crate) fn adv_bootstrap_if_initialized(
+        &self,
+    ) -> Option<&Arc<crate::prekeys::AdvBootstrapRegistry>> {
+        self.tasks.get().and_then(|tasks| tasks.adv_bootstrap.get())
     }
 
     /// Count queue controllers, live chat budgets and retained ADV flights, including empty map capacity.
@@ -356,7 +411,7 @@ impl QueueBudgets {
         (
             wacore::stats::CollectionStats::new(entries.table.len() as u64, registry_bytes as u64),
             GLOBAL_CHAT_BYTES.saturating_sub(self.chat.available()) as u64,
-            ACK_BYTES.saturating_sub(self.ack.available()) as u64,
+            self.ack_limits().bytes.saturating_sub(self.ack.available()) as u64,
         )
     }
 
@@ -404,7 +459,14 @@ impl QueueBudgets {
 
 pub(crate) fn reserve(budget: &Arc<ByteBudget>, bytes: usize) -> Option<ByteLease> {
     // A minimum charge also bounds the number of tiny queued or in-flight nodes.
-    let charge = bytes.max(1024);
+    reserve_bytes(budget, bytes.max(1024))
+}
+
+pub(crate) fn reserve_ack(budget: &Arc<ByteBudget>, capacity: usize) -> Option<ByteLease> {
+    reserve_bytes(budget, capacity.saturating_add(size_of::<QueuedAck>()))
+}
+
+fn reserve_bytes(budget: &Arc<ByteBudget>, charge: usize) -> Option<ByteLease> {
     budget
         .available
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |available| {
@@ -422,8 +484,8 @@ pub(crate) fn reserve(budget: &Arc<ByteBudget>, bytes: usize) -> Option<ByteLeas
 struct RetainedBytes {
     bytes: bytes::Bytes,
     _global: ByteLease,
-    _chat: Option<ByteLease>,
-    _liveness: Option<Arc<async_lock::Mutex<()>>>,
+    _chat: ByteLease,
+    _liveness: Arc<async_lock::Mutex<()>>,
 }
 impl AsRef<[u8]> for RetainedBytes {
     fn as_ref(&self) -> &[u8] {
@@ -440,8 +502,8 @@ pub(crate) fn retain_node(
     let bytes = node.backing_bytes();
     let owner = RetainedBytes {
         _global: reserve(global, bytes.len())?,
-        _chat: Some(reserve(chat, bytes.len())?),
-        _liveness: Some(liveness),
+        _chat: reserve(chat, bytes.len())?,
+        _liveness: liveness,
         // A decoded frame may be a small view into a larger transport slab.
         // Compact only after admission so the charged length bounds retained
         // payload storage rather than just the visible part of that slab.
@@ -453,15 +515,17 @@ pub(crate) fn retain_node(
 }
 
 pub(crate) struct QueuedAck {
-    pub bytes: bytes::Bytes,
+    pub bytes: Vec<u8>,
+    pub lease: ByteLease,
     pub flush: crate::flush_scope::FlushGuard,
     pub shutdown: wacore::runtime::ShutdownSignal,
+    pub offline: Option<crate::client::offline_resume::OfflinePendingGuard>,
 }
 
 /// Owns an encoded ACK and its budget lease. Keeping the `Vec` itself (rather
 /// than converting it to `Bytes` first) avoids the `Bytes` shared-header
 /// allocation for a `Vec` whose length differs from its capacity, and keeps
-/// the `from_owner` allocation small. This offsets the boxed queue entry.
+/// the `from_owner` allocation small. Create the shared owner only for sending.
 struct RetainedAck {
     bytes: Vec<u8>,
     _lease: ByteLease,
@@ -645,6 +709,10 @@ mod tests {
         drop(receiver.try_recv().unwrap());
         lane.try_enqueue(&budgets, node(2, 0)).unwrap();
         assert_eq!(receiver.len(), 2);
+        drop(receiver);
+        assert_eq!(global.available(), 4096);
+        assert_eq!(lane.byte_budget.available(), 4096);
+        assert!(lane.queue_tx.is_closed());
     }
 
     fn node(id: usize, bytes: usize) -> Arc<wacore_binary::OwnedNodeRef> {
@@ -870,6 +938,24 @@ mod tests {
     }
 
     #[test]
+    fn retained_backing_alone_pins_the_lane_during_processing() {
+        let global = Arc::new(ByteBudget::new(2048));
+        let (lane, rx, budgets) = lane(&global, 2048, 1);
+        lane.try_enqueue(&budgets, node(1, 4)).unwrap();
+        assert_eq!(Arc::strong_count(&lane.enqueue_lock), 2);
+
+        let queued = rx.try_recv().unwrap();
+        let backing = queued.node.backing_bytes();
+        drop(queued);
+        assert_eq!(Arc::strong_count(&lane.enqueue_lock), 2);
+        assert_eq!(global.available(), 1024);
+
+        drop(backing);
+        assert_eq!(Arc::strong_count(&lane.enqueue_lock), 1);
+        assert_eq!(global.available(), 2048);
+    }
+
+    #[test]
     fn in_flight_nodes_and_escaped_slices_keep_their_charge() {
         let global = Arc::new(ByteBudget::new(2048));
         let (lane, rx, lane_queues) = lane(&global, 2048, 1);
@@ -1086,13 +1172,14 @@ mod overload_tests {
         drop(rx);
         client.notify_connection_shutdown();
         client.chat_lanes.clear().await; // the exact cleanup operation bypassing evict_guard
-        let ack_lease = reserve(&client.inbound_queues().ack, 4).unwrap();
+        let ack_lease = reserve_ack(&client.inbound_queues().ack, 4).unwrap();
+        let ack_charge = (4 + size_of::<QueuedAck>()) as u64;
         let report = client.memory_report().await;
         assert_eq!(report.chat_lane_backlog, 0);
         assert_eq!(report.inbound_chat_budgets.entries, 1);
         assert!(report.inbound_chat_budgets.bytes > 0);
         assert_eq!(report.inbound_chat_charged_bytes, 1024);
-        assert_eq!(report.inbound_ack_charged_bytes, 1024);
+        assert_eq!(report.inbound_ack_charged_bytes, ack_charge);
         let registry_line = report
             .to_string()
             .lines()
@@ -1106,7 +1193,7 @@ mod overload_tests {
         without_queues.inbound_chat_budgets.bytes = 0;
         without_queues.inbound_chat_charged_bytes = 0;
         without_queues.inbound_ack_charged_bytes = 0;
-        assert!(total >= without_queues.total_estimated_bytes() + 2048);
+        assert!(total >= without_queues.total_estimated_bytes() + 1024 + ack_charge);
         drop(ack_lease);
         client.advance_generation_for_test(1, Ordering::AcqRel);
         client.reset_connection_shutdown();
@@ -1219,59 +1306,107 @@ mod overload_tests {
 
     #[tokio::test(start_paused = true)]
     async fn saturation_cancels_admission_without_creating_more_workers() {
+        assert_saturation_freezes_admission(1, CHAT_BYTES, 0).await;
+    }
+
+    async fn send_cancelled(
+        client: &Arc<crate::client::Client>,
+        node: Arc<wacore_binary::OwnedNodeRef>,
+    ) -> bool {
+        let mut cancelled = false;
+        crate::handlers::message::MessageHandler::handle_inline(
+            Arc::clone(client),
+            node,
+            &mut cancelled,
+        )
+        .await;
+        cancelled
+    }
+
+    /// One parked lane whose consumer never polls. The first stanza spends one
+    /// minimum charge. The second must refuse and roll its charge back, and
+    /// freeing the first slot must not reopen admission before the recycle.
+    async fn assert_saturation_freezes_admission(
+        items: usize,
+        lane_bytes: usize,
+        shared_held: usize,
+    ) {
         let client = crate::test_utils::create_test_client().await;
-        let chat = "120363000000042@g.us".parse().unwrap();
-        let (queue_tx, rx) = async_channel::bounded(1);
-        let rx = DrainingReceiver(rx);
+        let budgets = client.inbound_queues();
+        let held =
+            (shared_held > 0).then(|| reserve(&budgets.chat, shared_held).expect("shared holdout"));
+        let chat: wacore_binary::jid::Jid = "120363000000042@g.us".parse().unwrap();
+        let (queue_tx, parked_rx) = ChatQueueSender::bounded(items);
+        let lane_budget = Arc::new(ByteBudget::new(lane_bytes));
         let lane = ChatLane {
-            generation: 0,
-            queue_tx: queue_tx.into(),
+            generation: client.connection_generation.load(Ordering::Acquire),
+            queue_tx,
             enqueue_lock: Arc::default(),
             worker_running: Arc::default(),
-            byte_budget: Arc::new(ByteBudget::new(CHAT_BYTES)),
+            byte_budget: Arc::clone(&lane_budget),
         };
-        let node = || {
+        client.chat_lanes.insert(chat.clone(), lane).await;
+        let message = |from: &wacore_binary::jid::Jid, id: &str| {
             crate::test_utils::node_to_owned_ref(
                 &NodeBuilder::new("message")
-                    .attr("from", "120363000000042@g.us")
-                    .attr("id", "pending")
+                    .attr("from", from.clone())
+                    .attr("id", id)
                     .build(),
             )
         };
-        lane.try_enqueue(client.inbound_queues(), node()).unwrap();
-        client.chat_lanes.insert(chat, lane).await;
-        let mut cancelled = false;
-        crate::handlers::message::MessageHandler::handle_inline(
-            Arc::clone(&client),
-            node(),
-            &mut cancelled,
-        )
-        .await;
-        assert!(cancelled);
-        assert!(client.inbound_queues().draining.load(Ordering::Acquire));
+        assert!(!send_cancelled(&client, message(&chat, "pending-1")).await);
+        assert_eq!(
+            budgets.chat.available(),
+            GLOBAL_CHAT_BYTES - shared_held - 1024
+        );
+        assert_eq!(lane_budget.available(), lane_bytes - 1024);
+        // Keep tracked work pending so the drain cannot fire shutdown while
+        // the freeze checks below run. Admission stays frozen by draining.
+        let drain_work = budgets
+            .work
+            .try_track()
+            .expect("admission open before saturation");
+        assert!(send_cancelled(&client, message(&chat, "pending-2")).await);
+        assert!(budgets.draining.load(Ordering::Acquire));
         assert!(!client.connection_shutdown_signal().is_fired());
-        let other = crate::test_utils::node_to_owned_ref(
-            &NodeBuilder::new("message")
-                .attr("from", "120363000000043@g.us")
-                .attr("id", "later")
-                .build(),
+        assert_eq!(
+            budgets.chat.available(),
+            GLOBAL_CHAT_BYTES - shared_held - 1024,
+            "the refused charge rolls back on the shared budget"
         );
-        cancelled = false;
-        crate::handlers::message::MessageHandler::handle_inline(
-            Arc::clone(&client),
-            other,
-            &mut cancelled,
-        )
-        .await;
-        assert!(cancelled);
+        assert_eq!(lane_budget.available(), lane_bytes - 1024);
+        let queued = parked_rx.try_recv().unwrap();
+        assert_eq!(
+            queued.node.attrs().optional_string("id").as_deref(),
+            Some("pending-1")
+        );
+        drop(queued);
+        assert_eq!(budgets.chat.available(), GLOBAL_CHAT_BYTES - shared_held);
+        assert_eq!(lane_budget.available(), lane_bytes);
         assert!(
-            client
-                .chat_lanes
-                .get(&"120363000000043@g.us".parse().unwrap())
-                .await
-                .is_none()
+            send_cancelled(&client, message(&chat, "pending-3")).await,
+            "freed room does not reopen a saturated lane"
         );
-        drop(rx);
+        assert!(!client.connection_shutdown_signal().is_fired());
+        assert!(parked_rx.is_empty());
+        assert_eq!(budgets.chat.available(), GLOBAL_CHAT_BYTES - shared_held);
+        assert_eq!(lane_budget.available(), lane_bytes);
+        let other_chat: wacore_binary::jid::Jid = "120363000000043@g.us".parse().unwrap();
+        assert!(send_cancelled(&client, message(&other_chat, "later")).await);
+        assert!(client.chat_lanes.get(&other_chat).await.is_none());
+        drop(drain_work);
+        drop(held);
+        drop(parked_rx);
         wacore::runtime::wait_for_shutdown(&client.connection_shutdown_signal()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_chat_byte_saturation_cancels_admission_without_creating_more_workers() {
+        assert_saturation_freezes_admission(8, 1024, 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_byte_saturation_cancels_admission_without_creating_more_workers() {
+        assert_saturation_freezes_admission(8, CHAT_BYTES, GLOBAL_CHAT_BYTES - 1024).await;
     }
 }

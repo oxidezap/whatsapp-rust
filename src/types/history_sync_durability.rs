@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use crate::HistorySyncMetadata;
 
 /// Identity of one self-sent history notification, scoped to the Client account.
@@ -40,6 +42,14 @@ impl HistorySyncKey {
 /// an existing key with different bytes. Callbacks can repeat after failure,
 /// cancellation, reconnect or a lost receipt. Store metadata together with the
 /// bytes; fields are untrusted sender claims, not validated file properties.
+///
+/// Live redelivery after a completed chunk is not a new chunk. Admission and
+/// `on_notification` still run for each accepted delivery, and the completion
+/// receipt is attempted again, but an exact completed live `ON_DEMAND` copy
+/// does not repeat `on_compressed_chunk`, the independent capture callback, or
+/// the history event. A copy whose chunk callback, capture callback, or
+/// ancillary secret or tc-token write failed is not completed in this sense
+/// and processes in full on redelivery.
 /// Notifications contain media keys and possibly inline history: protect them
 /// as account data, and do not log their contents.
 ///
@@ -75,4 +85,106 @@ pub trait HistorySyncDurabilityHook: wacore::sync_marker::MaybeSendSync {
         metadata: &HistorySyncMetadata<'_>,
         compressed: &[u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// Fixed-size record of completed live `ON_DEMAND` digests for one
+/// registration. Eviction past capacity loses a coalescing chance, never data.
+#[derive(Default)]
+struct CompletedOnDemandRing {
+    digests: [[u8; 32]; 16],
+    next: usize,
+    len: usize,
+}
+
+impl CompletedOnDemandRing {
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.digests[..self.len]
+            .iter()
+            .any(|completed| completed == digest)
+    }
+
+    fn record(&mut self, digest: [u8; 32]) {
+        if self.contains(&digest) {
+            return;
+        }
+        self.digests[self.next] = digest;
+        self.next = (self.next + 1) % self.digests.len();
+        self.len = (self.len + 1).min(self.digests.len());
+    }
+}
+
+/// One installed durability hook plus its completed-copy record. The Client
+/// holds this behind a box inside a `OnceLock`, so the ring allocation exists
+/// only while a hook is registered.
+pub(crate) struct HistoryDurabilityRegistration {
+    hook: Arc<dyn HistorySyncDurabilityHook>,
+    completed_on_demand: Mutex<CompletedOnDemandRing>,
+}
+
+impl HistoryDurabilityRegistration {
+    pub(crate) fn new(hook: Arc<dyn HistorySyncDurabilityHook>) -> Self {
+        Self {
+            hook,
+            completed_on_demand: Mutex::new(CompletedOnDemandRing::default()),
+        }
+    }
+
+    pub(crate) fn hook(&self) -> &Arc<dyn HistorySyncDurabilityHook> {
+        &self.hook
+    }
+
+    pub(crate) fn completed_on_demand_contains(&self, digest: &[u8; 32]) -> bool {
+        self.completed_on_demand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(digest)
+    }
+
+    pub(crate) fn record_completed_on_demand(&self, digest: [u8; 32]) {
+        self.completed_on_demand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(digest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubHook;
+
+    #[async_trait::async_trait]
+    impl HistorySyncDurabilityHook for StubHook {
+        async fn on_notification(
+            &self,
+            _key: &HistorySyncKey,
+            _metadata: &HistorySyncMetadata<'_>,
+            _notification: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+
+        async fn on_compressed_chunk(
+            &self,
+            _key: &HistorySyncKey,
+            _metadata: &HistorySyncMetadata<'_>,
+            _compressed: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn completed_ring_stays_bounded_and_deduplicates() {
+        let registration = HistoryDurabilityRegistration::new(Arc::new(StubHook));
+        let digest = |byte: u8| [byte; 32];
+        assert!(!registration.completed_on_demand_contains(&digest(0)));
+        for byte in 1..=40u8 {
+            registration.record_completed_on_demand(digest(byte));
+        }
+        registration.record_completed_on_demand(digest(40));
+        assert!(!registration.completed_on_demand_contains(&digest(1)));
+        assert!(registration.completed_on_demand_contains(&digest(40)));
+    }
 }

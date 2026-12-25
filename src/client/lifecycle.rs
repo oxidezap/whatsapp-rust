@@ -336,6 +336,38 @@ impl Client {
         self.notify_session_state();
     }
 
+    // A canceled drain may wake the reader only if no other caller is
+    // still flushing this connection. Reset fires the old signal first.
+    fn defer_reader_cleanup(&self) -> impl Drop + '_ {
+        let signal = {
+            let connection = self
+                .connection_shutdown
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let signal = connection.subscribe();
+            if !signal.is_fired() {
+                let owners = self.reader_drain_owners.load(Ordering::Relaxed);
+                self.reader_drain_owners.store(
+                    owners.checked_add(1).expect("too many concurrent drains"),
+                    Ordering::Release,
+                );
+            }
+            signal
+        };
+        scopeguard::guard(signal, |signal| {
+            let connection = self
+                .connection_shutdown
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if signal.is_fired() || self.reader_drain_owners.fetch_sub(1, Ordering::Release) != 1 {
+                return;
+            }
+            connection.notify();
+            drop(connection);
+            self.notify_session_state();
+        })
+    }
+
     /// Reset the per-connection notifier. Call at the start of each new
     /// connection so subscribers registered afterwards see a fresh signal.
     /// The previous notifier's subscribers have already been woken (either
@@ -347,6 +379,7 @@ impl Client {
             .unwrap_or_else(|p| p.into_inner());
         connection.notify();
         *connection = wacore::runtime::ShutdownNotifier::new();
+        self.reader_drain_owners.store(0, Ordering::Release);
         self.inbound_queues().work.reopen();
         self.inbound_queues()
             .draining
@@ -467,7 +500,9 @@ impl Client {
                     );
                     return;
                 }
-                if !lifecycle.publish_ready(expected_generation, || self.publish_connected()) {
+                if !lifecycle.publish_ready(expected_generation, || {
+                    self.publish_connected(expected_generation)
+                }) {
                     debug!("Skipping Connected dispatch after lifecycle cancellation");
                 }
                 return;
@@ -483,15 +518,15 @@ impl Client {
             debug!("Skipping Connected dispatch after its connection retired");
             return;
         }
-        self.publish_connected();
+        self.publish_connected(expected_generation);
     }
 
     /// Whether `expected_generation` is still a connection worth announcing.
     ///
-    /// Asked under `login_transition` at the point of publication, never before
-    /// it: the lifecycle path awaits an extension host's readiness hook first,
-    /// and a check made on the near side of that await answers for a connection
-    /// the far side may no longer have.
+    /// With `client-lifecycle`, the readiness callback runs before this check
+    /// and `login_transition` serializes publication with cleanup. Without
+    /// that lock, cleanup can advance the generation between this check and
+    /// publication, so `mark_session_ready` rechecks it inside the transition.
     ///
     /// `paused` alongside the retirement checks: a pause spends up to four
     /// seconds flushing before it closes the socket, and a post-login task
@@ -500,14 +535,6 @@ impl Client {
     /// no flag of its own: 429 and 503 mark the session rejected inline and fall
     /// through without retiring the generation, so every other condition here
     /// still reads as a healthy connection.
-    ///
-    /// Not atomic with those stores, and deliberately not: a rejection landing
-    /// between this read and the publication announces a connection that is
-    /// about to drop, which is what a rejection one instruction later does too.
-    /// Nothing durable comes of it, because `is_fully_ready` asks
-    /// `is_logged_in` again next to `is_ready`. Closing the window would mean
-    /// taking a lock on the read loop's stream-error path for a distinction no
-    /// consumer can observe.
     fn still_announceable(&self, expected_generation: u64) -> bool {
         self.connection_generation.load(Ordering::SeqCst) == expected_generation
             && !self.expected_session_disconnect(Ordering::Acquire)
@@ -515,8 +542,8 @@ impl Client {
             && self.is_logged_in()
     }
 
-    fn publish_connected(&self) {
-        if !self.mark_session_ready() {
+    fn publish_connected(&self, expected_generation: u64) {
+        if !self.mark_session_ready(expected_generation) {
             return;
         }
         wacore::telemetry::set_connected(true);
@@ -525,7 +552,7 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.core.event_bus.dispatch(Event::Connected(
+        self.dispatch_guaranteed_detached(Event::Connected(
             crate::types::events::Connected::builder()
                 .maybe_app_version_fallback(app_version_fallback)
                 .build(),
@@ -551,7 +578,7 @@ impl Client {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn crate::transport::TransportFactory>,
-        http_client: Arc<dyn crate::http::HttpClient>,
+        http_client: crate::http::AnyHttpClient,
         override_version: Option<(u32, u32, u32)>,
         cache_config: CacheConfig,
         extensions: ClientExtensions,
@@ -611,6 +638,7 @@ impl Client {
                 persistence_manager.backend_lease(),
                 runtime.clone(),
             ),
+            wasa: std::sync::OnceLock::new(),
             persistence_manager: persistence_manager.clone(),
             media_conn: RwLock::new(None),
             media_conn_flight: Arc::new(std::sync::Mutex::new(None)),
@@ -619,6 +647,8 @@ impl Client {
             media_conn_test_block_store: AtomicBool::new(false),
             #[cfg(test)]
             media_conn_test_in_store: AtomicU32::new(0),
+            #[cfg(test)]
+            fatal_sync_outcome_gate: std::sync::Mutex::new(None),
             #[cfg(feature = "client-lifecycle")]
             login_transition: std::sync::Mutex::new(()),
             send_active_receipts: AtomicU32::new(0),
@@ -631,6 +661,7 @@ impl Client {
             additional_static_media_hosts,
             shutdown_notifier: wacore::runtime::ShutdownNotifier::new(),
             connection_shutdown: std::sync::Mutex::new(wacore::runtime::ShutdownNotifier::new()),
+            reader_drain_owners: AtomicU32::new(0),
             protocol_terminal_reason: std::sync::Mutex::new(None),
             #[cfg(feature = "client-lifecycle")]
             lifecycle,
@@ -652,14 +683,20 @@ impl Client {
             node_waiter_count: Arc::new(AtomicUsize::new(0)),
             sent_node_waiters: Arc::new(std::sync::Mutex::new(Vec::new())),
             sent_node_waiter_count: Arc::new(AtomicUsize::new(0)),
-            unique_id: format!("{}.{}", unique_id_bytes[0], unique_id_bytes[1]),
-            id_counter: Arc::new(AtomicU64::new(0)),
+            request_utils: wacore::request::RequestUtils::new(format!(
+                "{}.{}",
+                unique_id_bytes[0], unique_id_bytes[1]
+            )),
             unified_session: crate::unified_session::UnifiedSessionManager::new(),
 
-            signal_cache: Arc::new(cache_config.signal_cache_max_entries.map_or_else(
-                crate::store::signal_cache::SignalStoreCache::new,
-                crate::store::signal_cache::SignalStoreCache::with_max_entries,
-            )),
+            signal_cache: {
+                let signal_cache: Arc<crate::store::signal_cache::SignalStoreCache> =
+                    Arc::new(cache_config.signal_cache_max_entries.map_or_else(
+                        crate::store::signal_cache::SignalStoreCache::new,
+                        crate::store::signal_cache::SignalStoreCache::with_max_entries,
+                    ));
+                signal_cache
+            },
             message_processing_semaphore: std::sync::Mutex::new(MessagePermitSemaphore::drain(
                 offline_drain_permits,
             )),
@@ -688,7 +725,7 @@ impl Client {
             )),
             pending_call_offers: crate::handlers::call::pending_offers::PendingOffers::default(),
             ab_props: Arc::new(wacore::store::ab_props::AbPropsCache::new()),
-            group_cache: std::sync::OnceLock::new(),
+            lazy_caches: std::sync::OnceLock::new(),
 
             connection_generation: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "bench-harness")]
@@ -708,17 +745,26 @@ impl Client {
             #[cfg(test)]
             fail_next_device_list_write: AtomicBool::new(false),
 
-            pending_retries: Arc::new(std::sync::Mutex::new(HashSet::new())),
-
-            history_payload_ids: Arc::new(std::sync::Mutex::new(
-                crate::retry::HistoryPayloadRegistry::default(),
+            pending_retries: Arc::new(std::sync::Mutex::new(
+                crate::retry::PendingRetries::default(),
             )),
+
+            retry_task_permits: Arc::new(async_lock::Semaphore::new(
+                crate::retry::RETRY_TASK_CAPACITY,
+            )),
+
+            retry_task_saturation_drops: AtomicUsize::new(0),
+
+            history_payload_ids: Default::default(),
 
             pending_lid_refreshes: Arc::new(std::sync::Mutex::new(HashSet::new())),
 
             message_retry_counts: cache_config
                 .message_retry_counts
                 .build_with_ttl_on(&runtime),
+
+            #[cfg(feature = "metrics")]
+            diag_recovery: std::sync::OnceLock::new(),
 
             session_recreate_history: cache_config
                 .session_recreate_history
@@ -761,7 +807,7 @@ impl Client {
 
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),
-            app_state_syncing: app_state::SyncInFlight::new(),
+            app_state_syncing: SyncInFlight::new(),
             app_state_send_lock: Mutex::new(()),
             #[cfg(test)]
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
@@ -775,7 +821,8 @@ impl Client {
             offline_sync_completed: AtomicBool::new(false),
             offline_sync_finish_started: AtomicU64::new(0),
             offline_terminal_reported: AtomicU64::new(0),
-            offline_receipt_buffer: std::sync::Mutex::new(Vec::new()),
+            offline_receipt_buffer: Default::default(),
+            offline_receipt_epoch: AtomicU64::new(0),
             inbound_commit_batch: Default::default(),
             history_sync_activity: Arc::new(crate::sync_task::HistorySyncActivity::new()),
             outbound_flush: Arc::new(crate::flush_scope::FlushScope::new()),
@@ -810,8 +857,14 @@ impl Client {
             inbound_durability_hook: inbound_durability_hook
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
-            history_sync_durability_hook: history_sync_durability_hook
-                .map(std::sync::OnceLock::from)
+            history_sync_durability_registration: history_sync_durability_hook
+                .map(|hook| {
+                    std::sync::OnceLock::from(Box::new(
+                        crate::types::history_sync_durability::HistoryDurabilityRegistration::new(
+                            hook,
+                        ),
+                    ))
+                })
                 .unwrap_or_default(),
             history_sync_capture_hook: history_sync_capture_hook
                 .map(std::sync::OnceLock::from)
@@ -859,15 +912,23 @@ impl Client {
             skdm_warm_memo: Cache::builder()
                 .max_capacity(cache_config.group_devices_memo_capacity)
                 .build(),
-            stanza_router: Self::create_stanza_router(),
             unsupported_ib_warnings: AtomicU8::new(0),
             synchronous_ack: false,
+            // The erased arm hands back the caller's own Arc, so accessor
+            // identity and single-box dispatch match the pre-typed layout;
+            // only the direct arms need the forwarding wrapper.
+            #[cfg(feature = "ureq-client")]
+            http_client_erased: match &http_client {
+                crate::http::AnyHttpClient::Erased(inner) => inner.clone(),
+                _ => Arc::new(http_client.clone()),
+            },
             http_client,
             override_version,
             app_version_fallback: std::sync::Mutex::new(None),
             skip_history_sync: AtomicBool::new(false),
             ab_props_fetch: AtomicBool::new(true),
             automatic_presence: AtomicBool::new(true),
+            pq_follow_server: AtomicBool::new(false),
             wanted_pre_key_count: AtomicUsize::new(crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT),
             cache_config: runtime_cache_config,
             self_weak: std::sync::OnceLock::new(),
@@ -888,6 +949,8 @@ impl Client {
         arc.lid_pn_cache
             .attach_topology(Arc::clone(&arc.device_topology));
         let _ = arc.self_weak.set(Arc::downgrade(&arc));
+        // A custom store may hold group data before the first cache read.
+        arc.register_custom_group_cache();
 
         ClientAssembly::new(arc, rx)
     }
@@ -1481,6 +1544,9 @@ impl Client {
         // left it stale for the next connection, misclassifying the next genuine
         // disconnect as intentional and swallowing its Disconnected event.
         let intentional = self.consume_intentional_session_disconnect();
+        // Consumed on every exit, like intentional above: a close cause left
+        // standing would be inherited by the next connection.
+        let (close_cause, stream_error_code) = self.take_close_cause_with_stream_error();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1513,8 +1579,24 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    debug!("Message loop exited gracefully (expected disconnect).");
-                    None
+                    if close_cause != wacore::session_engine::lifecycle::CloseCause::Unmarked
+                        && !self.expected_session_disconnect(Ordering::Relaxed)
+                        && !intentional
+                    {
+                        // The loop exits through the per-connection shutdown
+                        // the stream-error handler or watchdog fired, so
+                        // report it instead of swallowing it, with the
+                        // stream error code when that is what retired it.
+                        Some(match stream_error_code {
+                            Some(code) => DisconnectReason::StreamError {
+                                code: code.map(|code| code.to_string()),
+                            },
+                            None => DisconnectReason::Unknown,
+                        })
+                    } else {
+                        debug!("Message loop exited gracefully (expected disconnect).");
+                        None
+                    }
                 }
                 Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
                     if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
@@ -1545,7 +1627,7 @@ impl Client {
 
         // Dispatch after cleanup so handlers see cleared connection state.
         if let Some(reason) = unexpected_disconnect.clone() {
-            self.core.event_bus.dispatch(Event::Disconnected(
+            self.dispatch_guaranteed_detached(Event::Disconnected(
                 crate::types::events::Disconnected::builder()
                     .reason(reason)
                     .build(),
@@ -2037,6 +2119,7 @@ impl Client {
         self.record_identity_on_current_span("wa.conn.shutdown", module_path!());
         info!("Disconnecting client intentionally.");
         wacore::telemetry::set_connected(false);
+        let _drain = self.defer_reader_cleanup();
         self.publish_terminal_verdict();
         self.shutdown_notifier.notify();
         self.notify_session_state();
@@ -2084,6 +2167,11 @@ impl Client {
             self.close_transport_bounded(&transport).await;
         }
         let signal_settle = self.cleanup_connection_state().await;
+
+        // Shutdown is terminal and logout ends here, so queued offline
+        // device-sync work has no next connection to flush on. Drop it
+        // rather than carry one account's queue into a dead client.
+        self.pending_device_sync.clear_all();
 
         // The write-behind secret drain is detached; a clean exit right after
         // a capture must not lose the only copy. Sealing first degrades any
@@ -2155,6 +2243,7 @@ impl Client {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.cancel_active_scope();
         }
+        let _drain = self.defer_reader_cleanup();
         self.expect_session_disconnect();
 
         self.teardown_for_reconnect().await;
@@ -2166,6 +2255,31 @@ impl Client {
         // releases one backoff of a redial that already failed, which is
         // still the immediate retry the caller asked for.
         self.immediate_reconnect_notifier.notify(usize::MAX);
+    }
+
+    /// Recycle a connection the watchdog declared dead. Unlike
+    /// [`reconnect_immediately`](Self::reconnect_immediately) this is not an
+    /// expected disconnect: the expected flag stays clear and the immediate
+    /// notifier stays silent, so the run loop serves the reconnect backoff
+    /// instead of clearing it. A server that accepts the handshake and then
+    /// silences would otherwise cycle every watchdog period forever with no
+    /// Fibonacci growth — WA Web returns to its retry loop here.
+    pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>, generation: u64) {
+        // The probe that declared this connection dead awaited without
+        // observing shutdown, so by now the reader may already have ended
+        // it — or a newer connection may own the client. Either way this
+        // watchdog's verdict names a connection that is gone: marking the
+        // close cause or tearing down would land on the wrong connection.
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.connection_shutdown_signal().is_fired()
+        {
+            return;
+        }
+        // Before the teardown, so the run loop cannot sample the backoff
+        // while this connection still reads as stable.
+        self.forfeit_stable_connection();
+        self.mark_unexpected_close();
+        self.teardown_for_reconnect().await;
     }
 
     async fn teardown_for_reconnect(self: &Arc<Self>) {
@@ -2654,7 +2768,12 @@ impl Client {
         // Reset dead-socket timestamps so stale values from the previous
         // connection don't trigger an immediate reconnect on the next one.
         self.stats.reset_connection_activity();
-        self.pending_device_sync.clear();
+        // Online device-sync claims die with the connection. Queued offline
+        // work deliberately survives: a flush that failed or never ran
+        // retries on the next connection's flush or the next online arrival
+        // for that user, under the same account (binding is rechecked
+        // there). Terminal shutdown clears the queue instead.
+        self.pending_device_sync.clear_online();
         // The report is stamped with the generation being retired, not the one
         // just installed, so it silences that drain's own stale finisher
         // without claiming the slot the next drain will need.
@@ -2693,7 +2812,7 @@ impl Client {
         drop(terminal_gate);
         // Durable hooks and blocking leases can outlive this socket. Their
         // trackers must remain in the accounting generation until they drop.
-        if self.history_sync_durability_hook.get().is_none() {
+        if self.history_sync_durability_hook().is_none() {
             self.history_sync_activity.reset();
         }
         // Drain all pending IQ waiters so they fail fast with InternalChannelClosed
@@ -3321,6 +3440,7 @@ mod tests {
             Arc::new(crate::transport::mock::MockTransportFactory::new());
         let http_client: Arc<dyn crate::http::HttpClient> =
             Arc::new(crate::test_utils::MockHttpClient);
+        let http_client = crate::http::AnyHttpClient::erased(http_client);
         let cache_config = CacheConfig::default();
 
         let build = || {
@@ -3381,6 +3501,7 @@ mod tests {
     /// the first read.
     struct PendingFrame {
         client: Arc<Client>,
+        transport: Arc<crate::transport::mock::CapturingMockTransport>,
         events: async_channel::Sender<crate::transport::TransportEvent>,
         decoded: Arc<crate::test_utils::TestEventCollector>,
         _raw_nodes: RawNodeLease,
@@ -3416,6 +3537,7 @@ mod tests {
 
             Self {
                 client,
+                transport,
                 events,
                 decoded,
                 _raw_nodes: raw_nodes,
@@ -3432,6 +3554,120 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[tokio::test]
+    async fn a_frame_during_shutdown_cannot_cancel_a_queued_receipt() {
+        let fixture = PendingFrame::new().await;
+        assert_receipt_drained_before_cleanup(&fixture, async {
+            assert_eq!(
+                fixture.client.shutdown().await.outbound,
+                DrainOutcome::Completed
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_during_immediate_reconnect_cannot_cancel_a_queued_receipt() {
+        let fixture = PendingFrame::new().await;
+        assert_receipt_drained_before_cleanup(&fixture, fixture.client.reconnect_immediately())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn canceling_one_disconnect_does_not_interrupt_another_drain() {
+        let fixture = PendingFrame::new().await;
+        let client = &fixture.client;
+        assert_receipt_drained_before_cleanup(&fixture, async {
+            let mut shutdown = std::pin::pin!(client.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            {
+                let mut reconnect = std::pin::pin!(client.reconnect_immediately());
+                assert!(futures::poll!(reconnect.as_mut()).is_pending());
+            }
+            assert!(!client.connection_shutdown_signal().is_fired());
+            assert_eq!(shutdown.await.outbound, DrainOutcome::Completed);
+        })
+        .await;
+    }
+
+    async fn assert_receipt_drained_before_cleanup(
+        fixture: &PendingFrame,
+        disconnect: impl Future<Output = ()>,
+    ) {
+        use crate::types::message::{MessageInfo, MessageSource};
+
+        let client = &fixture.client;
+        let peer = Jid::pn("15550000001");
+        let mut receipt =
+            client.wait_for_sent_node(NodeFilter::tag("receipt").attr("id", "queued"));
+        client.ack_received_message(&Arc::new(MessageInfo {
+            id: "queued".into(),
+            source: MessageSource {
+                chat: peer.clone(),
+                sender: peer,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+
+        // Start the drain, then read the queued frame before the single-thread
+        // runtime can poll the receipt worker.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(biased; disconnect, client.drive_connection_with_outcome())
+        })
+        .await
+        .expect("the reader and disconnect must finish");
+        assert_eq!(fixture.decoded_tags(), ["ib"]);
+        assert_eq!(fixture.transport.sent_count(), 2, "fixture and receipt");
+        let node = crate::test_utils::decode_sent_iq(&fixture.transport, 1).await;
+        assert_eq!(node.tag(), "receipt");
+        assert_eq!(
+            node.get().attrs().optional_string("id").as_deref(),
+            Some("queued")
+        );
+        assert!(receipt.try_recv().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn canceling_the_last_local_drain_releases_the_reader() {
+        let fixture = PendingFrame::new().await;
+        let client = &fixture.client;
+        let _in_flight = client.outbound_flush.try_track().unwrap();
+        let mut reader = std::pin::pin!(client.drive_connection_with_outcome());
+        {
+            let mut shutdown = std::pin::pin!(client.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            assert!(futures::poll!(reader.as_mut()).is_pending());
+            assert_eq!(fixture.decoded_tags(), ["ib"]);
+            {
+                let mut other = std::pin::pin!(client.shutdown());
+                assert!(futures::poll!(other.as_mut()).is_pending());
+            }
+            assert!(!client.connection_shutdown_signal().is_fired());
+        }
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("canceled shutdown stranded the reader");
+    }
+
+    #[tokio::test]
+    async fn a_protocol_disconnect_does_not_inherit_a_previous_drain() {
+        let fixture = PendingFrame::new().await;
+        let old_drain = fixture.client.defer_reader_cleanup();
+        fixture.client.reset_connection_shutdown();
+        drop(old_drain);
+        assert!(!fixture.client.connection_shutdown_signal().is_fired());
+
+        fixture.client.expect_session_disconnect();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.client.drive_connection_with_outcome(),
+        )
+        .await
+        .expect("an expected protocol exit must not wait on a local drain");
+        assert_eq!(fixture.decoded_tags(), ["ib"]);
     }
 
     /// The symptom this contract exists for: the connection is up, the server's
@@ -3505,6 +3741,213 @@ mod tests {
             client.protocol_terminal_reason.lock().unwrap().clone(),
             None
         );
+    }
+
+    /// A responsive peer does not rescue a rate-limited session. Two 429
+    /// frames arrive in one batch, as a peer that keeps sending would deliver
+    /// them: the first retires the socket through the normal shutdown path,
+    /// the second is never processed, and the driven connection ends at once
+    /// with the penalty paid exactly once.
+    #[tokio::test]
+    async fn a_rate_limited_stream_error_ends_the_driven_connection() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(collector.clone())
+            .detach();
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        let before = client.reconnect_errors(Ordering::Relaxed);
+        for _ in 0..2 {
+            client
+                .send_node(NodeBuilder::new("stream:error").attr("code", "429").build())
+                .await
+                .expect("the rate-limit fixture frame must reach the mock transport");
+        }
+        assert_eq!(
+            transport.sent_count(),
+            2,
+            "each send waits for its write, so both frames are captured"
+        );
+        let mut batch = bytes::BytesMut::new();
+        for frame in transport.sent() {
+            batch.extend_from_slice(&frame);
+        }
+        let (events, receiver) = async_channel::bounded(2);
+        *client.transport_events.lock().await = Some(receiver);
+        events
+            .send(crate::transport::TransportEvent::DataReceived(batch.into()))
+            .await
+            .expect("the fixture channel must accept the rate-limit batch");
+
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            client
+                .connection_for_test()
+                .read_until_disconnected_with_outcome(),
+        )
+        .await
+        .expect("a 429 must end the driven connection without waiting for the peer");
+
+        assert_eq!(
+            end.unexpected,
+            Some(DisconnectReason::StreamError {
+                code: Some("429".to_string()),
+            })
+        );
+        assert_eq!(end.terminal_reason, None);
+        assert!(!client.is_socket_connected(), "cleanup retires the socket");
+        assert!(!client.is_logged_in());
+        assert!(!client.is_terminal(), "429 keeps the session reconnectable");
+        assert!(
+            client.session_state.load(Ordering::Relaxed),
+            "429 keeps auto-reconnect enabled"
+        );
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "429 owes its reconnect backoff"
+        );
+        assert_eq!(
+            client.reconnect_errors(Ordering::Relaxed),
+            before + 5,
+            "repeated 429 frames on one connection pay the penalty once"
+        );
+        assert!(
+            client.backoff_penalty_pending(Ordering::Relaxed),
+            "the rate-limit penalty stays pending for the supervisor backoff"
+        );
+        let events = collector.events();
+        let stream_errors: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::StreamError(stream_error) => Some(stream_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stream_errors.len(),
+            1,
+            "only the first 429 in the batch is processed, got {events:?}"
+        );
+        assert_eq!(stream_errors[0].code, "429");
+        let disconnects: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::Disconnected(disconnected) => Some(disconnected),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            disconnects.len(),
+            1,
+            "the driven connection reports its unexpected end once, got {events:?}"
+        );
+        assert_eq!(
+            disconnects[0].reason,
+            DisconnectReason::StreamError {
+                code: Some("429".to_string()),
+            }
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(**event, Event::LoggedOut(_) | Event::StreamReplaced(_))),
+            "429 is neither a logout nor a replacement, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_stream_errors_report_stream_error_disconnect_reason_and_event() {
+        let cases = [
+            (
+                NodeBuilder::new("stream:error").attr("code", "503").build(),
+                "503",
+                Some("503"),
+            ),
+            (
+                NodeBuilder::new("stream:error").attr("code", "500").build(),
+                "500",
+                Some("500"),
+            ),
+            (
+                NodeBuilder::new("stream:error")
+                    .children([NodeBuilder::new("xml-not-well-formed").build()])
+                    .build(),
+                "",
+                None,
+            ),
+        ];
+
+        for (node, expected_event_code, expected_reason_code) in cases {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(collector.clone())
+                .detach();
+            client.set_logged_in_for_test(true, Ordering::Relaxed);
+            client
+                .send_node(node)
+                .await
+                .expect("stream error fixture frame must reach mock transport");
+            let frame = transport
+                .sent()
+                .into_iter()
+                .next()
+                .expect("mock transport must capture the frame");
+            let (events_tx, receiver) = async_channel::bounded(2);
+            *client.transport_events.lock().await = Some(receiver);
+            events_tx
+                .send(crate::transport::TransportEvent::DataReceived(frame))
+                .await
+                .expect("fixture channel must accept the stream error frame");
+
+            let end = tokio::time::timeout(
+                Duration::from_secs(5),
+                client
+                    .connection_for_test()
+                    .read_until_disconnected_with_outcome(),
+            )
+            .await
+            .expect("closing stream error must end the driven connection");
+
+            let expected_reason = DisconnectReason::StreamError {
+                code: expected_reason_code.map(str::to_string),
+            };
+            assert_eq!(end.unexpected, Some(expected_reason.clone()));
+            assert_eq!(end.terminal_reason, None);
+
+            let events = collector.events();
+            let stream_errors: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &**event {
+                    Event::StreamError(stream_error) => Some(stream_error),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                stream_errors.len(),
+                1,
+                "expected one StreamError for {expected_reason_code:?}, got {events:?}"
+            );
+            assert_eq!(stream_errors[0].code, expected_event_code);
+
+            let disconnects: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &**event {
+                    Event::Disconnected(disconnected) => Some(disconnected),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                disconnects.len(),
+                1,
+                "expected one Disconnected for {expected_reason_code:?}, got {events:?}"
+            );
+            assert_eq!(disconnects[0].reason, expected_reason);
+        }
     }
 
     #[tokio::test]
@@ -3747,6 +4190,64 @@ mod tests {
                 timeout: waited,
             } if waited == timeout
         ));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_publication_cannot_mark_replacement_ready() {
+        let client = crate::test_utils::create_test_client().await;
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        client.set_connected_for_test(true);
+        let first = client
+            .claim_session_authentication()
+            .expect("first authentication claim");
+        let stale_generation = first.generation().get();
+        assert!(client.admit_session_authentication(first));
+        // The stale finisher passed its announcement check here.
+        assert!(client.still_announceable(stale_generation));
+
+        let mut survivor = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
+        let mut cancelled = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
+        assert!(futures::poll!(survivor.as_mut()).is_pending());
+        assert!(futures::poll!(cancelled.as_mut()).is_pending());
+        drop(cancelled);
+
+        // Cleanup retires the first generation and a replacement admits.
+        client.invalidate_session_authentication();
+        client.advance_session_generation();
+        let replacement = client
+            .claim_session_authentication()
+            .expect("replacement authentication claim");
+        let current_generation = replacement.generation().get();
+        assert!(client.admit_session_authentication(replacement));
+
+        // The descheduled finisher publishes now, for its own generation.
+        client.publish_connected(stale_generation);
+        assert!(!client.is_session_ready());
+        assert!(futures::poll!(survivor.as_mut()).is_pending());
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| matches!(&***event, Event::Connected(_)))
+                .count(),
+            0
+        );
+
+        client.publish_connected(current_generation);
+        assert!(client.is_session_ready());
+        assert!(matches!(
+            futures::poll!(survivor.as_mut()),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| matches!(&***event, Event::Connected(_)))
+                .count(),
+            1
+        );
     }
 
     fn assert_logout_shutdown(client: &Client, report: &LogoutReport) {
@@ -4861,7 +5362,7 @@ mod tests {
         tokio::task::yield_now().await;
         crate::test_utils::wait_for_notifier_listeners(&client.connected_notifier, 1).await;
         assert!(!waiter.is_finished());
-        client.publish_connected();
+        client.publish_connected(client.connection_generation.load(Ordering::SeqCst));
         waiter.await.unwrap().unwrap();
         assert!(client.is_session_ready());
         client.wait_for_socket_ready(Duration::ZERO).await.unwrap();
@@ -5904,6 +6405,49 @@ mod tests {
     /// and the loop is parked at the cap: a host watchdog or a user's
     /// "Reconnect" lands there after any long outage. With nothing to tear
     /// down, only the backoff racing the request can keep that promise.
+    /// The watchdog's recycle is a failure, not an expected disconnect:
+    /// marking it expected would clear the backoff and let a
+    /// handshake-then-silence server cycle at watchdog period forever.
+    #[tokio::test]
+    async fn watchdog_recycle_does_not_mark_the_disconnect_expected() {
+        let client = crate::test_utils::create_test_client().await;
+        client.set_authenticated_at_for_test(wacore::time::Instant::now());
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        client.recycle_connection_unexpected(generation).await;
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "watchdog recycle must leave the reconnect backoff in place"
+        );
+        assert_eq!(
+            client.authenticated_at_for_test(),
+            None,
+            "a silenced connection must not read as stable uptime"
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected,
+            "watchdog recycle must report as an unexpected disconnect"
+        );
+        assert_eq!(
+            client.take_close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "the close cause is consumed, not inherited by the next connection"
+        );
+        // A watchdog verdict for a retired generation marks nothing.
+        client
+            .recycle_connection_unexpected(generation.wrapping_add(1))
+            .await;
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "a stale watchdog must not mark the next connection"
+        );
+    }
+
     #[tokio::test]
     async fn reconnect_immediately_interrupts_the_reconnect_backoff() {
         let client = crate::test_utils::create_test_client().await;
@@ -6133,6 +6677,55 @@ mod tests {
             client.transport.lock().await.is_none(),
             "cleanup owns the teardown and must leave the slot free"
         );
+    }
+
+    /// The stream-error handler retires the socket through a detached close,
+    /// so that close needs the same deadline as every other bounded close. A
+    /// second cleanup close cannot bound the first one, because the sink is
+    /// already gone by then. The handler still signals shutdown at once, and
+    /// the parked transport is dropped when the deadline passes, with the
+    /// release sender still held so only the timeout can have ended it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_error_close_is_bounded_by_the_close_deadline() {
+        let client = crate::test_utils::create_test_client().await;
+        let (transport, entered_rx, release_tx, closes) = parked_transport();
+        let parked = Arc::downgrade(&transport);
+        *client.transport.lock().await = Some(transport);
+
+        let error = NodeBuilder::new("stream:error").attr("code", "429").build();
+        client.handle_stream_error(&error.as_node_ref()).await;
+        assert!(
+            client.connection_shutdown_signal().is_fired(),
+            "the handler signals shutdown without waiting for the close"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the detached close must start")
+            .expect("the observer channel must stay open");
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+
+        // The slot is the only strong reference outside the detached task.
+        let taken = client.transport.lock().await.take();
+        drop(taken);
+        assert!(
+            parked.upgrade().is_some(),
+            "the parked close still owns the transport before the deadline"
+        );
+
+        tokio::time::advance(Client::TRANSPORT_CLOSE_TIMEOUT).await;
+        for _ in 0..100 {
+            if parked.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            parked.upgrade().is_none(),
+            "the close deadline drops the parked transport even though \
+             the release sender is still held"
+        );
+        drop(release_tx);
     }
 
     /// Same for the user-facing path: `shutdown()` closes the socket and hands a cleared

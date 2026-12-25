@@ -96,8 +96,6 @@ pub struct CategorizedEncNodes<'a> {
     pub has_ordering_violation: bool,
 }
 
-use crate::protocol::retry::MAX_RETRY_COUNT as MAX_DECRYPT_RETRIES;
-
 /// Categorize the `<enc>` child nodes of a message stanza into session (1:1)
 /// and group (sender-key) buckets.
 ///
@@ -115,13 +113,9 @@ pub fn categorize_enc_nodes<'a>(enc_nodes: &[&'a Node]) -> CategorizedEncNodes<'
     let mut has_hide_fail = false;
 
     for &enc_node in enc_nodes {
-        // Parse sender retry count (WA Web: e.maybeAttrInt("count") ?? 0)
-        // Clamp to MAX_DECRYPT_RETRIES to prevent u64->u8 truncation.
-        let retry_count = enc_node
-            .attrs()
-            .optional_u64("count")
-            .map(|c| c.min(MAX_DECRYPT_RETRIES as u64) as u8)
-            .unwrap_or(0);
+        let retry_count = crate::protocol::retry::parse_sender_retry_count(
+            enc_node.attrs().optional_string("count").as_deref(),
+        );
         max_retry_count = max_retry_count.max(retry_count);
 
         // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide")
@@ -149,7 +143,10 @@ pub fn categorize_enc_nodes<'a>(enc_nodes: &[&'a Node]) -> CategorizedEncNodes<'
             }
         };
 
-        let padding_version = enc_node.attrs().optional_u64("v").unwrap_or(2) as u8;
+        // An out-of-range `v` must not wrap into 3, which skips PKCS unpadding.
+        // Values that do not fit in a u8 fall back to the default of 2.
+        let padding_version =
+            u8::try_from(enc_node.attrs().optional_u64("v").unwrap_or(2)).unwrap_or(2);
 
         match EncType::from_wire(enc_type_str.as_ref()) {
             Some(et @ (EncType::PreKeyMessage | EncType::Message)) => {
@@ -437,11 +434,15 @@ mod tests {
 
     #[test]
     fn test_categorize_retry_count_clamped() {
-        let node = make_enc_node_with_attrs("msg", b"c", Some(100), None, None);
-        let nodes: Vec<&Node> = vec![&node];
+        use crate::protocol::retry::MAX_RETRY_COUNT;
 
-        let result = categorize_enc_nodes(&nodes);
-        assert_eq!(result.max_retry_count, MAX_DECRYPT_RETRIES);
+        for count in ["5", "100", "18446744073709551616"] {
+            let mut node = make_enc_node("msg", b"c");
+            node.attrs.insert("count", count);
+            let result = categorize_enc_nodes(&[&node]);
+            assert_eq!(result.max_retry_count, MAX_RETRY_COUNT, "{count}");
+            assert_eq!(result.session_enc[0].retry_count, MAX_RETRY_COUNT);
+        }
     }
 
     #[test]
@@ -478,6 +479,21 @@ mod tests {
 
         let result = categorize_enc_nodes(&nodes);
         assert_eq!(result.session_enc[0].padding_version, 2);
+    }
+
+    #[test]
+    fn out_of_range_padding_version_does_not_alias_version_3() {
+        // 259 narrows to 3 as a u8, and version 3 skips PKCS unpadding.
+        let overflow = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(259));
+        let version_3 = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(3));
+        let in_range = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(255));
+        let group = make_enc_node_with_attrs("skmsg", b"cipher", None, None, Some(515));
+        let nodes: Vec<&Node> = vec![&overflow, &version_3, &in_range, &group];
+        let result = categorize_enc_nodes(&nodes);
+        assert_eq!(result.session_enc[0].padding_version, 2);
+        assert_eq!(result.session_enc[1].padding_version, 3);
+        assert_eq!(result.session_enc[2].padding_version, 255);
+        assert_eq!(result.group_enc[0].padding_version, 2);
     }
 
     #[test]

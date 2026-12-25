@@ -22,6 +22,9 @@ use std::sync::OnceLock;
 
 const SEGMENTS: usize = 3;
 const SEGMENT_BITS: usize = 86;
+// Each verification rebuilds one table per segment. Width four trades a
+// few more nonzero digits for half as many temporary points.
+const SEGMENT_WINDOW: usize = 4;
 
 /// Affine `2^86 A` and `2^172 A` of a verifying key `A`, as the little-endian
 /// words of their canonical `x` and `y`, filled by its second verification.
@@ -163,12 +166,11 @@ fn shifted_points(point: &EdwardsPoint) -> [EdwardsPoint; SEGMENTS - 1] {
     })
 }
 
-/// Fills `multiples` with `first`, `3 first`, `5 first`, ...
+/// Extend the initial cached point with its remaining odd multiples.
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 fn odd_multiples(first: ExtendedPoint, multiples: &mut [CachedPoint]) {
     let double = first.double();
-    multiples[0] = CachedPoint::from(first);
     for i in 0..multiples.len() - 1 {
         multiples[i + 1] = CachedPoint::from(&double + &multiples[i]);
     }
@@ -219,14 +221,14 @@ unsafe fn mul_prepared_avx2(
     };
     let tables = [point, &shifted[0], &shifted[1]].map(|point| {
         let first = ExtendedPoint::from(*point);
-        let mut multiples = [CachedPoint::from(first); 8];
+        let mut multiples = [CachedPoint::from(first); 1 << (SEGMENT_WINDOW - 2)];
         odd_multiples(first, &mut multiples);
-        NafLookupTable5(multiples)
+        multiples
     });
     // Both NAFs are at most 254 digits; the padding keeps the last segment's
     // indices in bounds.
     let mut a_naf = [0; SEGMENTS * SEGMENT_BITS];
-    a_naf[..256].copy_from_slice(&a.non_adjacent_form(5));
+    a_naf[..256].copy_from_slice(&a.non_adjacent_form(SEGMENT_WINDOW));
     let mut b_naf = [0; SEGMENTS * SEGMENT_BITS];
     b_naf[..256].copy_from_slice(&b.non_adjacent_form(8));
     let mut result = ExtendedPoint::identity();
@@ -241,7 +243,7 @@ unsafe fn mul_prepared_avx2(
         for j in 0..SEGMENTS {
             let digit = a_naf[j * SEGMENT_BITS + i];
             if digit != 0 {
-                result = &result + &signed_multiple(&tables[j].0, digit);
+                result = &result + &signed_multiple(&tables[j], digit);
             }
             let digit = b_naf[j * SEGMENT_BITS + i];
             if digit != 0 {

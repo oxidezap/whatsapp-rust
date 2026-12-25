@@ -53,14 +53,70 @@ const PAIR_CODE_IV_SIZE: usize = 16;
 /// Excludes 0, I, O, U to prevent visual confusion.
 const CROCKFORD_ALPHABET: &[u8; 32] = b"123456789ABCDEFGHJKLMNPQRSTVWXYZ";
 
+/// SHA-256 initial state (FIPS 180-4 §5.3.3), the state before any block is
+/// absorbed.
+const SHA256_INITIAL_STATE: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// The SHA-256 state after absorbing one HMAC pad block (`key XOR pad`,
+/// zero-padded to the 64-byte block size). Keys longer than the block size
+/// are hashed first, per RFC 2104.
+fn hmac_pad_state(password: &[u8], pad: u8) -> [u32; 8] {
+    use sha2::Digest as _;
+    let mut block = [pad; 64];
+    if password.len() > 64 {
+        for (slot, byte) in block.iter_mut().zip(Sha256::digest(password).iter()) {
+            *slot ^= byte;
+        }
+    } else {
+        for (slot, byte) in block.iter_mut().zip(password.iter()) {
+            *slot ^= byte;
+        }
+    }
+    let mut state = SHA256_INITIAL_STATE;
+    sha2::block_api::compress256(&mut state, &[block]);
+    state
+}
+
+/// HMAC-SHA256 of a 32-byte message given the pre-absorbed pad states: the
+/// inner hash is the ipad block plus the message (96 bytes total), the outer
+/// is the opad block plus the inner digest (also 96 bytes), so each side is
+/// exactly one compression with fixed padding.
+fn hmac_sha256_32(inner_state: [u32; 8], outer_state: [u32; 8], message: &[u8; 32]) -> [u8; 32] {
+    fn finish(mut state: [u32; 8], message: &[u8; 32]) -> [u8; 32] {
+        let mut block = [0u8; 64];
+        block[..32].copy_from_slice(message);
+        block[32] = 0x80;
+        // 96 bytes absorbed in total (pad block + message), in bits.
+        block[56..].copy_from_slice(&768u64.to_be_bytes());
+        sha2::block_api::compress256(&mut state, &[block]);
+        let mut out = [0u8; 32];
+        let (slots, _) = out.as_chunks_mut::<4>();
+        for (slot, word) in slots.iter_mut().zip(state.iter()) {
+            *slot = word.to_be_bytes();
+        }
+        out
+    }
+    finish(outer_state, &finish(inner_state, message))
+}
+
 /// RFC 2898 PBKDF2 using HMAC-SHA256. Replaces the `pbkdf2` crate dependency
 /// which hasn't released a digest 0.11-compatible stable version yet.
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: u32, output: &mut [u8]) {
     use hmac::KeyInit as _;
-    // Derive the HMAC key schedule (ipad/opad) once and clone that keyed state
-    // per use. `new_from_slice` re-absorbs the padded key (2 SHA-256 blocks)
-    // on every call, which is wasted work repeated across all PBKDF2 rounds.
+    // The first round of each block hashes `salt || block_index`, whose length
+    // varies, so it goes through the general HMAC. Every later round hashes
+    // the previous 32-byte output, which is fixed-shape: pre-absorbing the
+    // ipad/opad blocks once and running the two compressions directly skips
+    // the Digest buffer/padding machinery and the keyed-state clone per round.
+    // At 131,072 rounds that overhead dominated — in unoptimized builds it
+    // pushed a single derivation past the pair-code tests' 5 s wire deadline
+    // under parallel test load (sha2 0.11.3 made the general path slower
+    // still), and it roughly halves release derivation time too.
     let keyed = Hmac::<Sha256>::new_from_slice(password).expect("HMAC accepts any key length");
+    let inner_state = hmac_pad_state(password, 0x36);
+    let outer_state = hmac_pad_state(password, 0x5c);
     for (i, chunk) in output.chunks_mut(32).enumerate() {
         let mut u = {
             let mut mac = keyed.clone();
@@ -71,9 +127,7 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: u32, output: &mut [u
         };
         chunk.copy_from_slice(&u[..chunk.len()]);
         for _ in 1..rounds {
-            let mut mac = keyed.clone();
-            mac.update(&u);
-            u = mac.finalize().into_bytes().into();
+            u = hmac_sha256_32(inner_state, outer_state, &u);
             for (a, b) in chunk.iter_mut().zip(u.iter()) {
                 *a ^= b;
             }
@@ -849,8 +903,8 @@ mod tests {
     use super::*;
     use wacore_binary::NodeContent;
 
-    /// The keyed-clone PBKDF2 must produce byte-identical output to the original
-    /// form that re-ran `new_from_slice` every round.
+    /// The pre-absorbed-pad PBKDF2 must produce byte-identical output to the
+    /// straightforward form that re-runs `new_from_slice` every round.
     #[test]
     fn test_pbkdf2_matches_per_iteration_reference() {
         use hmac::{KeyInit as _, Mac as _};
@@ -882,6 +936,7 @@ mod tests {
             (b"pw", b"NaCl", 100, 64),              // multi-block output
             (b"", b"", 50, 16),                     // empty pw/salt, partial chunk
             (&[0xffu8; 40], &[0x01u8; 13], 33, 48), // long key, odd lengths
+            (&[0xa5u8; 100], b"salt", 33, 32),      // key over block size: hashed first
         ];
         for &(pw, salt, rounds, len) in cases {
             let mut got = vec![0u8; len];

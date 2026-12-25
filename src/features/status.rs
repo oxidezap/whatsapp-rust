@@ -355,9 +355,14 @@ mod tests {
                 .await;
             let revoked = status.revoke(target.clone(), &[], options.clone()).await;
             for result in [posted, revoked] {
-                assert!(
-                    matches!(result, Err(SendError::InvalidRequest(ref message)) if message.contains("no recipients"))
-                );
+                assert!(matches!(
+                    result,
+                    Err(SendError::InvalidRequest(
+                        crate::error::InvalidSendRequest::EmptyField(
+                            crate::error::EmptyField::NoStatusRecipients
+                        )
+                    ))
+                ));
             }
             // Privacy never synthesizes or filters this explicit list: both
             // paths proceed to the same identity check, not an audience error.
@@ -376,8 +381,14 @@ mod tests {
         let collision =
             StatusSendOptions::default().with_stanza_id(StanzaId::from_message_id(&target));
         assert!(matches!(
-            status.revoke(target, &[Jid::pn("15550000001")], collision).await,
-            Err(SendError::InvalidRequest(ref message)) if message.contains("must differ")
+            status
+                .revoke(target, &[Jid::pn("15550000001")], collision)
+                .await,
+            Err(SendError::InvalidRequest(
+                crate::error::InvalidSendRequest::InvalidArgument(
+                    crate::error::InvalidArgument::RevokeStanzaIdMustDiffer
+                )
+            ))
         ));
         assert!(status.audience().is_none());
     }

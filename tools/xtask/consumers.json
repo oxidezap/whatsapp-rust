@@ -331,10 +331,10 @@
         ],
         "mode": "build",
         "features": [
-          "sdk",
           "requests"
         ],
-        "release": true
+        "release": true,
+        "bin": "requests_probe"
       },
       {
         "lanes": [

@@ -1,6 +1,7 @@
 //! 1:1 (DM) stanza preparation and DM retry stanzas.
 
 use super::*;
+use std::future::Future;
 
 fn is_exact_dm_sender_device(device_jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
     (device_jid.is_same_user_as(own_jid) && device_jid.device == own_jid.device)
@@ -227,17 +228,64 @@ pub struct DmStanzaRequest<'a> {
     /// neither the device list nor its phash is rebuilt here.
     pub devices: &'a ResolvedDmDevices,
     pub pre_encoded: Option<&'a [u8]>,
+    /// Encrypt each LID device in its PQ session when it has one. Set only
+    /// for a 1:1 chat with PQ 1:1 messaging on; the host creates the PQ
+    /// sessions before the fan-out.
+    pub pq_fanout: bool,
+}
+
+pub fn prepare_dm_stanza(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, false)
+}
+
+/// Prepare a DM stanza whose recipient copy uses a dedicated wrapped message
+/// (e.g. `SecretEncryptedMessage` for WASA bot sends), while own companion
+/// devices still receive the standard `DeviceSentMessage`.
+pub fn prepare_dm_stanza_with_recipient_plaintext(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+    recipient_plaintext: Option<Vec<u8>>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        recipient_plaintext,
+        false,
+    )
+}
+
+/// Prepare a device-list resend to an existing chat, including a delta
+/// containing only the sender's linked devices.
+#[doc(hidden)]
+pub fn prepare_dm_resend_stanza(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, true)
 }
 
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(name = "wa.send.dm_prepare", level = "debug", skip_all, err(Debug))
 )]
-pub async fn prepare_dm_stanza(
+async fn prepare_dm_stanza_inner(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
+    recipient_plaintext_override: Option<Vec<u8>>,
+    allow_own_only: bool,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
     sender_role.validate()?;
@@ -253,6 +301,7 @@ pub async fn prepare_dm_stanza(
         extra_nodes: extra_stanza_nodes,
         devices: resolved_devices,
         pre_encoded,
+        pq_fanout,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -286,11 +335,6 @@ pub async fn prepare_dm_stanza(
         None => generate_reporting_token(message, request_id, own_jid, to_jid, existing_secret),
     };
 
-    // The reporting token's MessageContextInfo (message_secret + version) is spliced
-    // straight onto the encoded plaintexts instead of deep-cloning the whole message
-    // via prepare_message_with_context just to attach two fields.
-    let extra_context = reporting_result.as_ref().map(reporting_context_info);
-
     // The set arrives partitioned (sender excluded) so phash reflects the actual
     // sent set and the own-device plaintext can be skipped when there's nothing
     // to send it to.
@@ -316,19 +360,53 @@ pub async fn prepare_dm_stanza(
     // account with nothing else linked), the DSM plaintext would be built only to
     // go unused, so encode just the recipient. The mci-hoist path re-encodes via
     // `encode_dm_plaintexts` (see `shared_content`).
+    let used_override = recipient_plaintext_override.is_some();
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
-    } = match &shared_content {
-        Some(content) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
-            recipient: MessageUtils::pad_with_context_from_encoded(content, extra_context.as_ref()),
-            own_devices: Vec::new(),
-        },
-        Some(content) => {
-            MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
+    } = {
+        // Only encoding needs the reporting context. Keep it out of both fan-out awaits.
+        let extra_context = reporting_result.as_ref().map(reporting_context_info);
+        match (recipient_plaintext_override, &shared_content) {
+            (Some(plaintext), _) => {
+                let own_devices = if own_other_devices.is_empty() {
+                    Vec::new()
+                } else if let Some(content) = &shared_content {
+                    MessageUtils::own_device_plaintext_from_encoded(
+                        content,
+                        extra_context.as_ref(),
+                        to_jid,
+                    )
+                } else {
+                    MessageUtils::encode_own_device_plaintext(
+                        message,
+                        extra_context.as_ref(),
+                        to_jid,
+                    )
+                };
+                crate::messages::DmPlaintexts {
+                    recipient: MessageUtils::pad_message_v2(plaintext),
+                    own_devices,
+                }
+            }
+            (None, Some(content)) if own_other_devices.is_empty() => {
+                crate::messages::DmPlaintexts {
+                    recipient: MessageUtils::pad_with_context_from_encoded(
+                        content,
+                        extra_context.as_ref(),
+                    ),
+                    own_devices: Vec::new(),
+                }
+            }
+            (None, Some(content)) => {
+                MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
+            }
+            (None, None) => {
+                MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid)
+            }
         }
-        None => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
     };
+    drop(shared_content);
 
     let mut participant_nodes = Vec::with_capacity(total_devices);
     let mut includes_prekey_message = false;
@@ -358,6 +436,7 @@ pub async fn prepare_dm_stanza(
             mediatype,
             &mut participant_nodes,
             recipient_addresses,
+            pq_fanout,
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -379,10 +458,9 @@ pub async fn prepare_dm_stanza(
             )
             .into());
         }
-    } else if !to_jid.matches_user_or_lid(own_jid, own_lid) {
-        // No recipient half at all. For a self-chat that is the normal shape
-        // (every resolved device is ours, and the own-devices copy IS the
-        // message); for anyone else the fan-out lost them.
+    } else if !to_jid.matches_user_or_lid(own_jid, own_lid)
+        && (!allow_own_only || own_other_devices.is_empty())
+    {
         return Err(NoRecipientDeviceError::Unresolved.into());
     }
 
@@ -397,16 +475,15 @@ pub async fn prepare_dm_stanza(
             mediatype,
             &mut participant_nodes,
             own_addresses,
+            pq_fanout,
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
         unreached_devices.extend(summary.dropped_devices);
     }
 
-    // Only reachable for a self-chat now (the recipient half returns above):
-    // every own device failed, and an empty <participants> would silently drop
-    // the message. WA Web's encryptAndSendUserMsg rejects an empty success set
-    // too, though it does not distinguish the two halves.
+    // An own-device-only fan-out still needs a ciphertext before publishing
+    // the stanza. WA Web's encryptAndSendUserMsg also rejects an empty success set.
     if participant_nodes.is_empty() && total_devices > 0 {
         return Err(DmStanzaError::NoOwnDevice(total_devices));
     }
@@ -468,7 +545,11 @@ pub async fn prepare_dm_stanza(
         recipient_fanout,
         unreached_devices,
         phash,
-        message_secret: reporting_result.map(|r| r.message_secret),
+        message_secret: if used_override && existing_secret.is_none() {
+            None
+        } else {
+            reporting_result.map(|r| r.message_secret)
+        },
     })
 }
 
@@ -550,7 +631,16 @@ pub struct PairwiseRetryRequest<'a> {
     /// Canonical, unpadded protobuf bytes for `message`, when the caller already
     /// encoded it for persistence or another stanza. Reusing them avoids a
     /// second tree walk and allocation before padding.
+    ///
+    /// Direct `wacore` callers retransmitting a direct message to one of the
+    /// account's own devices should pass the output of
+    /// [`crate::messages::MessageUtils::encode_own_device_wire_bytes`] here
+    /// while keeping `message` unwrapped so stanza and media classification
+    /// match the initial send.
     pub pre_encoded: Option<&'a [u8]>,
+    /// Encrypt in the device's PQ session (`<enc session_type="pq">`). Only
+    /// a LID device has one; any other device uses its classic session.
+    pub pq_session: bool,
 }
 
 #[derive(thiserror::Error)]
@@ -573,7 +663,7 @@ pub enum PairwiseRetryError {
     #[error("retry message ID must not be empty")]
     MissingMessageId,
     #[error(
-        "retry count {0} must be in 1..{max}",
+        "retry count {0} must be below {max}",
         max = crate::protocol::retry::MAX_RETRY_COUNT
     )]
     InvalidRetryCount(u8),
@@ -680,6 +770,20 @@ where
     S: crate::libsignal::protocol::SessionStore,
     I: crate::libsignal::protocol::IdentityKeyStore,
 {
+    prepare_pairwise_retry_stanza_guarded(session_store, identity_store, request, role, None).await
+}
+
+pub async fn prepare_pairwise_retry_stanza_guarded<S, I>(
+    session_store: &mut S,
+    identity_store: &mut I,
+    request: PairwiseRetryRequest<'_>,
+    role: SenderIdentityRole,
+    guard: Option<crate::libsignal::protocol::PairwiseEncryptGuard<'_>>,
+) -> Result<Node, PairwiseRetryError>
+where
+    S: crate::libsignal::protocol::SessionStore,
+    I: crate::libsignal::protocol::IdentityKeyStore,
+{
     role.validate()?;
     let PairwiseRetryRequest {
         destination,
@@ -690,11 +794,15 @@ where
         account,
         edit,
         pre_encoded,
+        pq_session,
     } = request;
     if message_id.is_empty() {
         return Err(PairwiseRetryError::MissingMessageId);
     }
-    if !(1..crate::protocol::retry::MAX_RETRY_COUNT).contains(&retry_count) {
+    // `0` is WA Web's missing-attribute count and resends like any other
+    // admitted receipt count; the public retransmission API keeps its own
+    // stricter 1.. check before reaching this builder.
+    if retry_count >= crate::protocol::retry::MAX_RETRY_COUNT {
         return Err(PairwiseRetryError::InvalidRetryCount(retry_count));
     }
     validate_pairwise_retry_route(&destination, &encryption_jid)?;
@@ -703,7 +811,11 @@ where
         Some(content) => MessageUtils::pad_with_context_from_encoded(content, None),
         None => MessageUtils::encode_and_pad(message),
     };
-    let signal_address = encryption_jid.to_protocol_address();
+    let classic_address = encryption_jid.to_protocol_address();
+    let signal_address = pq_session
+        .then(|| crate::types::jid::pq_session_address(&classic_address))
+        .flatten()
+        .unwrap_or(classic_address);
 
     if role.requires_account()
         && account.is_none()
@@ -712,11 +824,12 @@ where
         return Err(PairwiseRetryError::MissingDeviceIdentity);
     }
 
-    let encrypted = crate::libsignal::protocol::message_encrypt_serialized(
+    let encrypted = crate::libsignal::protocol::message_encrypt_serialized_guarded(
         &plaintext,
         &signal_address,
         session_store,
         identity_store,
+        guard,
     )
     .await?;
 
@@ -733,6 +846,9 @@ where
     }
     if hide_decrypt_fail {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
+    }
+    if crate::types::jid::is_pq_session_address(&signal_address) {
+        enc_builder = enc_builder.attr("session_type", stanza::PQ_SESSION_TYPE);
     }
     let enc_node = enc_builder.bytes(serialized).build();
 

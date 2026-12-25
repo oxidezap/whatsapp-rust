@@ -47,6 +47,12 @@ updates:
     ignore:
       - dependency-name: zstd
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # sqlite-wasm-rs must unify with the copy Diesel depends on (the direct
+      # edge only selects its wasm-bindgen hooks), and Diesel 2.4 caps that
+      # range at <0.7. A 0.7 bump splits the graph into two versions and
+      # breaks the wasm consumers. Bump by hand once Diesel accepts 0.7.
+      - dependency-name: sqlite-wasm-rs
+        update-types: ["version-update:semver-major"]
 
   # Not previously configured, and the workflows show it: actions/cache is
   # pinned at both v4 and v5, upload-artifact at v4, v7 and a bare SHA. One
@@ -65,21 +71,6 @@ updates:
       actions:
         patterns:
           - "*"
-    # The MSRV job pins `dtolnay/rust-toolchain` by a ref that names a *Rust
-    # version*, not a release of the action. The updater cannot see that: it
-    # compares the numbers, finds 1.100.0 larger than 1.95.0, and pins a
-    # toolchain that was not released then. That failed
-    # every pull request in the repository at toolchain install. The floor is
-    # raised by hand, next to `rust-version` in the root Cargo.toml, which is
-    # the pairing the job's own comment asks for.
-    ignore:
-      - dependency-name: dtolnay/rust-toolchain
-    # This also stops the SHA pin in `signal-durability-nightly.yml` being
-    # refreshed, which is collateral rather than intent: an ignore is per
-    # dependency, not per use. That pin is a reproducibility anchor for a
-    # nightly job rather than a floor that has to track anything, so it going
-    # stale costs less than the MSRV job breaking every week. Bump it by hand
-    # if a fix in the action ever matters there.
 
   # The bootstrap image floats at rust:alpine. The actual compiler is pinned
   # in rust-toolchain.toml and installed by rustup before cargo-chef runs.
