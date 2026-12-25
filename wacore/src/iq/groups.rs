@@ -25,6 +25,10 @@ pub enum GroupNodeError {
     },
     #[error("missing required attribute id")]
     MissingId,
+    #[error("missing or invalid leave result for the requested community")]
+    InvalidCommunityLeaveResult,
+    #[error("expected a group JID")]
+    InvalidGroupTarget,
     #[error("missing group or community create result")]
     MissingCreateResult,
     #[error("missing group or community invite result")]
@@ -3061,6 +3065,13 @@ impl IqSpec for SetGroupMembershipApprovalIq {
     }
 }
 
+fn validate_group_target(jid: &Jid) -> Result<(), GroupNodeError> {
+    if !jid.is_group() || jid.user.is_empty() || jid.device != 0 {
+        return Err(GroupNodeError::InvalidGroupTarget);
+    }
+    Ok(())
+}
+
 /// Outlined body for `define_group_property_toggle_iq!` impls, so the generated
 /// types share one instantiation instead of each duplicating it.
 fn build_property_toggle_iq(group_jid: &Jid, tag: &'static str) -> InfoQuery<'static> {
@@ -3080,22 +3091,23 @@ macro_rules! define_group_property_toggle_iq {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         pub struct $name {
-            pub group_jid: Jid,
-            pub enabled: bool,
+            group_jid: Jid,
+            enabled: bool,
         }
 
         impl $name {
-            pub fn new(group_jid: &Jid, enabled: bool) -> Self {
-                Self {
+            pub fn new(group_jid: &Jid, enabled: bool) -> Result<Self, GroupNodeError> {
+                validate_group_target(group_jid)?;
+                Ok(Self {
                     group_jid: group_jid.clone(),
                     enabled,
-                }
+                })
             }
         }
 
         impl IqSpec for $name {
             type Response = ();
-            type Error = std::convert::Infallible;
+            type Error = GroupNodeError;
 
             fn build_iq(&self) -> InfoQuery<'static> {
                 build_property_toggle_iq(&self.group_jid, if self.enabled { $on } else { $off })
@@ -3132,6 +3144,62 @@ define_group_property_toggle_iq!(
 // ---------------------------------------------------------------------------
 // Community IQ Specs
 // ---------------------------------------------------------------------------
+
+define_group_property_toggle_iq!(
+    /// Allow or disallow subgroup suggestions from community members.
+    SetAllowSubgroupSuggestionsIq,
+    on_tag = "allow_non_admin_sub_group_creation",
+    off_tag = "not_allow_non_admin_sub_group_creation"
+);
+
+/// Leave a community and its linked groups as a member (WAWebGroupExitJob).
+#[derive(Debug, Clone)]
+pub struct LeaveCommunityIq {
+    parent: Jid,
+}
+
+impl LeaveCommunityIq {
+    pub fn new(parent: &Jid) -> Result<Self, GroupNodeError> {
+        validate_group_target(parent)?;
+        Ok(Self {
+            parent: parent.clone(),
+        })
+    }
+}
+
+impl IqSpec for LeaveCommunityIq {
+    // A successful IQ can still carry a per-community refusal.
+    type Response = u32;
+    type Error = GroupNodeError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let linked = NodeBuilder::new("linked_groups")
+            .attr("parent_group_jid", &self.parent)
+            .build();
+        let leave = NodeBuilder::new("leave").children([linked]).build();
+        InfoQuery::set(
+            GROUP_IQ_NAMESPACE,
+            Jid::new("", Server::Group),
+            Some(NodeContent::Nodes(vec![leave])),
+        )
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<u32, GroupNodeError> {
+        let leave = required_child(response, "leave")?;
+        let result = leave
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .find(|row| row.attrs().optional_jid("parent_group_jid").as_ref() == Some(&self.parent))
+            .ok_or(GroupNodeError::InvalidCommunityLeaveResult)?;
+        match result.attrs().optional_string("error") {
+            None => Ok(200),
+            Some(code) => code
+                .parse()
+                .map_err(|_| GroupNodeError::InvalidCommunityLeaveResult),
+        }
+    }
+}
 
 /// Response for a single group in a link/unlink operation.
 ///
@@ -3457,20 +3525,83 @@ impl JoinLinkedGroupIq {
     }
 }
 
+/// The linked group to join within a community.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
+pub enum LinkedGroupJoinKind {
+    /// An ordinary subgroup.
+    #[wire = "sub_group"]
+    Regular,
+    /// The community's default announcement group.
+    #[wire = "default_sub_group"]
+    Announcement,
+}
+
+/// A linked group join with the explicit type sent by WAWebGroupJoinSubgroupJob.
+#[derive(Debug, Clone)]
+pub struct TypedJoinLinkedGroupIq {
+    join: JoinLinkedGroupIq,
+    kind: LinkedGroupJoinKind,
+}
+
+impl JoinLinkedGroupIq {
+    fn build_join_iq(&self, kind: Option<LinkedGroupJoinKind>) -> InfoQuery<'static> {
+        let mut node = NodeBuilder::new("join_linked_group").attr("jid", &self.subgroup_jid);
+        if let Some(kind) = kind {
+            node = node.attr("type", kind.as_str());
+        }
+        InfoQuery::set_ref(
+            GROUP_IQ_NAMESPACE,
+            &self.parent_jid,
+            Some(NodeContent::Nodes(vec![node.build()])),
+        )
+    }
+
+    /// Select the subgroup type explicitly without changing legacy untyped joins.
+    pub fn with_kind(
+        self,
+        kind: LinkedGroupJoinKind,
+    ) -> Result<TypedJoinLinkedGroupIq, GroupNodeError> {
+        validate_group_target(&self.parent_jid)?;
+        validate_group_target(&self.subgroup_jid)?;
+        Ok(TypedJoinLinkedGroupIq { join: self, kind })
+    }
+}
+
+impl IqSpec for TypedJoinLinkedGroupIq {
+    type Response = JoinGroupResult;
+    type Error = GroupNodeError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        self.join.build_join_iq(Some(self.kind))
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        self.join.parse_response(response)
+    }
+
+    fn uses_contextual_response(&self) -> bool {
+        true
+    }
+
+    fn handles_iq_errors(&self) -> bool {
+        true
+    }
+
+    fn parse_response_with_context(
+        &self,
+        response: &NodeRef<'_>,
+        request: &NodeRef<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        self.join.parse_response_with_context(response, request)
+    }
+}
+
 impl IqSpec for JoinLinkedGroupIq {
     type Response = JoinGroupResult;
     type Error = GroupNodeError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        let node = NodeBuilder::new("join_linked_group")
-            .attr("jid", &self.subgroup_jid)
-            .build();
-
-        InfoQuery::set_ref(
-            GROUP_IQ_NAMESPACE,
-            &self.parent_jid,
-            Some(NodeContent::Nodes(vec![node])),
-        )
+        self.build_join_iq(None)
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
@@ -5345,6 +5476,60 @@ mod tests {
             first.prev.clone().unwrap(),
             "the new id must not reuse the token it replaces"
         );
+    }
+
+    #[test]
+    fn community_leave_uses_the_requested_parents_result_in_a_batch() {
+        let parent = Jid::group("123");
+        let spec = LeaveCommunityIq::new(&parent).unwrap();
+        for (error, expected) in [
+            (None, Some(200)),
+            (Some("403"), Some(403)),
+            (Some("bad"), None),
+        ] {
+            let other = NodeBuilder::new("linked_groups")
+                .attr("parent_group_jid", Jid::group("456"))
+                .attr("error", "500")
+                .build();
+            let mut row = NodeBuilder::new("linked_groups").attr("parent_group_jid", &parent);
+            if let Some(code) = error {
+                row = row.attr("error", code);
+            }
+            let leave = NodeBuilder::new("leave")
+                .children([other, row.build()])
+                .build();
+            let iq = result_iq("g.us", vec![leave]);
+            let result = spec.parse_response(&iq.as_node_ref());
+            match expected {
+                Some(code) => assert_eq!(result.unwrap(), code),
+                None => assert!(matches!(
+                    result,
+                    Err(GroupNodeError::InvalidCommunityLeaveResult)
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn community_request_types_reject_non_group_targets() {
+        let user = Jid::lid("123");
+        let group = Jid::group("123");
+        assert!(matches!(
+            LeaveCommunityIq::new(&user),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            SetAllowSubgroupSuggestionsIq::new(&user, true),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            JoinLinkedGroupIq::new(&group, &user).with_kind(LinkedGroupJoinKind::Regular),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
+        assert!(matches!(
+            JoinLinkedGroupIq::new(&user, &group).with_kind(LinkedGroupJoinKind::Regular),
+            Err(GroupNodeError::InvalidGroupTarget)
+        ));
     }
 
     #[test]

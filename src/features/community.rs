@@ -10,14 +10,16 @@ use crate::features::groups::GroupParticipant;
 use crate::features::groups::GroupParticipantOptions;
 use crate::features::groups::ParticipantChangeResponse;
 use crate::features::groups::PreviousDescription;
+use crate::features::groups::SubgroupKind;
 use crate::features::mex::{MexError, mex_request};
 use crate::request::IqError;
 use thiserror::Error;
+use wacore::iq::groups::LinkedGroupJoinKind;
 use wacore::iq::groups::{
     CommunityCreateIq, CommunityParticipatingIq, CommunityParticipatingOverviewIq,
     DeleteCommunityIq, GetLinkedGroupsParticipantsIq, GroupCreateOptions, GroupDescription,
-    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LinkSubgroup, LinkSubgroupsIq,
-    QueryLinkedGroupIq, UnlinkSubgroupsIq,
+    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup,
+    LinkSubgroupsIq, QueryLinkedGroupIq, SetAllowSubgroupSuggestionsIq, UnlinkSubgroupsIq,
 };
 use wacore::iq::mex_operations::{fetch_all_subgroups, query_subgroup_participant_count};
 use wacore_binary::Jid;
@@ -46,6 +48,9 @@ pub enum CommunityError {
     /// caller is not in the group yet.
     #[error("subgroup join requires membership approval: {0}")]
     MembershipApprovalRequired(Jid),
+    /// The IQ succeeded but the parent community refused the exit.
+    #[error("community leave failed with status {0}")]
+    LeaveRejected(u32),
     /// Creation succeeded, but a follow-up configuration step failed.
     /// Resume configuration on `created_jid`; do not create another community.
     #[error("community {created_jid} created, but {step:?} failed: {source}")]
@@ -337,6 +342,39 @@ impl<'a> Community<'a> {
         Ok(CreateCommunityResult { metadata })
     }
 
+    /// Leave a community and its linked groups without deactivating the community.
+    ///
+    /// A successful exit invalidates the parent's routing snapshot. The response
+    /// names only the parent, and cached rosters contain no parent links. Linked
+    /// subgroup rosters can remain stale until their removal notifications arrive
+    /// or the caller refreshes them.
+    pub async fn leave(&self, community_jid: &Jid) -> Result<(), CommunityError> {
+        let spec = LeaveCommunityIq::new(community_jid)
+            .map_err(|error| CommunityError::InvalidRequest(error.to_string()))?;
+        let code = self.client.execute(spec).await?;
+        if code != 200 {
+            return Err(CommunityError::LeaveRejected(code));
+        }
+        self.client
+            .lock_group_metadata(community_jid)
+            .await
+            .invalidate()
+            .await;
+        Ok(())
+    }
+
+    /// Allow or disallow suggestions for new subgroups from non-admin members.
+    pub async fn set_allow_subgroup_suggestions(
+        &self,
+        community_jid: &Jid,
+        enabled: bool,
+    ) -> Result<(), CommunityError> {
+        let spec = SetAllowSubgroupSuggestionsIq::new(community_jid, enabled)
+            .map_err(|error| CommunityError::InvalidRequest(error.to_string()))?;
+        self.client.execute(spec).await?;
+        Ok(())
+    }
+
     /// Deactivate (delete) a community. Subgroups are unlinked but not deleted.
     pub async fn deactivate(&self, community_jid: impl Into<Jid>) -> Result<(), CommunityError> {
         let community_jid = &community_jid.into();
@@ -606,6 +644,32 @@ impl<'a> Community<'a> {
         Ok(GroupMetadata::from(response))
     }
 
+    /// Join a regular or announcement subgroup and distinguish admission from a
+    /// pending request. This sends one IQ and does not fetch subgroup metadata.
+    pub async fn join_subgroup_with_kind(
+        &self,
+        community_jid: &Jid,
+        subgroup_jid: &Jid,
+        kind: SubgroupKind,
+    ) -> Result<JoinGroupResult, CommunityError> {
+        let kind = match kind {
+            SubgroupKind::Announcement => LinkedGroupJoinKind::Announcement,
+            SubgroupKind::General | SubgroupKind::Regular => LinkedGroupJoinKind::Regular,
+        };
+        let spec = JoinLinkedGroupIq::new(community_jid, subgroup_jid)
+            .with_kind(kind)
+            .map_err(|error| CommunityError::InvalidRequest(error.to_string()))?;
+        let result = self.client.execute(spec).await?;
+        if let JoinGroupResult::Joined(jid) = &result {
+            self.client
+                .lock_group_metadata(jid)
+                .await
+                .invalidate()
+                .await;
+        }
+        Ok(result)
+    }
+
     /// Join a linked subgroup via the parent community.
     ///
     /// The join RPC itself carries no metadata (WA Web's success variants hold
@@ -769,6 +833,157 @@ impl Client {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn leave_requires_a_matching_successful_parent_result() {
+        use wacore_binary::builder::NodeBuilder;
+        for (parent, code) in [
+            (Some(community_jid()), None),
+            (Some(community_jid()), Some("403")),
+            (Some(community_jid()), Some("bad")),
+            (Some(Jid::group("999")), None),
+            (None, None),
+        ] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let task = {
+                let client = client.clone();
+                tokio::spawn(async move { client.community().leave(&community_jid()).await })
+            };
+            let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let sent = sent.get();
+            assert_eq!(sent.attrs().optional_string("to").as_deref(), Some("g.us"));
+            assert_eq!(sent.attrs().optional_string("type").as_deref(), Some("set"));
+            assert_eq!(
+                sent.attrs().optional_string("xmlns").as_deref(),
+                Some("w:g2")
+            );
+            let linked = sent
+                .get_optional_child_by_tag(&["leave", "linked_groups"])
+                .unwrap();
+            assert_eq!(
+                linked.attrs().optional_jid("parent_group_jid"),
+                Some(community_jid())
+            );
+            let id = sent.attrs().optional_string("id").unwrap().into_owned();
+            let results: Vec<_> = parent
+                .iter()
+                .map(|jid| {
+                    let mut row = NodeBuilder::new("linked_groups").attr("parent_group_jid", jid);
+                    if let Some(code) = code {
+                        row = row.attr("error", code);
+                    }
+                    row.build()
+                })
+                .collect();
+            let reply = NodeBuilder::new("iq")
+                .attr("id", &id)
+                .attr("type", "result")
+                .attr("from", "g.us")
+                .children([NodeBuilder::new("leave").children(results).build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &id, &reply).await;
+            let result = task.await.unwrap();
+            match code {
+                Some("403") => assert!(matches!(result, Err(CommunityError::LeaveRejected(403)))),
+                None if parent == Some(community_jid()) => result.unwrap(),
+                _ => assert!(matches!(result, Err(CommunityError::Iq(_)))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_join_returns_the_outcome_without_an_extra_query() {
+        use wacore_binary::builder::NodeBuilder;
+        for (kind, wire) in [
+            (SubgroupKind::Regular, "sub_group"),
+            (SubgroupKind::General, "sub_group"),
+            (SubgroupKind::Announcement, "default_sub_group"),
+        ] {
+            for pending in [true, false] {
+                let (client, transport) = crate::test_utils::create_iq_test_client().await;
+                let task = {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        client
+                            .community()
+                            .join_subgroup_with_kind(&community_jid(), &Jid::group("123"), kind)
+                            .await
+                    })
+                };
+                let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                let sent = sent.get();
+                assert_eq!(sent.attrs().optional_jid("to"), Some(community_jid()));
+                let join = sent.get_optional_child("join_linked_group").unwrap();
+                assert_eq!(join.attrs().optional_string("type").as_deref(), Some(wire));
+                assert_eq!(join.attrs().optional_jid("jid"), Some(Jid::group("123")));
+                let id = sent.attrs().optional_string("id").unwrap().into_owned();
+                let mut reply = NodeBuilder::new("iq")
+                    .attr("id", &id)
+                    .attr("type", "result")
+                    .attr("from", community_jid());
+                if pending {
+                    reply =
+                        reply.children([NodeBuilder::new("membership_approval_request").build()]);
+                }
+                crate::test_utils::answer_iq(&client, &id, &reply.build()).await;
+                let result = task.await.unwrap().unwrap();
+                assert_eq!(
+                    result,
+                    if pending {
+                        JoinGroupResult::PendingApproval(Jid::group("123"))
+                    } else {
+                        JoinGroupResult::Joined(Jid::group("123"))
+                    }
+                );
+                assert_eq!(transport.sent_count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn suggestion_permission_uses_the_parent_property_and_its_inverse() {
+        for (enabled, tag) in [
+            (true, "allow_non_admin_sub_group_creation"),
+            (false, "not_allow_non_admin_sub_group_creation"),
+        ] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let task = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    client
+                        .community()
+                        .set_allow_subgroup_suggestions(&community_jid(), enabled)
+                        .await
+                })
+            };
+            let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let sent = sent.get();
+            assert_eq!(sent.attrs().optional_jid("to"), Some(community_jid()));
+            assert_eq!(sent.children().unwrap()[0].tag.as_ref(), tag);
+            let id = sent.attrs().optional_string("id").unwrap().into_owned();
+            crate::test_utils::answer_iq(&client, &id, &iq_response(&id, vec![])).await;
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn non_group_targets_fail_before_sending() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let api = client.community();
+        let user = Jid::lid("123");
+        assert!(api.leave(&user).await.is_err());
+        assert!(
+            api.set_allow_subgroup_suggestions(&user, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            api.join_subgroup_with_kind(&community_jid(), &user, SubgroupKind::Regular)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.sent_count(), 0);
+    }
 
     #[tokio::test]
     async fn community_create_sends_only_parent_settings() {
