@@ -192,7 +192,7 @@ mod tests {
     async fn invalid_chat_rejects_the_whole_replacement() {
         use crate::features::chat_actions::AppStateError;
         use wacore_binary::Jid;
-        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
         for invalid in [
             Jid::pn_device("123", 1),
             "status@broadcast".parse().unwrap(),
@@ -203,8 +203,10 @@ mod tests {
                     .chat_actions()
                     .set_favorites(&[Jid::lid("1"), invalid])
                     .await,
-                Err(AppStateError::InvalidRequest(_))
+                Err(AppStateError::InvalidRequest(message))
+                    if message == "favorites require bare user or group JIDs"
             ));
+            assert_eq!(transport.sent_count(), 0);
         }
     }
 
