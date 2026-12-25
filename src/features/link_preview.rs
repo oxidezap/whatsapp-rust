@@ -202,7 +202,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 // after it leak, scanning through it would rescan the
                 // suffix for every repeated span.
                 let mut next = rest.len();
-                let mut depth = [0i32; 3];
+                let mut stack: Vec<u8> = Vec::new();
                 let mut group_closed = false;
                 let mut seg = scheme_len;
                 let mut sidx = span;
@@ -239,56 +239,93 @@ fn first_link_url(text: &str) -> Option<String> {
                             // is still nested; only a scheme after the
                             // token's enclosing group closed starts anew.
                             let prefix_end = at.saturating_sub(1).max(scan);
-                            let mut before = depth;
                             for b in &rest.as_bytes()[scan..prefix_end] {
                                 match b {
-                                    b'(' => before[0] += 1,
-                                    b')' => before[0] -= 1,
-                                    b'[' => before[1] += 1,
-                                    b']' => before[1] -= 1,
-                                    b'{' => before[2] += 1,
-                                    b'}' => before[2] -= 1,
+                                    b'(' | b'[' | b'{' => stack.push(*b),
+                                    b')' | b']' | b'}' => {
+                                        let opener = match b {
+                                            b')' => b'(',
+                                            b']' => b'[',
+                                            _ => b'{',
+                                        };
+                                        if stack.last() == Some(&opener) {
+                                            stack.pop();
+                                        } else if stack.is_empty() {
+                                            group_closed = true;
+                                        }
+                                    }
                                     _ => {}
                                 }
-                                group_closed |= before.iter().any(|d| *d < 0);
                             }
                             let prev_byte = rest.as_bytes()[at - 1];
-                            let prev_kind = match prev_byte {
-                                b'(' | b')' => Some(0),
-                                b'[' | b']' => Some(1),
-                                b'{' | b'}' => Some(2),
-                                _ => None,
-                            };
                             let closed_here = group_closed
-                                || prev_kind.is_some_and(|k| {
-                                    matches!(prev_byte, b')' | b']' | b'}') && before[k] <= 0
-                                });
-                            if is_scheme && closed_here && prev_kind.is_some() {
+                                && match prev_byte {
+                                    // Scheme opening its own group right
+                                    // after the enclosing one closed.
+                                    b'(' | b'[' | b'{' => {
+                                        // Only an opener chain directly
+                                        // after the closer starts a new
+                                        // group; `label(` is nested.
+                                        let mut i = at - 1;
+                                        while i > 0
+                                            && matches!(rest.as_bytes()[i], b'(' | b'[' | b'{')
+                                        {
+                                            i -= 1;
+                                        }
+                                        matches!(rest.as_bytes()[i], b')' | b']' | b'}')
+                                    }
+                                    // Scheme right after a closer that
+                                    // empties the stack or closes the
+                                    // enclosing group.
+                                    b')' | b']' | b'}' => {
+                                        let opener = match prev_byte {
+                                            b')' => b'(',
+                                            b']' => b'[',
+                                            _ => b'{',
+                                        };
+                                        stack.is_empty() || (stack.len() == 1 && stack[0] == opener)
+                                    }
+                                    _ => false,
+                                };
+                            if is_scheme && closed_here {
                                 next = at;
                                 break 'token;
                             }
-                            depth = before;
-                            if let Some(k) = prev_kind {
-                                depth[k] += if matches!(prev_byte, b'(' | b'[' | b'{') {
-                                    1
-                                } else {
-                                    -1
-                                };
-                                group_closed |= depth[k] < 0;
+                            match prev_byte {
+                                b'(' | b'[' | b'{' => stack.push(prev_byte),
+                                b')' | b']' | b'}' => {
+                                    let opener = match prev_byte {
+                                        b')' => b'(',
+                                        b']' => b'[',
+                                        _ => b'{',
+                                    };
+                                    if stack.last() == Some(&opener) {
+                                        stack.pop();
+                                    } else if stack.is_empty() {
+                                        group_closed = true;
+                                    }
+                                }
+                                _ => {}
                             }
                             scan = at + 1;
                         }
                         for b in &rest.as_bytes()[scan..delim] {
                             match b {
-                                b'(' => depth[0] += 1,
-                                b')' => depth[0] -= 1,
-                                b'[' => depth[1] += 1,
-                                b']' => depth[1] -= 1,
-                                b'{' => depth[2] += 1,
-                                b'}' => depth[2] -= 1,
+                                b'(' | b'[' | b'{' => stack.push(*b),
+                                b')' | b']' | b'}' => {
+                                    let opener = match b {
+                                        b')' => b'(',
+                                        b']' => b'[',
+                                        _ => b'{',
+                                    };
+                                    if stack.last() == Some(&opener) {
+                                        stack.pop();
+                                    } else if stack.is_empty() {
+                                        group_closed = true;
+                                    }
+                                }
                                 _ => {}
                             }
-                            group_closed |= depth.iter().any(|d| *d < 0);
                         }
                         if delim < seg_end {
                             next = delim;
@@ -2625,6 +2662,17 @@ mod tests {
                 "(shttp://example.org/a)||note||(https://example.net/b) https://example.com/c"
             )
             .as_deref(),
+            Some("https://example.net/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?q=:)(label(https://example.org/guide)) https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url("(shttp://example.org/a)([https://example.net/b])").as_deref(),
             Some("https://example.net/b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
