@@ -21,6 +21,7 @@ runtime libraries do not depend on this crate.
 | `cargo xt ci test-waproto-features` | Run both serde variants, retaining the first failure |
 | `cargo xt ci test-feature-packages PACKAGES...` | Test native feature sets for each package |
 | `cargo xt ci sync-bartender-image --check` | Check canonical service image pins (`--write` updates) |
+| `cargo xt ci sealed-contracts` | Verify sealed parcel contracts in `contracts.json` (`--seal` rewrites inventory, fixture hashes and a raised test floor) |
 | `cargo xt ci measure-binary-size --out-dir DIR` | Measure release binary and attribution |
 | `cargo xt ci measure-binary-size --gate-only --out-dir DIR` | Measure the same release binary and dependency count without bloat/llvm-lines |
 | `cargo xt ci binary-size-report --head DIR --base DIR --out-dir DIR` | Render report and absolute-budget gate |
@@ -37,6 +38,18 @@ and canonical CBOR/zstd. Capture transport comes from whatspec's commit-pinned
 `wa-store`; static wasm analysis comes from commit-pinned `unwasm-core`.
 `oracle-core`, both dependencies and all recipes remain host-only workspace
 tools outside `default-members`.
+
+A sealed parcel (`contracts.json`) pins one slice of the tree: every file
+under its roots is inventoried and classified (`core`/`shell`/`test`/
+`fixture`/`bench`/`meta`), fixture bytes are hash-pinned, the test count
+has a ratchet floor, and every ignored test is declared with a reason at
+its exact count. Refactoring inside the parcel is free; deleting tests,
+editing a fixture, skipping a test or adding an unclassified file fails
+until the contract is resealed in the same diff. `--seal` rewrites only
+the mechanical parts (inventory, hashes, a raised floor) — lowering the
+floor, changing the ignore budget and classifying new files are manual,
+reviewed edits. The check is static and runs in the format job; it does
+not replace running the parcel's tests.
 
 Metadata commands write only machine-readable results to stdout. Timed tests
 require `NEXTEST_PROFILE` and `TEST_TIMINGS_DIR`. GitHub workflow tasks use the

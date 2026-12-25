@@ -56,6 +56,11 @@ jobs:
       - name: Check Bartender image pins
         if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
         run: forge xt ci sync-bartender-image --check
+      # Static check, no parcel build: inventory, fixture hashes, test
+      # floor and declared ignores for sealed parcels (tools/xtask/contracts.json).
+      - name: Check sealed parcel contracts
+        if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
+        run: forge xt ci sealed-contracts
       - name: Check formatting
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo fmt --all -- --check

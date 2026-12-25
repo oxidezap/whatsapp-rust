@@ -3,6 +3,7 @@
 mod ci;
 mod compatibility;
 mod consumers;
+mod contracts;
 mod mobile_apk;
 mod package_consumers;
 mod retention_harness;
