@@ -389,8 +389,11 @@ fn first_link_url(text: &str) -> Option<String> {
                     });
                     if in_double_quote || opens {
                         in_double_quote = !in_double_quote;
-                        token_query = false;
                     }
+                    // The candidate scan treats a double quote as a
+                    // delimiter wherever it appears, so query context
+                    // does not carry across one either.
+                    token_query = false;
                 }
                 b'\'' if !in_double_quote => {
                     let opens = text[..scanned_to].chars().next_back().is_none_or(|prev| {
@@ -418,12 +421,17 @@ fn first_link_url(text: &str) -> Option<String> {
                                     | '~'
                             )
                     });
-                    if (in_single_quote && closes) || (!in_single_quote && opens) {
+                    // An elision (`'90s`) is not a quote opener.
+                    let elision = text[scanned_to + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| next.is_ascii_digit());
+                    if (in_single_quote && closes) || (!in_single_quote && opens && !elision) {
                         in_single_quote = !in_single_quote;
                         token_query = false;
                     }
                 }
-                b'?' | b'#' if !in_double_quote && !in_single_quote => {
+                b'?' | b'#' => {
                     if !token_query {
                         token_query_depth = enclosing_stack.len();
                     }
@@ -456,7 +464,9 @@ fn first_link_url(text: &str) -> Option<String> {
                 };
                 if token_query
                     && kind.is_some_and(|kind| {
-                        matches!(byte, b'(' | b'[' | b'{') || query_counts[kind] > 0
+                        (matches!(byte, b'(' | b'[' | b'{')
+                            && !(scanned_to > 0 && matches!(bytes[scanned_to - 1], b'?' | b'#')))
+                            || query_counts[kind] > 0
                     })
                 {
                     advance_bracket_stack(
@@ -3129,6 +3139,26 @@ mod tests {
         // them, even across a skipped spoiler span.
         assert_eq!(
             first_link_url("(ssh://x?q=(|| ||?docs=git+https://a)(https://b) https://c").as_deref(),
+            Some("https://b")
+        );
+        // An inline double quote ends query context, a sentence `?`
+        // before a group does not make it query-local, query context
+        // inside a quoted address still counts, and an elision
+        // apostrophe does not open a quote.
+        assert_eq!(
+            first_link_url("(ssh://x?q=(value\"git+https://a)(https://b)) https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("(Really?(git+https://a)(https://b)) https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("\"ssh://x?q=git+https://a)(https://b)\" https://c").as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("Songs from the '90s: (shttp://?)||note||(https://b)").as_deref(),
             Some("https://b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
