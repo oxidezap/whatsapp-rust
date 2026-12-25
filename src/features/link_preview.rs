@@ -363,6 +363,7 @@ fn bracket_group_separates_link(
                         text,
                         group_closer_end(text, current, limit, closer_cache),
                         limit,
+                        closer_cache,
                     ) {
                     (0, end)
                 } else {
@@ -401,6 +402,7 @@ fn bracket_group_separates_link(
                         text,
                         group_closer_end(text, current, limit, closer_cache),
                         limit,
+                        closer_cache,
                     ) {
                     (0, first_end)
                 } else {
