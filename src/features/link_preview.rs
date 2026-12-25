@@ -375,7 +375,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 let next_group_has_link = bracket_depths[kind] == 0
                                     && bytes
                                         .get(start + i + 1)
-                                    .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
+                                        .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
                                     && bracket_group_separates_link(
                                         text,
                                         start + i + 1,
