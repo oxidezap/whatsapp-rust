@@ -362,9 +362,13 @@ fn is_ignore(attribute: &str) -> bool {
     if let Some(from) = start {
         applied.push(&inner[from..]);
     }
-    applied
-        .iter()
-        .any(|attr| *attr == "ignore" || attr.starts_with("ignore=") || attr.starts_with("ignore("))
+    applied.iter().any(|attr| {
+        *attr == "ignore"
+            || attr.starts_with("ignore=")
+            || attr.starts_with("ignore(")
+            // cfg_attr can apply another cfg_attr.
+            || (attr.starts_with("cfg_attr(") && is_ignore(&format!("#[{attr}]")))
+    })
 }
 
 fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
@@ -881,6 +885,14 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n#[test]\n#[cfg_attr(all(), allow(dead_code), ignore)]\nfn c() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // A nested cfg_attr can apply the ignore too.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n#[test]\n#[cfg_attr(all(), cfg_attr(all(), ignore))]\nfn c() {}\n",
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
