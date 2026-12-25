@@ -142,7 +142,7 @@ impl Client {
                         return;
                     }
                     let mut section = bus.begin_retained_drain_section();
-                    Self::drain_section_without_client(
+                    let _ = Self::drain_section_without_client(
                         &runtime,
                         &shutdown,
                         &mut section,
@@ -159,7 +159,7 @@ impl Client {
     /// Bounded section drain for detached tasks: waits on the bus,
     /// runtime and shutdown signal only, never on a strong client Arc.
     pub(crate) async fn drain_section_without_client(
-        runtime: &Arc<dyn wacore::runtime::Runtime>,
+        runtime: &Arc<dyn Runtime>,
         shutdown: &wacore::runtime::ShutdownSignal,
         section: &mut wacore::types::events::GuaranteedSection,
         limit: Duration,
