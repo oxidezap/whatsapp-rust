@@ -17866,6 +17866,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subgroup_suggestion_permission_preserves_roster_and_in_flight_refresh() {
+        use wacore::types::message::AddressingMode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let parent = Jid::group("12345");
+        let members = vec![Jid::pn("1001")];
+        let info = Arc::new(GroupRoutingInfo::new(members.clone(), AddressingMode::Pn));
+        assert!(
+            client
+                .lock_group_metadata(&parent)
+                .await
+                .publish(info)
+                .await
+        );
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _) = bulk_sent_frame(&transport, 0).await;
+        let change = {
+            let client = Arc::clone(&client);
+            let parent = parent.clone();
+            tokio::spawn(async move {
+                client
+                    .community()
+                    .set_allow_subgroup_suggestions(&parent, true)
+                    .await
+            })
+        };
+        let (setting_id, _) = bulk_sent_frame(&transport, 1).await;
+        let reply = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &setting_id)
+            .attr("from", &parent)
+            .build();
+        crate::test_utils::answer_iq(&client, &setting_id, &reply).await;
+        change.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &parent).await,
+            Some(members.clone())
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &parent).await,
+            Some(members)
+        );
+
+        let updated = vec![Jid::pn("1002")];
+        let result = bulk_groups_result(&id, vec![bulk_full_group_node(&parent, &updated)]);
+        crate::test_utils::answer_iq(&client, &id, &result).await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &parent).await,
+            Some(updated)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
     async fn bulk_refresh_aborts_on_invalidation_during_the_bulk_flight() {
         use wacore::types::message::AddressingMode;
 

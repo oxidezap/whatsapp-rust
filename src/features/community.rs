@@ -343,6 +343,11 @@ impl<'a> Community<'a> {
     }
 
     /// Leave a community and its linked groups without deactivating the community.
+    ///
+    /// A successful exit invalidates the parent's routing snapshot. The response
+    /// names only the parent, and cached rosters contain no parent links. Linked
+    /// subgroup rosters can remain stale until their removal notifications arrive
+    /// or the caller refreshes them.
     pub async fn leave(&self, community_jid: &Jid) -> Result<(), CommunityError> {
         validate_group(community_jid)?;
         let code = self
@@ -370,11 +375,6 @@ impl<'a> Community<'a> {
         self.client
             .execute(SetAllowSubgroupSuggestionsIq::new(community_jid, enabled))
             .await?;
-        self.client
-            .lock_group_metadata(community_jid)
-            .await
-            .invalidate()
-            .await;
         Ok(())
     }
 

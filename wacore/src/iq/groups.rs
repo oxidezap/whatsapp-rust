@@ -25,7 +25,7 @@ pub enum GroupNodeError {
     },
     #[error("missing required attribute id")]
     MissingId,
-    #[error("expected a single leave result for the requested community")]
+    #[error("missing or invalid leave result for the requested community")]
     InvalidCommunityLeaveResult,
     #[error("missing group or community create result")]
     MissingCreateResult,
@@ -3234,12 +3234,12 @@ impl IqSpec for LeaveCommunityIq {
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<u32, GroupNodeError> {
         let leave = required_child(response, "leave")?;
-        let Some([result]) = leave.children() else {
-            return Err(GroupNodeError::InvalidCommunityLeaveResult);
-        };
-        if result.attrs().optional_jid("parent_group_jid").as_ref() != Some(&self.parent) {
-            return Err(GroupNodeError::InvalidCommunityLeaveResult);
-        }
+        let result = leave
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .find(|row| row.attrs().optional_jid("parent_group_jid").as_ref() == Some(&self.parent))
+            .ok_or(GroupNodeError::InvalidCommunityLeaveResult)?;
         match result.attrs().optional_string("error") {
             None => Ok(200),
             Some(code) => code
@@ -5519,6 +5519,38 @@ mod tests {
             first.prev.clone().unwrap(),
             "the new id must not reuse the token it replaces"
         );
+    }
+
+    #[test]
+    fn community_leave_uses_the_requested_parents_result_in_a_batch() {
+        let parent = Jid::group("123");
+        let spec = LeaveCommunityIq::new(&parent);
+        for (error, expected) in [
+            (None, Some(200)),
+            (Some("403"), Some(403)),
+            (Some("bad"), None),
+        ] {
+            let other = NodeBuilder::new("linked_groups")
+                .attr("parent_group_jid", Jid::group("456"))
+                .attr("error", "500")
+                .build();
+            let mut row = NodeBuilder::new("linked_groups").attr("parent_group_jid", &parent);
+            if let Some(code) = error {
+                row = row.attr("error", code);
+            }
+            let leave = NodeBuilder::new("leave")
+                .children([other, row.build()])
+                .build();
+            let iq = result_iq("g.us", vec![leave]);
+            let result = spec.parse_response(&iq.as_node_ref());
+            match expected {
+                Some(code) => assert_eq!(result.unwrap(), code),
+                None => assert!(matches!(
+                    result,
+                    Err(GroupNodeError::InvalidCommunityLeaveResult)
+                )),
+            }
+        }
     }
 
     #[test]
