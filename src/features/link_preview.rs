@@ -154,6 +154,12 @@ fn first_link_url(text: &str) -> Option<String> {
     // one cursor advancing past finished spans replaces a fresh lookup
     // from the first span for every candidate.
     let mut span = 0usize;
+    // Bracket stack of the text before the current candidate, advanced
+    // once over the whole message so enclosing-group detection stays
+    // linear instead of rescanning the prefix per rejected scheme.
+    let mut enclosing_stack: Vec<u8> = Vec::new();
+    let mut scanned_to = 0usize;
+    let mut scan_span = 0usize;
     while search_from < bytes.len() {
         // One pass over the remaining bytes finds the next scheme
         // candidate of either form, instead of searching the suffix once
@@ -188,6 +194,32 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = *hi;
             continue;
         }
+        while scanned_to < start {
+            while scan_span < excluded.len() && scanned_to >= excluded[scan_span].1 {
+                scan_span += 1;
+            }
+            if let Some((lo, hi)) = excluded.get(scan_span)
+                && scanned_to >= *lo
+            {
+                scanned_to = *hi;
+                continue;
+            }
+            match bytes[scanned_to] {
+                b'(' | b'[' | b'{' => enclosing_stack.push(bytes[scanned_to]),
+                b')' | b']' | b'}' => {
+                    let opener = match bytes[scanned_to] {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
+                    if enclosing_stack.last() == Some(&opener) {
+                        enclosing_stack.pop();
+                    }
+                }
+                _ => {}
+            }
+            scanned_to += 1;
+        }
         // A scheme glued to a preceding letter, digit or `+` belongs to a
         // longer token (`shttp://`, `git+https://`), not to an http(s) URL.
         // Skip that token whole: resuming after the scheme would preview a
@@ -207,40 +239,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 // only then can a closer in the token close a real
                 // enclosing group, rather than being a literal query
                 // closer.
-                let mut enclosing = false;
-                {
-                    let mut closers = [0i32; 3];
-                    let mut i = start;
-                    // Bounded: rescanning the whole prefix per rejected
-                    // scheme is quadratic on a long line.
-                    let floor = start.saturating_sub(128);
-                    while i > floor {
-                        i -= 1;
-                        if excluded.iter().any(|(lo, hi)| i >= *lo && i < *hi) {
-                            continue;
-                        }
-                        match bytes[i] {
-                            b'\n' => break,
-                            b')' => closers[0] += 1,
-                            b']' => closers[1] += 1,
-                            b'}' => closers[2] += 1,
-                            b'(' | b'[' | b'{' => {
-                                let k = match bytes[i] {
-                                    b'(' => 0,
-                                    b'[' => 1,
-                                    _ => 2,
-                                };
-                                if closers[k] > 0 {
-                                    closers[k] -= 1;
-                                } else {
-                                    enclosing = true;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                let enclosing = !enclosing_stack.is_empty();
                 let mut group_closed = false;
                 let mut seg = scheme_len;
                 let mut sidx = span;
