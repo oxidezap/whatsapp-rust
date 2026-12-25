@@ -363,7 +363,11 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    }) || continuation_after_group_chain(text, end, limit));
+                    }) || continuation_after_group_chain(text, end, limit)
+                    || text[end..group_closer_end(text, current, limit)]
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && !c.is_control())
+                        .any(|c| matches!(c, '&' | '?' | '#' | '=' | '/'));
                 break if continuation && (token_query || token_fragment) {
                     (0, end)
                 } else {
@@ -393,7 +397,11 @@ fn bracket_group_separates_link(
                                 && text[end + 2..].chars().next().is_some_and(|next| {
                                     !next.is_whitespace() && !next.is_control()
                                 }))
-                    }) || continuation_after_group_chain(text, end, limit));
+                    }) || continuation_after_group_chain(text, end, limit)
+                    || text[end..group_closer_end(text, current, limit)]
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && !c.is_control())
+                        .any(|c| matches!(c, '&' | '?' | '#' | '=' | '/'));
                 break if continuation && (token_query || token_fragment) {
                     (0, first_end)
                 } else {
@@ -430,19 +438,28 @@ fn bracket_group_separates_link(
             if candidate && (token_query || token_fragment) {
                 let mut bare_depths = [0usize; 3];
                 let mut bare_continues = false;
-                for c in text[next..limit].chars() {
+                for (offset, c) in text[next..limit].char_indices() {
                     match c {
-                        '(' => bare_depths[0] += 1,
-                        '[' => bare_depths[1] += 1,
-                        '{' => bare_depths[2] += 1,
-                        ')' => bare_depths[0] = bare_depths[0].saturating_sub(1),
-                        ']' => bare_depths[1] = bare_depths[1].saturating_sub(1),
-                        '}' => bare_depths[2] = bare_depths[2].saturating_sub(1),
+                        '[' if text[next..next + offset].ends_with("://") => {
+                            bare_depths[1] += 1;
+                        }
+                        '(' | '[' | '{' => break,
+                        ')' | ']' | '}' => {
+                            let kind = match c {
+                                ')' => 0,
+                                ']' => 1,
+                                _ => 2,
+                            };
+                            if bare_depths[kind] == 0 {
+                                break;
+                            }
+                            bare_depths[kind] -= 1;
+                        }
                         '&' if bare_depths == [0; 3] => {
                             bare_continues = true;
                             break;
                         }
-                        ',' | ';' if bare_depths == [0; 3] => break,
+                        '?' | '#' | ',' | ';' if bare_depths == [0; 3] => break,
                         _ if c.is_whitespace()
                             || c.is_control()
                             || matches!(c, '<' | '>' | '"' | '\'') =>
@@ -577,7 +594,7 @@ fn first_link_url(text: &str) -> Option<String> {
                     || text[..bracket_cursor].chars().last().is_some_and(|prev| {
                         prev.is_whitespace()
                             || prev.is_control()
-                            || matches!(prev, '(' | '[' | '{' | '<' | ':' | ';' | ',' | '?' | '!' | '.' | ')')
+                            || matches!(prev, '(' | '[' | '{' | '<' | ':' | ';' | ',' | ')')
                     }))
             {
                 // Brackets inside quoted prose do not open or close a
@@ -792,14 +809,14 @@ fn first_link_url(text: &str) -> Option<String> {
                                 && bytes
                                     .get(start + i + 1)
                                     .is_some_and(|b| matches!(b, b'&' | b'?' | b'#' | b'=' | b'/'))
-                                && rest[i + c.len_utf8()..bound]
-                                    .chars()
-                                    .take_while(|next| {
-                                        !next.is_whitespace()
-                                            && !next.is_control()
-                                            && !matches!(next, '<' | '>' | '"' | '\'')
-                                    })
-                                    .any(|next| next == c);
+                                && {
+                                    let after = &rest[i + c.len_utf8()..bound];
+                                    let upto = after
+                                        .to_ascii_lowercase()
+                                        .find("http")
+                                        .unwrap_or(after.len());
+                                    after[..upto].chars().any(|next| next == c)
+                                };
                             if continuation {
                                 candidate_depths[kind] += 1;
                             } else {
@@ -3573,6 +3590,31 @@ mod tests {
         assert_eq!(
             first_link_url("He typed?'(' then https://example.org/a)b").as_deref(),
             Some("https://example.org/a)b")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a?q=:)(ref:https://example.org/guide]&mode=raw) https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/search?q=rust](note),https://example.net/guide(v1)?lang=en&mode=raw"
+            )
+            .as_deref(),
+            Some("https://example.org/search?q=rust")
+        );
+        assert_eq!(
+            first_link_url("(\"shttp://a?\")\"https://example.org/a)b\"").as_deref(),
+            Some("https://example.org/a)b")
+        );
+        assert_eq!(
+            first_link_url(
+                "Results (use https://example.org/search?q=:)&page=2 to reproduce)."
+            )
+            .as_deref(),
+            Some("https://example.org/search?q=:)&page=2")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
