@@ -259,7 +259,7 @@ fn group_closer_end(text: &str, opener: usize, limit: usize) -> usize {
                     _ => 2,
                 };
                 if depths[kind] == 0 {
-                    return i;
+                    continue;
                 }
                 depths[kind] -= 1;
                 if depths[opener_kind] == 0 {
