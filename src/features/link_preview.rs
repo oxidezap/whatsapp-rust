@@ -212,7 +212,10 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
                     return (scheme_kind, i);
                 }
             }
-            _ if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`') => {
+            _ if c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '\'' | '`') =>
+            {
                 return (scheme_kind, i);
             }
             _ => {}
