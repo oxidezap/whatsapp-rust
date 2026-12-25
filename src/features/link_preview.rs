@@ -369,8 +369,12 @@ fn first_link_url(text: &str) -> Option<String> {
                                 _ => 2,
                             };
                             if depths[kind] == 0 {
-                                let next_group_has_link = bytes
-                                    .get(start + i + 1)
+                                // An enclosing group already ends the token;
+                                // scanning the next group then would rescan
+                                // nested groups for every rejected address.
+                                let next_group_has_link = bracket_depths[kind] == 0
+                                    && bytes
+                                        .get(start + i + 1)
                                     .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
                                     && bracket_group_separates_link(
                                         text,
