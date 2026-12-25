@@ -13,6 +13,23 @@ pub struct Attributes {
 #[protocol(tag = "synthetic-empty")]
 pub struct Empty;
 
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-marker", no_default)]
+pub struct Marker;
+
+impl Default for Marker {
+    fn default() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-offset")]
+pub struct Offset {
+    #[attr(name = "offset", i32, default = "-1")]
+    pub offset: Option<i32>,
+}
+
 pub fn parse_attributes(
     node: &wacore_binary::Node,
 ) -> Result<Attributes, wacore::protocol::ProtocolNodeError> {
@@ -59,6 +76,10 @@ fn expansion_preserves_unknown_values_and_generated_tag_dispatch() {
     .into_node();
     assert_eq!(parse_attributes(&node).unwrap().value, "synthetic");
     assert_eq!(Empty.into_node().tag, "synthetic-empty");
+    assert_eq!(Marker::default().into_node().tag, "synthetic-marker");
+    assert_eq!(Offset::default().offset, Some(-1));
+    let offset_node = wacore_binary::builder::NodeBuilder::new("synthetic-offset").build();
+    assert_eq!(Offset::try_from_node(&offset_node).unwrap().offset, Some(-1));
     let text: TextCode = serde_json::from_str("\"future-code\"").unwrap();
     assert_eq!(text, TextCode::Unknown("future-code".into()));
     assert_eq!(serde_json::to_string(&text).unwrap(), "\"future-code\"");

@@ -152,6 +152,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     &error_ty,
                     empty_children,
                     validate_method.as_ref(),
+                    no_default,
                 )
                 .into();
             }
@@ -257,6 +258,11 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 }
                 _ => None,
             };
+            let or_default = match (&info.attr_type, &numeric_default) {
+                (AttrType::U32, Some(value)) => quote! { .or(Some(#value as u32)) },
+                (_, Some(value)) => quote! { .or(Some(#value)) },
+                _ => quote! {},
+            };
             match (&info.attr_type, info.optional, &info.default, info.strict, info.lenient) {
                 (AttrType::Jid, false, _, _, _) => quote! {
                     #field_ident: node.attrs().optional_jid(#attr_name)#missing
@@ -299,7 +305,12 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                         &node.attrs().optional_string(#attr_name)#missing
                     ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
                 },
-                (AttrType::StringEnum, true, _, _, _) => quote! {
+                (AttrType::StringEnum, true, Some(default), _, _) => quote! {
+                    #field_ident: Some(::wacore::protocol::parse_string_enum(
+                        node.attrs().optional_string(#attr_name).as_deref().unwrap_or(#default)
+                    ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?)
+                },
+                (AttrType::StringEnum, true, None, _, _) => quote! {
                     #field_ident: node.attrs().optional_string(#attr_name)
                         .map(|s| ::wacore::protocol::parse_string_enum(&s))
                         .transpose()
@@ -315,7 +326,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     #field_ident: ::wacore::protocol::strict_numeric_attr::<u64>(node, #attr_name)#factory_map
                 },
                 (AttrType::U64, true, _, _, _) => quote! {
-                    #field_ident: node.attrs().optional_u64(#attr_name)
+                    #field_ident: node.attrs().optional_u64(#attr_name)#or_default
                 },
                 (AttrType::U32, false, Some(_), _, _) => quote! {
                     #field_ident: node.attrs().optional_u64(#attr_name)
@@ -336,12 +347,14 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 },
                 (AttrType::U32, true, _, _, true) => quote! {
                     #field_ident: ::wacore::protocol::optional_u32_lenient_attr(node, #attr_name)
+                        #or_default
                 },
                 (AttrType::U32, true, _, _, false) => quote! {
                     #field_ident: node.attrs().optional_u64(#attr_name)
                         .map(|v| u32::try_from(v))
                         .transpose()
                         .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
+                        #or_default
                 },
                 (AttrType::I32, false, Some(_), _, _) => quote! {
                     #field_ident: node.attrs().optional_string(#attr_name)
@@ -359,6 +372,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 (AttrType::I32, true, _, _, _) => quote! {
                     #field_ident: node.attrs().optional_string(#attr_name)
                         .and_then(|s| s.parse().ok())
+                        #or_default
                 },
             }
         })
@@ -457,7 +471,29 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
             .iter()
             .map(|info| {
                 let field_ident = &info.field_ident;
+                let numeric_default = match (&info.attr_type, info.default.as_deref()) {
+                    (AttrType::U64, Some(literal)) => {
+                        let value: u64 = literal.parse().expect("validated numeric default");
+                        Some(quote!(#value))
+                    }
+                    (AttrType::U32, Some(literal)) => {
+                        let value: u32 = literal.parse().expect("validated numeric default");
+                        Some(quote!(#value))
+                    }
+                    (AttrType::I32, Some(literal)) => {
+                        let value: i32 = literal.parse().expect("validated numeric default");
+                        Some(quote!(#value))
+                    }
+                    _ => None,
+                };
                 match (&info.attr_type, info.optional, &info.default) {
+                    (AttrType::U64 | AttrType::U32 | AttrType::I32, true, Some(_)) => {
+                        quote! { #field_ident: Some(#numeric_default) }
+                    }
+                    (AttrType::StringEnum, true, Some(default)) => {
+                        quote! { #field_ident: Some(::wacore::protocol::parse_string_enum(#default)
+                        .expect("invalid default for StringEnum field")) }
+                    }
                     (_, true, Some(default)) => quote! { #field_ident: Some(#default.into()) },
                     (_, true, None) => quote! { #field_ident: None },
                     (AttrType::String, false, Some(default)) => {
@@ -470,17 +506,8 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     (AttrType::StringEnum, false, None) => {
                         quote! { #field_ident: ::core::default::Default::default() }
                     }
-                    (AttrType::U64, false, Some(default)) => {
-                        let value: u64 = default.parse().expect("validated numeric default");
-                        quote! { #field_ident: #value }
-                    }
-                    (AttrType::U32, false, Some(default)) => {
-                        let value: u32 = default.parse().expect("validated numeric default");
-                        quote! { #field_ident: #value }
-                    }
-                    (AttrType::I32, false, Some(default)) => {
-                        let value: i32 = default.parse().expect("validated numeric default");
-                        quote! { #field_ident: #value }
+                    (AttrType::U64 | AttrType::U32 | AttrType::I32, false, Some(_)) => {
+                        quote! { #field_ident: #numeric_default }
                     }
                     _ => unreachable!("all_have_defaults check should prevent this branch"),
                 }
@@ -611,6 +638,7 @@ pub fn derive_empty_node(input: TokenStream) -> TokenStream {
         &quote!(::wacore::protocol::ProtocolNodeError),
         false,
         None,
+        false,
     )
     .into()
 }
@@ -621,6 +649,7 @@ fn generate_empty_impl(
     error_ty: &proc_macro2::TokenStream,
     empty_children: bool,
     validate_method: Option<&syn::Ident>,
+    no_default: bool,
 ) -> proc_macro2::TokenStream {
     let into_node = if empty_children {
         quote! {
@@ -636,6 +665,17 @@ fn generate_empty_impl(
     let validate_call = match validate_method {
         Some(method) => quote! { value.#method()?; },
         None => quote! {},
+    };
+    let default_impl = if no_default {
+        quote! {}
+    } else {
+        quote! {
+            impl ::core::default::Default for #name {
+                fn default() -> Self {
+                    Self
+                }
+            }
+        }
     };
     quote! {
         impl ::wacore::protocol::ProtocolNode for #name {
@@ -662,11 +702,7 @@ fn generate_empty_impl(
             }
         }
 
-        impl ::core::default::Default for #name {
-            fn default() -> Self {
-                Self
-            }
-        }
+        #default_impl
     }
 }
 
