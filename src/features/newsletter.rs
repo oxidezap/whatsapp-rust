@@ -4,17 +4,19 @@
 //! Uses MEX (GraphQL) for metadata/management and standard IQ for message operations.
 //! Newsletter messages are plaintext (no Signal E2E encryption).
 
+use std::collections::{HashMap, HashSet};
 use wacore::WireEnum;
 
 use crate::client::{Client, ClientError};
-use crate::features::mex::{MexError, mex_request};
+use crate::features::mex::{MexError, MexRequest, mex_request};
 use crate::request::IqError;
 use thiserror::Error;
+use wacore::iq::mex::MexDoc;
 use wacore::iq::mex_operations::{
     change_newsletter_owner, create_newsletter, delete_newsletter, demote_newsletter_admin,
-    fetch_all_newsletters_metadata, fetch_newsletter, fetch_newsletter_admin_info,
-    fetch_newsletter_followers, join_newsletter, leave_newsletter, update_newsletter,
-    update_newsletter_user_setting,
+    fetch_all_newsletters_metadata, fetch_newsletter, fetch_newsletter_admin_capabilities,
+    fetch_newsletter_admin_info, fetch_newsletter_followers, join_newsletter, leave_newsletter,
+    update_newsletter, update_newsletter_user_setting,
 };
 use wacore::iq::newsletter::{MyAddOnsSpec, NEWSLETTER_XMLNS};
 pub use wacore::iq::newsletter::{NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction};
@@ -684,6 +686,55 @@ impl<'a> Newsletter<'a> {
             })
     }
 
+    /// Fetch the capabilities available to this account on one channel.
+    /// Names are returned as sent by the server, including unknown capabilities.
+    pub async fn get_admin_capabilities(
+        &self,
+        jid: &Jid,
+    ) -> Result<HashSet<String>, NewsletterError> {
+        if !jid.is_newsletter() || jid.user.is_empty() || jid.device != 0 {
+            return Err(NewsletterError::InvalidRequest(
+                "expected a newsletter JID".into(),
+            ));
+        }
+        let response = self
+            .client
+            .mex()
+            .execute(mex_request!(fetch_newsletter_admin_capabilities {
+                newsletter_id: Some(jid.to_string()),
+            }))
+            .await?;
+        let data = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("xwa2_newsletter_admin"))
+            .ok_or_else(|| NewsletterError::InvalidRequest("missing capabilities data".into()))?;
+        parse_admin_capabilities(data)
+    }
+
+    /// Fetch capabilities for all channels this account administers in one query.
+    /// A channel can be present with an empty set of capabilities.
+    pub async fn list_admin_capabilities(
+        &self,
+    ) -> Result<HashMap<Jid, HashSet<String>>, NewsletterError> {
+        // The plural query in Web 1060750762 postdates the pinned MEX catalog.
+        const DOC: MexDoc = MexDoc {
+            name: "WAWebMexFetchNewslettersAdminCapabilitiesJobQuery",
+            id: "29854140540934001",
+        };
+        let response = self
+            .client
+            .mex()
+            .execute(MexRequest::new_raw(DOC, &[], serde_json::json!({})))
+            .await?;
+        let data = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("xwa2_newsletters_admin_capabilities"))
+            .ok_or_else(|| NewsletterError::InvalidRequest("missing capabilities data".into()))?;
+        parse_channel_capabilities(data)
+    }
+
     /// Fetch a newsletter's admin-side information, including its admin count.
     ///
     /// The admin count has no query of its own: it rides along with the admin
@@ -1093,7 +1144,7 @@ fn validate_poll_vote(option_hashes: &[[u8; 32]]) -> Result<(), NewsletterError>
             option_hashes.len()
         )));
     }
-    let mut seen = std::collections::HashSet::with_capacity(option_hashes.len());
+    let mut seen = HashSet::with_capacity(option_hashes.len());
     if option_hashes.iter().any(|hash| !seen.insert(hash)) {
         return Err(NewsletterError::InvalidRequest(
             "a poll vote names each option at most once".into(),
@@ -1244,6 +1295,44 @@ fn parse_admin_profile(value: &serde_json::Value) -> Option<NewsletterAdminProfi
         picture_id: value["picture"]["id"].as_str().map(str::to_string),
         picture_direct_path: value["picture"]["direct_path"].as_str().map(str::to_string),
     })
+}
+
+fn parse_admin_capabilities(admin: &serde_json::Value) -> Result<HashSet<String>, NewsletterError> {
+    if admin.is_null() {
+        return Ok(HashSet::new());
+    }
+    let admin = admin
+        .as_object()
+        .ok_or_else(|| NewsletterError::InvalidRequest("invalid channel admin".into()))?;
+    match admin.get("capabilities") {
+        None | Some(serde_json::Value::Null) => Ok(HashSet::new()),
+        Some(value) => serde::Deserialize::deserialize(value)
+            .map_err(|_| NewsletterError::InvalidRequest("invalid capability list".into())),
+    }
+}
+
+fn parse_channel_capabilities(
+    rows: &serde_json::Value,
+) -> Result<HashMap<Jid, HashSet<String>>, NewsletterError> {
+    if rows.is_null() {
+        return Ok(HashMap::new());
+    }
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| NewsletterError::InvalidRequest("invalid channel capabilities".into()))?;
+    rows.iter()
+        .map(|row| {
+            // WAJids.toNewsletterJid accepts both bare ids and full channel JIDs.
+            let id = row["id"]
+                .as_str()
+                .ok_or_else(|| NewsletterError::InvalidRequest("missing channel id".into()))?;
+            let user = id.strip_suffix("@newsletter").unwrap_or(id);
+            if user.is_empty() || !user.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(NewsletterError::InvalidRequest("invalid channel id".into()));
+            }
+            Ok((Jid::newsletter(user), parse_admin_capabilities(row)?))
+        })
+        .collect()
 }
 
 fn parse_newsletter_admin_info(value: &serde_json::Value) -> NewsletterAdminInfo {
@@ -1922,6 +2011,102 @@ mod tests {
         let off = mute_user_setting_variables(&jid, "MUTE_ADMIN_ACTIVITY", false);
         assert_eq!(off["input"]["type"], "MUTE_ADMIN_ACTIVITY");
         assert_eq!(off["input"]["value"], "OFF");
+    }
+
+    #[tokio::test]
+    async fn capability_queries_use_distinct_documents_and_variables() {
+        for all in [false, true] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let task = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let api = client.newsletter();
+                    if all {
+                        api.list_admin_capabilities().await.unwrap()
+                    } else {
+                        let caps = api
+                            .get_admin_capabilities(&Jid::newsletter("123"))
+                            .await
+                            .unwrap();
+                        HashMap::from([(Jid::newsletter("123"), caps)])
+                    }
+                })
+            };
+            let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let sent = sent.get();
+            let query = sent.get_optional_child("query").unwrap();
+            let variables: serde_json::Value =
+                serde_json::from_slice(query.content_bytes().unwrap()).unwrap();
+            let caps = json!(["QUIZ", "FUTURE_CAPABILITY", "QUIZ"]);
+            let data = if all {
+                assert_eq!(
+                    query.attrs().optional_string("query_id").as_deref(),
+                    Some("29854140540934001")
+                );
+                assert_eq!(variables, json!({"variables": {}}));
+                json!({"xwa2_newsletters_admin_capabilities": [
+                    {"id": "123", "capabilities": caps}, {"id": "456@newsletter", "capabilities": null}
+                ]})
+            } else {
+                assert_eq!(
+                    query.attrs().optional_string("query_id").as_deref(),
+                    Some("9801384413216421")
+                );
+                assert_eq!(
+                    variables,
+                    json!({"variables": {"newsletter_id": "123@newsletter"}})
+                );
+                json!({"xwa2_newsletter_admin": {"capabilities": caps}})
+            };
+            let id = sent.attrs().optional_string("id").unwrap().into_owned();
+            let reply = NodeBuilder::new("iq")
+                .attr("id", &id)
+                .attr("type", "result")
+                .children([NodeBuilder::new("result")
+                    .bytes(json!({"data": data}).to_string().into_bytes())
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &id, &reply).await;
+            let channels = task.await.unwrap();
+            assert_eq!(
+                channels[&Jid::newsletter("123")],
+                HashSet::from(["QUIZ".to_string(), "FUTURE_CAPABILITY".to_string()])
+            );
+            if all {
+                assert!(channels[&Jid::newsletter("456")].is_empty());
+            }
+            assert_eq!(transport.sent_count(), 1);
+        }
+    }
+
+    #[test]
+    fn capability_parsers_distinguish_empty_and_malformed_data() {
+        assert!(parse_admin_capabilities(&json!({})).unwrap().is_empty());
+        assert!(parse_admin_capabilities(&json!(null)).unwrap().is_empty());
+        assert!(parse_channel_capabilities(&json!(null)).unwrap().is_empty());
+        for invalid in [
+            json!({}),
+            json!([{}]),
+            json!([{"id":"1@lid"}]),
+            json!([{"id":"@newsletter"}]),
+            json!([{"id":"1", "capabilities":[3]}]),
+            json!([{"id":"1", "capabilities":"QUIZ"}]),
+        ] {
+            assert!(parse_channel_capabilities(&invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_reject_other_jid_types_locally() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        assert!(matches!(
+            client
+                .newsletter()
+                .get_admin_capabilities(&Jid::group("123"))
+                .await,
+            Err(NewsletterError::InvalidRequest(_))
+        ));
+        assert_eq!(transport.sent_count(), 0);
     }
 
     fn newsletter_jid() -> Jid {
