@@ -343,6 +343,9 @@ fn bracket_group_separates_link(
                 .get(.."http://".len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
         if bare_scheme {
+            if candidate && (token_query || token_fragment) {
+                break (0, first_end);
+            }
             if (token_query || token_fragment) && (first_kind == 0 || chain_transparent) {
                 break (0, first_end);
             }
@@ -3361,6 +3364,13 @@ mod tests {
         assert_eq!(
             first_link_url("shttp://a?mode=raw](note)(see:https://example.org/b)").as_deref(),
             Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/search?q=:)(shttp://b),https://example.net/guide&page=2"
+            )
+            .as_deref(),
+            Some("https://example.org/search?q=:)(shttp://b),https://example.net/guide&page=2")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
