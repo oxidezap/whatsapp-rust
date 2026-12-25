@@ -204,6 +204,10 @@ fn first_link_url(text: &str) -> Option<String> {
                 scanned_to = *hi;
                 continue;
             }
+            // A blank line ends any enclosing group from earlier prose.
+            if bytes[scanned_to] == b'\n' && bytes.get(scanned_to + 1) == Some(&b'\n') {
+                enclosing_stack.clear();
+            }
             match bytes[scanned_to] {
                 b'(' | b'[' | b'{' => enclosing_stack.push(bytes[scanned_to]),
                 b')' | b']' | b'}' => {
@@ -212,8 +216,8 @@ fn first_link_url(text: &str) -> Option<String> {
                         b']' => b'[',
                         _ => b'{',
                     };
-                    if enclosing_stack.last() == Some(&opener) {
-                        enclosing_stack.pop();
+                    if let Some(pos) = enclosing_stack.iter().rposition(|b| *b == opener) {
+                        enclosing_stack.truncate(pos);
                     }
                 }
                 _ => {}
