@@ -143,7 +143,10 @@ pub fn categorize_enc_nodes<'a>(enc_nodes: &[&'a Node]) -> CategorizedEncNodes<'
             }
         };
 
-        let padding_version = enc_node.attrs().optional_u64("v").unwrap_or(2) as u8;
+        // An out-of-range `v` must not wrap into 3, which skips PKCS unpadding.
+        // Values that do not fit in a u8 fall back to the default of 2.
+        let padding_version =
+            u8::try_from(enc_node.attrs().optional_u64("v").unwrap_or(2)).unwrap_or(2);
 
         match EncType::from_wire(enc_type_str.as_ref()) {
             Some(et @ (EncType::PreKeyMessage | EncType::Message)) => {
@@ -476,6 +479,21 @@ mod tests {
 
         let result = categorize_enc_nodes(&nodes);
         assert_eq!(result.session_enc[0].padding_version, 2);
+    }
+
+    #[test]
+    fn out_of_range_padding_version_does_not_alias_version_3() {
+        // 259 narrows to 3 as a u8, and version 3 skips PKCS unpadding.
+        let overflow = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(259));
+        let version_3 = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(3));
+        let in_range = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(255));
+        let group = make_enc_node_with_attrs("skmsg", b"cipher", None, None, Some(515));
+        let nodes: Vec<&Node> = vec![&overflow, &version_3, &in_range, &group];
+        let result = categorize_enc_nodes(&nodes);
+        assert_eq!(result.session_enc[0].padding_version, 2);
+        assert_eq!(result.session_enc[1].padding_version, 3);
+        assert_eq!(result.session_enc[2].padding_version, 255);
+        assert_eq!(result.group_enc[0].padding_version, 2);
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl EncPayload {
         // One attribute pass: the caller already classified `type`, so only the
         // remaining attributes are read here, through a single parser.
         let mut attrs = enc_node.attrs();
-        let padding_version = attrs.optional_u64("v").unwrap_or(2) as u8;
+        let padding_version = u8::try_from(attrs.optional_u64("v").unwrap_or(2)).unwrap_or(2);
         #[cfg(feature = "metrics")]
         let diag_enc_count = wacore::protocol::retry::classify_sender_retry_count(
             attrs.optional_string("count").as_deref(),
