@@ -11,12 +11,13 @@
 
 use serde::{Deserialize, Serialize};
 
-// Historical contracts retained at their public paths; see the sibling's provenance.
+// Contracts absent from the pinned capture, kept at their public paths; see the sibling's provenance.
 pub use super::mex_operations_unlisted::{
     biz_custom_url_get_user_graphql, create_labyrinth_backup, debug_labyrinth_inbox_snapshot,
     debug_labyrinth_range, eb_message_metadata_query, fetch_about_status,
-    internal_directory_fetch_members, rotate_labyrinth_epoch, team_link_create_invitation,
-    team_link_list_invitations, team_link_remove_invitation, upload_labyrinth_messages,
+    fetch_newsletters_admin_capabilities, internal_directory_fetch_members, rotate_labyrinth_epoch,
+    team_link_create_invitation, team_link_list_invitations, team_link_remove_invitation,
+    upload_labyrinth_messages,
 };
 
 #[cfg(all(debug_assertions, not(doc)))]

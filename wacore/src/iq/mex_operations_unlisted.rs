@@ -2,6 +2,8 @@
 //! 1a441f0329c941fcdb238490a6c604550d8a9939; later retentions name their source below.
 //! Their GraphQL definitions are absent from the next locked Web capture.
 //! Retention preserves payload shapes, not a claim of current server support.
+//! `fetch_newsletters_admin_capabilities` is the exception: it is a current operation
+//! from Web 1060750762, newer than the pinned capture.
 //! Construction follows [`super::mex_operations`].
 
 use serde::{Deserialize, Serialize};
@@ -667,5 +669,36 @@ pub mod internal_directory_fetch_members {
     pub struct Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa_whatsapp_for_work_employee_directory: Option<XwaWhatsappForWorkEmployeeDirectory>,
+    }
+}
+
+/// `WAWebMexFetchNewslettersAdminCapabilitiesJobQuery` (query).
+/// Module `WAWebMexFetchNewslettersAdminCapabilitiesJobQuery.graphql`, Web 1060750762.
+pub mod fetch_newsletters_admin_capabilities {
+    use super::{Deserialize, Serialize};
+
+    pub const NAME: &str = "WAWebMexFetchNewslettersAdminCapabilitiesJobQuery";
+    pub const DOC_ID: &str = "29854140540934001";
+    pub const OPERATION_KIND: &str = "query";
+    pub const VARIABLE_KEYS: &[&str] = &[];
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct Variables {}
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct Xwa2NewslettersAdminCapabilities {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct Response {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub xwa2_newsletters_admin_capabilities: Option<Vec<Xwa2NewslettersAdminCapabilities>>,
     }
 }
