@@ -196,62 +196,76 @@ fn advance_bracket_stack(
 }
 
 /// Advance a rejected token's bracket stack over `bytes` without
-/// cloning the enclosing stack: groups opened inside the token live in
-/// `token_stack`, and a closer with no matching opener there truncates
-/// the enclosing stack to `enclosing_len` entries, discarding any
-/// unmatched token openers with it. Each enclosing entry is scanned
-/// only when it is discarded, so repeated rejected tokens after many
+/// cloning the stacks it sits on: groups opened inside the token live
+/// in `token_stack`, below them the query-local groups in
+/// `query_stack` and the enclosing text groups in `enclosing_stack`,
+/// each borrowed with a live length. A closer truncates through its
+/// matching opener in the innermost stack that has one, discarding
+/// unmatched openers above it. Each borrowed entry is scanned only
+/// when it is discarded, so repeated rejected tokens after many
 /// unmatched openers stay linear.
+struct BorrowedBracketStack<'a> {
+    stack: &'a [u8],
+    len: usize,
+    counts: [usize; 3],
+}
+
 fn advance_token_bracket_stack(
     bytes: &[u8],
-    enclosing_stack: &[u8],
-    enclosing_len: &mut usize,
-    enclosing_counts: &mut [usize; 3],
+    enclosing: &mut BorrowedBracketStack<'_>,
+    query: &mut BorrowedBracketStack<'_>,
     token_stack: &mut Vec<u8>,
     token_counts: &mut [usize; 3],
 ) {
+    fn kind_of(byte: u8) -> usize {
+        match byte {
+            b'(' | b')' => 0,
+            b'[' | b']' => 1,
+            _ => 2,
+        }
+    }
     for &byte in bytes {
         match byte {
             b'(' | b'[' | b'{' => {
-                let kind = match byte {
-                    b'(' => 0,
-                    b'[' => 1,
-                    _ => 2,
-                };
                 token_stack.push(byte);
-                token_counts[kind] += 1;
+                token_counts[kind_of(byte)] += 1;
             }
             b')' | b']' | b'}' => {
-                let (opener, kind) = match byte {
-                    b')' => (b'(', 0),
-                    b']' => (b'[', 1),
-                    _ => (b'{', 2),
+                let opener = match byte {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
                 };
-                if token_counts[kind] > 0 {
-                    if let Some(pos) = token_stack.iter().rposition(|b| *b == opener) {
-                        for discarded in token_stack.drain(pos..) {
-                            let discarded_kind = match discarded {
-                                b'(' => 0,
-                                b'[' => 1,
-                                _ => 2,
-                            };
-                            token_counts[discarded_kind] -= 1;
-                        }
+                let kind = kind_of(byte);
+                if token_counts[kind] > 0
+                    && let Some(pos) = token_stack.iter().rposition(|b| *b == opener)
+                {
+                    for discarded in token_stack.drain(pos..) {
+                        token_counts[kind_of(discarded)] -= 1;
                     }
-                } else if enclosing_counts[kind] > 0
-                    && let Some(pos) = enclosing_stack[..*enclosing_len]
+                } else if token_counts[kind] == 0
+                    && query.counts[kind] > 0
+                    && let Some(pos) = query.stack[..query.len].iter().rposition(|b| *b == opener)
+                {
+                    for discarded in &query.stack[pos..query.len] {
+                        query.counts[kind_of(*discarded)] -= 1;
+                    }
+                    query.len = pos;
+                    token_stack.clear();
+                    *token_counts = [0; 3];
+                } else if token_counts[kind] == 0
+                    && query.counts[kind] == 0
+                    && enclosing.counts[kind] > 0
+                    && let Some(pos) = enclosing.stack[..enclosing.len]
                         .iter()
                         .rposition(|b| *b == opener)
                 {
-                    for discarded in &enclosing_stack[pos..*enclosing_len] {
-                        let discarded_kind = match discarded {
-                            b'(' => 0,
-                            b'[' => 1,
-                            _ => 2,
-                        };
-                        enclosing_counts[discarded_kind] -= 1;
+                    for discarded in &enclosing.stack[pos..enclosing.len] {
+                        enclosing.counts[kind_of(*discarded)] -= 1;
                     }
-                    *enclosing_len = pos;
+                    enclosing.len = pos;
+                    query.len = 0;
+                    query.counts = [0; 3];
                     token_stack.clear();
                     *token_counts = [0; 3];
                 }
@@ -496,9 +510,17 @@ fn first_link_url(text: &str) -> Option<String> {
                 // treated them, so they cannot close enclosing groups
                 // (or rescan the enclosing stack per rejected token).
                 let quoted = in_double_quote || in_single_quote;
-                let mut enclosing_len = enclosing_stack.len();
-                let enclosing_depth = enclosing_len;
-                let mut base_counts = enclosing_counts;
+                let enclosing_depth = enclosing_stack.len();
+                let mut enclosing_base = BorrowedBracketStack {
+                    stack: &enclosing_stack,
+                    len: enclosing_depth,
+                    counts: enclosing_counts,
+                };
+                let mut query_base = BorrowedBracketStack {
+                    stack: if token_query { &query_stack } else { &[] },
+                    len: if token_query { query_stack.len() } else { 0 },
+                    counts: if token_query { query_counts } else { [0; 3] },
+                };
                 let mut token_stack: Vec<u8> = Vec::new();
                 let mut token_counts = [0usize; 3];
                 let mut stack_to = scheme_len;
@@ -570,15 +592,14 @@ fn first_link_url(text: &str) -> Option<String> {
                                 if !quoted && stack_to < at {
                                     advance_token_bracket_stack(
                                         &rest.as_bytes()[stack_to..at],
-                                        &enclosing_stack,
-                                        &mut enclosing_len,
-                                        &mut base_counts,
+                                        &mut enclosing_base,
+                                        &mut query_base,
                                         &mut token_stack,
                                         &mut token_counts,
                                     );
                                     stack_to = at;
                                 }
-                                if saw_closer && (enclosing_len < enclosing_depth || !query) {
+                                if saw_closer && (enclosing_base.len < enclosing_depth || !query) {
                                     next = at;
                                     break 'token;
                                 }
@@ -594,9 +615,8 @@ fn first_link_url(text: &str) -> Option<String> {
                         if !quoted && stack_to < delim {
                             advance_token_bracket_stack(
                                 &rest.as_bytes()[stack_to..delim],
-                                &enclosing_stack,
-                                &mut enclosing_len,
-                                &mut base_counts,
+                                &mut enclosing_base,
+                                &mut query_base,
                                 &mut token_stack,
                                 &mut token_counts,
                             );
@@ -3094,6 +3114,12 @@ mod tests {
         assert_eq!(
             first_link_url("[((\"shttp://] shttp://]\" https://example.org/a").as_deref(),
             Some("https://example.org/a")
+        );
+        // A query-local opener before the glued scheme is closed by
+        // its own closer, not by the enclosing group.
+        assert_eq!(
+            first_link_url("(ssh://x?q=[git+https://a](https://b)) https://c").as_deref(),
+            Some("https://c")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
