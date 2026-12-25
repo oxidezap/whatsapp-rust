@@ -622,7 +622,7 @@ impl Client {
         let (tx, rx) = async_channel::bounded(8);
 
         let device_topology = device_topology::DeviceTopology::new();
-        let sent_frame_tap = Arc::new(SentFrameTap::new(core.event_bus.clone()));
+        let sent_frame_tap = Arc::new(wacore::socket::SentFrameTap::new(core.event_bus.clone()));
         let stream_waiter_count = Arc::new(AtomicUsize::new(0));
         let runtime_cache_config = RuntimeCacheConfig::from(&cache_config);
         let snapshot = persistence_manager.get_device_snapshot();
