@@ -451,12 +451,69 @@ struct Attribute {
     test: Option<String>,
 }
 
+/// Byte ranges inside macro invocation delimiters (`name!(...)`,
+/// `name![...]`, `name!{...}`) in blanked code.
+fn macro_ranges(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'!'
+            && i > 0
+            && bytes[i - 1] != b'#'
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] > 0x7F)
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            // `macro_rules! name { ... }`: the body is token trees too.
+            if code[..i].trim_end().ends_with("macro_rules") {
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] > 0x7F)
+                {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
+                let mut stack = vec![bytes[j]];
+                let mut k = j + 1;
+                while k < bytes.len() && !stack.is_empty() {
+                    match bytes[k] {
+                        b'(' | b'[' | b'{' => stack.push(bytes[k]),
+                        b')' | b']' | b'}' => {
+                            stack.pop();
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                ranges.push((j, k));
+                i = k;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ranges
+}
+
 fn attributes(source: &str) -> Vec<Attribute> {
     let code_only = blank_non_code(source);
     let bytes = code_only.as_bytes();
+    // Unexpanded macro tokens are not attributes on items:
+    // `stringify!(#[ignore])` ignores nothing.
+    let macro_tokens = macro_ranges(&code_only);
     let mut found = Vec::new();
     let mut i = 0;
     while i + 1 < bytes.len() {
+        if macro_tokens.iter().any(|&(from, to)| i >= from && i < to) {
+            i += 1;
+            continue;
+        }
         // Rust accepts `# [ignore]` and inner `#![ignore]`; comments
         // are blanked to spaces.
         let bracket = (bytes[i] == b'#').then(|| {
@@ -1058,6 +1115,14 @@ mod tests {
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
+        // Unexpanded macro tokens are not attributes on items.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() { let _ = stringify!(#[ignore]); }\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
         // Same fn name in another module is a different test.
         let dir = fixture_tree();
         std::fs::write(
