@@ -330,12 +330,36 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Violations) {
 }
 
 fn is_ignore(attribute: &str) -> bool {
-    attribute.starts_with("#[ignore]")
-        || attribute.starts_with("#[ignore=")
-        || (attribute.starts_with("#[cfg_attr(")
-            && [",ignore)", ",ignore,", ",ignore="]
-                .iter()
-                .any(|needle| attribute.contains(needle)))
+    if attribute.starts_with("#[ignore]") || attribute.starts_with("#[ignore=") {
+        return true;
+    }
+    // `cfg_attr(predicate, attr)`: only the applied attribute counts,
+    // never a cfg flag that happens to be named `ignore`.
+    let Some(inner) = attribute
+        .strip_prefix("#[cfg_attr(")
+        .and_then(|rest| rest.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut applied = None;
+    for (index, byte) in inner.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                applied = Some(&inner[index + 1..]);
+                break;
+            }
+            _ => {}
+        }
+    }
+    applied.is_some_and(|attr| {
+        attr == "ignore"
+            || attr.starts_with("ignore=")
+            || attr.starts_with("ignore,")
+            || attr.starts_with("ignore(")
+    })
 }
 
 fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
@@ -836,6 +860,14 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "#[test]\n#[cfg_attr(all(), doc = \"call(foo, ignore)\")]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        // A cfg flag named `ignore` in the predicate is not an ignore.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\n#[cfg_attr(any(unix, ignore), doc = \"explanation\")]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
         )
         .unwrap();
         run(dir.path(), false).unwrap();
