@@ -3396,8 +3396,10 @@ mod tests {
             Some("https://b")
         );
         assert_eq!(
-            first_link_url("\"xmpp:room@example.org?join;password=git+https://a)(https://b\" https://c")
-                .as_deref(),
+            first_link_url(
+                "\"xmpp:room@example.org?join;password=git+https://a)(https://b\" https://c"
+            )
+            .as_deref(),
             Some("https://c")
         );
         assert_eq!(
