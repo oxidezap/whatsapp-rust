@@ -156,8 +156,13 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut span = 0usize;
     // Bracket stack of the text before the current candidate, advanced
     // once over the whole message so enclosing-group detection stays
-    // linear instead of rescanning the prefix per rejected scheme.
-    let mut enclosing_stack = [0i32; 3];
+    // linear instead of rescanning the prefix per rejected scheme. The
+    // per-kind counts keep a closer with no matching opener from
+    // rescanning the stack; a closer that does match truncates through
+    // it, discarding unmatched openers opened inside the group, so the
+    // scan for it is paid for by the entries it removes.
+    let mut enclosing_stack: Vec<u8> = Vec::new();
+    let mut enclosing_counts = [0usize; 3];
     let mut scanned_to = 0usize;
     let mut scan_span = 0usize;
     while search_from < bytes.len() {
@@ -204,17 +209,43 @@ fn first_link_url(text: &str) -> Option<String> {
                 scanned_to = *hi;
                 continue;
             }
-            // A blank line ends any enclosing group from earlier prose.
-            if bytes[scanned_to] == b'\n' && bytes.get(scanned_to + 1) == Some(&b'\n') {
-                enclosing_stack = [0; 3];
+            // A blank line, LF or CRLF, ends any enclosing group from
+            // earlier prose.
+            if bytes[scanned_to..].starts_with(b"\n\n")
+                || bytes[scanned_to..].starts_with(b"\r\n\r\n")
+            {
+                enclosing_stack.clear();
+                enclosing_counts = [0; 3];
             }
             match bytes[scanned_to] {
-                b'(' => enclosing_stack[0] += 1,
-                b'[' => enclosing_stack[1] += 1,
-                b'{' => enclosing_stack[2] += 1,
-                b')' => enclosing_stack[0] = (enclosing_stack[0] - 1).max(0),
-                b']' => enclosing_stack[1] = (enclosing_stack[1] - 1).max(0),
-                b'}' => enclosing_stack[2] = (enclosing_stack[2] - 1).max(0),
+                b'(' | b'[' | b'{' => {
+                    let kind = match bytes[scanned_to] {
+                        b'(' => 0,
+                        b'[' => 1,
+                        _ => 2,
+                    };
+                    enclosing_stack.push(bytes[scanned_to]);
+                    enclosing_counts[kind] += 1;
+                }
+                b')' | b']' | b'}' => {
+                    let (opener, kind) = match bytes[scanned_to] {
+                        b')' => (b'(', 0),
+                        b']' => (b'[', 1),
+                        _ => (b'{', 2),
+                    };
+                    if enclosing_counts[kind] > 0
+                        && let Some(pos) = enclosing_stack.iter().rposition(|b| *b == opener)
+                    {
+                        for discarded in enclosing_stack.drain(pos..) {
+                            let discarded_kind = match discarded {
+                                b'(' => 0,
+                                b'[' => 1,
+                                _ => 2,
+                            };
+                            enclosing_counts[discarded_kind] -= 1;
+                        }
+                    }
+                }
                 _ => {}
             }
             scanned_to += 1;
@@ -233,15 +264,18 @@ fn first_link_url(text: &str) -> Option<String> {
                 // after it leak, scanning through it would rescan the
                 // suffix for every repeated span.
                 let mut next = rest.len();
-                let mut stack: Vec<u8> = Vec::new();
-                // Whether an opener directly precedes the glued token:
-                // only then can a closer in the token close a real
-                // enclosing group, rather than being a literal query
-                // closer.
-                let enclosing = enclosing_stack.iter().any(|d| *d > 0);
-                let mut group_closed = false;
+                // Whether a bracket group opened before the glued token
+                // is still open at the token. Only then can a closer in
+                // the token close a real enclosing group, rather than
+                // being literal query text.
+                let enclosing = !enclosing_stack.is_empty();
                 let mut seg = scheme_len;
                 let mut sidx = span;
+                // Whether a `?`/`#` has been seen in the token up to
+                // `query_to`. With no enclosing group, a bracket chain
+                // after one is query text, not a new group.
+                let mut query = false;
+                let mut query_to = scheme_len;
                 'token: loop {
                     let seg_end = excluded.get(sidx).map_or(rest.len(), |(lo, _)| {
                         lo.saturating_sub(start).min(rest.len())
@@ -271,97 +305,54 @@ fn first_link_url(text: &str) -> Option<String> {
                                 || tail
                                     .get(.."http://".len())
                                     .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
-                            // A parenthesized URL inside the token's query
-                            // is still nested; only a scheme after the
-                            // token's enclosing group closed starts anew.
-                            let prefix_end = at.saturating_sub(1).max(scan);
-                            for b in &rest.as_bytes()[scan..prefix_end] {
-                                match b {
-                                    b'(' | b'[' | b'{' => stack.push(*b),
-                                    b')' | b']' | b'}' => {
-                                        let opener = match b {
-                                            b')' => b'(',
-                                            b']' => b'[',
-                                            _ => b'{',
-                                        };
-                                        if stack.last() == Some(&opener) {
-                                            stack.pop();
-                                        } else if stack.is_empty() && enclosing {
-                                            group_closed = true;
-                                        }
+                            if is_scheme {
+                                // The boundary chain immediately before
+                                // the scheme: closers, openers and
+                                // formatting markers, with excluded spans
+                                // transparent. It starts a new group only
+                                // if it contains a closer, so `)(https`,
+                                // `)https` and `)(*https` resume the scan
+                                // while `label(https` and `?x=(https`,
+                                // whose chain is a lone opener, stay part
+                                // of the rejected token.
+                                let mut chain = at;
+                                let mut saw_closer = false;
+                                while chain > scheme_len {
+                                    let span_idx =
+                                        excluded.partition_point(|&(_, hi)| hi < start + chain);
+                                    if let Some(&(lo, hi)) = excluded.get(span_idx)
+                                        && hi == start + chain
+                                    {
+                                        chain = lo.saturating_sub(start);
+                                        continue;
                                     }
-                                    _ => {}
+                                    match rest.as_bytes()[chain - 1] {
+                                        b')' | b']' | b'}' => saw_closer = true,
+                                        b'(' | b'[' | b'{' | b'*' | b'_' | b'~' => {}
+                                        _ => break,
+                                    }
+                                    chain -= 1;
                                 }
-                            }
-                            let prev_byte = rest.as_bytes()[at - 1];
-                            let closed_here = (group_closed || enclosing)
-                                && match prev_byte {
-                                    // Scheme opening its own group right
-                                    // after the enclosing one closed.
-                                    b'(' | b'[' | b'{' => {
-                                        // Only an opener chain directly
-                                        // after the closer starts a new
-                                        // group; `label(` is nested.
-                                        let mut i = at - 1;
-                                        while i > 0
-                                            && matches!(rest.as_bytes()[i], b'(' | b'[' | b'{')
-                                        {
-                                            i -= 1;
-                                        }
-                                        matches!(rest.as_bytes()[i], b')' | b']' | b'}')
-                                    }
-                                    // Scheme right after a closer that
-                                    // empties the stack or closes the
-                                    // enclosing group.
-                                    b')' | b']' | b'}' => {
-                                        let opener = match prev_byte {
-                                            b')' => b'(',
-                                            b']' => b'[',
-                                            _ => b'{',
-                                        };
-                                        stack.is_empty() || (stack.len() == 1 && stack[0] == opener)
-                                    }
-                                    _ => false,
-                                };
-                            if is_scheme && closed_here {
-                                next = at;
-                                break 'token;
-                            }
-                            match prev_byte {
-                                b'(' | b'[' | b'{' => stack.push(prev_byte),
-                                b')' | b']' | b'}' => {
-                                    let opener = match prev_byte {
-                                        b')' => b'(',
-                                        b']' => b'[',
-                                        _ => b'{',
-                                    };
-                                    if stack.last() == Some(&opener) {
-                                        stack.pop();
-                                    } else if stack.is_empty() && enclosing {
-                                        group_closed = true;
-                                    }
+                                let query_upto = chain.max(seg);
+                                if query_to < query_upto {
+                                    query = query
+                                        || rest[query_to..query_upto]
+                                            .bytes()
+                                            .any(|b| b == b'?' || b == b'#');
+                                    query_to = query_upto;
                                 }
-                                _ => {}
+                                if saw_closer && (enclosing || !query) {
+                                    next = at;
+                                    break 'token;
+                                }
                             }
                             scan = at + 1;
                         }
-                        for b in &rest.as_bytes()[scan..delim] {
-                            match b {
-                                b'(' | b'[' | b'{' => stack.push(*b),
-                                b')' | b']' | b'}' => {
-                                    let opener = match b {
-                                        b')' => b'(',
-                                        b']' => b'[',
-                                        _ => b'{',
-                                    };
-                                    if stack.last() == Some(&opener) {
-                                        stack.pop();
-                                    } else if stack.is_empty() && enclosing {
-                                        group_closed = true;
-                                    }
-                                }
-                                _ => {}
-                            }
+                        if query_to < delim {
+                            query = query
+                                || rest[query_to..delim]
+                                    .bytes()
+                                    .any(|b| b == b'?' || b == b'#');
                         }
                         if delim < seg_end {
                             next = delim;
@@ -380,6 +371,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 break;
                             }
                             seg = hi.saturating_sub(start);
+                            query_to = seg;
                             sidx += 1;
                         }
                         None => break,
@@ -2709,6 +2701,43 @@ mod tests {
         );
         assert_eq!(
             first_link_url("(shttp://example.org/a)([https://example.net/b])").as_deref(),
+            Some("https://example.net/b")
+        );
+        // A formatted URL in the group after a rejected one still counts.
+        assert_eq!(
+            first_link_url(
+                "(shttp://example.com/a)(*https://example.org/b*) https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.org/b")
+        );
+        // Closing a group discards unmatched openers opened inside it, so
+        // the query URL after the label does not escape rejection.
+        assert_eq!(
+            first_link_url("[draft (](notes) git+https://a?q=:)(https://b) https://c").as_deref(),
+            Some("https://c")
+        );
+        // A blank line, LF or CRLF, ends the enclosing group either way.
+        assert_eq!(
+            first_link_url("draft (\n\ngit+https://a?q=:)(https://b) https://c").as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("draft (\r\n\r\ngit+https://a?q=:)(https://b) https://c").as_deref(),
+            Some("https://c")
+        );
+        // But a blank line inside the rejected token's own group does not
+        // hide the link in the next group.
+        assert_eq!(
+            first_link_url("(Directions:\n\nshttp://example.com/a)(https://example.net/b)")
+                .as_deref(),
+            Some("https://example.net/b")
+        );
+        // A bracketed smiley before the rejected token does not hide the
+        // link after it either.
+        assert_eq!(
+            first_link_url("(React with [:-)] then shttp://example.com/a)https://example.net/b")
+                .as_deref(),
             Some("https://example.net/b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
