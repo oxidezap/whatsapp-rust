@@ -275,7 +275,12 @@ fn bracket_group_separates_link(
                     };
                 }
                 if kind == 3 {
-                    let continuation = bytes.get(end + 1).is_some_and(|b| {
+                    let continuation = end < limit
+                        && matches!(
+                            (bytes[current], bytes[end]),
+                            (b'(', b')') | (b'[', b']') | (b'{', b'}')
+                        )
+                        && bytes.get(end + 1).is_some_and(|b| {
                         matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
                             || (*b == b';'
                                 && text[end + 2..].chars().next().is_some_and(|next| {
@@ -298,7 +303,12 @@ fn bracket_group_separates_link(
                     break (if first_kind == 1 { 1 } else { 2 }, first_end);
                 }
                 if kind == 3 {
-                    let continuation = bytes.get(end + 1).is_some_and(|b| {
+                    let continuation = end < limit
+                        && matches!(
+                            (bytes[current], bytes[end]),
+                            (b'(', b')') | (b'[', b']') | (b'{', b'}')
+                        )
+                        && bytes.get(end + 1).is_some_and(|b| {
                         matches!(b, b'&' | b'?' | b'#' | b'=' | b'/')
                             || (*b == b';'
                                 && text[end + 2..].chars().next().is_some_and(|next| {
@@ -515,10 +525,10 @@ fn first_link_url(text: &str) -> Option<String> {
                 let mut skipped_group = false;
                 let mut consumed_enclosing = [0usize; 3];
                 for (i, c) in rest[..bound].char_indices() {
-                    if c == '?' && depths == [0; 3] && !token_fragment {
+                    if c == '?' && !token_fragment {
                         token_query = true;
                     }
-                    if c == '#' && depths == [0; 3] {
+                    if c == '#' {
                         token_fragment = true;
                     }
                     match c {
@@ -632,10 +642,10 @@ fn first_link_url(text: &str) -> Option<String> {
         let mut candidate_query = false;
         let mut candidate_fragment = false;
         for (i, c) in rest[..bound].char_indices() {
-            if c == '?' && candidate_depths == bracket_depths && !candidate_fragment {
+            if c == '?' && !candidate_fragment {
                 candidate_query = true;
             }
-            if c == '#' && candidate_depths == bracket_depths {
+            if c == '#' {
                 candidate_fragment = true;
             }
             match c {
@@ -3358,6 +3368,20 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.org/search?q=:)(shttp://b),https://example.net/guide&page=2")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/(draft?q=1))(https://example.net/guide)&page=2"
+            )
+            .as_deref(),
+            Some("https://example.org/(draft?q=1))(https://example.net/guide)&page=2")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a#readme](see:https://example.org/b & more) https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.org/b")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
