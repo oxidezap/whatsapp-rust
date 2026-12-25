@@ -399,7 +399,7 @@ impl EventHandler for CallbackEventHandler {
                             false
                         } else {
                             self.counters.closed.fetch_add(1, Ordering::Relaxed);
-                            closed_absorbs(kind)
+                            kind.absorbs_when_closed()
                         }
                     }
                 }

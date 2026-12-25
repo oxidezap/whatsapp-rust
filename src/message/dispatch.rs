@@ -436,7 +436,7 @@ impl Client {
             // late: probe suppresses a completed claim, and the guard
             // below completes it only on mailbox acceptance.
             if matches!(
-                self.probe_message_dispatch(info, &msg, None).await,
+                self.probe_message_dispatch(info, &item.message, None).await,
                 ProbeOutcome::Suppress { .. }
             ) {
                 return InboundCommitState::Durable;
@@ -445,7 +445,7 @@ impl Client {
             self.admit_message_dispatch(
                 info,
                 false,
-                Some(MessageDispatch::fingerprint(&msg)),
+                Some(MessageDispatch::fingerprint(&item.message)),
                 false,
                 &mut publication,
             );
