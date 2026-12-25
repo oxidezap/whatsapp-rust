@@ -176,17 +176,12 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
                 let prev = bytes[i - 1];
                 scheme_kind = if seen_query_marker {
                     0
-                } else if matches!(
-                    prev,
-                    b'(' | b'[' | b'{' | b'*' | b'_' | b'~' | b'/' | b'-' | b','
-                ) {
-                    2
                 } else if matches!(prev, b':' | b';') {
                     3
                 } else if prev.is_ascii_alphanumeric() || prev == b'+' {
                     1
                 } else {
-                    0
+                    2
                 };
                 if scheme_kind == 2 {
                     return (scheme_kind, i);
@@ -195,8 +190,7 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
             }
         }
         if !seen_scheme
-            && depths.iter().sum::<usize>() == 1
-            && matches!(c, '=' | '?' | '#' | '&')
+            && (c == '=' || (depths.iter().sum::<usize>() == 1 && matches!(c, '?' | '#' | '&')))
         {
             seen_query_marker = true;
         }
@@ -273,7 +267,7 @@ fn bracket_group_separates_link(
             .get(.."http://".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
     if bare_scheme {
-        if token_query && (kind == 0 || next != end + 1) {
+        if token_query && kind == 0 {
             return (0, end);
         }
         return if kind == 1 { (1, end) } else { (2, end) };
@@ -285,7 +279,7 @@ fn bracket_group_separates_link(
     if next_kind == 2 {
         return if kind == 1 { (1, end) } else { (2, end) };
     }
-    if next_kind == 0 || token_query {
+    if next_kind == 0 || (token_query && kind == 0) {
         return (0, end);
     }
     if kind == 1 { (1, end) } else { (2, end) }
@@ -390,8 +384,9 @@ fn first_link_url(text: &str) -> Option<String> {
                 let mut depths = [0usize; 3];
                 let mut token_len = bound;
                 let mut token_query = false;
+                let mut skipped_group = false;
                 for (i, c) in rest[..bound].char_indices() {
-                    if matches!(c, '?' | '#') && depths == [0; 3] {
+                    if c == '?' && depths == [0; 3] {
                         token_query = true;
                     }
                     match c {
@@ -429,6 +424,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 }
                                 if action == 2 {
                                     token_len = group_end - start;
+                                    skipped_group = true;
                                     break;
                                 }
                             } else {
@@ -446,8 +442,10 @@ fn first_link_url(text: &str) -> Option<String> {
                     }
                 }
                 // Brackets inside the rejected token are address text,
-                // not grouping around later candidates.
-                bracket_cursor = start + token_len;
+                // not grouping around later candidates. A transparent
+                // group skipped whole is balanced, so its closer at
+                // `token_len` must not be counted without its opener.
+                bracket_cursor = start + token_len + usize::from(skipped_group);
                 search_from = start + token_len;
                 continue;
             }
@@ -2946,6 +2944,36 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://a?q=:)([docs=/https://example.org/guide])&mode=raw https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url("git+https://example.com/repo#readme](see:https://example.org/b)")
+                .as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("shttp://a?mode=raw](shttp://b),https://example.org/c").as_deref(),
+            Some("https://example.org/c")
+        );
+        assert_eq!(
+            first_link_url("shttp://a?mode=raw](shttp://b)(shttp://c)(https://example.org/c)")
+                .as_deref(),
+            Some("https://example.org/c")
+        );
+        assert_eq!(
+            first_link_url("shttp://a](\u{2192}https://example.org/b)(https://example.net/c)")
+                .as_deref(),
+            Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("(shttp://a](x)(shttp://c)shttp://d)https://e").as_deref(),
+            Some("https://e")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
