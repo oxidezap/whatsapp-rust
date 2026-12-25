@@ -240,6 +240,9 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
 fn continuation_after_group_chain(text: &str, mut end: usize, limit: usize) -> bool {
     let bytes = text.as_bytes();
     loop {
+        if end + 1 >= limit {
+            return false;
+        }
         let Some(next) = bytes.get(end + 1) else {
             return false;
         };
@@ -3489,6 +3492,10 @@ mod tests {
         assert_eq!(
             first_link_url("(\"http://\")\"https://example.org/a)b\"").as_deref(),
             Some("https://example.org/a)b")
+        );
+        assert_eq!(
+            first_link_url("https://a#x](see:https://b`(x)`").as_deref(),
+            Some("https://a#x")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
