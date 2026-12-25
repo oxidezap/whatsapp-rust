@@ -261,7 +261,7 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
         }
         let key = (
             allowed.path.clone(),
-            normalize(&allowed.attribute),
+            normalize_code(&allowed.attribute),
             allowed.test.clone(),
         );
         if !declared.insert(key) {
@@ -303,10 +303,14 @@ fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
             .with_context(|| format!("read {}", file.path))?;
         tests += attributes(&text)
             .iter()
-            .filter(|a| a.text == "#[test]" || a.text.starts_with("#[tokio::test"))
+            .filter(|a| a.code == "#[test]" || a.code.starts_with("#[tokio::test"))
             .count();
     }
     Ok(tests)
+}
+
+fn normalize_code(attribute: &str) -> String {
+    normalize(&blank_non_code(attribute).1).replace("r#", "")
 }
 
 fn normalize(attribute: &str) -> String {
@@ -320,7 +324,12 @@ fn normalize(attribute: &str) -> String {
 /// from the comment-blanked source, preserving literal values such as
 /// `#[ignore = "requires network"]` for exact allowance matching.
 struct Attribute {
+    /// Literal-preserving text, for error messages.
     text: String,
+    /// Literal-blanked, raw-identifier-normalized text: predicates and
+    /// allowance keys use this, so a doc literal containing `,ignore)`
+    /// is not an ignore and `r#ignore` is.
+    code: String,
     /// Name of the next `fn` after the attribute, when there is one.
     test: Option<String>,
 }
@@ -350,6 +359,7 @@ fn attributes(source: &str) -> Vec<Attribute> {
             if j < bytes.len() {
                 found.push(Attribute {
                     text: normalize(&cleaned[i..=j]),
+                    code: normalize_code(&code_only[i..=j]),
                     test: next_fn_name(&code_only[j + 1..]),
                 });
                 i = j + 1;
@@ -714,6 +724,22 @@ mod tests {
             "#[ignore = \\\"requires network\\\"]",
         );
         std::fs::write(&contract_path, contract).unwrap();
+        run(dir.path(), false).unwrap();
+        // Raw-identifier ignore is still an ignore; a doc literal that
+        // merely contains the ignore spelling is not.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n#[test]\n#[r#ignore]\nfn c() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\n#[cfg_attr(all(), doc = \"call(foo, ignore)\")]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
         run(dir.path(), false).unwrap();
     }
 }
