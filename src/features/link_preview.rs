@@ -207,12 +207,34 @@ fn first_link_url(text: &str) -> Option<String> {
                 // only then can a closer in the token close a real
                 // enclosing group, rather than being a literal query
                 // closer.
-                let mut tok = start;
-                while tok > 0 && (bytes[tok - 1].is_ascii_alphanumeric() || bytes[tok - 1] == b'+')
+                let mut enclosing = false;
                 {
-                    tok -= 1;
+                    let mut closers = [0i32; 3];
+                    let mut i = start;
+                    while i > 0 {
+                        i -= 1;
+                        match bytes[i] {
+                            b'\n' => break,
+                            b')' => closers[0] += 1,
+                            b']' => closers[1] += 1,
+                            b'}' => closers[2] += 1,
+                            b'(' | b'[' | b'{' => {
+                                let k = match bytes[i] {
+                                    b'(' => 0,
+                                    b'[' => 1,
+                                    _ => 2,
+                                };
+                                if closers[k] > 0 {
+                                    closers[k] -= 1;
+                                } else {
+                                    enclosing = true;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                let enclosing = tok > 0 && matches!(bytes[tok - 1], b'(' | b'[' | b'{');
                 let mut group_closed = false;
                 let mut seg = scheme_len;
                 let mut sidx = span;
