@@ -107,6 +107,325 @@ impl Client {
         self.core.event_bus.subscribe_handler(handler)
     }
 
+    /// Dispatch a terminal event that must not sit retained behind a
+    /// full mailbox on an idle connection: if it queues, a detached
+    /// drain retries until its sequence leaves the capture queue.
+    pub(crate) fn dispatch_guaranteed_detached(&self, event: Event) {
+        let _section = self.core.event_bus.begin_guaranteed_section();
+        let Some(target) = self.core.event_bus.dispatch_captured_seq(event) else {
+            return;
+        };
+        if !self.core.event_bus.captured_contains(target) {
+            return;
+        }
+        self.spawn_detached_retained_drain(target);
+    }
+
+    fn spawn_detached_retained_drain(&self, target: u64) {
+        let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let client = Arc::downgrade(&client);
+        let bus = self.core.event_bus.clone();
+        let runtime = self.runtime.clone();
+        let shutdown = self.shutdown_signal();
+        self.runtime
+            .spawn(Box::pin(async move {
+                loop {
+                    // Upgrade only to prove the host still owns the client;
+                    // holding it across the drain would keep the client
+                    // alive past its last host Arc and block its drop.
+                    if client.upgrade().is_none()
+                        || shutdown.is_fired()
+                        || bus.oldest_captured_seq().is_none_or(|seq| seq > target)
+                    {
+                        return;
+                    }
+                    let mut section = bus.begin_retained_drain_section();
+                    let _ = Self::drain_section_without_client(
+                        &runtime,
+                        &shutdown,
+                        &mut section,
+                        Duration::from_secs(5),
+                        false,
+                    )
+                    .await;
+                    runtime.sleep(Duration::from_millis(50)).await;
+                }
+            }))
+            .detach();
+    }
+
+    /// Bounded section drain for detached tasks: waits on the bus,
+    /// runtime and shutdown signal only, never on a strong client Arc.
+    pub(crate) async fn drain_section_without_client(
+        runtime: &Arc<dyn Runtime>,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        section: &mut wacore::types::events::GuaranteedSection,
+        limit: Duration,
+        ignore_shutdown: bool,
+    ) -> wacore::types::events::SectionDrain {
+        use wacore::types::events::SectionDrain;
+        if let Some(outcome) = section.completed_outcome() {
+            return outcome;
+        }
+        let deadline = runtime.sleep(limit).fuse();
+        futures::pin_mut!(deadline);
+        loop {
+            if !ignore_shutdown && shutdown.is_fired() {
+                return SectionDrain::Waiting;
+            }
+            let outcome = {
+                let drain = section.drain().fuse();
+                let terminal = async {
+                    if ignore_shutdown {
+                        futures::future::pending::<()>().await;
+                    } else {
+                        wacore::runtime::wait_for_shutdown(shutdown).await;
+                    }
+                }
+                .fuse();
+                futures::pin_mut!(drain, terminal);
+                futures::select_biased! {
+                    outcome = drain => Some(outcome),
+                    _ = terminal => None,
+                    _ = deadline => return SectionDrain::Waiting,
+                }
+            };
+            match outcome {
+                Some(SectionDrain::Waiting) => {
+                    let retry = runtime.sleep(Duration::from_millis(10)).fuse();
+                    futures::pin_mut!(retry);
+                    futures::select_biased! {
+                        _ = retry => {}
+                        _ = deadline => return SectionDrain::Waiting,
+                    }
+                }
+                Some(outcome) => return outcome,
+                None => {}
+            }
+        }
+    }
+
+    /// Drain a guaranteed event section, returning whether every retained
+    /// event was accepted. `false` means terminal shutdown, a reconnect
+    /// past `generation`, or capture overflow abandoned the drain: the
+    /// caller must not acknowledge the stanza (or report the sync
+    /// complete) on the strength of events nobody accepted. Retained
+    /// events stay queued for a later drain either way. A section that
+    /// already completed before shutdown fired still reports its outcome.
+    ///
+    /// Handlers that signal freed space wake the drain directly; only a
+    /// host-owned receiver (no signal) falls back to a short timer retry,
+    /// and only while such an event is actually retained.
+    pub(crate) async fn drain_guaranteed_section_in_generation(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        generation: Option<u64>,
+    ) -> bool {
+        self.drain_guaranteed_section_outcome(&mut section, generation, false, false)
+            .await
+            == wacore::types::events::SectionDrain::Accepted
+    }
+
+    /// Drain variant for a producer whose own stop condition is wider
+    /// than terminal shutdown — session-scoped work that a pause or
+    /// reconnect retires, where the plain drain would hold its
+    /// processing permits through the next connection waiting for
+    /// mailbox space. Abandoning the drain reports `false` and leaves
+    /// the retained events queued, exactly as terminal shutdown does;
+    /// a section that already completed still reports its outcome.
+    /// Every transition that can flip `stopped` fires
+    /// `session_state_notifier`, which is the wake this waits on.
+    pub(crate) async fn drain_guaranteed_section_until(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        stopped: impl Fn() -> bool,
+    ) -> bool {
+        use wacore::types::events::SectionDrain;
+        loop {
+            if let Some(outcome) = section.completed_outcome() {
+                return outcome == SectionDrain::Accepted;
+            }
+            let changed = self.session_state_notifier.listen();
+            if stopped() {
+                return false;
+            }
+            let drain = self
+                .drain_guaranteed_section_outcome(&mut section, None, false, false)
+                .fuse();
+            let changed = changed.fuse();
+            futures::pin_mut!(drain, changed);
+            futures::select_biased! {
+                outcome = drain => return outcome == SectionDrain::Accepted,
+                _ = changed => {}
+            }
+        }
+    }
+
+    /// Drain variant scoped to one connection's cancellation signal —
+    /// the scope a chat lane queued its stanza under. A pause or
+    /// reconnect fires that signal without firing terminal shutdown, so
+    /// an unscoped drain would hold the lane worker (and every stanza
+    /// queued behind it) until the mailbox frees or the client ends.
+    /// Abandoning reports `false` and leaves the retained events queued
+    /// for a later drain; the caller withholds its acknowledgement, so
+    /// the stanza stays recoverable by redelivery. A section that
+    /// already completed still reports its outcome.
+    pub(crate) async fn drain_guaranteed_section_scoped(
+        &self,
+        section: &mut wacore::types::events::GuaranteedSection,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
+        use wacore::types::events::SectionDrain;
+        {
+            let drain = self
+                .drain_guaranteed_section_outcome(section, None, false, false)
+                .fuse();
+            let ended = wacore::runtime::wait_for_shutdown(shutdown).fuse();
+            futures::pin_mut!(drain, ended);
+            futures::select_biased! {
+                outcome = drain => return outcome == SectionDrain::Accepted,
+                _ = ended => {}
+            }
+        }
+        // The scope ended first; acceptance that landed in the same
+        // instant still counts.
+        section.completed_outcome() == Some(SectionDrain::Accepted)
+    }
+
+    /// Events captured past a completed section's target have no producer
+    /// waiting on them; arrange a detached drain so freeing mailbox space
+    /// still delivers them on an otherwise idle connection.
+    fn spawn_retained_tail_drain(&self, section: &mut wacore::types::events::GuaranteedSection) {
+        let bus = &self.core.event_bus;
+        if bus.captured_pending() == 0 {
+            return;
+        }
+        let target = bus.captured_next_seq().saturating_sub(1);
+        if section.target_seq().is_some_and(|own| target <= own) {
+            return;
+        }
+        self.spawn_detached_retained_drain(target);
+    }
+
+    /// Outcome variant: `Waiting` is shutdown, reconnect or timeout
+    /// abandoning the drain with events still retained, as opposed to
+    /// `Dropped`, where capture overflow actually lost an event.
+    #[inline(never)]
+    pub(crate) async fn drain_guaranteed_section_outcome(
+        &self,
+        section: &mut wacore::types::events::GuaranteedSection,
+        generation: Option<u64>,
+        ignore_shutdown: bool,
+        stop_on_flush_close: bool,
+    ) -> wacore::types::events::SectionDrain {
+        use wacore::types::events::SectionDrain;
+        match section.completed_outcome() {
+            Some(SectionDrain::Accepted) => {
+                self.spawn_retained_tail_drain(section);
+                return SectionDrain::Accepted;
+            }
+            Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
+            _ => {}
+        }
+        let shutdown = self.shutdown_signal();
+        loop {
+            if (stop_on_flush_close && self.outbound_flush.is_closed())
+                || (!ignore_shutdown && shutdown.is_fired())
+                || generation.is_some_and(|generation| {
+                    self.connection_generation.load(Ordering::Acquire) != generation
+                })
+            {
+                return SectionDrain::Waiting;
+            }
+            // With a generation to watch, wake periodically to observe a
+            // reconnect the terminal signal does not cover; the drain is
+            // cancellation-safe and resumes from the retained queue.
+            let slice = if generation.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(3600)
+            };
+            let outcome = {
+                let drain = section.drain().fuse();
+                let terminal = async {
+                    if ignore_shutdown {
+                        futures::future::pending::<()>().await;
+                    } else {
+                        wacore::runtime::wait_for_shutdown(&shutdown).await;
+                    }
+                }
+                .fuse();
+                let tick = self.runtime.sleep(slice).fuse();
+                futures::pin_mut!(drain, terminal, tick);
+                futures::select_biased! {
+                    outcome = drain => Some(outcome),
+                    _ = terminal => None,
+                    _ = tick => None,
+                }
+            };
+            match outcome {
+                Some(SectionDrain::Accepted) => {
+                    self.spawn_retained_tail_drain(section);
+                    return SectionDrain::Accepted;
+                }
+                Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
+                Some(SectionDrain::Waiting) => {
+                    let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
+                    let terminal = async {
+                        if ignore_shutdown {
+                            futures::future::pending::<()>().await;
+                        } else {
+                            wacore::runtime::wait_for_shutdown(&shutdown).await;
+                        }
+                    }
+                    .fuse();
+                    futures::pin_mut!(retry, terminal);
+                    futures::select_biased! {
+                        _ = terminal => {}
+                        _ = retry => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Bounded variant for producers holding message-processing permits:
+    /// a callback whose reply needs those permits cannot dequeue while
+    /// the producer waits for mailbox space, so an unbounded wait
+    /// deadlocks auto-reply callbacks. On timeout the caller withholds
+    /// the acknowledgement; retained events stay queued and redelivery
+    /// republishes.
+    pub(crate) async fn drain_guaranteed_section_bounded(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        limit: Duration,
+    ) -> bool {
+        self.drain_guaranteed_section_bounded_outcome(&mut section, limit, false)
+            .await
+            == wacore::types::events::SectionDrain::Accepted
+    }
+
+    #[inline(never)]
+    pub(crate) async fn drain_guaranteed_section_bounded_outcome(
+        &self,
+        section: &mut wacore::types::events::GuaranteedSection,
+        limit: Duration,
+        ignore_shutdown: bool,
+    ) -> wacore::types::events::SectionDrain {
+        let drain = self
+            .drain_guaranteed_section_outcome(section, None, ignore_shutdown, false)
+            .fuse();
+        let tick = self.runtime.sleep(limit).fuse();
+        futures::pin_mut!(drain, tick);
+        futures::select_biased! {
+            outcome = drain => outcome,
+            _ = tick => wacore::types::events::SectionDrain::Waiting,
+        }
+    }
+
     /// Acquire raw decoded stanza forwarding for one consumer.
     ///
     /// `Event::RawNode` remains enabled until every acquired lease is dropped.
@@ -485,6 +804,7 @@ impl Client {
             .len();
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
+        let app_state_pending_dispatch = self.app_state_syncing.pending_dispatch_mutations();
         // `get()`, not the builder: a report must not be what constructs the
         // processor, so an un-synced client still reports zero.
         let (app_state_key_cache, app_state_recovery_requests) =
@@ -529,12 +849,20 @@ impl Client {
             // The `Arc`s are the drain's only remaining hold on these
             // `MessageInfo`s by the time they are buffered, so each is charged
             // in full: its allocation, its struct, and what it points at.
-            let bytes = buffer.capacity() * size_of::<Arc<crate::types::message::MessageInfo>>()
-                + buffer
-                    .iter()
-                    .map(|info| size_of::<crate::types::message::MessageInfo>() + info.heap_bytes())
-                    .sum::<usize>();
-            CollectionStats::new(buffer.len() as u64, bytes as u64)
+            let (len, bytes) = buffer.as_ref().map_or((0, 0), |buffer| {
+                (
+                    buffer.len(),
+                    size_of::<crate::receipt::OfflineReceiptBuffer>()
+                        + buffer.capacity() * size_of::<Arc<crate::types::message::MessageInfo>>()
+                        + buffer
+                            .iter()
+                            .map(|info| {
+                                size_of::<crate::types::message::MessageInfo>() + info.heap_bytes()
+                            })
+                            .sum::<usize>(),
+                )
+            });
+            CollectionStats::new(len as u64, bytes as u64)
         };
         let (commit_batch_entries, commit_batch_bytes) = self.inbound_commit_batch.pending_stats();
         let inbound_commit_batch =
@@ -727,6 +1055,7 @@ impl Client {
             link_preview_pending,
             link_preview_cache,
             app_state_syncing,
+            app_state_pending_dispatch,
             status_privacy,
             signal_sessions,
             signal_identities,

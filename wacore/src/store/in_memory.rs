@@ -2502,7 +2502,9 @@ impl ProtocolStore for InMemoryBackend {
 
     async fn delete_pending_inbound(&self, chat: &str, sender: &str, id: &str) -> Result<()> {
         let key = PendingInboundKey { chat, sender, id };
-        self.state.lock().await.pending_inbound.remove(&key);
+        let mut state = self.state.lock().await;
+        state.pending_inbound.remove(&key);
+        release_pending_inbound_capacity(&mut state);
         Ok(())
     }
 
@@ -2666,6 +2668,7 @@ impl ProtocolStore for InMemoryBackend {
         if let EntryRef::Occupied(entry) = slot {
             entry.remove();
         }
+        release_pending_inbound_capacity(&mut state);
         #[cfg(any(test, feature = "test-util"))]
         if fail == 2 {
             return Err(crate::store::error::StoreError::Io(std::io::Error::other(
@@ -2680,7 +2683,17 @@ impl ProtocolStore for InMemoryBackend {
         let before = s.pending_inbound.len();
         s.pending_inbound
             .retain(|_, entry| entry.inserted_at >= cutoff_timestamp);
+        release_pending_inbound_capacity(&mut s);
         Ok((before - s.pending_inbound.len()) as u32)
+    }
+}
+
+/// The pending journal is transient: once a burst drains, its table
+/// capacity is idle retention. Release only burst-sized tables so the
+/// steady one-row live path keeps its small allocation.
+fn release_pending_inbound_capacity(state: &mut InMemoryState) {
+    if state.pending_inbound.is_empty() && state.pending_inbound.capacity() > 32 {
+        state.pending_inbound.shrink_to_fit();
     }
 }
 

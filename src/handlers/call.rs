@@ -5364,9 +5364,10 @@ mod tests {
         assert_eq!(missed_less, 2, "enc-less deliveries surface every time");
     }
 
-    // Ingress dedup is not delivery insurance. A bounded observer that drops
-    // the first encrypted stale notice gets no replay on redelivery, while a
-    // live observer keeps exactly one. A distinct enc reaches both.
+    // The call ack is gated on mailbox acceptance: a full observer
+    // backpressures the stanza instead of dropping the notice, the ack
+    // leaves only once every observer took it, and ingress dedup still
+    // suppresses the redelivery. A distinct enc reaches both.
     #[tokio::test]
     async fn dropped_stale_notice_is_not_replayed_on_redelivery() {
         use wacore::types::call::{MissedCall, MissedReason};
@@ -5388,8 +5389,6 @@ mod tests {
         let (live_handler, live_rx) = ChannelEventHandler::new();
         client.subscribe(interest, full_handler.clone()).detach();
         client.subscribe(interest, live_handler).detach();
-        // Fill the capacity-one channel with a notice for another call, so the
-        // first encrypted stale notice below is the one dropped.
         full_handler.handle_event(Arc::new(Event::MissedCall(MissedCall::new(
             fake_caller_lid(),
             "C-FILLER".to_string(),
@@ -5425,9 +5424,33 @@ mod tests {
             .enumerate()
         {
             let node = ended(id, enc);
-            client
-                .process_decrypted_node(Arc::try_unwrap(node_to_owned_ref(&node)).unwrap())
+            let owned = Arc::try_unwrap(node_to_owned_ref(&node)).unwrap();
+            if index == 0 {
+                // The full observer backpressures this stanza: the live
+                // observer takes the notice, no ack leaves, and only
+                // draining the filler lets processing complete.
+                let processing = {
+                    let client = client.clone();
+                    tokio::spawn(async move { client.process_decrypted_node(owned).await })
+                };
+                crate::test_utils::poll_until("live observer takes the notice", || {
+                    !live_rx.is_empty()
+                })
                 .await;
+                assert_eq!(full_handler.stats().dropped_full, 0);
+                assert!(
+                    router_decode_frames(&transport).is_empty(),
+                    "no ack before every observer accepted"
+                );
+                let filler = full_rx.try_recv().expect("filler remains queued");
+                assert!(
+                    matches!(&*filler, Event::MissedCall(m) if m.call_id == "C-FILLER"),
+                    "only the filler was queued for the full observer"
+                );
+                processing.await.unwrap();
+            } else {
+                client.process_decrypted_node(owned).await;
+            }
             router_flush(&client).await;
             let frames = router_decode_frames(&transport);
             let fresh = &frames[seen..];
@@ -5439,35 +5462,18 @@ mod tests {
             );
             live_missed += drain_missed(&live_rx, "C-ROUTER-DROP");
             match index {
-                0 => {
-                    assert_eq!(
-                        full_handler.stats().dropped_full,
-                        1,
-                        "the first encrypted stale notice dropped for the full observer"
-                    );
-                    assert_eq!(live_missed, 1);
-                    let filler = full_rx.try_recv().expect("filler remains queued");
-                    assert!(
-                        matches!(&*filler, Event::MissedCall(m) if m.call_id == "C-FILLER"),
-                        "only the filler was queued for the full observer"
-                    );
-                    assert!(full_rx.try_recv().is_err(), "channel drained");
-                }
+                0 => assert_eq!(live_missed, 1),
                 1 => {
                     assert_eq!(
                         live_missed, 1,
                         "redelivery replays nothing to the live observer"
                     );
                     assert_eq!(
-                        full_handler.stats().enqueued,
+                        drain_missed(&full_rx, "C-ROUTER-DROP"),
                         1,
-                        "only the filler was ever enqueued for the full observer"
+                        "the retained first notice reached the full observer once"
                     );
-                    assert_eq!(full_handler.stats().dropped_full, 1);
-                    assert!(
-                        full_rx.try_recv().is_err(),
-                        "redelivery dispatched nothing new to the full observer"
-                    );
+                    assert_eq!(full_handler.stats().dropped_full, 0);
                 }
                 _ => assert_eq!(live_missed, 2, "a distinct enc reaches the live observer"),
             }
@@ -5477,8 +5483,8 @@ mod tests {
             1,
             "a distinct enc reaches the formerly full observer too"
         );
-        assert_eq!(full_handler.stats().enqueued, 2);
-        assert_eq!(full_handler.stats().dropped_full, 1);
+        assert_eq!(full_handler.stats().enqueued, 3);
+        assert_eq!(full_handler.stats().dropped_full, 0);
     }
 
     // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff

@@ -66,6 +66,69 @@ async fn worker_pool_bounds_real_callbacks_and_exact_overflow() {
 }
 
 #[tokio::test]
+async fn guaranteed_section_backpressures_producer_instead_of_dropping() {
+    // The offline-sync shape: a producer that will ack each event to the
+    // server dispatches inside a guaranteed section and drains before the
+    // ack. A mailbox far smaller than the burst must stall the producer,
+    // never drop.
+    let client = create_test_client().await;
+    let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+    let delivered = Arc::new(AtomicU64::new(0));
+    let adapter = CallbackEventHandler::from_callback(
+        &client,
+        EventInterest::ALL,
+        EventDelivery::Ordered { capacity: 2 },
+        {
+            let delivered = delivered.clone();
+            move |_, _client| {
+                let delivered = delivered.clone();
+                let release = release_rx.clone();
+                async move {
+                    if delivered.fetch_add(1, Ordering::Relaxed) == 0 {
+                        release.recv().await.unwrap();
+                    }
+                }
+            }
+        },
+    );
+    let _subscription = client.subscribe_handler(adapter.clone());
+    let producer = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            for _ in 0..500 {
+                let section = client.core.event_bus.begin_guaranteed_section();
+                client
+                    .core
+                    .event_bus
+                    .dispatch(Event::Connected(Connected::builder().build()));
+                assert!(
+                    client
+                        .drain_guaranteed_section_in_generation(section, None)
+                        .await
+                );
+            }
+        })
+    };
+    // One running (blocked), two queued, the next retained by the section:
+    // the producer is backpressured and nothing has dropped.
+    poll_until("producer backpressured", || {
+        client.core.event_bus.captured_pending() == 1
+    })
+    .await;
+    assert_eq!(adapter.stats().dropped_full, 0);
+    assert_eq!(client.stats.events_dropped(), 0);
+    release_tx.send(()).await.unwrap();
+    producer.await.unwrap();
+    poll_until("all callbacks delivered", || {
+        delivered.load(Ordering::Relaxed) == 500
+    })
+    .await;
+    assert_eq!(adapter.stats().accepted, 500);
+    assert_eq!(adapter.stats().dropped_full, 0);
+    assert_eq!(client.core.event_bus.captured_pending(), 0);
+}
+
+#[tokio::test]
 async fn zero_capacity_and_concurrency_are_clamped_not_unbounded() {
     let client = create_test_client().await;
     let adapter = CallbackEventHandler::from_callback(

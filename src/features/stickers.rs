@@ -22,7 +22,7 @@ use wacore::types::events::{Event, FavoriteStickerUpdate, RemoveRecentStickerUpd
 #[cfg(test)]
 pub(crate) fn dispatch_sticker_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_sticker_mutation_outcome_with_clock(
@@ -36,7 +36,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome(
 pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     // The filehash is the sticker's identity; without one (or with an empty
@@ -66,12 +66,12 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
     if is_favorite {
         // `isFavorite` is what says which way the mutation goes, so WA Web
         // counts a `stickerAction` without it as a malformed action value.
-        if let Some(val) = &mut m.action_value
+        if let Some(val) = &m.action_value
             && val
                 .sticker_action
                 .as_option()
                 .is_some_and(|a| a.is_favorite.is_some())
-            && let Some(act) = val.sticker_action.take()
+            && let Some(act) = val.sticker_action.as_option().cloned()
         {
             event_bus.dispatch(Event::FavoriteStickerUpdate(
                 FavoriteStickerUpdate::builder()
@@ -93,8 +93,8 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
         // malformed. The default action carries exactly that `None`.
         let act = m
             .action_value
-            .as_mut()
-            .and_then(|v| v.remove_recent_sticker_action.take())
+            .as_ref()
+            .and_then(|v| v.remove_recent_sticker_action.as_option().cloned())
             .unwrap_or_default();
         event_bus.dispatch(Event::RemoveRecentStickerUpdate(
             RemoveRecentStickerUpdate::builder()
@@ -136,7 +136,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_sticker_mutation_outcome(&bus, &mut m.clone(), true);
+        let outcome = dispatch_sticker_mutation_outcome(&bus, &m.clone(), true);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
