@@ -798,10 +798,10 @@ fn first_link_url(text: &str) -> Option<String> {
         let mut candidate_fragment = false;
         let scan_limit = (scheme_len..bound)
             .find(|pos| {
-                rest[*pos..bound]
+                rest.as_bytes()[*pos..bound]
                     .get(.."https://".len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-                    || rest[*pos..bound]
+                    || rest.as_bytes()[*pos..bound]
                         .get(.."http://".len())
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
             })
@@ -3653,6 +3653,10 @@ mod tests {
             first_link_url("Results (use https://example.org/search?q=:)&page=2 to reproduce).")
                 .as_deref(),
             Some("https://example.org/search?q=:)&page=2")
+        );
+        assert_eq!(
+            first_link_url("https://example.org/a hello \u{1f44b}").as_deref(),
+            Some("https://example.org/a")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
