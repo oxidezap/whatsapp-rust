@@ -367,6 +367,8 @@ fn first_link_url(text: &str) -> Option<String> {
         .next_back()
         .unwrap_or(0);
     let mut token_query_start = 0usize;
+    let mut token_query_equals = false;
+    let mut token_path = false;
     let mut scanned_to = 0usize;
     let mut scan_span = 0usize;
     while search_from < bytes.len() {
@@ -429,6 +431,12 @@ fn first_link_url(text: &str) -> Option<String> {
                 brackets.clear();
             }
             let byte = bytes[scanned_to];
+            if byte == b'/' && token_authority && !matches!(bytes[scanned_to - 1], b':' | b'/') {
+                token_path = true;
+            }
+            if byte == b'=' && token_query {
+                token_query_equals = true;
+            }
             if bytes[scanned_to..].starts_with(b"://") && !token_authority {
                 token_authority = true;
                 token_authority_depth = brackets.enclosing_len;
@@ -446,8 +454,8 @@ fn first_link_url(text: &str) -> Option<String> {
                 .iter()
                 .any(|known| scheme.eq_ignore_ascii_case(known))
                     && bytes.get(scanned_to + 1).is_some_and(|next| {
-                        next.is_ascii_alphanumeric()
-                            || matches!(next, b'?' | b'/' | b'+' | b',' | b'@' | b';')
+                        !next.is_ascii_whitespace()
+                            && !matches!(next, b'(' | b'[' | b'{' | b'"' | b'\'' | b'<' | b'>')
                     })
                     && !token_authority
                 {
@@ -520,10 +528,12 @@ fn first_link_url(text: &str) -> Option<String> {
                         in_double_quote = !in_double_quote;
                         token_query = false;
                         token_authority = false;
+                        token_path = false;
                         brackets.end_token();
                     } else if scheme_after_quote {
                         token_query = false;
                         token_authority = false;
+                        token_path = false;
                         brackets.end_token();
                     }
                 }
@@ -562,7 +572,7 @@ fn first_link_url(text: &str) -> Option<String> {
                         (Some(a), Some(b), c) if a.is_ascii_digit() && b.is_ascii_digit() => c
                             .is_none_or(|c| {
                                 c == 's'
-                                    || (c.is_ascii_punctuation()
+                                    || ((c.is_ascii_punctuation() || c.is_whitespace())
                                         && c != '\''
                                         && scanned_to >= last_single_quote)
                             }),
@@ -573,10 +583,12 @@ fn first_link_url(text: &str) -> Option<String> {
                         in_single_quote = !in_single_quote;
                         token_query = false;
                         token_authority = false;
+                        token_path = false;
                         brackets.end_token();
                     } else if scheme_after_quote {
                         token_query = false;
                         token_authority = false;
+                        token_path = false;
                         brackets.end_token();
                     }
                 }
@@ -588,8 +600,9 @@ fn first_link_url(text: &str) -> Option<String> {
                         if !token_query {
                             token_query_depth = brackets.enclosing_len;
                             token_query_start = scanned_to;
+                            token_query_equals = false;
                         } else if !token_authority
-                            && token_query_start + 1 == scanned_to
+                            && !token_query_equals
                             && matches!(bytes[scanned_to - 1], b'?' | b'#')
                         {
                             // `Really??(`: the prose group follows
@@ -611,6 +624,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 {
                     token_query = false;
                     token_authority = false;
+                    token_path = false;
                     brackets.end_token();
                 }
                 _ => {}
@@ -622,7 +636,8 @@ fn first_link_url(text: &str) -> Option<String> {
             // no authority in the token, is a prose group instead.
             if !in_double_quote && !in_single_quote {
                 let owned = matches!(byte, b'(' | b'[' | b'{')
-                    && (token_query || (token_authority && matches!(byte, b'(' | b'{')))
+                    && (token_query
+                        || (token_authority && (token_path || matches!(byte, b'(' | b'{'))))
                     && !(scanned_to > 0
                         && scanned_to - 1 == token_query_start
                         && matches!(bytes[scanned_to - 1], b'?' | b'#')
@@ -3497,6 +3512,26 @@ mod tests {
         assert_eq!(
             first_link_url("He wrote 'draft'— then (shttp://?)||note||(https://b) https://c")
                 .as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("Class of '99 reunion (shttp://x?q=1)(https://b) https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("\"mailto:-team@example.org?body=git+https://a)(https://b)\" https://c")
+                .as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url(
+                "ssh://x/path(version[git+https://a?ref=main)https://b]&mode=raw https://c"
+            )
+            .as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("What?Really??(git+https://a)(https://b) https://c").as_deref(),
             Some("https://b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
