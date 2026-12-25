@@ -197,41 +197,65 @@ fn first_link_url(text: &str) -> Option<String> {
         if start > 0 {
             let prev = bytes[start - 1];
             if prev.is_ascii_alphanumeric() || prev == b'+' {
-                let bound = excluded.get(span).map_or(rest.len(), |(lo, _)| {
-                    lo.saturating_sub(start).min(rest.len())
-                });
-                let token_end = rest[..bound]
-                    .find(|c: char| {
-                        c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
-                    })
-                    .unwrap_or(bound);
-                let mut next = token_end;
-                let mut scan = scheme_len;
-                while scan < token_end {
-                    let Some(rel) = rest[scan..token_end]
-                        .bytes()
-                        .position(|b| b == b'h' || b == b'H')
-                    else {
-                        break;
-                    };
-                    let at = scan + rel;
-                    let tail = &rest[at..token_end];
-                    let is_scheme = tail
-                        .get(.."https://".len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                        || tail
-                            .get(.."http://".len())
-                            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
-                    if is_scheme
-                        && matches!(
-                            rest.as_bytes()[at - 1],
-                            b'(' | b'[' | b'{' | b')' | b']' | b'}'
-                        )
-                    {
-                        next = at;
-                        break;
+                // Scan the token segment by segment, jumping excluded
+                // spans: bounding at the first span would let a URL nested
+                // after it leak, scanning through it would rescan the
+                // suffix for every repeated span.
+                let mut next = rest.len();
+                let mut seg = scheme_len;
+                let mut sidx = span;
+                'token: loop {
+                    let seg_end = excluded.get(sidx).map_or(rest.len(), |(lo, _)| {
+                        lo.saturating_sub(start).min(rest.len())
+                    });
+                    if seg < seg_end {
+                        let slice = &rest[seg..seg_end];
+                        let delim = slice
+                            .find(|c: char| {
+                                c.is_whitespace()
+                                    || c.is_control()
+                                    || matches!(c, '<' | '>' | '"' | '\'')
+                            })
+                            .map_or(seg_end, |d| seg + d);
+                        let mut scan = seg;
+                        while scan < delim {
+                            let Some(rel) = rest[scan..delim]
+                                .bytes()
+                                .position(|b| b == b'h' || b == b'H')
+                            else {
+                                break;
+                            };
+                            let at = scan + rel;
+                            let tail = &rest[at..delim];
+                            let is_scheme = tail
+                                .get(.."https://".len())
+                                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                                || tail
+                                    .get(.."http://".len())
+                                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+                            if is_scheme
+                                && matches!(
+                                    rest.as_bytes()[at - 1],
+                                    b'(' | b'[' | b'{' | b')' | b']' | b'}'
+                                )
+                            {
+                                next = at;
+                                break 'token;
+                            }
+                            scan = at + 1;
+                        }
+                        if delim < seg_end {
+                            next = delim;
+                            break;
+                        }
                     }
-                    scan = at + 1;
+                    match excluded.get(sidx) {
+                        Some((_, hi)) => {
+                            seg = hi.saturating_sub(start);
+                            sidx += 1;
+                        }
+                        None => break,
+                    }
                 }
                 search_from = start + next;
                 continue;
@@ -2509,6 +2533,13 @@ mod tests {
         assert_eq!(
             first_link_url(
                 "git+https://example.com/repo?docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?x=||hidden||&docs=https://example.org/guide https://example.net/news"
             )
             .as_deref(),
             Some("https://example.net/news")
