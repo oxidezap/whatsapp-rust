@@ -68,7 +68,9 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 /// - `#[attr(name = "attrname", i32)]` - Marks an i32 numeric attribute.
 ///   Numeric fields can also be `Option<...>` for optional attributes; an
 ///   optional field reads an unparseable value as absent, and for `u32` an
-///   overflowing value is an error unless `lenient` is added. A required
+///   overflowing value is an error unless `lenient` is added. An optional
+///   field's default covers only a missing attribute, never an unparseable
+///   or (lenient) overflowing one. A required
 ///   field without a default reads an unparseable value as missing, matching
 ///   the hand-written parsers this derive replaced; `strict` distinguishes
 ///   the two (`InvalidInteger`).
@@ -258,11 +260,6 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 }
                 _ => None,
             };
-            let or_default = match (&info.attr_type, &numeric_default) {
-                (AttrType::U32, Some(value)) => quote! { .or(Some(#value as u32)) },
-                (_, Some(value)) => quote! { .or(Some(#value)) },
-                _ => quote! {},
-            };
             match (&info.attr_type, info.optional, &info.default, info.strict, info.lenient) {
                 (AttrType::Jid, false, _, _, _) => quote! {
                     #field_ident: node.attrs().optional_jid(#attr_name)#missing
@@ -325,8 +322,16 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 (AttrType::U64, false, None, true, _) => quote! {
                     #field_ident: ::wacore::protocol::strict_numeric_attr::<u64>(node, #attr_name)#factory_map
                 },
-                (AttrType::U64, true, _, _, _) => quote! {
-                    #field_ident: node.attrs().optional_u64(#attr_name)#or_default
+                // The default covers a missing attribute only: a present but
+                // unparseable value reads as absent, per the docs above.
+                (AttrType::U64, true, Some(_), _, _) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default),
+                        Some(s) => s.parse().ok(),
+                    }
+                },
+                (AttrType::U64, true, None, _, _) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name)
                 },
                 (AttrType::U32, false, Some(_), _, _) => quote! {
                     #field_ident: node.attrs().optional_u64(#attr_name)
@@ -345,16 +350,29 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 (AttrType::U32, false, None, true, _) => quote! {
                     #field_ident: ::wacore::protocol::strict_numeric_attr::<u32>(node, #attr_name)#factory_map
                 },
-                (AttrType::U32, true, _, _, true) => quote! {
-                    #field_ident: ::wacore::protocol::optional_u32_lenient_attr(node, #attr_name)
-                        #or_default
+                (AttrType::U32, true, Some(_), _, true) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default as u32),
+                        Some(s) => s.parse().ok(),
+                    }
                 },
-                (AttrType::U32, true, _, _, false) => quote! {
+                (AttrType::U32, true, None, _, true) => quote! {
+                    #field_ident: ::wacore::protocol::optional_u32_lenient_attr(node, #attr_name)
+                },
+                (AttrType::U32, true, Some(_), _, false) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default as u32),
+                        Some(s) => match s.parse::<u64>() {
+                            Ok(v) => Some(u32::try_from(v).map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?),
+                            Err(_) => None,
+                        },
+                    }
+                },
+                (AttrType::U32, true, None, _, false) => quote! {
                     #field_ident: node.attrs().optional_u64(#attr_name)
                         .map(|v| u32::try_from(v))
                         .transpose()
                         .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
-                        #or_default
                 },
                 (AttrType::I32, false, Some(_), _, _) => quote! {
                     #field_ident: node.attrs().optional_string(#attr_name)
@@ -369,10 +387,15 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 (AttrType::I32, false, None, true, _) => quote! {
                     #field_ident: ::wacore::protocol::strict_numeric_attr::<i32>(node, #attr_name)#factory_map
                 },
-                (AttrType::I32, true, _, _, _) => quote! {
+                (AttrType::I32, true, Some(_), _, _) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default),
+                        Some(s) => s.parse().ok(),
+                    }
+                },
+                (AttrType::I32, true, None, _, _) => quote! {
                     #field_ident: node.attrs().optional_string(#attr_name)
                         .and_then(|s| s.parse().ok())
-                        #or_default
                 },
             }
         })
