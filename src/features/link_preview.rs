@@ -148,12 +148,12 @@ fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
 /// group; the per-kind counts keep a closer with no matching opener
 /// from rescanning the stack, and a matching closer's scan is paid for
 /// by the entries it removes. Returns whether a closer closed a group
-/// opened before `bytes` (the stack was empty and `enclosing`).
+/// that was already open at `enclosing_depth` when the scan started.
 fn advance_bracket_stack(
     bytes: &[u8],
     stack: &mut Vec<u8>,
     counts: &mut [usize; 3],
-    enclosing: bool,
+    enclosing_depth: usize,
 ) -> bool {
     let mut closed_enclosing = false;
     for &byte in bytes {
@@ -175,6 +175,9 @@ fn advance_bracket_stack(
                 };
                 if counts[kind] > 0 {
                     if let Some(pos) = stack.iter().rposition(|b| *b == opener) {
+                        if pos < enclosing_depth {
+                            closed_enclosing = true;
+                        }
                         for discarded in stack.drain(pos..) {
                             let discarded_kind = match discarded {
                                 b'(' => 0,
@@ -184,8 +187,6 @@ fn advance_bracket_stack(
                             counts[discarded_kind] -= 1;
                         }
                     }
-                } else if stack.is_empty() && enclosing {
-                    closed_enclosing = true;
                 }
             }
             _ => {}
@@ -281,23 +282,30 @@ fn first_link_url(text: &str) -> Option<String> {
             }
             let byte = bytes[scanned_to];
             match byte {
-                b'"' => {
-                    in_double_quote = !in_double_quote;
-                    token_query = false;
+                // A quote only opens after whitespace or an opener, so
+                // an inch mark (`15"`) or an apostrophe inside a word
+                // is literal text. Boundaries are character-aware, so
+                // Unicode whitespace counts too.
+                b'"' if !in_single_quote => {
+                    let opens = text[..scanned_to].chars().next_back().is_none_or(|prev| {
+                        prev.is_whitespace()
+                            || matches!(prev, '(' | '[' | '{' | '<' | '*' | '_' | '~' | '\'')
+                    });
+                    if in_double_quote || opens {
+                        in_double_quote = !in_double_quote;
+                        token_query = false;
+                    }
                 }
-                // An apostrophe inside a word is not a quote delimiter;
-                // a single quote only opens after whitespace or an
-                // opener and only closes before whitespace or
-                // punctuation.
                 b'\'' if !in_double_quote => {
-                    let opens = scanned_to == 0
-                        || bytes[scanned_to - 1].is_ascii_whitespace()
-                        || matches!(bytes[scanned_to - 1], b'(' | b'[' | b'{' | b'<' | b'"');
-                    let closes = bytes.get(scanned_to + 1).is_none_or(|next| {
-                        next.is_ascii_whitespace()
+                    let opens = text[..scanned_to].chars().next_back().is_none_or(|prev| {
+                        prev.is_whitespace()
+                            || matches!(prev, '(' | '[' | '{' | '<' | '"' | '*' | '_' | '~')
+                    });
+                    let closes = text[scanned_to + 1..].chars().next().is_none_or(|next| {
+                        next.is_whitespace()
                             || matches!(
                                 next,
-                                b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'}' | b'"'
+                                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"'
                             )
                     });
                     if (in_single_quote && closes) || (!in_single_quote && opens) {
@@ -321,12 +329,18 @@ fn first_link_url(text: &str) -> Option<String> {
                 _ => {}
             }
             if !in_double_quote && !in_single_quote {
+                let depth = enclosing_stack.len();
                 advance_bracket_stack(
                     &bytes[scanned_to..scanned_to + 1],
                     &mut enclosing_stack,
                     &mut enclosing_counts,
-                    false,
+                    depth,
                 );
+                if enclosing_stack.len() < depth {
+                    // A closed label's `?`/`#` is not query context for
+                    // the token after it.
+                    token_query = false;
+                }
             }
             scanned_to += 1;
         }
@@ -344,11 +358,6 @@ fn first_link_url(text: &str) -> Option<String> {
                 // after it leak, scanning through it would rescan the
                 // suffix for every repeated span.
                 let mut next = rest.len();
-                // Whether a bracket group opened before the glued token
-                // is still open at the token. Only then can a closer in
-                // the token close a real enclosing group, rather than
-                // being literal query text.
-                let enclosing = !enclosing_stack.is_empty();
                 let mut seg = scheme_len;
                 let mut sidx = span;
                 // Whether a `?`/`#` has been seen in the token up to
@@ -357,11 +366,14 @@ fn first_link_url(text: &str) -> Option<String> {
                 // a new group, unless it closes the enclosing group.
                 let mut query = token_query;
                 let mut query_to = scheme_len;
-                // Bracket stack of the token up to `stack_to`, so a
-                // closer that only closes a group opened inside the
-                // token is not mistaken for the enclosing group's end.
-                let mut token_stack: Vec<u8> = Vec::new();
-                let mut token_counts = [0usize; 3];
+                // Bracket stack up to `stack_to`, starting from the
+                // enclosing groups, so a closer that only closes a
+                // group opened inside the token is not mistaken for an
+                // enclosing group's end, and a stray opener inside the
+                // token is discarded when the enclosing group closes.
+                let mut token_stack = enclosing_stack.clone();
+                let mut token_counts = enclosing_counts;
+                let enclosing_depth = token_stack.len();
                 let mut stack_to = scheme_len;
                 let mut group_closed = false;
                 'token: loop {
@@ -416,7 +428,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                     }
                                     match rest.as_bytes()[chain - 1] {
                                         b')' | b']' | b'}' => saw_closer = true,
-                                        b'(' | b'[' | b'{' | b'*' | b'_' | b'~' => {}
+                                        b'(' | b'[' | b'{' | b'*' | b'_' | b'~' | b'-' | b'/' => {}
                                         _ => break,
                                     }
                                     chain -= 1;
@@ -434,7 +446,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                         &rest.as_bytes()[stack_to..at],
                                         &mut token_stack,
                                         &mut token_counts,
-                                        enclosing,
+                                        enclosing_depth,
                                     ) || group_closed;
                                     stack_to = at;
                                 }
@@ -456,7 +468,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 &rest.as_bytes()[stack_to..delim],
                                 &mut token_stack,
                                 &mut token_counts,
-                                enclosing,
+                                enclosing_depth,
                             ) || group_closed;
                         }
                         if delim < seg_end {
@@ -2866,6 +2878,43 @@ mod tests {
             first_link_url("ssh://example.com/repo?docs=git+https://a)(https://b) https://c")
                 .as_deref(),
             Some("https://c")
+        );
+        // A supported prefix after the rejected group closes still counts.
+        assert_eq!(
+            first_link_url("(shttp://)||note||(-https://b) https://c").as_deref(),
+            Some("https://b")
+        );
+        // Quotes inside the other quote kind, Unicode whitespace at a
+        // quote boundary, and inch marks do not hide later groups.
+        assert_eq!(
+            first_link_url("He wrote '\"' then (shttp://?)||note||(https://b) https://c")
+                .as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("He wrote '(draft'\u{a0}then (shttp://?)||note||(https://b) https://c")
+                .as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("The display is 15\" (git+https://a?ref=main)(https://example.org/b)")
+                .as_deref(),
+            Some("https://example.org/b")
+        );
+        // A closed label's `#` is not query context for the next token.
+        assert_eq!(
+            first_link_url("[#42]git+https://a(v1)(https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
+        );
+        // A stray opener in the query is discarded when the enclosing
+        // group closes.
+        assert_eq!(
+            first_link_url("(shttp://a?q=[x)https://c").as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("(git+https://a?q=[x)(https://b) https://c").as_deref(),
+            Some("https://b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
