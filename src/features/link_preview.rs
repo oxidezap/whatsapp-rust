@@ -365,7 +365,8 @@ fn first_link_url(text: &str) -> Option<String> {
         })
         .map(|(i, _)| i)
         .next_back()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(text.rfind('’').unwrap_or(0));
     let mut token_query_start = 0usize;
     let mut token_query_equals = false;
     let mut token_path = false;
@@ -417,6 +418,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 }) {
                     token_query = false;
                     token_authority = false;
+                    token_path = false;
                     token_scheme_possible = false;
                     brackets.end_token();
                 }
@@ -454,7 +456,8 @@ fn first_link_url(text: &str) -> Option<String> {
                 .iter()
                 .any(|known| scheme.eq_ignore_ascii_case(known))
                     && bytes.get(scanned_to + 1).is_some_and(|next| {
-                        !next.is_ascii_whitespace()
+                        next.is_ascii()
+                            && !next.is_ascii_whitespace()
                             && !matches!(next, b'(' | b'[' | b'{' | b'"' | b'\'' | b'<' | b'>')
                     })
                     && !token_authority
@@ -3533,6 +3536,22 @@ mod tests {
         assert_eq!(
             first_link_url("What?Really??(git+https://a)(https://b) https://c").as_deref(),
             Some("https://b")
+        );
+        assert_eq!(
+            first_link_url(
+                "ssh://one/path||hidden text||ssh://two[git+https://a?q=x][https://b] https://c"
+            )
+            .as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("He asked \"IM:…Really?(shttp://a)(https://b)\" https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("He wrote '42 (draft’ then git+https://a?q=:)(https://b) https://c")
+                .as_deref(),
+            Some("https://c")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
