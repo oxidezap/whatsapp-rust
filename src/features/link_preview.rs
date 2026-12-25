@@ -307,15 +307,14 @@ fn first_link_url(text: &str) -> Option<String> {
     let last_single_quote = text
         .match_indices('\'')
         .filter(|(i, _)| {
-            let prev_ok = text[..*i]
-                .chars()
-                .next_back()
-                .is_some_and(|c| !c.is_whitespace());
-            let next_ok = text[i + 1..]
+            // A closing apostrophe is not followed by a letter or
+            // digit (that would make it a contraction or an opening
+            // quote before a word); what precedes it may be a space
+            // (`(draft '`).
+            text[i + 1..]
                 .chars()
                 .next()
-                .is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation());
-            prev_ok && next_ok
+                .is_none_or(|c| !c.is_alphanumeric())
         })
         .map(|(i, _)| i)
         .next_back()
@@ -390,7 +389,7 @@ fn first_link_url(text: &str) -> Option<String> {
             // them; once query context ends they must not consume
             // closers for a later token, so clear them before a new
             // `?`/`#` can reactivate query mode.
-            if !token_query && !query_stack.is_empty() {
+            if !token_query && !token_authority && !query_stack.is_empty() {
                 query_stack.clear();
                 query_counts = [0; 3];
             }
@@ -411,18 +410,34 @@ fn first_link_url(text: &str) -> Option<String> {
                 ]
                 .iter()
                 .any(|known| scheme.eq_ignore_ascii_case(known))
+                    && bytes.get(scanned_to + 1).is_some_and(|next| {
+                        next.is_ascii_alphanumeric()
+                            || matches!(next, b'?' | b'/' | b'+' | b',' | b'@')
+                    })
                     && !token_authority
                 {
                     token_authority = true;
                     token_authority_depth = enclosing_stack.len();
                 }
                 token_scheme_possible = false;
-            } else if byte.is_ascii_alphabetic()
-                && text[..scanned_to].chars().next_back().is_none_or(|prev| {
-                    prev.is_whitespace()
-                        || matches!(prev, '"' | '\'' | '(' | '[' | '{' | '<' | '*' | '_' | '~')
-                })
-            {
+            } else if byte.is_ascii_alphabetic() && {
+                let mut prev_chars = text[..scanned_to].chars().rev();
+                match prev_chars.next() {
+                    None => true,
+                    Some(prev) if prev.is_whitespace() => true,
+                    Some(prev @ ('"' | '\'' | '(' | '[' | '{' | '<')) => {
+                        let _ = prev;
+                        true
+                    }
+                    // A formatting opener only starts a scheme at
+                    // a word boundary (`*magnet:`), not inside a
+                    // word (`not_tel:`).
+                    Some('*' | '_' | '~') => prev_chars.next().is_none_or(|c| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | '<')
+                    }),
+                    Some(_) => false,
+                }
+            } {
                 token_scheme_possible = true;
                 token_scheme_start = scanned_to;
             } else if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
@@ -531,6 +546,13 @@ fn first_link_url(text: &str) -> Option<String> {
                         if !token_query {
                             token_query_depth = enclosing_stack.len();
                             token_query_start = scanned_to;
+                        } else if !token_authority
+                            && scanned_to > 0
+                            && matches!(bytes[scanned_to - 1], b'?' | b'#')
+                        {
+                            // `Really??(`: the prose group follows
+                            // the last sentence marker, not the first.
+                            token_query_start = scanned_to;
                         }
                         token_query = true;
                     }
@@ -569,7 +591,7 @@ fn first_link_url(text: &str) -> Option<String> {
                         // `?`/`#` that started query context, with no
                         // authority in the token, is a prose group
                         // instead.
-                        (token_query || token_authority)
+                        (token_query || (token_authority && matches!(byte, b'(' | b'{')))
                             && !(scanned_to > 0
                                 && scanned_to - 1 == token_query_start
                                 && matches!(bytes[scanned_to - 1], b'?' | b'#')
@@ -3423,6 +3445,37 @@ mod tests {
         );
         assert_eq!(
             first_link_url("\"*magnet:?xs=git+https://a)(https://b)*\" https://c").as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("He wrote '42: (draft ' then git+https://a?q=:)(https://b) https://c")
+                .as_deref(),
+            Some("https://c")
+        );
+        assert_eq!(
+            first_link_url("Really??(git+https://a)(https://b) https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("ssh://example.org[git+https://a?q=x][https://b] https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("He asked \"not_tel:Really?(shttp://a)(https://b)\" https://c")
+                .as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("IM:(git+https://a?mode=raw)(https://b) https://c").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("(see ssh://example.com/a(b) git+https://a?q=x)(https://b)").as_deref(),
+            Some("https://b")
+        );
+        assert_eq!(
+            first_link_url("He wrote '42: (draft'— then git+https://a?q=:)(https://b) https://c")
+                .as_deref(),
             Some("https://c")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
