@@ -488,23 +488,28 @@ impl Client {
             // completes the claim before any redelivery can republish.
             let client = Arc::downgrade(self);
             let info = Arc::clone(info);
+            let runtime = self.runtime.clone();
+            let shutdown_signal = self.shutdown_signal();
             self.runtime.spawn_detached(Box::pin(async move {
                 let mut section = section;
                 let mut publication = Some(publication);
                 loop {
-                    let Some(client) = client.upgrade() else {
+                    if client.upgrade().is_none() {
                         return;
-                    };
-                    let shutdown = client.shutdown_signal().is_fired();
-                    let outcome = client
-                        .drain_guaranteed_section_bounded_outcome(
-                            &mut section,
-                            std::time::Duration::from_secs(5),
-                            shutdown,
-                        )
-                        .await;
+                    }
+                    let shutdown = shutdown_signal.is_fired();
+                    let outcome = Self::drain_section_without_client(
+                        &runtime,
+                        &shutdown_signal,
+                        &mut section,
+                        std::time::Duration::from_secs(5),
+                        shutdown,
+                    )
+                    .await;
                     if outcome == wacore::types::events::SectionDrain::Accepted {
-                        if let Some(publication) = publication.take() {
+                        if let Some(publication) = publication.take()
+                            && let Some(client) = client.upgrade()
+                        {
                             client.complete_dispatch_publication(publication, [&info], false);
                         }
                         return;
@@ -512,8 +517,6 @@ impl Client {
                     if shutdown || outcome == wacore::types::events::SectionDrain::Dropped {
                         return;
                     }
-                    let runtime = client.runtime.clone();
-                    drop(client);
                     runtime.sleep(std::time::Duration::from_millis(50)).await;
                 }
             }));

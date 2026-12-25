@@ -1079,7 +1079,9 @@ impl Client {
                 tag,
                 Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call)
             )
-            && !(tag == Some(StanzaTag::Receipt) && self.processes_inline(nr)))
+            && !(tag == Some(StanzaTag::Receipt)
+                && !self.has_stanza_interceptors()
+                && self.processes_inline(nr)))
         .then(|| self.core.event_bus.begin_guaranteed_section());
 
         // A claimed group notification still owes an ACK, so persistence must

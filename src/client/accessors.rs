@@ -121,48 +121,90 @@ impl Client {
         self.spawn_detached_retained_drain(target);
     }
 
-    /// A producer abandoning its drain at a connection boundary leaves
-    /// retained events with no worker retrying them; hand the queue to
-    /// the detached drain so acceptance does not wait for an unrelated
-    /// later producer (or shutdown) to happen by.
-    pub(crate) fn retry_retained_events_detached(&self) {
-        if let Some(target) = self.core.event_bus.oldest_captured_seq() {
-            self.spawn_detached_retained_drain(target);
-        }
-    }
-
     fn spawn_detached_retained_drain(&self, target: u64) {
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
         let client = Arc::downgrade(&client);
+        let bus = self.core.event_bus.clone();
+        let runtime = self.runtime.clone();
+        let shutdown = self.shutdown_signal();
         self.runtime
             .spawn(Box::pin(async move {
                 loop {
-                    let Some(client) = client.upgrade() else {
-                        return;
-                    };
-                    if client.shutdown_signal().is_fired()
-                        || client
-                            .core
-                            .event_bus
-                            .oldest_captured_seq()
-                            .is_none_or(|seq| seq > target)
+                    // Upgrade only to prove the host still owns the client;
+                    // holding it across the drain would keep the client
+                    // alive past its last host Arc and block its drop.
+                    if client.upgrade().is_none()
+                        || shutdown.is_fired()
+                        || bus.oldest_captured_seq().is_none_or(|seq| seq > target)
                     {
                         return;
                     }
-                    client
-                        .drain_guaranteed_section_bounded(
-                            client.core.event_bus.begin_retained_drain_section(),
-                            Duration::from_secs(5),
-                        )
-                        .await;
-                    let runtime = client.runtime.clone();
-                    drop(client);
+                    let mut section = bus.begin_retained_drain_section();
+                    Self::drain_section_without_client(
+                        &runtime,
+                        &shutdown,
+                        &mut section,
+                        Duration::from_secs(5),
+                        false,
+                    )
+                    .await;
                     runtime.sleep(Duration::from_millis(50)).await;
                 }
             }))
             .detach();
+    }
+
+    /// Bounded section drain for detached tasks: waits on the bus,
+    /// runtime and shutdown signal only, never on a strong client Arc.
+    pub(crate) async fn drain_section_without_client(
+        runtime: &Arc<dyn wacore::runtime::Runtime>,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        section: &mut wacore::types::events::GuaranteedSection,
+        limit: Duration,
+        ignore_shutdown: bool,
+    ) -> wacore::types::events::SectionDrain {
+        use wacore::types::events::SectionDrain;
+        if let Some(outcome) = section.completed_outcome() {
+            return outcome;
+        }
+        let deadline = runtime.sleep(limit).fuse();
+        futures::pin_mut!(deadline);
+        loop {
+            if !ignore_shutdown && shutdown.is_fired() {
+                return SectionDrain::Waiting;
+            }
+            let outcome = {
+                let drain = section.drain().fuse();
+                let terminal = async {
+                    if ignore_shutdown {
+                        futures::future::pending::<()>().await;
+                    } else {
+                        wacore::runtime::wait_for_shutdown(shutdown).await;
+                    }
+                }
+                .fuse();
+                futures::pin_mut!(drain, terminal);
+                futures::select_biased! {
+                    outcome = drain => Some(outcome),
+                    _ = terminal => None,
+                    _ = deadline => return SectionDrain::Waiting,
+                }
+            };
+            match outcome {
+                Some(SectionDrain::Waiting) => {
+                    let retry = runtime.sleep(Duration::from_millis(10)).fuse();
+                    futures::pin_mut!(retry);
+                    futures::select_biased! {
+                        _ = retry => {}
+                        _ = deadline => return SectionDrain::Waiting,
+                    }
+                }
+                Some(outcome) => return outcome,
+                None => {}
+            }
+        }
     }
 
     /// Drain a guaranteed event section, returning whether every retained
