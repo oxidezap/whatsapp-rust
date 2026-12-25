@@ -458,11 +458,20 @@ fn macro_ranges(code: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'!'
-            && i > 0
-            && bytes[i - 1] != b'#'
-            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] > 0x7F)
-        {
+        // The macro name may sit across whitespace or a blanked
+        // comment: `stringify /* gap */ ! (#[ignore])`.
+        let named = bytes[i] == b'!' && {
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            p > 0
+                && bytes[p - 1] != b'#'
+                && (bytes[p - 1].is_ascii_alphanumeric()
+                    || bytes[p - 1] == b'_'
+                    || bytes[p - 1] > 0x7F)
+        };
+        if named {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -518,19 +527,24 @@ fn attributes(source: &str) -> Vec<Attribute> {
         // are blanked to spaces.
         let bracket = (bytes[i] == b'#').then(|| {
             let mut k = i + 1;
-            if bytes.get(k) == Some(&b'!') {
-                k += 1;
-            }
-            while k < bytes.len() {
-                let c = code_only[k..].chars().next().unwrap_or('\0');
-                if !c.is_whitespace() {
-                    break;
+            let mut skip_ws = |k: &mut usize| {
+                while *k < bytes.len() {
+                    let c = code_only[*k..].chars().next().unwrap_or('\0');
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    *k += c.len_utf8();
                 }
-                k += c.len_utf8();
+            };
+            skip_ws(&mut k);
+            let inner = bytes.get(k) == Some(&b'!');
+            if inner {
+                k += 1;
+                skip_ws(&mut k);
             }
-            k
+            (k, inner)
         });
-        if let Some(k) = bracket.filter(|&k| bytes.get(k) == Some(&b'[')) {
+        if let Some((k, inner)) = bracket.filter(|&(k, _)| bytes.get(k) == Some(&b'[')) {
             let mut depth = 0usize;
             let mut j = k;
             while j < bytes.len() {
@@ -547,7 +561,6 @@ fn attributes(source: &str) -> Vec<Attribute> {
                 j += 1;
             }
             if j < bytes.len() {
-                let inner = bytes.get(i + 1) == Some(&b'!');
                 // Module-qualified identity: `a::same` and `b::same`
                 // are different tests and cannot share an allowance.
                 let mut path = scope_path(&code_only[..i]);
@@ -636,7 +649,20 @@ fn scope_path(before: &str) -> Vec<String> {
                         break;
                     }
                 }
-                if matches!(&before[start..end], "mod" | "fn") {
+                if &before[start..end] == "r" && before[end..].starts_with('#') {
+                    // A raw identifier is one token: `r#mod` and
+                    // `r#fn` are names, never scope keywords.
+                    let target = end
+                        + 1
+                        + before[end + 1..]
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .map(char::len_utf8)
+                            .sum::<usize>();
+                    while chars.peek().is_some_and(|&(idx, _)| idx < target) {
+                        chars.next();
+                    }
+                } else if matches!(&before[start..end], "mod" | "fn") {
                     pending = ident_after(before, end);
                 }
             }
@@ -1115,14 +1141,34 @@ mod tests {
         )
         .unwrap();
         assert!(run(dir.path(), false).is_err());
-        // Unexpanded macro tokens are not attributes on items.
+        // Unexpanded macro tokens are not attributes on items, even
+        // across whitespace and comments.
         let dir = fixture_tree();
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
-            "#[test]\nfn a() { let _ = stringify!(#[ignore]); }\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+            "#[test]\nfn a() { let _ = stringify /* gap */ ! (#[ignore]); }\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
         )
         .unwrap();
         run(dir.path(), false).unwrap();
+        // Spaced and inner spellings reach the scanner directly.
+        assert!(
+            attributes("#[test]\n# [ignore]\nfn b() {}")
+                .iter()
+                .any(|a| is_ignore(&a.code))
+        );
+        assert!(
+            attributes("#[test]\nfn b() { # /* gap */ ! [ignore] }")
+                .iter()
+                .any(|a| is_ignore(&a.code))
+        );
+        // A raw-keyword module still scopes the test identity.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\nmod r#mod { #[test] #[cfg_attr(miri, ignore)] fn b() {} }\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
         // Same fn name in another module is a different test.
         let dir = fixture_tree();
         std::fs::write(
