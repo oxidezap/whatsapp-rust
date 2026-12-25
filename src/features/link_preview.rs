@@ -365,6 +365,14 @@ fn first_link_url(text: &str) -> Option<String> {
                 enclosing_stack.clear();
                 enclosing_counts = [0; 3];
             }
+            // Query-local brackets belong to the token that opened
+            // them; once query context ends they must not consume
+            // closers for a later token, so clear them before a new
+            // `?`/`#` can reactivate query mode.
+            if !token_query && !query_stack.is_empty() {
+                query_stack.clear();
+                query_counts = [0; 3];
+            }
             let byte = bytes[scanned_to];
             match byte {
                 // A quote only opens after whitespace or an opener, so
@@ -439,10 +447,6 @@ fn first_link_url(text: &str) -> Option<String> {
             // enclosing text group, and its closer is consumed by the
             // query stack; a closer with no query-local opener still
             // closes a group opened before the query.
-            if !token_query && !query_stack.is_empty() {
-                query_stack.clear();
-                query_counts = [0; 3];
-            }
             if !in_double_quote && !in_single_quote {
                 let kind = match byte {
                     b'(' | b')' => Some(0),
@@ -3120,6 +3124,12 @@ mod tests {
         assert_eq!(
             first_link_url("(ssh://x?q=[git+https://a](https://b)) https://c").as_deref(),
             Some("https://c")
+        );
+        // Query-local brackets do not survive the token that opened
+        // them, even across a skipped spoiler span.
+        assert_eq!(
+            first_link_url("(ssh://x?q=(|| ||?docs=git+https://a)(https://b) https://c").as_deref(),
+            Some("https://b")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
