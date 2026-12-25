@@ -9,6 +9,8 @@ on:
       - 'waproto/src/lib.rs'
       - '.github/workflows/appstate-validation.yml'
       - '.github/actions/rust-toolchain/**'
+      - '.github/actions/setup-forge/**'
+      - 'tools/forge-bootstrap/**'
       - 'rust-toolchain.toml'
   push:
     branches: [main]
@@ -20,6 +22,8 @@ on:
       - 'waproto/src/lib.rs'
       - '.github/workflows/appstate-validation.yml'
       - '.github/actions/rust-toolchain/**'
+      - '.github/actions/setup-forge/**'
+      - 'tools/forge-bootstrap/**'
       - 'rust-toolchain.toml'
 permissions:
   contents: read
