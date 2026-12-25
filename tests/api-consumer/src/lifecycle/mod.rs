@@ -15,7 +15,7 @@ pub fn incoming_waiter(
 pub async fn recover_media(
     client: &whatsapp_rust::Client,
     target: whatsapp_rust::MessageRef<'_>,
-    key: &[u8; 32],
+    key: &whatsapp_rust::MediaKey,
 ) -> Result<whatsapp_rust::MediaRetryResult, whatsapp_rust::MediaReuploadError> {
     client
         .media_reupload()
@@ -30,7 +30,7 @@ pub async fn recover_media(
 pub fn sendable_recovery<'a>(
     client: &'a whatsapp_rust::Client,
     target: whatsapp_rust::MessageRef<'a>,
-    key: &'a [u8; 32],
+    key: &'a whatsapp_rust::MediaKey,
 ) -> impl std::future::Future<
     Output = Result<whatsapp_rust::MediaRetryResult, whatsapp_rust::MediaReuploadError>,
 > + Send
@@ -48,7 +48,7 @@ fn reupload_request_debug_redacts_the_media_key() {
         false,
     )
     .unwrap();
-    let key = [231; 32];
+    let key = whatsapp_rust::MediaKey::from_bytes([231; 32]);
     let request = whatsapp_rust::MediaReuploadRequest {
         target,
         media_key: &key,

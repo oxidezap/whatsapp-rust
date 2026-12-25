@@ -22,7 +22,8 @@ use memory::MemoryWriter;
 
 pub use wacore::download::{
     DEFAULT_MEDIA_HOSTS, DownloadPreparationError, DownloadUtils, DownloadWriter, Downloadable,
-    MediaDecryption, MediaDecryptionError, MediaHost, MediaRoute, MediaType,
+    FileEncSha256, FileSha256, MediaDecryption, MediaDecryptionError, MediaHost, MediaKey,
+    MediaRoute, MediaType,
 };
 
 /// Cap on the speculative capacity chosen from the declared plaintext length.
@@ -48,9 +49,9 @@ impl From<&MediaConn> for MediaRoute {
 /// invalidate those guarantees; [`Downloadable`] supplies read-only access.
 pub struct DownloadParams {
     direct_path: String,
-    media_key: Option<Vec<u8>>,
-    file_sha256: Vec<u8>,
-    file_enc_sha256: Option<Vec<u8>>,
+    media_key: Option<MediaKey>,
+    file_sha256: FileSha256,
+    file_enc_sha256: Option<FileEncSha256>,
     file_length: u64,
     media_type: MediaType,
     require_encrypted_hash: bool,
@@ -70,20 +71,17 @@ impl DownloadParams {
         if !media_type.is_encrypted() {
             return Err(DownloadPreparationError::RequiresPlaintext);
         }
-        if media_key.len() != 32 {
-            return Err(DownloadPreparationError::InvalidMediaKeyLength);
-        }
-        if file_sha256.len() != 32 {
-            return Err(DownloadPreparationError::InvalidPlaintextHashLength);
-        }
-        if file_enc_sha256.len() != 32 {
-            return Err(DownloadPreparationError::InvalidEncryptedHashLength);
-        }
+        let media_key = MediaKey::try_from(media_key)
+            .map_err(|_| DownloadPreparationError::InvalidMediaKeyLength)?;
+        let file_sha256 = FileSha256::try_from(file_sha256)
+            .map_err(|_| DownloadPreparationError::InvalidPlaintextHashLength)?;
+        let file_enc_sha256 = FileEncSha256::try_from(file_enc_sha256)
+            .map_err(|_| DownloadPreparationError::InvalidEncryptedHashLength)?;
         Ok(Self {
             direct_path: direct_path.into(),
-            media_key: Some(media_key.to_vec()),
-            file_sha256: file_sha256.to_vec(),
-            file_enc_sha256: Some(file_enc_sha256.to_vec()),
+            media_key: Some(media_key),
+            file_sha256,
+            file_enc_sha256: Some(file_enc_sha256),
             file_length,
             media_type,
             require_encrypted_hash: true,
@@ -108,16 +106,14 @@ impl DownloadParams {
         if !media_type.is_encrypted() {
             return Err(DownloadPreparationError::RequiresPlaintext);
         }
-        if media_key.len() != 32 {
-            return Err(DownloadPreparationError::InvalidMediaKeyLength);
-        }
-        if file_sha256.len() != 32 {
-            return Err(DownloadPreparationError::InvalidPlaintextHashLength);
-        }
+        let media_key = MediaKey::try_from(media_key)
+            .map_err(|_| DownloadPreparationError::InvalidMediaKeyLength)?;
+        let file_sha256 = FileSha256::try_from(file_sha256)
+            .map_err(|_| DownloadPreparationError::InvalidPlaintextHashLength)?;
         Ok(Self {
             direct_path: direct_path.into(),
-            media_key: Some(media_key.to_vec()),
-            file_sha256: file_sha256.to_vec(),
+            media_key: Some(media_key),
+            file_sha256,
             file_enc_sha256: None,
             file_length,
             media_type,
@@ -137,13 +133,12 @@ impl DownloadParams {
         if media_type == MediaType::MusicArtwork {
             return Err(DownloadPreparationError::RequiresEncryption);
         }
-        if file_sha256.len() != 32 {
-            return Err(DownloadPreparationError::InvalidPlaintextHashLength);
-        }
+        let file_sha256 = FileSha256::try_from(file_sha256)
+            .map_err(|_| DownloadPreparationError::InvalidPlaintextHashLength)?;
         Ok(Self {
             direct_path: direct_path.into(),
             media_key: None,
-            file_sha256: file_sha256.to_vec(),
+            file_sha256,
             file_enc_sha256: None,
             file_length,
             media_type,
@@ -157,13 +152,15 @@ impl Downloadable for DownloadParams {
         Some(&self.direct_path)
     }
     fn media_key(&self) -> Option<&[u8]> {
-        self.media_key.as_deref()
+        self.media_key.as_ref().map(|key| key.as_bytes().as_slice())
     }
     fn file_enc_sha256(&self) -> Option<&[u8]> {
-        self.file_enc_sha256.as_deref()
+        self.file_enc_sha256
+            .as_ref()
+            .map(|hash| hash.as_bytes().as_slice())
     }
     fn file_sha256(&self) -> Option<&[u8]> {
-        Some(&self.file_sha256)
+        Some(self.file_sha256.as_bytes().as_slice())
     }
     fn file_length(&self) -> Option<u64> {
         Some(self.file_length)
@@ -2412,7 +2409,7 @@ mod tests {
 
     struct PlaintextDownloadable {
         direct_path: String,
-        file_sha256: Vec<u8>,
+        file_sha256: FileSha256,
     }
 
     impl Downloadable for PlaintextDownloadable {
@@ -2429,7 +2426,7 @@ mod tests {
         }
 
         fn file_sha256(&self) -> Option<&[u8]> {
-            Some(&self.file_sha256)
+            Some(self.file_sha256.as_bytes())
         }
 
         fn file_length(&self) -> Option<u64> {
@@ -2454,11 +2451,10 @@ mod tests {
         }
     }
 
-    fn plaintext_sha256(data: &[u8]) -> Vec<u8> {
+    fn plaintext_sha256(data: &[u8]) -> FileSha256 {
         wacore::upload::encrypt_media(data, MediaType::Image)
             .expect("hash derivation should succeed")
             .file_sha256
-            .to_vec()
     }
 
     /// Answers a single request with `status` and `body`, then closes. Stands in
@@ -2520,7 +2516,7 @@ mod tests {
         });
         let media = PlaintextDownloadable {
             direct_path: "/mms/a%2Fb?x=one%26two&plus=%2B#fragment".into(),
-            file_sha256: vec![3; 32],
+            file_sha256: FileSha256::from_bytes([3; 32]),
         };
         let mut requests = DownloadUtils::prepare_download_requests(
             &media,
@@ -2566,7 +2562,7 @@ mod tests {
         wacore::download::DownloadRequest {
             url,
             decryption: MediaDecryption::Plaintext {
-                file_sha256: vec![0u8; 32],
+                file_sha256: FileSha256::from_bytes([0u8; 32]),
             },
         }
     }
@@ -2840,14 +2836,14 @@ mod tests {
         decrypt_or_validate_buffered_body(
             &mut body,
             &MediaDecryption::Encrypted {
-                media_key: enc.media_key.to_vec(),
+                media_key: enc.media_key.as_bytes().to_vec(),
                 media_type: MediaType::Video,
             },
             &ExpectedMediaHashes {
                 budget: None,
                 integrity: Some(Box::new(MediaIntegrityHashes {
-                    encrypted: Some(SmallVec::from_slice(&enc.file_enc_sha256)),
-                    plaintext: Some(SmallVec::from_slice(&enc.file_sha256)),
+                    encrypted: Some(SmallVec::from_slice(enc.file_enc_sha256.as_bytes())),
+                    plaintext: Some(SmallVec::from_slice(enc.file_sha256.as_bytes())),
                 })),
             },
         )
@@ -2902,7 +2898,7 @@ mod tests {
         let mut cursor = Cursor::new(Vec::<u8>::new());
         let plaintext = DownloadUtils::verify_and_decrypt(
             &enc.data_to_upload,
-            &enc.media_key,
+            enc.media_key.as_bytes(),
             MediaType::Image,
         )
         .expect("decryption should succeed");
@@ -2920,7 +2916,7 @@ mod tests {
 
         let err = DownloadUtils::verify_and_decrypt(
             &enc.data_to_upload,
-            &enc.media_key,
+            enc.media_key.as_bytes(),
             MediaType::Image,
         )
         .unwrap_err();
@@ -3394,9 +3390,9 @@ mod tests {
             .expect("encryption should succeed");
         let params = DownloadParams::encrypted(
             "/v/t62.7118-24/no-session",
-            &enc.media_key,
-            &enc.file_sha256,
-            &enc.file_enc_sha256,
+            enc.media_key.as_bytes(),
+            enc.file_sha256.as_bytes(),
+            enc.file_enc_sha256.as_bytes(),
             data.len() as u64,
             MediaType::Image,
         )
@@ -4329,9 +4325,9 @@ mod tests {
         let encrypted = wacore::upload::encrypt_media(data, MediaType::MusicArtwork).unwrap();
         let mut metadata = wa::EmbeddedMusic::default();
         metadata.artwork_direct_path = Some("/artwork".into());
-        metadata.artwork_media_key = Some(encrypted.media_key.to_vec());
-        metadata.artwork_sha256 = Some(encrypted.file_sha256.to_vec());
-        metadata.artwork_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+        metadata.artwork_media_key = Some(encrypted.media_key.as_bytes().to_vec());
+        metadata.artwork_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+        metadata.artwork_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
         assert_eq!(metadata.file_length(), None);
         let limits = DownloadLimits::new(encrypted.data_to_upload.len() as u64, data.len() as u64);
         let http = RoutedHttpClient::streaming(Vec::new(), (200, encrypted.data_to_upload.clone()));
@@ -4542,8 +4538,18 @@ mod tests {
                 match case {
                     Case::Valid => {}
                     Case::BadMac => body[8192] ^= 1,
-                    Case::BadEncryptedHash => params.file_enc_sha256.as_mut().unwrap()[0] ^= 1,
-                    Case::BadPlaintextHash => params.file_sha256[0] ^= 1,
+                    Case::BadEncryptedHash => {
+                        params.file_enc_sha256 = params.file_enc_sha256.map(|hash| {
+                            let mut bytes = *hash.as_bytes();
+                            bytes[0] ^= 1;
+                            FileEncSha256::from_bytes(bytes)
+                        })
+                    }
+                    Case::BadPlaintextHash => {
+                        let mut bytes = *params.file_sha256.as_bytes();
+                        bytes[0] ^= 1;
+                        params.file_sha256 = FileSha256::from_bytes(bytes);
+                    }
                 }
                 let request =
                     DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
@@ -5007,11 +5013,22 @@ mod tests {
         let original = vec![0x36; 32 * 1024 + 13];
         for corrupt_encrypted_hash in [true, false] {
             for malformed_length in [false, true] {
-                let (mut params, encrypted) = encrypted_params(&original);
+                // Malformed lengths only exist on the wire form; the owned
+                // DownloadParams container cannot represent them.
+                let enc = wacore::upload::encrypt_media(&original, MediaType::Image).unwrap();
+                let encrypted = enc.data_to_upload;
+                let mut params = {
+                    let mut proto_fixture = wa::message::ImageMessage::default();
+                    proto_fixture.direct_path = Some("/v/t62.7118-24/hash-check".into());
+                    proto_fixture.media_key = Some(enc.media_key.as_bytes().to_vec());
+                    proto_fixture.file_sha256 = Some(enc.file_sha256.as_bytes().to_vec());
+                    proto_fixture.file_enc_sha256 = Some(enc.file_enc_sha256.as_bytes().to_vec());
+                    proto_fixture
+                };
                 let hash = if corrupt_encrypted_hash {
                     params.file_enc_sha256.as_mut().unwrap()
                 } else {
-                    &mut params.file_sha256
+                    params.file_sha256.as_mut().unwrap()
                 };
                 if malformed_length {
                     hash.clear();
@@ -5086,9 +5103,10 @@ mod tests {
                     .unwrap();
                     let mut message = {
                         let mut proto_fixture = waproto::whatsapp::message::ImageMessage::default();
-                        proto_fixture.media_key = Some(enc.media_key.to_vec());
-                        proto_fixture.file_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
-                        proto_fixture.file_sha256 = Some(enc.file_sha256.to_vec());
+                        proto_fixture.media_key = Some(enc.media_key.as_bytes().to_vec());
+                        proto_fixture.file_enc_sha256 =
+                            Some(enc.file_enc_sha256.as_bytes().to_vec());
+                        proto_fixture.file_sha256 = Some(enc.file_sha256.as_bytes().to_vec());
                         proto_fixture.static_url =
                             Some("https://mmg.whatsapp.net/p1-fixture".to_owned());
                         proto_fixture
@@ -5140,7 +5158,7 @@ mod tests {
         for streaming in [false, true] {
             for to_writer in [false, true] {
                 let (params, good) = encrypted_params(original);
-                let media_key: [u8; 32] = params.media_key.as_deref().unwrap().try_into().unwrap();
+                let media_key = params.media_key.unwrap();
                 // A different object under the same key still has a valid MAC.
                 // Its presence on one host does not prove every host is wrong.
                 let wrong = wacore::upload::encrypt_media_with_key(
@@ -5180,7 +5198,7 @@ mod tests {
     /// A body encrypted under `media_key` that decrypts to `plaintext` and only
     /// then fails its MAC — the shape a CDN error page takes on the wire once the
     /// reference's key is applied to it.
-    fn forged_body(plaintext: &[u8], media_key: &[u8; 32]) -> Vec<u8> {
+    fn forged_body(plaintext: &[u8], media_key: &MediaKey) -> Vec<u8> {
         let mut body =
             wacore::upload::encrypt_media_with_key(plaintext, MediaType::Image, Some(media_key))
                 .expect("encryption should succeed")
@@ -5197,16 +5215,16 @@ mod tests {
     /// download. Regression test for #1196.
     #[tokio::test]
     async fn a_failed_host_leaves_no_tail_behind_a_shorter_successful_retry() {
-        let media_key = [0x5b; 32];
+        let media_key = MediaKey::from_bytes([0x5b; 32]);
         let original = b"short but verified".to_vec();
         let good =
             wacore::upload::encrypt_media_with_key(&original, MediaType::Image, Some(&media_key))
                 .expect("encryption should succeed");
         let params = DownloadParams::encrypted(
             "/v/t62.7118-24/tail",
-            &good.media_key,
-            &good.file_sha256,
-            &good.file_enc_sha256,
+            good.media_key.as_bytes(),
+            good.file_sha256.as_bytes(),
+            good.file_enc_sha256.as_bytes(),
             original.len() as u64,
             MediaType::Image,
         )
@@ -5354,13 +5372,17 @@ mod tests {
     /// for a caller to mistake for media.
     #[tokio::test]
     async fn a_download_that_fails_everywhere_empties_the_writer() {
-        let media_key = [0x77; 32];
+        let media_key = MediaKey::from_bytes([0x77; 32]);
         let reference = encrypted_params(b"unused").0;
         let params = DownloadParams::encrypted(
             "/v/t62.7118-24/doomed",
-            &media_key,
-            &reference.file_sha256,
-            reference.file_enc_sha256.as_deref().unwrap_or_default(),
+            media_key.as_bytes(),
+            reference.file_sha256.as_bytes(),
+            reference
+                .file_enc_sha256
+                .as_ref()
+                .map(|hash| hash.as_bytes().as_slice())
+                .unwrap_or_default(),
             12,
             MediaType::Image,
         )
@@ -5485,8 +5507,8 @@ mod tests {
     async fn media_downloader_separates_an_unbuildable_reference_from_a_dead_host() {
         let params = DownloadParams {
             direct_path: "/v/t62.7118-24/incomplete".to_string(),
-            media_key: Some(vec![1u8; 32]),
-            file_sha256: vec![2u8; 32],
+            media_key: Some(MediaKey::from_bytes([1u8; 32])),
+            file_sha256: FileSha256::from_bytes([2u8; 32]),
             file_enc_sha256: None,
             file_length: 16,
             media_type: MediaType::Image,
@@ -5590,15 +5612,26 @@ mod tests {
         for encrypted_domain in [false, true] {
             for len in [0, 1, 31, 32, 33, 129] {
                 let plaintext = b"synthetic integrity metadata";
-                let (mut params, mut body) = encrypted_params(plaintext);
+                let (params, mut body) = encrypted_params(plaintext);
                 let request =
                     DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
                         .unwrap()
                         .remove(0);
+                // Malformed lengths only exist on the wire form; the owned
+                // DownloadParams container cannot represent them.
+                let mut params = {
+                    let mut proto_fixture = wa::message::ImageMessage::default();
+                    proto_fixture.direct_path = Some(params.direct_path.clone());
+                    proto_fixture.media_key = params.media_key.map(|key| key.as_bytes().to_vec());
+                    proto_fixture.file_sha256 = Some(params.file_sha256.as_bytes().to_vec());
+                    proto_fixture.file_enc_sha256 =
+                        params.file_enc_sha256.map(|hash| hash.as_bytes().to_vec());
+                    proto_fixture
+                };
                 let expected = if encrypted_domain {
                     params.file_enc_sha256.as_mut().unwrap()
                 } else {
-                    &mut params.file_sha256
+                    params.file_sha256.as_mut().unwrap()
                 };
                 expected.resize(len, 0);
                 let hashes = ExpectedMediaHashes::from_downloadable(&params);
@@ -5715,9 +5748,10 @@ mod tests {
         let message = {
             let mut proto_fixture = wa::message::ImageMessage::default();
             proto_fixture.direct_path = Some(params.direct_path.clone());
-            proto_fixture.media_key = params.media_key.clone();
-            proto_fixture.file_sha256 = Some(params.file_sha256.clone());
-            proto_fixture.file_enc_sha256 = params.file_enc_sha256.clone();
+            proto_fixture.media_key = params.media_key.map(|key| key.as_bytes().to_vec());
+            proto_fixture.file_sha256 = Some(params.file_sha256.as_bytes().to_vec());
+            proto_fixture.file_enc_sha256 =
+                params.file_enc_sha256.map(|hash| hash.as_bytes().to_vec());
             proto_fixture.file_length = Some(params.file_length);
             proto_fixture
         };
@@ -5846,7 +5880,7 @@ mod tests {
             crate::test_utils::create_test_client_with_http("download-errors", http.clone()).await;
         for to_writer in [false, true] {
             for case in 0..4 {
-                params.file_enc_sha256 = Some(vec![1; 32]);
+                params.file_enc_sha256 = Some(FileEncSha256::from_bytes([1; 32]));
                 *client.media_conn.write().await = match case {
                     0 => Some(media_conn("auth", &[])),
                     1 | 3 => Some(media_conn("auth", &["cdn.example.com"])),
@@ -6467,7 +6501,7 @@ mod tests {
             writer: W,
             sink: SharedWriter,
         ) {
-            let key = [0x79; 32];
+            let key = MediaKey::from_bytes([0x79; 32]);
             let body = forged_body(&vec![0x11; 32 * 1024], &key);
             let http = AnyHttpClient::erased(if streaming {
                 RoutedHttpClient::streaming(Vec::new(), (200, body))
@@ -6478,7 +6512,7 @@ mod tests {
             let request = wacore::download::DownloadRequest {
                 url: "https://cdn.example.com/forged".into(),
                 decryption: MediaDecryption::Encrypted {
-                    media_key: key.to_vec(),
+                    media_key: key.as_bytes().to_vec(),
                     media_type: MediaType::Image,
                 },
             };
@@ -6529,9 +6563,9 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_failure_preserves_both_causes_and_never_claims_empty_output() {
-        let key = [0x79; 32];
+        let key = MediaKey::from_bytes([0x79; 32]);
         let (mut params, _) = encrypted_params(b"unused");
-        params.media_key = Some(key.to_vec());
+        params.media_key = Some(key);
         let body = forged_body(&vec![0x11; 32 * 1024], &key);
         for with_client in [false, true] {
             let http = RoutedHttpClient::streaming(Vec::new(), (200, body.clone()));
@@ -6974,21 +7008,21 @@ mod tests {
     #[tokio::test]
     async fn reupload_params_download_without_encrypted_hash_buffered_and_streaming() {
         let plaintext = b"re-uploaded encrypted video bytes".to_vec();
-        let media_key = [19u8; 32];
+        let media_key = MediaKey::from_bytes([19u8; 32]);
         let enc =
             wacore::upload::encrypt_media_with_key(&plaintext, MediaType::Video, Some(&media_key))
                 .unwrap();
         let params = DownloadParams::reupload(
             "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
-            &media_key,
-            &enc.file_sha256,
+            media_key.as_bytes(),
+            enc.file_sha256.as_bytes(),
             plaintext.len() as u64,
             MediaType::Video,
         )
         .unwrap();
         let wrong_plain_params = DownloadParams::reupload(
             "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
-            &media_key,
+            media_key.as_bytes(),
             &[0xEE; 32],
             plaintext.len() as u64,
             MediaType::Video,
@@ -6997,7 +7031,7 @@ mod tests {
         let wrong_key_params = DownloadParams::reupload(
             "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
             &[99u8; 32],
-            &enc.file_sha256,
+            enc.file_sha256.as_bytes(),
             plaintext.len() as u64,
             MediaType::Video,
         )

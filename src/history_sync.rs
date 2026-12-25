@@ -3241,9 +3241,9 @@ mod tests {
                 .unwrap();
         notification.initial_hist_bootstrap_inline_payload = None;
         notification.direct_path = Some("/history-fixture".to_owned());
-        notification.media_key = Some(encrypted.media_key.to_vec());
-        notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
-        notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+        notification.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+        notification.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+        notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
         let http = Arc::new(HistoryBlobHttp {
             body: encrypted.data_to_upload,
             status,

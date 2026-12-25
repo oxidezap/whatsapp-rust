@@ -231,7 +231,8 @@ mod tests {
                 MediaType::ProductCatalogImage,
             ] {
                 let params =
-                    DownloadParams::plaintext("/file", &hash, data.len() as u64, kind).unwrap();
+                    DownloadParams::plaintext("/file", hash.as_bytes(), data.len() as u64, kind)
+                        .unwrap();
                 assert_eq!(
                     downloader
                         .download(&params, Default::default())
@@ -307,7 +308,7 @@ mod tests {
         let message = {
             let mut proto_ = proto::whatsapp::message::ImageMessage::default();
             proto_.static_url = Some("https://mmg.whatsapp.net/static".into());
-            proto_.file_sha256 = Some(encrypted.file_sha256.to_vec());
+            proto_.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
             proto_
         };
         for streaming in [false, true] {
