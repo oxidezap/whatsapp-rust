@@ -11772,7 +11772,7 @@ async fn encrypted_offline_peers_and_redelivered_duplicates_get_individual_recei
     for stanza in stanzas {
         client.clone().handle_incoming_message(stanza).await;
     }
-    assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 3);
+    assert_eq!(client.offline_receipt_buffer_len(), 3);
     assert_eq!(
         transport.sent().len(),
         before,
@@ -23501,10 +23501,7 @@ async fn pdo_retry_publication_holds_new_skdm_receipt(teardown: bool) {
                 .build(),
         ))
         .await;
-    assert_eq!(
-        fixture.client.offline_receipt_buffer.lock().unwrap().len(),
-        1
-    );
+    assert_eq!(fixture.client.offline_receipt_buffer_len(), 1);
     // Force teardown through the same failing drain flush rather than its
     // empty-batch final cache settle.
     if teardown {
@@ -23555,10 +23552,7 @@ async fn pdo_retry_publication_holds_new_skdm_receipt(teardown: bool) {
         0,
         "a previous publication must not receipt a newer unflushed SKDM"
     );
-    assert_eq!(
-        fixture.client.offline_receipt_buffer.lock().unwrap().len(),
-        1
-    );
+    assert_eq!(fixture.client.offline_receipt_buffer_len(), 1);
     if !teardown {
         fixture
             .client
@@ -23765,7 +23759,7 @@ async fn pdo_retry_fresh_drain_schedules_receipt_before_synchronous_event() {
             if event.messages().any(|message| message.info.id == ID) {
                 let client = self.client.upgrade().unwrap();
                 *self.observed.lock().unwrap() = Some((
-                    client.offline_receipt_buffer.lock().unwrap().len(),
+                    client.offline_receipt_buffer_len(),
                     client.outbound_flush.pending(),
                 ));
             }
@@ -28626,7 +28620,7 @@ async fn untrusted_identity_reconnect_abandons_group_bot_and_receipts() {
             ),
         ]
     );
-    assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
+    assert!(client.offline_receipt_buffer_len() == 0);
 }
 
 async fn assert_untrusted_identity_prefix(offline: bool, journal: bool) {
@@ -28761,7 +28755,7 @@ async fn assert_untrusted_identity_prefix(offline: bool, journal: bool) {
             (2, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
         ]
     );
-    assert!(client.offline_receipt_buffer.lock().unwrap().is_empty());
+    assert!(client.offline_receipt_buffer_len() == 0);
     process_group_classified_with_payloads(
         &client,
         info,

@@ -1403,9 +1403,11 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
 
     /// Register an inbound durability hook for at-least-once delivery.
     ///
-    /// By default the client acks a message as soon as it is decrypted
-    /// (at-most-once): a crash or failed commit before the consumer persists it
-    /// loses the message. With a hook registered, the ack is deferred until the
+    /// By default the client acks a message once every consumer mailbox has
+    /// accepted its event (at-most-once): a crash before the consumer
+    /// persists it loses the message, but a full mailbox backpressures the
+    /// ack instead of dropping the event. With a hook registered, the ack is
+    /// deferred until the
     /// hook commits the message; on failure the message is redelivered on the
     /// next connect. The hook must be idempotent (dedupe by `(chat, sender, id)`,
     /// since stanza ids are only unique within a chat/sender). See

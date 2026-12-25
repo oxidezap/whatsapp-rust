@@ -56,7 +56,7 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_call_log_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
     is_own_jid: impl FnOnce(&Jid) -> bool,
 ) -> AppStateDispatchOutcome {
@@ -72,7 +72,7 @@ pub(crate) fn dispatch_call_log_mutation_outcome(
 pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
     is_own_jid: impl FnOnce(&Jid) -> bool,
 ) -> AppStateDispatchOutcome {
@@ -111,9 +111,9 @@ pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
 
     let Some(record) = m
         .action_value
-        .as_mut()
-        .and_then(|value| value.call_log_action.as_option_mut())
-        .and_then(|action| action.call_log_record.take())
+        .as_ref()
+        .and_then(|value| value.call_log_action.as_option())
+        .and_then(|action| action.call_log_record.as_option().cloned())
     else {
         // Warned once centrally by `report`; see quick_replies for the policy.
         return AppStateDispatchOutcome::Malformed("CallLogSync");
@@ -206,7 +206,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         bus.subscribe_handler(recorder.clone()).detach();
         let outcome =
-            dispatch_call_log_mutation_outcome(&bus, &mut mutation.clone(), full_sync, is_own_jid);
+            dispatch_call_log_mutation_outcome(&bus, &mutation.clone(), full_sync, is_own_jid);
         let events = recorder.events.lock().unwrap().clone();
         (outcome, events)
     }

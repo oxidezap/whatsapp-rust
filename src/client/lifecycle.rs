@@ -552,7 +552,7 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.core.event_bus.dispatch(Event::Connected(
+        self.dispatch_guaranteed_detached(Event::Connected(
             crate::types::events::Connected::builder()
                 .maybe_app_version_fallback(app_version_fallback)
                 .build(),
@@ -821,7 +821,8 @@ impl Client {
             offline_sync_completed: AtomicBool::new(false),
             offline_sync_finish_started: AtomicU64::new(0),
             offline_terminal_reported: AtomicU64::new(0),
-            offline_receipt_buffer: std::sync::Mutex::new(Vec::new()),
+            offline_receipt_buffer: Default::default(),
+            offline_receipt_epoch: AtomicU64::new(0),
             inbound_commit_batch: Default::default(),
             history_sync_activity: Arc::new(crate::sync_task::HistorySyncActivity::new()),
             outbound_flush: Arc::new(crate::flush_scope::FlushScope::new()),
@@ -1626,7 +1627,7 @@ impl Client {
 
         // Dispatch after cleanup so handlers see cleared connection state.
         if let Some(reason) = unexpected_disconnect.clone() {
-            self.core.event_bus.dispatch(Event::Disconnected(
+            self.dispatch_guaranteed_detached(Event::Disconnected(
                 crate::types::events::Disconnected::builder()
                     .reason(reason)
                     .build(),

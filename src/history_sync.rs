@@ -1184,6 +1184,8 @@ impl Client {
                 let identity = self.persistence_manager.get_device_snapshot();
                 let identity_known = identity.pn.is_some() || identity.lid.is_some();
 
+                let mut section = self.core.event_bus.begin_guaranteed_section();
+                let mut drain_failed = false;
                 // No interest pre-check: dispatch() evaluates handler interest
                 // against a single bus snapshot (and skips materializing the
                 // Arc when nobody listens), so deferring to it removes the
@@ -1205,10 +1207,7 @@ impl Client {
                         .dispatch(Event::HistorySync(Box::new(lazy_hs)));
                 }
 
-                // Preserve the legacy chunk's place in bounded/drop-newest
-                // mailboxes before the new burst consumes their capacity. This
-                // adds no reliability guarantee for an already-full mailbox.
-                for record in sync_result.call_log_records {
+                for (index, record) in sync_result.call_log_records.into_iter().enumerate() {
                     // A handler may request shutdown during inline dispatch;
                     // stop the remaining callbacks and report the existing
                     // Failed outcome.
@@ -1245,6 +1244,15 @@ impl Client {
                             .maybe_chunk_order(notification.chunk_order)
                             .build(),
                     ));
+                    if (index + 1).is_multiple_of(256) {
+                        if !self.drain_guaranteed_section_until(section, &stopped).await {
+                            drain_failed = true;
+                        }
+                        section = self.core.event_bus.begin_guaranteed_section();
+                    }
+                }
+                if !self.drain_guaranteed_section_until(section, &stopped).await || drain_failed {
+                    return HistoryTaskOutcome::Failed;
                 }
             }
             Some((Err(e), _)) => {
@@ -2256,6 +2264,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_shutdown_releases_history_workers_waiting_on_a_full_mailbox() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        let client =
+            crate::test_utils::create_test_client_with_name("call_history_transient_stop").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        // One mailbox slot: the first chunk's HistorySync event fills
+        // it, and both chunks then wait in their section drains
+        // holding every processing permit.
+        let (channel, _receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let records = || {
+            vec![{
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            }]
+        };
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                let records = records();
+                tokio::spawn(async move {
+                    process_call_history_chunk(&client, records, 7).await;
+                })
+            })
+            .collect();
+        crate::test_utils::poll_until("both history workers waiting on the mailbox", || {
+            client.core.event_bus.captured_pending() > 0
+                && client
+                    .history_sync_activity
+                    .processing_permits
+                    .try_acquire_arc()
+                    .is_none()
+        })
+        .await;
+        // A pause/reconnect retires session work without firing the
+        // terminal shutdown signal.
+        client.expect_session_disconnect();
+        client.notify_session_state();
+        for worker in workers {
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+                .await
+                .expect("session worker stops instead of holding its permit")
+                .unwrap();
+        }
+        let permits: Vec<_> = (0..2)
+            .map(|_| {
+                client
+                    .history_sync_activity
+                    .processing_permits
+                    .try_acquire_arc()
+                    .expect("processing permit released for the next connection")
+            })
+            .collect();
+        assert_eq!(permits.len(), 2);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
     async fn call_history_aliases_unknown_fields_and_replayed_chunk_boundaries() {
         let client = crate::test_utils::create_test_client_with_name("call_history_aliases").await;
         client.set_driver_running_for_test(true, Ordering::Relaxed);
@@ -2401,7 +2469,10 @@ mod tests {
             .event_bus
             .subscribe_handler(handler.clone())
             .detach();
-        process_call_history_chunk(
+        // 301 events into the 256-slot default mailbox: the chunk
+        // backpressures instead of dropping, so consume concurrently and
+        // expect every record, in order, with nothing dropped.
+        let process = process_call_history_chunk(
             &client,
             (0..300)
                 .map(|n| {
@@ -2411,12 +2482,19 @@ mod tests {
                 })
                 .collect(),
             4,
-        )
-        .await;
+        );
+        let collect = async {
+            let mut events = Vec::new();
+            while events.len() < 301 {
+                events.push(receiver.recv().await.expect("mailbox open"));
+            }
+            events
+        };
+        let (_, events) = tokio::join!(process, collect);
         let mut calls = Vec::new();
         let mut saw_history = false;
-        while let Ok(event) = receiver.try_recv() {
-            match &*event {
+        for event in &events {
+            match &**event {
                 Event::HistorySync(lazy) => {
                     assert!(calls.is_empty());
                     assert_eq!(lazy.get().unwrap().call_log_records.len(), 300);
@@ -2430,11 +2508,11 @@ mod tests {
             }
         }
         assert!(saw_history);
-        assert!(!calls.is_empty());
+        assert_eq!(calls.len(), 300);
         for (n, id) in calls.iter().enumerate() {
             assert_eq!(id, &format!("call-{n}"));
         }
-        assert!(handler.stats().dropped_full > 0);
+        assert_eq!(handler.stats().dropped_full, 0);
     }
 
     #[tokio::test]

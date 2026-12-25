@@ -357,9 +357,18 @@ impl NodeFilter {
                 .child
                 .is_none_or(|tag| node.get_optional_child(tag).is_some())
             && self.attrs.iter().all(|(k, v)| match v {
-                Some(value) => node
-                    .get_attr(k.as_str())
-                    .is_some_and(|attr| attr == value.as_str()),
+                Some(value) => {
+                    node.get_attr(k.as_str())
+                        .is_some_and(|attr| attr == value.as_str())
+                        || (k == "id"
+                            && node.tag == StanzaTag::Receipt.as_str()
+                            && node.get_optional_child("list").is_some_and(|list| {
+                                list.get_children_by_tag("item").any(|item| {
+                                    item.get_attr("id")
+                                        .is_some_and(|attr| attr == value.as_str())
+                                })
+                            }))
+                }
                 None => node.get_attr(k.as_str()).is_none(),
             })
     }
@@ -952,6 +961,9 @@ pub struct MemoryReport {
     /// entry count reads at most its cap. Reads empty until the first ask.
     pub link_preview_cache: CollectionStats,
     pub app_state_syncing: usize,
+    /// Committed app-state mutations retained after an abandoned dispatch,
+    /// awaiting replay before the next batch. Zero outside that window.
+    pub app_state_pending_dispatch: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
     /// action allocation once.
@@ -1160,6 +1172,10 @@ impl MemoryReport {
                 n(self.app_state_unrequested_recoveries_queued),
             ),
             ("app_state_syncing", n(self.app_state_syncing)),
+            (
+                "app_state_pending_dispatch",
+                n(self.app_state_pending_dispatch),
+            ),
             ("status_privacy", self.status_privacy.entries),
             ("signal_sessions", self.signal_sessions.entries),
             ("signal_identities", self.signal_identities.entries),
@@ -1317,6 +1333,11 @@ impl std::fmt::Display for MemoryReport {
             self.app_state_unrequested_recoveries_queued_bytes
         )?;
         writeln!(f, "  app_state_syncing:      {}", self.app_state_syncing)?;
+        writeln!(
+            f,
+            "  app_state_pending_dispatch: {}",
+            self.app_state_pending_dispatch
+        )?;
         line(f, "status_privacy:", &self.status_privacy)?;
         writeln!(f, "--- Signal store caches ---")?;
         for (name, c) in &collections[LID_PN_END..LID_PN_END + SIGNAL_CACHES] {
@@ -2628,9 +2649,13 @@ pub struct Client {
     pub(crate) offline_terminal_reported: AtomicU64,
     /// Delivery receipts buffered during offline sync, flushed as aggregate
     /// `<receipt>` stanzas at completion (WA Web `sendAggregateOfflineReceipts`).
-    /// Empty (zero capacity) outside the offline window.
+    /// Behind a pointer that stays `None` outside the offline window, apart
+    /// from entries a failed flush requeued for the next one.
     pub(crate) offline_receipt_buffer:
-        std::sync::Mutex<Vec<Arc<crate::types::message::MessageInfo>>>,
+        std::sync::Mutex<Option<Box<crate::receipt::OfflineReceiptBuffer>>>,
+    /// Fence for a failed offline-receipt flush's requeue; see
+    /// `OfflineReceiptBuffer`. Read and bumped only under the buffer lock.
+    pub(crate) offline_receipt_epoch: AtomicU64,
     /// Task count, retained payload storage, peaks, and idle notification for
     /// history sync work.
     pub(crate) history_sync_activity: Arc<crate::sync_task::HistorySyncActivity>,

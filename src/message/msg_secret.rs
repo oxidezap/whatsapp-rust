@@ -1086,6 +1086,7 @@ impl Client {
                     position: enc_index,
                 }),
                 None,
+                None,
             ),
         )
         .await;

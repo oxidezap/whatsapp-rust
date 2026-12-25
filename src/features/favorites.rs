@@ -21,7 +21,7 @@ use waproto::whatsapp as wa;
 #[cfg(test)]
 pub(crate) fn dispatch_favorites_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_favorites_mutation_outcome_with_clock(
@@ -35,7 +35,7 @@ pub(crate) fn dispatch_favorites_mutation_outcome(
 pub(crate) fn dispatch_favorites_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
-    m: &mut Mutation,
+    m: &Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set
@@ -52,8 +52,8 @@ pub(crate) fn dispatch_favorites_mutation_outcome_with_clock(
 
     // An empty `favoritesAction` is the valid "no favorites" state; only a
     // value without the action at all says nothing about the list.
-    if let Some(val) = &mut m.action_value
-        && let Some(act) = val.favorites_action.take()
+    if let Some(val) = &m.action_value
+        && let Some(act) = val.favorites_action.as_option().cloned()
     {
         event_bus.dispatch(Event::FavoritesUpdate(
             FavoritesUpdate::builder()
@@ -93,7 +93,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_favorites_mutation_outcome(&bus, &mut m.clone(), true);
+        let outcome = dispatch_favorites_mutation_outcome(&bus, &m.clone(), true);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

@@ -197,6 +197,43 @@ impl Client {
         })
     }
 
+    pub(super) fn completed_message_publication(
+        &self,
+        info: &Arc<MessageInfo>,
+        message: &wa::Message,
+    ) -> bool {
+        let fingerprint = MessageDispatch::fingerprint(message);
+        self.with_message_dispatch(info, false, |claim| {
+            claim.payloads.iter().any(|payload| {
+                payload.fingerprint == fingerprint
+                    && payload.publication.state() == PUBLICATION_COMPLETE
+            })
+        })
+    }
+
+    pub(super) fn pending_message_publication(
+        &self,
+        info: &Arc<MessageInfo>,
+        message: &wa::Message,
+    ) -> bool {
+        let fingerprint = MessageDispatch::fingerprint(message);
+        self.with_message_dispatch(info, false, |claim| {
+            claim.payloads.iter().any(|payload| {
+                payload.fingerprint == fingerprint
+                    && payload.publication.state() == PUBLICATION_PENDING
+            })
+        })
+    }
+
+    pub(super) fn any_pending_publication(&self, info: &Arc<MessageInfo>) -> bool {
+        self.with_message_dispatch(info, false, |claim| {
+            claim
+                .payloads
+                .iter()
+                .any(|payload| payload.publication.state() == PUBLICATION_PENDING)
+        })
+    }
+
     pub(super) fn hook_publication_from_producer(
         &self,
         info: &Arc<MessageInfo>,
@@ -353,6 +390,9 @@ impl Client {
     }
 
     /// Dispatches a successfully parsed message to the event bus and sends a delivery receipt.
+    /// Test entry point: production dispatch carries the lane's
+    /// cancellation scope through `dispatch_shared_message_with_carrier`.
+    #[cfg(test)]
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.dispatch", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %info.id)))]
     pub(crate) async fn dispatch_parsed_message(
         self: &Arc<Self>,
@@ -386,6 +426,7 @@ impl Client {
 
     /// Dispatch an already-shared plaintext, reusing any envelope the duplicate
     /// probe materialized instead of resolving the parent secret a second time.
+    #[cfg(test)]
     pub(crate) async fn dispatch_shared_message_with_decrypted(
         self: &Arc<Self>,
         msg: Arc<wa::Message>,
@@ -399,7 +440,7 @@ impl Client {
             track_commit,
             pre_decrypted,
             None,
-            (None, None),
+            (None, None, None),
         )
         .await
     }
@@ -411,9 +452,12 @@ impl Client {
         track_commit: bool,
         pre_decrypted: Option<Arc<wa::Message>>,
         carrier: Option<(Option<u32>, bytes::Bytes)>,
-        (origin, receipt): (
+        (origin, receipt, lane_shutdown): (
             Option<raw_pending::DeliveryOrigin>,
             Option<Arc<live_retention::ReceiptScope>>,
+            // The cancellation scope the chat lane queued this stanza
+            // under; only the newsletter drain below waits on it.
+            Option<&wacore::runtime::ShutdownSignal>,
         ),
     ) -> InboundCommitState {
         let Some(item) = self
@@ -423,17 +467,100 @@ impl Client {
             self.drop_rejected_edit_revoke(info, origin, receipt.as_ref());
             return InboundCommitState::Durable;
         };
-        // Newsletters dispatch event-only here, with no durability hook gate
-        // (see types::durability_hook). Their transport ack is owned by the
-        // classification branch, after this dispatch returns.
         if info.source.chat.is_newsletter() {
+            // The claim is what keeps a redelivery after a withheld ack
+            // from publishing twice when the retained event is accepted
+            // late. Only a completed claim may ack the redelivery: a
+            // pending claim's event is still retained, so acking now
+            // would lose it if shutdown beat the mailbox freeing.
+            if matches!(
+                self.probe_message_dispatch(info, &item.message, None).await,
+                ProbeOutcome::Suppress { .. }
+            ) {
+                if self.completed_message_publication(info, &item.message) {
+                    return InboundCommitState::Durable;
+                }
+                // Pending claim: wait for the retained original's claim
+                // to complete, then ack this redelivery instead of
+                // forcing another server resend. Polling the claim (not
+                // draining the retained queue) keeps unrelated retained
+                // events from stalling this lane past completion.
+                let never = wacore::runtime::ShutdownSignal::never();
+                let scope = lane_shutdown.unwrap_or(&never);
+                for _ in 0..500 {
+                    if self.completed_message_publication(info, &item.message) {
+                        return InboundCommitState::Durable;
+                    }
+                    if scope.is_fired() {
+                        break;
+                    }
+                    self.runtime
+                        .sleep(std::time::Duration::from_millis(10))
+                        .await;
+                }
+                return InboundCommitState::Failed;
+            }
+            let mut publication = PublicationGuard::default();
+            self.admit_message_dispatch(
+                info,
+                false,
+                Some(MessageDispatch::fingerprint(&item.message)),
+                false,
+                &mut publication,
+            );
+            let mut section = self.core.event_bus.begin_guaranteed_section();
             self.core.event_bus.dispatch(Event::Messages(
                 wacore::types::events::MessageBatch::builder()
                     .messages(Arc::from([item]))
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
-            return InboundCommitState::Durable;
+            let never = wacore::runtime::ShutdownSignal::never();
+            if self
+                .drain_guaranteed_section_scoped(&mut section, lane_shutdown.unwrap_or(&never))
+                .await
+            {
+                self.complete_dispatch_publication(publication, [info], false);
+                return InboundCommitState::Durable;
+            }
+            // Connection ended before acceptance: the detached drain
+            // owns the section and the guard, so late acceptance still
+            // completes the claim before any redelivery can republish.
+            let client = Arc::downgrade(self);
+            let info = Arc::clone(info);
+            let runtime = self.runtime.clone();
+            let shutdown_signal = self.shutdown_signal();
+            self.runtime.spawn_detached(Box::pin(async move {
+                let mut section = section;
+                let mut publication = Some(publication);
+                loop {
+                    if client.upgrade().is_none() {
+                        return;
+                    }
+                    let shutdown = shutdown_signal.is_fired();
+                    let outcome = Self::drain_section_without_client(
+                        &runtime,
+                        &shutdown_signal,
+                        &mut section,
+                        std::time::Duration::from_secs(5),
+                        shutdown,
+                    )
+                    .await;
+                    if outcome == wacore::types::events::SectionDrain::Accepted {
+                        if let Some(publication) = publication.take()
+                            && let Some(client) = client.upgrade()
+                        {
+                            client.complete_dispatch_publication(publication, [&info], false);
+                        }
+                        return;
+                    }
+                    if shutdown || outcome == wacore::types::events::SectionDrain::Dropped {
+                        return;
+                    }
+                    runtime.sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }));
+            return InboundCommitState::Failed;
         }
         self.commit_or_batch_pending(
             raw_pending::PendingDelivery {

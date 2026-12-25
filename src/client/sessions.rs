@@ -674,7 +674,7 @@ impl Client {
             );
             self.clear_offline_receipt_buffer();
         }
-        self.core.event_bus.dispatch(Event::OfflineSyncCompleted(
+        self.dispatch_guaranteed_detached(Event::OfflineSyncCompleted(
             OfflineSyncCompleted::builder().count(count).build(),
         ));
         // Notified last, so a waiter that wakes on it can already see the

@@ -60,12 +60,13 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-e2e
       - name: Wait for mock server
-        run: mbx xt ci workflow wait-for-mock
+        run: forge xt ci workflow wait-for-mock
       # The `e2e` nextest profile (.config/nextest.toml) carries the hang guard.
       # No `--nocapture`: nextest captures per test and replays the output of the
       # failures only, so a red run is readable instead of 25 interleaved logs.
@@ -75,7 +76,7 @@ jobs:
           RUST_LOG: info
           NEXTEST_PROFILE: e2e
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: mbx xt ci nextest-timed e2e -- -p e2e-tests
+        run: forge xt ci nextest-timed e2e -- -p e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -88,3 +89,12 @@ jobs:
           # rerun 409s on the artifact attempt 1 already uploaded. Reasoning in
           # main.yml, on the first of these uploads.
           overwrite: true
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}

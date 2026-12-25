@@ -526,6 +526,7 @@ impl Client {
                         self.stats
                             .mark_recv_activity_at(self.runtime.monotonic_time());
                     }
+                    // Ack-bearing stanzas never wait on this reader.
                     if self.processes_inline(node.get()) {
                         self.process_decrypted_node_scoped(node, shutdown).await;
                     } else {
@@ -819,15 +820,11 @@ impl Client {
                         }
                     } else {
                         // The coordinator owns the announcement. The first preview
-                        // of a generation starts the counts, an early repeat adds
-                        // to the total without touching processed work, and a
-                        // late repeat is dropped. Use stronger memory ordering
-                        // for these state transitions.
-                        match self.offline_batch.note_preview(
-                            generation,
-                            count,
-                            self.runtime.monotonic_time(),
-                        ) {
+                        // of a generation starts the counts and a repeat adds
+                        // to the total without touching processed work, however
+                        // late it lands. Use stronger memory ordering for these
+                        // state transitions.
+                        match self.offline_batch.note_preview(generation, count) {
                             offline_resume::PreviewNote::Started { announced } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -849,6 +846,7 @@ impl Client {
                             offline_resume::PreviewNote::Accumulated {
                                 announced,
                                 schedule_continuation,
+                                retry_failed_pull,
                             } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -859,6 +857,12 @@ impl Client {
                                     // the backlog. Spawn its debounced task. No
                                     // first batch is claimed here.
                                     offline_resume::spawn_scheduled_continuation(
+                                        Arc::clone(self),
+                                        generation,
+                                    );
+                                }
+                                if retry_failed_pull {
+                                    offline_resume::spawn_failed_pull_retry(
                                         Arc::clone(self),
                                         generation,
                                     );
@@ -877,8 +881,7 @@ impl Client {
                                         .store(true, Ordering::Release);
                                 }
                             }
-                            offline_resume::PreviewNote::RejectedLate
-                            | offline_resume::PreviewNote::Stale => {}
+                            offline_resume::PreviewNote::Stale => {}
                         }
                     }
                 }
@@ -1046,6 +1049,76 @@ impl Client {
             .await;
     }
 
+    /// Drain a receipt section and ack off the socket reader. The stanza
+    /// itself was already intercepted/handled inline in arrival order;
+    /// only acceptance waiting moves to a task.
+    fn spawn_receipt_section_ack(
+        self: &Arc<Self>,
+        section: wacore::types::events::GuaranteedSection,
+        generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+        ack: Option<Arc<wacore_binary::OwnedNodeRef>>,
+        offline: Option<offline_resume::OfflinePendingGuard>,
+    ) {
+        let client = Arc::clone(self);
+        let guard = self.outbound_flush.try_track();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let mut section = section;
+            let outcome = client
+                .drain_guaranteed_section_outcome(
+                    &mut section,
+                    Some(generation),
+                    false,
+                    guard.is_some(),
+                )
+                .await;
+            // Once teardown closes the scope, release its guard so the
+            // flush is not held behind a full mailbox, then keep draining
+            // detached: delivery can still land, only the ack is withheld
+            // for redelivery.
+            if outcome == wacore::types::events::SectionDrain::Waiting
+                && guard.is_some()
+                && client.outbound_flush.is_closed()
+            {
+                drop(guard);
+                // Weak from here: a paused client whose host drops its last
+                // handle must still reach terminal shutdown instead of
+                // being kept alive by this drain.
+                let runtime = client.runtime.clone();
+                let terminal = client.shutdown_signal();
+                let weak = Arc::downgrade(&client);
+                drop(client);
+                loop {
+                    if weak.upgrade().is_none() || terminal.is_fired() {
+                        return;
+                    }
+                    match Self::drain_section_without_client(
+                        &runtime,
+                        &terminal,
+                        &mut section,
+                        Duration::from_secs(5),
+                        false,
+                    )
+                    .await
+                    {
+                        wacore::types::events::SectionDrain::Waiting => {
+                            runtime.sleep(Duration::from_millis(50)).await;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            let accepted = outcome == wacore::types::events::SectionDrain::Accepted;
+            if accepted
+                && !shutdown.is_fired()
+                && !client.outbound_flush.is_closed()
+                && let Some(node) = ack
+            {
+                client.maybe_deferred_ack(node, &shutdown, offline).await;
+            }
+        }));
+    }
+
     async fn dispatch_node_scoped(
         self: &Arc<Self>,
         node: Arc<wacore_binary::OwnedNodeRef>,
@@ -1068,6 +1141,18 @@ impl Client {
         // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
+        // An inline receipt (nothing observes it) emits no event, so a
+        // section here would only let an unrelated retained event park
+        // the socket reader behind a full mailbox.
+        let mut section = (should_ack
+            && matches!(
+                tag,
+                Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call)
+            )
+            && !(tag == Some(StanzaTag::Receipt)
+                && !self.has_stanza_interceptors()
+                && self.processes_inline(nr)))
+        .then(|| self.core.event_bus.begin_guaranteed_section());
 
         // A claimed group notification still owes an ACK, so persistence must
         // precede both interceptors and the built-in group effects.
@@ -1116,7 +1201,27 @@ impl Client {
             if reaches_message_handler(tag, nr) {
                 *offline = self.offline_batch.admit(generation, &node);
             }
-            if !shutdown.is_fired()
+            if tag == Some(StanzaTag::Receipt)
+                && let Some(section) = section.take()
+            {
+                self.spawn_receipt_section_ack(
+                    section,
+                    generation,
+                    shutdown.clone(),
+                    ack,
+                    offline.take(),
+                );
+                return;
+            }
+            let accepted = match section.take() {
+                Some(section) => {
+                    self.drain_guaranteed_section_in_generation(section, Some(generation))
+                        .await
+                }
+                None => true,
+            };
+            if accepted
+                && !shutdown.is_fired()
                 && let Some(node) = ack
                 && group_capture_generation.is_none_or(|generation| {
                     self.connection_generation.load(Ordering::Acquire) == generation
@@ -1209,7 +1314,31 @@ impl Client {
             }
         }
 
-        if !cancelled
+        if tag == Some(StanzaTag::Receipt)
+            && self.has_stanza_interceptors()
+            && let Some(section) = section.take()
+        {
+            self.spawn_receipt_section_ack(
+                section,
+                generation,
+                shutdown.clone(),
+                (!cancelled).then_some(deferred_ack_node).flatten(),
+                offline.take(),
+            );
+            return;
+        }
+        // Drain even when the handler cancelled its ack: events it already
+        // dispatched are still owed acceptance. The ack itself additionally
+        // requires the drain to have completed.
+        let accepted = match section.take() {
+            Some(section) => {
+                self.drain_guaranteed_section_in_generation(section, Some(generation))
+                    .await
+            }
+            None => true,
+        };
+        if accepted
+            && !cancelled
             && !shutdown.is_fired()
             && group_capture_generation.is_none_or(|generation| {
                 self.connection_generation.load(Ordering::Acquire) == generation
@@ -3130,37 +3259,32 @@ impl Client {
                 crate::send::GroupRollbackCompletion::Waiting,
             );
         }
-        let Some(server) = node.get_attr("phash") else {
-            return crate::send::GroupRollbackCompletion::NotRequired;
-        };
-        // An acked group stanza confirms the SKDM delivery its
-        // marking recorded, match or mismatch alike; that is the
-        // settlement an older owed cleanup waits for. A nack code
-        // confirms nothing.
-        if group_devices.is_some()
+        // Acceptance, not phash agreement, admits the addressed
+        // devices for this exact message: the ack's phash only says
+        // whether the server knows of other devices, and WA Web
+        // reads it as optional, so a missing or disagreeing value
+        // must not leave an addressed member unable to retry. The
+        // same ack confirms the SKDM delivery its marking recorded,
+        // the settlement an older owed cleanup waits for. A nack
+        // code confirms and binds nothing.
+        if let Some(sent) = group_devices.as_ref()
             && node.get_attr("code").is_none()
             && node.get_attr("error").is_none()
         {
             self.confirm_sender_key_delivery(
                 &waiter.jid.to_string(),
                 &waiter.ack_devices,
-                group_devices.as_ref().and_then(|group| group.chain),
-                group_devices.as_ref().map_or(0, |group| group.pending_seq),
+                sent.chain,
+                sent.pending_seq,
             );
-        }
-        if server.as_str() == waiter.expected {
-            // An agreeing ack with no error is the only settlement that
-            // admits the addressed devices for this exact message, so
-            // it alone binds their evidence to the retry record. A
-            // rejection, a mismatch, or no ack never reaches this write.
-            if group_devices.is_some()
-                && node.get_attr("code").is_none()
-                && node.get_attr("error").is_none()
-                && let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string())
-            {
-                let sent = group_devices.as_ref().expect("checked above");
+            if let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string()) {
                 self.spawn_audience_bind(sent, &waiter.jid, &id);
             }
+        }
+        let Some(server) = node.get_attr("phash") else {
+            return crate::send::GroupRollbackCompletion::NotRequired;
+        };
+        if server.as_str() == waiter.expected {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let generation = group_devices.as_ref().map_or_else(
@@ -3171,8 +3295,8 @@ impl Client {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let ack_at = self.runtime.monotonic_time();
-        // The record is written only on agreement, so a mismatch
-        // repair falls back to the payload retained in the snapshot.
+        // The record write races this repair, so it falls back to
+        // the payload retained in the snapshot.
         let resend_payload = resend_payload.or_else(|| {
             group_devices
                 .as_ref()

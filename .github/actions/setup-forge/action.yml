@@ -1,0 +1,41 @@
+name: Set up Forge
+description: Install the pinned Forge release, verify its checksum, and restore the shared Forge store cache
+inputs:
+  cache-generation:
+    description: Namespace suffix that keeps this job's saved store key unique within a run
+    required: true
+  forge-version:
+    description: Pinned Forge release tag to install
+    default: 'v0.2.1'
+  restore-cache:
+    description: Restore the Forge store before the job builds
+    default: 'true'
+outputs:
+  cache-primary-key:
+    description: Primary GitHub cache key used by the restore step
+    value: ${{ steps.forge-store.outputs.cache-primary-key }}
+  cache-hit:
+    description: Whether the exact GitHub cache key was restored
+    value: ${{ steps.forge-store.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Install Forge ${{ inputs.forge-version }}
+      shell: bash
+      env:
+        FORGE_VERSION: ${{ inputs.forge-version }}
+        CARGO_TARGET_DIR: ${{ runner.temp }}/forge-bootstrap-target
+      run: cargo run --quiet --locked --manifest-path tools/forge-bootstrap/Cargo.toml
+    - name: Check the Forge installation
+      shell: bash
+      run: forge doctor
+    - name: Restore the Forge store
+      id: forge-store
+      if: inputs.restore-cache == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.forge/store
+        key: forge-store-${{ inputs.forge-version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.cache-generation }}
+        restore-keys: |
+          forge-store-${{ inputs.forge-version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+          forge-store-${{ inputs.forge-version }}-${{ runner.os }}-${{ runner.arch }}-

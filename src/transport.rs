@@ -140,6 +140,7 @@ pub mod mock {
     pub struct CapturingMockTransport {
         sent: std::sync::Mutex<Vec<bytes::Bytes>>,
         remaining_failures: std::sync::atomic::AtomicUsize,
+        successes_until_failure: std::sync::atomic::AtomicUsize,
         failed_sends: std::sync::atomic::AtomicUsize,
         send_gate: Arc<async_lock::Mutex<()>>,
         sends_started: std::sync::atomic::AtomicUsize,
@@ -150,6 +151,7 @@ pub mod mock {
             Self {
                 sent: std::sync::Mutex::new(Vec::new()),
                 remaining_failures: std::sync::atomic::AtomicUsize::new(0),
+                successes_until_failure: std::sync::atomic::AtomicUsize::new(usize::MAX),
                 failed_sends: std::sync::atomic::AtomicUsize::new(0),
                 send_gate: Arc::new(async_lock::Mutex::new(())),
                 sends_started: std::sync::atomic::AtomicUsize::new(0),
@@ -196,6 +198,15 @@ pub mod mock {
         }
 
         pub fn fail_next_sends(&self, count: usize) {
+            self.fail_sends_after(0, count);
+        }
+
+        /// Let `successes` sends through, then fail the next `count`: the
+        /// partial-failure shape a plain `fail_next_sends` cannot reach
+        /// once a sender failure poisons every later stanza.
+        pub fn fail_sends_after(&self, successes: usize, count: usize) {
+            self.successes_until_failure
+                .store(successes, std::sync::atomic::Ordering::Release);
             self.remaining_failures
                 .store(count, std::sync::atomic::Ordering::Release);
         }
@@ -218,14 +229,26 @@ pub mod mock {
             self.sends_started
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let _send_gate = self.send_gate.lock_arc().await;
-            if self
-                .remaining_failures
+            // A send still inside its success budget never consumes a
+            // failure. The default budget is `usize::MAX`, so it only
+            // binds once `fail_sends_after` arms it.
+            let within_success_budget = self
+                .successes_until_failure
                 .try_update(
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                     |remaining| remaining.checked_sub(1),
                 )
-                .is_ok()
+                .is_ok();
+            if !within_success_budget
+                && self
+                    .remaining_failures
+                    .try_update(
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                        |remaining| remaining.checked_sub(1),
+                    )
+                    .is_ok()
             {
                 self.failed_sends
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

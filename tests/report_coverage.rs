@@ -702,7 +702,7 @@ fn a_newtype_or_alias_does_not_hide_its_collection() {
     );
     assert_eq!(
         path("InboundCommitBatcher").as_deref(),
-        Some("InboundCommitBatcher::BatchState::Vec"),
+        Some("InboundCommitBatcher::BatchState::BatchStorage::Vec"),
         "the offline-drain Vec must remain visible through the batcher state"
     );
     assert!(

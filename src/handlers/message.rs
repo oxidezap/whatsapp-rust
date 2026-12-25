@@ -293,10 +293,12 @@ async fn process_queued(
         .connection_generation
         .load(std::sync::atomic::Ordering::Acquire)
         != spawn_generation
+        || shutdown.is_fired()
     {
         log::debug!(target: "MessageQueue", "Stale worker exiting; remaining messages will be redelivered by server");
         return false;
     }
+    let scope = shutdown.clone();
     // Two clock reads per message, kept: sampling or gating on lane
     // backlog would stop reporting the single pathological message
     // this guard exists to catch.
@@ -332,7 +334,7 @@ async fn process_queued(
     // Last, once the handler is done asking anything of the client: the
     // resume may only request more backlog for what this lane has finished.
     drop(offline);
-    true
+    !scope.is_fired()
 }
 
 #[cfg(test)]
@@ -1324,5 +1326,96 @@ mod tests {
             dispatched += 1;
         }
         assert_eq!(dispatched, 2, "both scoped calls reached processing");
+    }
+
+    #[tokio::test]
+    async fn newsletter_drain_releases_lane_worker_when_connection_ends() {
+        let (client, transport) = newsletter_client().await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::with_capacity(1);
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe(wacore::types::events::EventInterest::ALL, handler);
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let shutdown = client.connection_shutdown_signal();
+
+        // First newsletter fills the one-slot mailbox and acks normally.
+        Arc::clone(&client)
+            .handle_incoming_message_scoped(
+                newsletter_message_node("NL-FULL-1", Some(valid_newsletter_plaintext())),
+                generation,
+                shutdown.clone(),
+            )
+            .await;
+        assert_outbound_drained(&client).await;
+        assert_message_ack(&single_sent_frame(&transport), "NL-FULL-1");
+
+        // Second is retained behind the full mailbox; its worker parks
+        // in the drain.
+        let worker = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .handle_incoming_message_scoped(
+                        newsletter_message_node("NL-FULL-2", Some(valid_newsletter_plaintext())),
+                        generation,
+                        shutdown,
+                    )
+                    .await;
+            }
+        });
+        crate::test_utils::poll_until("second newsletter retained behind full mailbox", || {
+            client.core.event_bus.captured_pending() == 1
+        })
+        .await;
+
+        // Pause/reconnect shape: the connection scope ends and a fresh
+        // one replaces it, with no terminal shutdown.
+        client.notify_connection_shutdown();
+        client.reset_connection_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("connection end must release the parked lane worker")
+            .expect("lane worker task");
+        assert!(
+            !client.shutdown_signal().is_fired(),
+            "release came from the connection scope, not terminal shutdown"
+        );
+        assert_outbound_drained(&client).await;
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "the retained newsletter's ack stays withheld for redelivery"
+        );
+        assert_eq!(
+            client.core.event_bus.captured_pending(),
+            1,
+            "abandoning the drain retains the event for a later drain"
+        );
+
+        // Freeing the mailbox lets the detached retry deliver the
+        // retained event, still without an ack for the retired stanza.
+        let first = events.recv().await.expect("first event");
+        assert_eq!(
+            first
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["NL-FULL-1"]
+        );
+        let second = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("detached retry delivers the retained event")
+            .expect("event channel stays open");
+        assert_eq!(
+            second
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["NL-FULL-2"]
+        );
+        assert_eq!(transport.sent().len(), 1, "still no ack for NL-FULL-2");
     }
 }

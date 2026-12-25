@@ -454,12 +454,8 @@ async fn expired_status_is_dropped_on_the_receive_path_using_its_instance_clock(
     }
 }
 
-/// The preview accumulation window runs on the instance monotonic clock: a repeat
-/// 999 ms after the first preview adds its count, one at 1000 ms is dropped,
-/// and neither sends a batch. Frame counts, not coordinator beliefs, are
-/// what the assertions read.
 #[tokio::test]
-async fn offline_preview_window_follows_the_instance_clock() {
+async fn offline_preview_accumulates_however_late_it_lands() {
     let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
     let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
     let runtime: Arc<dyn Runtime> = Arc::new(ClockedRuntime::new(
@@ -501,7 +497,7 @@ async fn offline_preview_window_follows_the_instance_clock() {
             .total_messages
             .load(Ordering::Acquire),
         1_400,
-        "a repeat inside the window adds its count"
+        "an early repeat adds its count"
     );
     assert_eq!(
         client.offline_batch.announced_total(),
@@ -517,7 +513,8 @@ async fn offline_preview_window_follows_the_instance_clock() {
         "processed work is not reset"
     );
 
-    clock.advance(Duration::from_millis(1)).unwrap();
+    // Well past any accumulation window a repeat could have fallen out of.
+    clock.advance(Duration::from_secs(60)).unwrap();
     client
         .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
         .await;
@@ -525,17 +522,27 @@ async fn offline_preview_window_follows_the_instance_clock() {
     assert_eq!(offline_batch_requests(&recorder), vec![200]);
     assert_eq!(
         client.offline_batch.announced_total(),
-        1_400,
-        "a repeat at the window boundary adds nothing"
+        1_800,
+        "a late repeat still adds its count"
     );
-    assert_eq!(client.offline_batch.outstanding(), 200);
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        1_800
+    );
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        200,
+        "and books nothing new by itself"
+    );
 }
 
 /// An initial booking of two spends its continuation election on the first
-/// arrival. A preview inside the window then adds 400 more. The added
-/// backlog must pull through continuations, with no second first batch and
-/// no reset of processed work. The virtual clock governs only the preview
-/// window. Frame polls govern the debounced continuations.
+/// arrival. A late preview then adds 400 more. The added backlog must pull
+/// through continuations, with no second first batch and no reset of
+/// processed work. Frame polls govern the debounced continuations.
 #[tokio::test]
 async fn an_added_backlog_revives_an_exhausted_continuation() {
     let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
@@ -589,9 +596,9 @@ async fn an_added_backlog_revives_an_exhausted_continuation() {
         "the exhausted debounce sent nothing"
     );
 
-    // Inside the window, a repeat preview adds the backlog the exhausted
+    // Long after the first preview, a repeat adds the backlog the exhausted
     // election could not reach.
-    clock.advance(Duration::from_millis(400)).unwrap();
+    clock.advance(Duration::from_secs(30)).unwrap();
     client
         .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
         .await;

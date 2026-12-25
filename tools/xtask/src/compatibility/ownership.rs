@@ -137,7 +137,6 @@ fn verify_wrapper(source: &str) -> Result<()> {
 
 /// The stable toolchain channel pinned in `rust-toolchain.toml`, the single
 /// source the workflows and these tests align on.
-#[cfg(test)]
 pub(super) fn pinned_toolchain() -> String {
     include_str!("../../../../rust-toolchain.toml")
         .lines()
@@ -220,12 +219,16 @@ fn verify_owner(source: &str, lane: Lane, toolchain: &str) -> Result<()> {
         "      - uses: actions/checkout@v7",
         "      - uses: actions/checkout@v7\n        with:\n          ref: ${{ github.event.pull_request.head.sha || github.sha }}",
     )?;
-    // No `cargo +pin` here: the driver builds under the rust-toolchain.toml
-    // shim in the checkout, so the pin travels with the repository.
+    // Forge selects the compiler itself, so the driver build names the
+    // pinned toolchain explicitly; the pin comes from rust-toolchain.toml,
+    // so a bump fails here until the workflow line moves with it.
+    let driver = pinned_toolchain();
     require_block(
         &job,
         "      - name: Build driver",
-        "      - name: Build driver\n        run: cargo build --locked -p whatsapp-xtask",
+        &format!(
+            "      - name: Build driver\n        run: forge +{driver} build --locked -p whatsapp-xtask"
+        ),
     )?;
     let name = if lane == Lane::Native {
         "Run isolated native profiles and shared negative controls"
