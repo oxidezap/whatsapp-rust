@@ -71,6 +71,49 @@ enum Class {
     Unclassified,
 }
 
+/// Verification failures, typed by whether a reseal may persist past
+/// them: only files awaiting classification may, so the distinction
+/// cannot rest on message text a path could spoof.
+#[derive(Default)]
+struct Violations(Vec<Violation>);
+
+enum Violation {
+    Classification(String),
+    Other(String),
+}
+
+impl Violations {
+    fn error(&mut self, message: String) {
+        self.0.push(Violation::Other(message));
+    }
+
+    fn classification(&mut self, message: String) {
+        self.0.push(Violation::Classification(message));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn only_classification(&self) -> bool {
+        !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|v| matches!(v, Violation::Classification(_)))
+    }
+
+    fn messages(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|v| match v {
+            Violation::Classification(message) | Violation::Other(message) => message.as_str(),
+        })
+    }
+}
+
 pub fn run(root: &Path, seal: bool) -> Result<()> {
     let path = root.join(CONTRACT_PATH);
     let mut contracts: Contracts =
@@ -82,20 +125,19 @@ pub fn run(root: &Path, seal: bool) -> Result<()> {
             reseal(root, parcel)?;
         }
     }
-    let mut errors = Vec::new();
+    let mut errors = Violations::default();
     let mut claimed = BTreeSet::new();
     let mut names = BTreeSet::new();
     for parcel in &contracts.parcels {
         if !names.insert(parcel.name.as_str()) {
-            errors.push(format!("duplicate parcel name {:?}", parcel.name));
+            errors.error(format!("duplicate parcel name {:?}", parcel.name));
         }
         verify(root, parcel, &mut claimed, &mut errors);
     }
     // A reseal is written only when it verifies, or when the sole
     // violations are files awaiting classification; a failed seal must
     // not persist a raised floor for a tree that does not pass.
-    let pending_classification =
-        !errors.is_empty() && errors.iter().all(|e| e.contains("is unclassified"));
+    let pending_classification = errors.only_classification();
     if seal && (errors.is_empty() || pending_classification) {
         let mut text = serde_json::to_string_pretty(&contracts)?;
         text.push('\n');
@@ -114,7 +156,7 @@ pub fn run(root: &Path, seal: bool) -> Result<()> {
         }
         Ok(())
     } else {
-        for error in &errors {
+        for error in errors.messages() {
             eprintln!("sealed-contract: {error}");
         }
         bail!(
@@ -153,55 +195,55 @@ fn reseal(root: &Path, parcel: &mut Parcel) -> Result<()> {
     Ok(())
 }
 
-fn verify(root: &Path, parcel: &Parcel, claimed: &mut BTreeSet<String>, errors: &mut Vec<String>) {
+fn verify(root: &Path, parcel: &Parcel, claimed: &mut BTreeSet<String>, errors: &mut Violations) {
     let name = &parcel.name;
     if parcel.min_tests == 0 {
-        errors.push(format!("{name}: min_tests must be positive"));
+        errors.error(format!("{name}: min_tests must be positive"));
     }
     let on_disk = match walk(root, parcel) {
         Ok(files) => files,
         Err(error) => {
-            errors.push(format!("{name}: {error:#}"));
+            errors.error(format!("{name}: {error:#}"));
             return;
         }
     };
     let listed: BTreeMap<&str, &ContractFile> =
         parcel.files.iter().map(|f| (f.path.as_str(), f)).collect();
     if listed.len() != parcel.files.len() {
-        errors.push(format!("{name}: duplicate file entries"));
+        errors.error(format!("{name}: duplicate file entries"));
     }
     for path in &on_disk {
         if !claimed.insert(path.clone()) {
-            errors.push(format!("{name}: {path} is claimed by another parcel"));
+            errors.error(format!("{name}: {path} is claimed by another parcel"));
         }
         match listed.get(path.as_str()) {
-            None => errors.push(format!("{name}: {path} is not in the contract inventory")),
+            None => errors.error(format!("{name}: {path} is not in the contract inventory")),
             Some(file) => verify_file(root, name, file, errors),
         }
     }
     for file in &parcel.files {
         if !on_disk.contains(&file.path) {
-            errors.push(format!(
+            errors.error(format!(
                 "{name}: {} is listed but missing on disk",
                 file.path
             ));
         }
     }
     match count_tests(root, parcel) {
-        Ok(tests) if tests < parcel.min_tests => errors.push(format!(
+        Ok(tests) if tests < parcel.min_tests => errors.error(format!(
             "{name}: {tests} tests below the sealed floor of {}; \
              restore the tests or lower the floor in a reviewed contract edit",
             parcel.min_tests
         )),
         Ok(_) => {}
-        Err(error) => errors.push(format!("{name}: {error:#}")),
+        Err(error) => errors.error(format!("{name}: {error:#}")),
     }
     verify_ignores(root, parcel, errors);
 }
 
-fn verify_file(root: &Path, parcel: &str, file: &ContractFile, errors: &mut Vec<String>) {
+fn verify_file(root: &Path, parcel: &str, file: &ContractFile, errors: &mut Violations) {
     if file.class == Class::Unclassified {
-        errors.push(format!(
+        errors.classification(format!(
             "{parcel}: {} is unclassified; set its class in {CONTRACT_PATH}",
             file.path
         ));
@@ -209,17 +251,17 @@ fn verify_file(root: &Path, parcel: &str, file: &ContractFile, errors: &mut Vec<
     match (file.class, &file.sha256) {
         (Class::Fixture, Some(expected)) => match std::fs::read(root.join(&file.path)) {
             Ok(bytes) if &xtask_support::sha256(&bytes) == expected => {}
-            Ok(_) => errors.push(format!(
+            Ok(_) => errors.error(format!(
                 "{parcel}: fixture {} changed without a reseal; \
                  expected behavior must not move silently with the code",
                 file.path
             )),
-            Err(error) => errors.push(format!("{parcel}: read {}: {error}", file.path)),
+            Err(error) => errors.error(format!("{parcel}: read {}: {error}", file.path)),
         },
         (Class::Fixture, None) => {
-            errors.push(format!("{parcel}: fixture {} has no sha256", file.path))
+            errors.error(format!("{parcel}: fixture {} has no sha256", file.path))
         }
-        (_, Some(_)) => errors.push(format!(
+        (_, Some(_)) => errors.error(format!(
             "{parcel}: {} is not a fixture but carries a sha256",
             file.path
         )),
@@ -229,7 +271,7 @@ fn verify_file(root: &Path, parcel: &str, file: &ContractFile, errors: &mut Vec<
 
 /// PASS without skip: every ignore attribute in the parcel must be
 /// declared for that exact test, with its exact condition and a reason.
-fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
+fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Violations) {
     let mut actual: BTreeSet<(String, String, String)> = BTreeSet::new();
     for file in parcel.files.iter().filter(|f| f.path.ends_with(".rs")) {
         match std::fs::read_to_string(root.join(&file.path)) {
@@ -237,49 +279,49 @@ fn verify_ignores(root: &Path, parcel: &Parcel, errors: &mut Vec<String>) {
                 for attribute in attributes(&text).into_iter().filter(|a| is_ignore(&a.code)) {
                     let key = (
                         file.path.clone(),
-                        attribute.code,
+                        attribute.key,
                         attribute.test.unwrap_or_default(),
                     );
                     if !actual.insert(key.clone()) {
-                        errors.push(format!(
+                        errors.error(format!(
                             "{}: {} has duplicate {} on {:?}",
                             parcel.name, key.0, key.1, key.2
                         ));
                     }
                 }
             }
-            Err(error) => errors.push(format!("{}: read {}: {error}", parcel.name, file.path)),
+            Err(error) => errors.error(format!("{}: read {}: {error}", parcel.name, file.path)),
         }
     }
     let mut declared: BTreeSet<(String, String, String)> = BTreeSet::new();
     for allowed in &parcel.allowed_ignores {
         if allowed.reason.trim().is_empty() || allowed.test.trim().is_empty() {
-            errors.push(format!(
+            errors.error(format!(
                 "{}: allowed ignore for {} needs a test name and a reason",
                 parcel.name, allowed.path
             ));
         }
         let key = (
             allowed.path.clone(),
-            normalize_code(&allowed.attribute),
+            normalize_key(&allowed.attribute),
             allowed.test.clone(),
         );
         if !declared.insert(key) {
-            errors.push(format!(
+            errors.error(format!(
                 "{}: duplicate allowed ignore for {} {} on {:?}",
                 parcel.name, allowed.path, allowed.attribute, allowed.test
             ));
         }
     }
     for (path, attribute, test) in actual.difference(&declared) {
-        errors.push(format!(
+        errors.error(format!(
             "{}: {path} has undeclared {attribute} on {test:?}; \
              declare it with a reason or remove the ignore",
             parcel.name
         ));
     }
     for (path, attribute, test) in declared.difference(&actual) {
-        errors.push(format!(
+        errors.error(format!(
             "{}: allowed ignore {attribute} on {test:?} in {path} matches nothing; \
              remove the stale allowance",
             parcel.name
@@ -317,16 +359,53 @@ fn normalize(attribute: &str) -> String {
     attribute.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// Allowance key: literal values are part of the condition
+/// (`target_os = "windows"` is not `"linux"`), so literals stay
+/// verbatim while whitespace, comments and raw-identifier prefixes
+/// outside them normalize away.
+fn normalize_key(attribute: &str) -> String {
+    let bytes = attribute.as_bytes();
+    let mut key = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            i += rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+        } else if rest.starts_with(b"/*") {
+            i = block_comment_end(bytes, i);
+        } else if let Some(end) = literal_end(bytes, i) {
+            key.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if rest.starts_with(b"r#")
+            && rest
+                .get(2)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 2;
+        } else {
+            if !bytes[i].is_ascii_whitespace() {
+                key.push(bytes[i]);
+            }
+            i += 1;
+        }
+    }
+    String::from_utf8(key).unwrap_or_else(|_| normalize(attribute))
+}
+
 /// Complete `#[...]` attributes in source order, whitespace removed.
 /// Detection runs on source with comments and literals blanked, so a
 /// commented-out or quoted `#[test]` is not counted, a rustfmt-wrapped
 /// multi-line `cfg_attr` is still one attribute, and a doc literal
 /// containing `,ignore)` is not an ignore.
 struct Attribute {
-    /// Literal-blanked, raw-identifier-normalized text: predicates and
-    /// allowance keys use this, so a doc literal containing `,ignore)`
-    /// is not an ignore and `r#ignore` is.
+    /// Literal-blanked, raw-identifier-normalized text: predicates use
+    /// this, so a doc literal containing `,ignore)` is not an ignore
+    /// and `r#ignore` is.
     code: String,
+    /// Literal-preserving key: allowance matching uses this, so the
+    /// condition values that decide where a test runs cannot drift.
+    key: String,
     /// Name of the next `fn` after the attribute, when there is one.
     test: Option<String>,
 }
@@ -356,6 +435,7 @@ fn attributes(source: &str) -> Vec<Attribute> {
             if j < bytes.len() {
                 found.push(Attribute {
                     code: normalize_code(&code_only[i..=j]),
+                    key: normalize_key(&source[i..=j]),
                     test: next_fn_name(&code_only[j + 1..]),
                 });
                 i = j + 1;
@@ -368,10 +448,29 @@ fn attributes(source: &str) -> Vec<Attribute> {
 }
 
 fn next_fn_name(rest: &str) -> Option<String> {
-    let mut words = rest.split(|c: char| !(c.is_alphanumeric() || c == '_'));
-    while let Some(word) = words.next() {
-        if word == "fn" {
-            return words.find(|w| !w.is_empty()).map(str::to_owned);
+    let mut chars = rest.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if !(c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let mut end = start + c.len_utf8();
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_alphanumeric() || c == '_' {
+                end = idx + c.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if &rest[start..end] == "fn" {
+            // `fn r#b` is test `b`, the name the harness reports.
+            let tail = rest[end..].trim_start();
+            let tail = tail.strip_prefix("r#").unwrap_or(tail);
+            let name: String = tail
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            return (!name.is_empty()).then_some(name);
         }
     }
     None
@@ -402,23 +501,7 @@ fn blank_non_code(source: &str) -> String {
             blank(&mut code_only, i, end);
             i = end;
         } else if rest.starts_with(b"/*") {
-            let mut depth = 0usize;
-            let mut j = i;
-            while j + 1 < bytes.len() {
-                if &bytes[j..j + 2] == b"/*" {
-                    depth += 1;
-                    j += 2;
-                } else if &bytes[j..j + 2] == b"*/" {
-                    depth -= 1;
-                    j += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            let end = j.min(bytes.len());
+            let end = block_comment_end(bytes, i);
             blank(&mut code_only, i, end);
             i = end;
         } else if let Some(end) = literal_end(bytes, i) {
@@ -429,6 +512,28 @@ fn blank_non_code(source: &str) -> String {
         }
     }
     String::from_utf8(code_only).unwrap_or_else(|_| source.to_owned())
+}
+
+/// End index (exclusive) of the block comment starting at `i`; block
+/// comments nest in Rust.
+fn block_comment_end(bytes: &[u8], i: usize) -> usize {
+    let mut depth = 0usize;
+    let mut j = i;
+    while j + 1 < bytes.len() {
+        if &bytes[j..j + 2] == b"/*" {
+            depth += 1;
+            j += 2;
+        } else if &bytes[j..j + 2] == b"*/" {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                break;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    j.min(bytes.len())
 }
 
 /// End index (exclusive) of the string, raw-string, byte-string or char
@@ -476,6 +581,9 @@ fn literal_end(bytes: &[u8], i: usize) -> Option<usize> {
         // `'a'`, `'\\n'`, `'\\u{1}'` are literals; `'a` alone is a lifetime.
         let mut j = i + 1;
         if bytes.get(j) == Some(&b'\\') {
+            // Skip the escaped char so `'\''` does not end at its
+            // escaped quote; the closing quote follows the escape.
+            j += 2;
             while j < bytes.len() && bytes[j] != b'\'' {
                 j += 1;
             }
@@ -731,5 +839,61 @@ mod tests {
         )
         .unwrap();
         run(dir.path(), false).unwrap();
+        // The literal in the condition is part of the allowance:
+        // retargeting windows to linux is a new allowance.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(target_os = \"linux\", ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        let contract_path = dir.path().join(CONTRACT_PATH);
+        let contract = std::fs::read_to_string(&contract_path).unwrap().replace(
+            "#[cfg_attr(miri, ignore)]",
+            "#[cfg_attr(target_os = \\\"windows\\\", ignore)]",
+        );
+        std::fs::write(&contract_path, contract).unwrap();
+        assert!(run(dir.path(), false).is_err());
+        // A raw-identifier fn name is the plain test name.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn r#b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        // An escaped-quote char literal must not unblank the string
+        // after it, and `'\\n'` must not blank the comment opener.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "const Q: char = '\\'';\nconst S: &str = \"#[test]\";\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "const N: char = '\\n'; /* #[test] */\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        assert!(run(dir.path(), false).is_err());
+    }
+
+    #[test]
+    fn classification_spoofing_path_does_not_persist_a_seal() {
+        // Both diagnostics for this file contain "is unclassified"
+        // (it is the filename); only the classification one may let a
+        // reseal persist, and the undeclared ignore forbids it.
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/is unclassified.rs"),
+            "#[test]\n#[ignore]\nfn extra() {}\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.path().join(CONTRACT_PATH)).unwrap();
+        assert!(run(dir.path(), true).is_err());
+        let after = std::fs::read_to_string(dir.path().join(CONTRACT_PATH)).unwrap();
+        assert_eq!(before, after);
     }
 }
