@@ -310,7 +310,7 @@ fn count_tests(root: &Path, parcel: &Parcel) -> Result<usize> {
 }
 
 fn normalize_code(attribute: &str) -> String {
-    normalize(&blank_non_code(attribute).1).replace("r#", "")
+    normalize(&blank_non_code(attribute)).replace("r#", "")
 }
 
 fn normalize(attribute: &str) -> String {
@@ -319,10 +319,9 @@ fn normalize(attribute: &str) -> String {
 
 /// Complete `#[...]` attributes in source order, whitespace removed.
 /// Detection runs on source with comments and literals blanked, so a
-/// commented-out or quoted `#[test]` is not counted and a rustfmt-wrapped
-/// multi-line `cfg_attr` is still one attribute; the extracted text comes
-/// from the comment-blanked source, preserving literal values such as
-/// `#[ignore = "requires network"]` for exact allowance matching.
+/// commented-out or quoted `#[test]` is not counted, a rustfmt-wrapped
+/// multi-line `cfg_attr` is still one attribute, and a doc literal
+/// containing `,ignore)` is not an ignore.
 struct Attribute {
     /// Literal-blanked, raw-identifier-normalized text: predicates and
     /// allowance keys use this, so a doc literal containing `,ignore)`
@@ -333,7 +332,7 @@ struct Attribute {
 }
 
 fn attributes(source: &str) -> Vec<Attribute> {
-    let (_cleaned, code_only) = blank_non_code(source);
+    let code_only = blank_non_code(source);
     let bytes = code_only.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
@@ -378,13 +377,12 @@ fn next_fn_name(rest: &str) -> Option<String> {
     None
 }
 
-/// Blank comments in both outputs; blank string/char literals only in the
-/// second. Byte positions are preserved and scanning is byte-based, so
-/// non-ASCII comments and identifiers cannot split a UTF-8 boundary.
-/// Block comments nest in Rust; raw strings carry their hash count.
-fn blank_non_code(source: &str) -> (String, String) {
+/// Blank comments and string/char literals. Byte positions are preserved
+/// and scanning is byte-based, so non-ASCII comments and identifiers
+/// cannot split a UTF-8 boundary. Block comments nest in Rust; raw
+/// strings carry their hash count.
+fn blank_non_code(source: &str) -> String {
     let bytes = source.as_bytes();
-    let mut cleaned = bytes.to_vec();
     let mut code_only = bytes.to_vec();
     fn blank(out: &mut [u8], from: usize, to: usize) {
         for byte in &mut out[from..to] {
@@ -401,7 +399,6 @@ fn blank_non_code(source: &str) -> (String, String) {
                 .iter()
                 .position(|b| *b == b'\n')
                 .map_or(bytes.len(), |n| i + n);
-            blank(&mut cleaned, i, end);
             blank(&mut code_only, i, end);
             i = end;
         } else if rest.starts_with(b"/*") {
@@ -422,7 +419,6 @@ fn blank_non_code(source: &str) -> (String, String) {
                 }
             }
             let end = j.min(bytes.len());
-            blank(&mut cleaned, i, end);
             blank(&mut code_only, i, end);
             i = end;
         } else if let Some(end) = literal_end(bytes, i) {
@@ -432,10 +428,7 @@ fn blank_non_code(source: &str) -> (String, String) {
             i += 1;
         }
     }
-    (
-        String::from_utf8(cleaned).unwrap_or_else(|_| source.to_owned()),
-        String::from_utf8(code_only).unwrap_or_else(|_| source.to_owned()),
-    )
+    String::from_utf8(code_only).unwrap_or_else(|_| source.to_owned())
 }
 
 /// End index (exclusive) of the string, raw-string, byte-string or char
