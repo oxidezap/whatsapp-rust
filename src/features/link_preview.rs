@@ -237,48 +237,62 @@ fn group_segment_scheme(text: &str, opener: usize, limit: usize) -> (u8, usize) 
 /// query, as in `?q=:)(shttp://b)&docs=...`, it is query text. A
 /// transparent first group ends the token after it so its own scheme
 /// is not rescanned, and only when its closer matches its opener.
-fn group_closer_end(text: &str, opener: usize, limit: usize) -> usize {
+fn group_closer_end(
+    text: &str,
+    opener: usize,
+    limit: usize,
+    cache: &mut HashMap<(usize, usize), usize>,
+) -> usize {
+    if let Some(end) = cache.get(&(opener, limit)) {
+        return *end;
+    }
     let bytes = text.as_bytes();
     let opener_kind = match bytes[opener] {
         b'(' => 0,
         b'[' => 1,
         _ => 2,
     };
-    let mut depths = [0usize; 3];
-    depths[opener_kind] = 1;
+    let mut stack = vec![(opener_kind, opener)];
     for (offset, c) in text[opener + 1..limit].char_indices() {
         let i = opener + 1 + offset;
         match c {
-            '(' => depths[0] += 1,
-            '[' => depths[1] += 1,
-            '{' => depths[2] += 1,
+            '(' => stack.push((0, i)),
+            '[' => stack.push((1, i)),
+            '{' => stack.push((2, i)),
             ')' | ']' | '}' => {
                 let kind = match c {
                     ')' => 0,
                     ']' => 1,
                     _ => 2,
                 };
-                if depths[kind] == 0 {
-                    continue;
-                }
-                depths[kind] -= 1;
-                if depths[opener_kind] == 0 {
-                    return i;
+                if stack.last().is_some_and(|(top, _)| *top == kind) {
+                    let (_, open_pos) = stack.pop().unwrap_or((kind, opener));
+                    cache.insert((open_pos, limit), i);
+                    if open_pos == opener {
+                        return i;
+                    }
                 }
             }
             _ if c.is_whitespace()
                 || c.is_control()
                 || matches!(c, '<' | '>' | '"' | '\'' | '`') =>
             {
+                cache.insert((opener, limit), i);
                 return i;
             }
             _ => {}
         }
     }
+    cache.insert((opener, limit), limit);
     limit
 }
 
-fn continuation_after_group_chain(text: &str, mut end: usize, limit: usize) -> bool {
+fn continuation_after_group_chain(
+    text: &str,
+    mut end: usize,
+    limit: usize,
+    closer_cache: &mut HashMap<(usize, usize), usize>,
+) -> bool {
     let bytes = text.as_bytes();
     loop {
         if end + 1 >= limit {
@@ -320,6 +334,7 @@ fn bracket_group_separates_link(
     token_fragment: bool,
     candidate: bool,
     cache: &mut HashMap<(usize, bool, bool, bool), (u8, usize)>,
+    closer_cache: &mut HashMap<(usize, usize), usize>,
 ) -> (u8, usize) {
     if let Some(result) = cache.get(&(opener, token_query, token_fragment, candidate)) {
         return *result;
@@ -346,7 +361,7 @@ fn bracket_group_separates_link(
                     && (token_query || token_fragment)
                     && continuation_after_group_chain(
                         text,
-                        group_closer_end(text, current, limit),
+                        group_closer_end(text, current, limit, closer_cache),
                         limit,
                     ) {
                     (0, end)
@@ -367,8 +382,8 @@ fn bracket_group_separates_link(
                                     !next.is_whitespace() && !next.is_control()
                                 }))
                     })
-                    || continuation_after_group_chain(text, end, limit)
-                    || text[end..group_closer_end(text, current, limit)]
+                    || continuation_after_group_chain(text, end, limit, closer_cache)
+                    || text[end..group_closer_end(text, current, limit, closer_cache)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
                         .any(|c| matches!(c, '&' | '?' | '#' | '=' | '/'));
@@ -384,7 +399,7 @@ fn bracket_group_separates_link(
                     && (token_query || token_fragment)
                     && continuation_after_group_chain(
                         text,
-                        group_closer_end(text, current, limit),
+                        group_closer_end(text, current, limit, closer_cache),
                         limit,
                     ) {
                     (0, first_end)
@@ -405,8 +420,8 @@ fn bracket_group_separates_link(
                                     !next.is_whitespace() && !next.is_control()
                                 }))
                     })
-                    || continuation_after_group_chain(text, end, limit)
-                    || text[end..group_closer_end(text, current, limit)]
+                    || continuation_after_group_chain(text, end, limit, closer_cache)
+                    || text[end..group_closer_end(text, current, limit, closer_cache)]
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !c.is_control())
                         .any(|c| matches!(c, '&' | '?' | '#' | '=' | '/'));
@@ -526,6 +541,7 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut bracket_span = 0usize;
     let mut bracket_depths = [0usize; 3];
     let mut group_cache = HashMap::new();
+    let mut closer_cache = HashMap::new();
     while search_from < bytes.len() {
         // One pass over the remaining bytes finds the next scheme
         // candidate of either form, instead of searching the suffix once
@@ -707,6 +723,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                                 false,
                                                 false,
                                                 &mut group_cache,
+                                                &mut closer_cache,
                                             )
                                         }
                                         _ => (1, start + i),
@@ -723,6 +740,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                         token_fragment,
                                         false,
                                         &mut group_cache,
+                                        &mut closer_cache,
                                     )
                                 } else {
                                     (0, start + i)
@@ -778,6 +796,25 @@ fn first_link_url(text: &str) -> Option<String> {
         let mut candidate_depths = bracket_depths;
         let mut candidate_query = false;
         let mut candidate_fragment = false;
+        let scan_limit = (scheme_len..bound)
+            .find(|pos| {
+                rest[*pos..bound]
+                    .get(.."https://".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+                    || rest[*pos..bound]
+                        .get(.."http://".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            })
+            .unwrap_or(bound);
+        let mut last_closer = [None::<usize>; 3];
+        for (pos, c) in rest[..scan_limit].char_indices() {
+            match c {
+                ')' => last_closer[0] = Some(pos),
+                ']' => last_closer[1] = Some(pos),
+                '}' => last_closer[2] = Some(pos),
+                _ => {}
+            }
+        }
         for (i, c) in rest[..bound].char_indices() {
             if c == '?' && !candidate_fragment {
                 candidate_query = true;
@@ -807,6 +844,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 candidate_fragment,
                                 true,
                                 &mut group_cache,
+                                &mut closer_cache,
                             )
                             .0 != 0
                         {
@@ -820,14 +858,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 && bytes
                                     .get(start + i + 1)
                                     .is_some_and(|b| matches!(b, b'&' | b'?' | b'#' | b'=' | b'/'))
-                                && {
-                                    let after = &rest[i + c.len_utf8()..bound];
-                                    let upto = after
-                                        .to_ascii_lowercase()
-                                        .find("http")
-                                        .unwrap_or(after.len());
-                                    after[..upto].chars().any(|next| next == c)
-                                };
+                                && last_closer[kind].is_some_and(|pos| pos > i);
                             if continuation {
                                 candidate_depths[kind] += 1;
                             } else {
