@@ -52,8 +52,16 @@ impl SentFrameTap {
     }
 
     pub fn release(&self) {
-        let previous = self.forwarding.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "sent-frame forwarding lease underflow");
+        // Checked like `acquire`: this is public now, so a caller that
+        // breaks the pairing must fail here instead of wrapping the gate
+        // open in release builds.
+        let decremented = self
+            .forwarding
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok();
+        assert!(decremented, "sent-frame forwarding lease underflow");
     }
 
     #[inline]
