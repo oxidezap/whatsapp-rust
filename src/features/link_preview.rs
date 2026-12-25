@@ -202,7 +202,8 @@ fn first_link_url(text: &str) -> Option<String> {
                 // after it leak, scanning through it would rescan the
                 // suffix for every repeated span.
                 let mut next = rest.len();
-                let mut depth = 0i32;
+                let mut depth = [0i32; 3];
+                let mut group_closed = false;
                 let mut seg = scheme_len;
                 let mut sidx = span;
                 'token: loop {
@@ -239,38 +240,56 @@ fn first_link_url(text: &str) -> Option<String> {
                             // token's enclosing group closed starts anew.
                             let prefix_end = at.saturating_sub(1).max(scan);
                             let mut before = depth;
-                            let mut min_depth = depth;
                             for b in &rest.as_bytes()[scan..prefix_end] {
-                                before += match b {
-                                    b'(' | b'[' | b'{' => 1,
-                                    b')' | b']' | b'}' => -1,
-                                    _ => 0,
-                                };
-                                min_depth = min_depth.min(before);
+                                match b {
+                                    b'(' => before[0] += 1,
+                                    b')' => before[0] -= 1,
+                                    b'[' => before[1] += 1,
+                                    b']' => before[1] -= 1,
+                                    b'{' => before[2] += 1,
+                                    b'}' => before[2] -= 1,
+                                    _ => {}
+                                }
+                                group_closed |= before.iter().any(|d| *d < 0);
                             }
                             let prev_byte = rest.as_bytes()[at - 1];
-                            let group_closed = min_depth < 0
-                                || (matches!(prev_byte, b')' | b']' | b'}') && before <= 0);
-                            if is_scheme
-                                && group_closed
-                                && matches!(prev_byte, b'(' | b'[' | b'{' | b')' | b']' | b'}')
-                            {
+                            let prev_kind = match prev_byte {
+                                b'(' | b')' => Some(0),
+                                b'[' | b']' => Some(1),
+                                b'{' | b'}' => Some(2),
+                                _ => None,
+                            };
+                            let closed_here = group_closed
+                                || prev_kind.is_some_and(|k| {
+                                    matches!(prev_byte, b')' | b']' | b'}') && before[k] <= 0
+                                });
+                            if is_scheme && closed_here && prev_kind.is_some() {
                                 next = at;
                                 break 'token;
                             }
-                            depth = before
-                                + i32::from(matches!(rest.as_bytes()[at - 1], b'(' | b'[' | b'{'))
-                                - i32::from(matches!(rest.as_bytes()[at - 1], b')' | b']' | b'}'));
+                            depth = before;
+                            if let Some(k) = prev_kind {
+                                depth[k] += if matches!(prev_byte, b'(' | b'[' | b'{') {
+                                    1
+                                } else {
+                                    -1
+                                };
+                                group_closed |= depth[k] < 0;
+                            }
                             scan = at + 1;
                         }
-                        depth += rest.as_bytes()[scan..delim]
-                            .iter()
-                            .map(|b| match b {
-                                b'(' | b'[' | b'{' => 1,
-                                b')' | b']' | b'}' => -1,
-                                _ => 0,
-                            })
-                            .sum::<i32>();
+                        for b in &rest.as_bytes()[scan..delim] {
+                            match b {
+                                b'(' => depth[0] += 1,
+                                b')' => depth[0] -= 1,
+                                b'[' => depth[1] += 1,
+                                b']' => depth[1] -= 1,
+                                b'{' => depth[2] += 1,
+                                b'}' => depth[2] -= 1,
+                                _ => {}
+                            }
+                            group_closed |= depth.iter().any(|d| *d < 0);
+                        }
                         if delim < seg_end {
                             next = delim;
                             break;
