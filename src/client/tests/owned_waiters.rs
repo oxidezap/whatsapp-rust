@@ -243,13 +243,13 @@ async fn identical_reuploads_share_receipt_and_survive_one_cancellation() {
         client.clone(),
         Jid::pn("15550000002"),
         "SAME",
-        [1; 32],
+        MediaKey::from_bytes([1; 32]),
     ));
     let mut second = Box::pin(request(
         client.clone(),
         Jid::pn("15550000002"),
         "SAME",
-        [1; 32],
+        MediaKey::from_bytes([1; 32]),
     ));
     let sent = client.wait_for_sent_node(NodeFilter::tag("receipt").attr("id", "SAME"));
     assert!(futures::poll!(&mut first).is_pending());
@@ -286,12 +286,12 @@ async fn reupload_collisions_are_deterministic_and_last_drop_cleans_up() {
         client.clone(),
         Jid::pn("15550000002"),
         "COLLISION",
-        [1; 32],
+        MediaKey::from_bytes([1; 32]),
     ));
     assert!(futures::poll!(&mut first).is_pending());
     for (chat, key) in [
-        (Jid::pn("15550000003"), [1; 32]),
-        (Jid::pn("15550000002"), [2; 32]),
+        (Jid::pn("15550000003"), MediaKey::from_bytes([1; 32])),
+        (Jid::pn("15550000002"), MediaKey::from_bytes([2; 32])),
     ] {
         assert!(
             matches!(request(client.clone(), chat, "COLLISION", key).await, Err(MediaReuploadError::Conflict(id)) if id.as_str() == "COLLISION")
@@ -304,7 +304,7 @@ async fn reupload_collisions_are_deterministic_and_last_drop_cleans_up() {
         client.clone(),
         Jid::pn("15550000003"),
         "COLLISION",
-        [2; 32],
+        MediaKey::from_bytes([2; 32]),
     ));
     assert!(
         futures::poll!(&mut retry).is_pending(),
@@ -404,7 +404,13 @@ async fn missing_lid_and_failed_send_do_not_leave_subscriptions() {
         .process_command(DeviceCommand::SetLid(Some(Jid::lid("10000000001"))))
         .await;
     assert!(matches!(
-        request(client.clone(), Jid::pn("15550000002"), "FAIL", [1; 32]).await,
+        request(
+            client.clone(),
+            Jid::pn("15550000002"),
+            "FAIL",
+            MediaKey::from_bytes([1; 32])
+        )
+        .await,
         Err(MediaReuploadError::Client(_))
     ));
     assert!(client.media_reuploads.lock().unwrap().is_empty());
@@ -618,6 +624,7 @@ async fn dropping_all_reupload_subscribers_does_not_cycle_the_client() {
 async fn batch_starts_next_operation_while_first_is_pending() {
     let (client, _) = reupload_fixture().await;
     let chat = Jid::pn("15550000002");
+    let key = MediaKey::from_bytes([1; 32]);
     let inputs: Vec<_> = (0..64)
         .map(|index| MediaReuploadRequest {
             target: MessageRef::new(
@@ -627,7 +634,7 @@ async fn batch_starts_next_operation_while_first_is_pending() {
                 false,
             )
             .unwrap(),
-            media_key: &MediaKey::from_bytes([1; 32]),
+            media_key: &key,
         })
         .collect();
     let feature = client.media_reupload();
@@ -667,9 +674,10 @@ async fn batch_starts_next_operation_while_first_is_pending() {
 async fn batch_duplicates_do_not_occupy_distinct_operation_slots() {
     let (client, transport) = reupload_fixture().await;
     let chat = Jid::pn("15550000002");
+    let key = MediaKey::from_bytes([1; 32]);
     let make = |id| MediaReuploadRequest {
         target: MessageRef::new(&chat, MessageId::new(id).unwrap(), None, false).unwrap(),
-        media_key: &MediaKey::from_bytes([1; 32]),
+        media_key: &key,
     };
     let mut inputs = vec![make("A"); 32];
     inputs.push(make("B"));

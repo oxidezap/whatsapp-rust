@@ -2647,7 +2647,6 @@ mod tests {
                     } else {
                         stale_host.clone()
                     };
-                    let file_sha256 = file_sha256.clone();
                     async move {
                         attempts.lock().await.push(force);
                         Ok(vec![wacore::download::DownloadRequest {

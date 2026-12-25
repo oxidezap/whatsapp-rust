@@ -83,9 +83,15 @@ pub struct EncryptedMediaInfo {
 }
 
 // The typed trio is layout-identical to the three `[u8; 32]` fields it
-// replaced; these sizes are the pre-newtype sizes.
+// replaced; these are the pre-newtype sizes on each pointer width.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<EncryptedMedia>() == 144);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<EncryptedMediaInfo>() == 128);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<EncryptedMedia>() == 120);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<EncryptedMediaInfo>() == 120);
 
 /// Chunk-based AES-256-CBC media encryptor.
 ///

@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use subtle::ConstantTimeEq;
-use wacore::download::{FileEncSha256, FileSha256, MediaKey};
+#[cfg(test)]
+use wacore::download::FileEncSha256;
+use wacore::download::{FileSha256, MediaKey};
 use wacore::mobile::primary::*;
 use wacore::store::MobileSessionBinding;
 use wacore::types::jid::JidExt as _;

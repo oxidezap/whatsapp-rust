@@ -1885,7 +1885,7 @@ mod tests {
         ] {
             let error = DownloadUtils::decrypt_stream_to_writer_with_hashes(
                 std::io::Cursor::new(enc.data_to_upload.as_slice()),
-                &key,
+                key.as_bytes(),
                 MediaType::MusicArtwork,
                 Some(encrypted_hash.as_bytes()),
                 Some(plaintext_hash.as_bytes()),
@@ -3083,7 +3083,7 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert!(matches!(
             &reqs[0].decryption,
-            MediaDecryption::Plaintext { file_sha256 } if file_sha256 == &vec![4u8; 32]
+            MediaDecryption::Plaintext { file_sha256 } if file_sha256 == &FileSha256::from_bytes([4u8; 32])
         ));
         // Token should be base64url of file_sha256 (not file_enc_sha256)
         let expected_token = BASE64_URL_SAFE_NO_PAD.encode([4u8; 32]);
