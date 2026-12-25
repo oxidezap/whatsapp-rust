@@ -1061,14 +1061,36 @@ impl Client {
         offline: Option<offline_resume::OfflinePendingGuard>,
     ) {
         let client = Arc::clone(self);
-        // Tracked so shutdown flush waits for the ack this drain gates;
-        // a closed scope still lets the ack proceed untracked.
         let guard = self.outbound_flush.try_track();
         self.runtime.spawn_detached(Box::pin(async move {
             let _guard = guard;
-            let accepted = client
-                .drain_guaranteed_section_in_generation(section, Some(generation))
-                .await;
+            // A tracked drain must not hold the teardown flush behind a
+            // full mailbox: once the scope closes, abandon the ack and
+            // let redelivery recover the stanza.
+            let accepted = {
+                let drain = client
+                    .drain_guaranteed_section_in_generation(section, Some(generation))
+                    .fuse();
+                let closed = async {
+                    loop {
+                        if _guard.is_none() || client.outbound_flush.is_closed() {
+                            return _guard.is_some();
+                        }
+                        client.runtime.sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                .fuse();
+                futures::pin_mut!(drain, closed);
+                futures::select_biased! {
+                    accepted = drain => accepted,
+                    abandoned = closed => {
+                        if abandoned {
+                            return;
+                        }
+                        drain.await
+                    }
+                }
+            };
             if accepted
                 && !shutdown.is_fired()
                 && let Some(node) = ack
