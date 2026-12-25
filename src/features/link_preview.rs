@@ -202,6 +202,7 @@ fn first_link_url(text: &str) -> Option<String> {
                 // after it leak, scanning through it would rescan the
                 // suffix for every repeated span.
                 let mut next = rest.len();
+                let mut depth = 0i32;
                 let mut seg = scheme_len;
                 let mut sidx = span;
                 'token: loop {
@@ -233,7 +234,20 @@ fn first_link_url(text: &str) -> Option<String> {
                                 || tail
                                     .get(.."http://".len())
                                     .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+                            // A parenthesized URL inside the token's query
+                            // is still nested; only a scheme after the
+                            // token's enclosing group closed starts anew.
+                            let before = depth
+                                + rest[scan..at.saturating_sub(1)]
+                                    .bytes()
+                                    .map(|b| match b {
+                                        b'(' | b'[' | b'{' => 1,
+                                        b')' | b']' | b'}' => -1,
+                                        _ => 0,
+                                    })
+                                    .sum::<i32>();
                             if is_scheme
+                                && before < 0
                                 && matches!(
                                     rest.as_bytes()[at - 1],
                                     b'(' | b'[' | b'{' | b')' | b']' | b'}'
@@ -242,6 +256,9 @@ fn first_link_url(text: &str) -> Option<String> {
                                 next = at;
                                 break 'token;
                             }
+                            depth = before
+                                + i32::from(matches!(rest.as_bytes()[at - 1], b'(' | b'[' | b'{'))
+                                - i32::from(matches!(rest.as_bytes()[at - 1], b')' | b']' | b'}'));
                             scan = at + 1;
                         }
                         if delim < seg_end {
@@ -250,7 +267,16 @@ fn first_link_url(text: &str) -> Option<String> {
                         }
                     }
                     match excluded.get(sidx) {
-                        Some((_, hi)) => {
+                        Some((lo, hi)) => {
+                            // Whitespace inside the span ends the token.
+                            if text[*lo..*hi].chars().any(|c| {
+                                c.is_whitespace()
+                                    || c.is_control()
+                                    || matches!(c, '<' | '>' | '"' | '\'')
+                            }) {
+                                next = seg_end;
+                                break;
+                            }
                             seg = hi.saturating_sub(start);
                             sidx += 1;
                         }
@@ -2540,6 +2566,13 @@ mod tests {
         assert_eq!(
             first_link_url(
                 "git+https://example.com/repo?x=||hidden||&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?x=(https://example.org/guide) https://example.net/news"
             )
             .as_deref(),
             Some("https://example.net/news")
