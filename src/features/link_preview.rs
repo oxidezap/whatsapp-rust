@@ -313,7 +313,16 @@ fn continuation_after_group_chain(
         if !matches!(next, b'(' | b'[' | b'{') {
             return false;
         }
-        let (kind, group_end) = group_segment_scheme(text, end + 1, limit);
+        let (kind, segment_end) = group_segment_scheme(text, end + 1, limit);
+        let group_end = if segment_end < limit
+            && matches!(
+                (bytes[end + 1], bytes[segment_end]),
+                (b'(', b')') | (b'[', b']') | (b'{', b'}')
+            ) {
+            segment_end
+        } else {
+            group_closer_end(text, end + 1, limit, closer_cache)
+        };
         let matching_closer = group_end < limit
             && matches!(
                 (bytes[end + 1], bytes[group_end]),
@@ -326,6 +335,11 @@ fn continuation_after_group_chain(
     }
 }
 
+struct GroupCaches {
+    group: HashMap<(usize, bool, bool, bool), (u8, usize)>,
+    closer: HashMap<(usize, usize), usize>,
+}
+
 fn bracket_group_separates_link(
     text: &str,
     opener: usize,
@@ -333,9 +347,12 @@ fn bracket_group_separates_link(
     token_query: bool,
     token_fragment: bool,
     candidate: bool,
-    cache: &mut HashMap<(usize, bool, bool, bool), (u8, usize)>,
-    closer_cache: &mut HashMap<(usize, usize), usize>,
+    caches: &mut GroupCaches,
 ) -> (u8, usize) {
+    let GroupCaches {
+        group: cache,
+        closer: closer_cache,
+    } = caches;
     if let Some(result) = cache.get(&(opener, token_query, token_fragment, candidate)) {
         return *result;
     }
@@ -542,8 +559,10 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut bracket_cursor = 0usize;
     let mut bracket_span = 0usize;
     let mut bracket_depths = [0usize; 3];
-    let mut group_cache = HashMap::new();
-    let mut closer_cache = HashMap::new();
+    let mut group_caches = GroupCaches {
+        group: HashMap::new(),
+        closer: HashMap::new(),
+    };
     while search_from < bytes.len() {
         // One pass over the remaining bytes finds the next scheme
         // candidate of either form, instead of searching the suffix once
@@ -724,8 +743,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                                 false,
                                                 false,
                                                 false,
-                                                &mut group_cache,
-                                                &mut closer_cache,
+                                                &mut group_caches,
                                             )
                                         }
                                         _ => (1, start + i),
@@ -741,8 +759,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                         token_query,
                                         token_fragment,
                                         false,
-                                        &mut group_cache,
-                                        &mut closer_cache,
+                                        &mut group_caches,
                                     )
                                 } else {
                                     (0, start + i)
@@ -842,8 +859,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                 candidate_query,
                                 candidate_fragment,
                                 true,
-                                &mut group_cache,
-                                &mut closer_cache,
+                                &mut group_caches,
                             )
                             .0 != 0
                         {
