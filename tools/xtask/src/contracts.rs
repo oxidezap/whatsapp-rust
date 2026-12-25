@@ -418,7 +418,7 @@ fn normalize_key(attribute: &str) -> String {
         } else if rest.starts_with(b"r#")
             && rest
                 .get(2)
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b > 0x7F)
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
         {
             i += 2;
@@ -462,8 +462,12 @@ fn macro_ranges(code: &str) -> Vec<(usize, usize)> {
         // comment: `stringify /* gap */ ! (#[ignore])`.
         let named = bytes[i] == b'!' && {
             let mut p = i;
-            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                p -= 1;
+            while p > 0 {
+                let prev = code[..p].chars().next_back().unwrap_or('\0');
+                if !prev.is_whitespace() {
+                    break;
+                }
+                p -= prev.len_utf8();
             }
             p > 0
                 && bytes[p - 1] != b'#'
@@ -473,8 +477,12 @@ fn macro_ranges(code: &str) -> Vec<(usize, usize)> {
         };
         if named {
             let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+            while j < bytes.len() {
+                let c = code[j..].chars().next().unwrap_or('\0');
+                if !c.is_whitespace() {
+                    break;
+                }
+                j += c.len_utf8();
             }
             // `macro_rules! name { ... }`: the body is token trees too.
             if code[..i].trim_end().ends_with("macro_rules") {
@@ -484,14 +492,18 @@ fn macro_ranges(code: &str) -> Vec<(usize, usize)> {
                         || bytes[j] == b'_'
                         || bytes[j] > 0x7F
                         || (bytes[j] == b'#'
-                            && bytes
-                                .get(j + 1)
-                                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')))
+                            && bytes.get(j + 1).is_some_and(|b| {
+                                b.is_ascii_alphabetic() || *b == b'_' || *b > 0x7F
+                            })))
                 {
                     j += 1;
                 }
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+                while j < bytes.len() {
+                    let c = code[j..].chars().next().unwrap_or('\0');
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    j += c.len_utf8();
                 }
             }
             if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
@@ -1161,6 +1173,13 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "macro_rules! r#type { () => { #[ignore] fn fake() {} } }\n#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "macro_rules! r#caf\u{e9} { () => { #[ignore] fn fake() {} } }\n#[test]\nfn a() { let _ = stringify\u{2028}!(#[ignore]); }\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
         )
         .unwrap();
         run(dir.path(), false).unwrap();
