@@ -288,6 +288,10 @@ fn first_link_url(text: &str) -> Option<String> {
     let mut in_single_quote = false;
     let mut token_query = false;
     let mut token_query_depth = 0usize;
+    // Brackets opened inside a query, tracked apart from enclosing
+    // text groups so their closers cannot terminate one.
+    let mut query_stack: Vec<u8> = Vec::new();
+    let mut query_counts = [0usize; 3];
     let mut scanned_to = 0usize;
     let mut scan_span = 0usize;
     while search_from < bytes.len() {
@@ -418,24 +422,44 @@ fn first_link_url(text: &str) -> Option<String> {
                 _ => {}
             }
             // An opener inside a query belongs to that token, not to an
-            // enclosing text group; closers still close groups opened
-            // before the query.
-            if !in_double_quote
-                && !in_single_quote
-                && !(token_query && matches!(byte, b'(' | b'[' | b'{'))
-            {
-                let depth = enclosing_stack.len();
-                advance_bracket_stack(
-                    &bytes[scanned_to..scanned_to + 1],
-                    &mut enclosing_stack,
-                    &mut enclosing_counts,
-                    depth,
-                );
-                if enclosing_stack.len() < token_query_depth {
-                    // A closed label's `?`/`#` is not query context for
-                    // the token after it, but a group opened and closed
-                    // inside a query does not clear it either.
-                    token_query = false;
+            // enclosing text group, and its closer is consumed by the
+            // query stack; a closer with no query-local opener still
+            // closes a group opened before the query.
+            if !token_query && !query_stack.is_empty() {
+                query_stack.clear();
+                query_counts = [0; 3];
+            }
+            if !in_double_quote && !in_single_quote {
+                let kind = match byte {
+                    b'(' | b')' => Some(0),
+                    b'[' | b']' => Some(1),
+                    b'{' | b'}' => Some(2),
+                    _ => None,
+                };
+                if token_query
+                    && kind.is_some_and(|kind| {
+                        matches!(byte, b'(' | b'[' | b'{') || query_counts[kind] > 0
+                    })
+                {
+                    advance_bracket_stack(
+                        &bytes[scanned_to..scanned_to + 1],
+                        &mut query_stack,
+                        &mut query_counts,
+                        0,
+                    );
+                } else {
+                    let depth = enclosing_stack.len();
+                    advance_bracket_stack(
+                        &bytes[scanned_to..scanned_to + 1],
+                        &mut enclosing_stack,
+                        &mut enclosing_counts,
+                        depth,
+                    );
+                    if enclosing_stack.len() < token_query_depth {
+                        // A closed label's `?`/`#` is not query context
+                        // for the token after it.
+                        token_query = false;
+                    }
                 }
             }
             scanned_to += 1;
@@ -467,6 +491,11 @@ fn first_link_url(text: &str) -> Option<String> {
                 // group opened inside the token is not mistaken for an
                 // enclosing group's end, and a stray opener inside the
                 // token is discarded when the enclosing group closes.
+                // A glued scheme inside quotes: brackets in its token
+                // are quoted literals, exactly as the prefix sweep
+                // treated them, so they cannot close enclosing groups
+                // (or rescan the enclosing stack per rejected token).
+                let quoted = in_double_quote || in_single_quote;
                 let mut enclosing_len = enclosing_stack.len();
                 let enclosing_depth = enclosing_len;
                 let mut base_counts = enclosing_counts;
@@ -538,7 +567,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                             .any(|b| b == b'?' || b == b'#');
                                     query_to = query_upto;
                                 }
-                                if stack_to < at {
+                                if !quoted && stack_to < at {
                                     advance_token_bracket_stack(
                                         &rest.as_bytes()[stack_to..at],
                                         &enclosing_stack,
@@ -562,7 +591,7 @@ fn first_link_url(text: &str) -> Option<String> {
                                     .bytes()
                                     .any(|b| b == b'?' || b == b'#');
                         }
-                        if stack_to < delim {
+                        if !quoted && stack_to < delim {
                             advance_token_bracket_stack(
                                 &rest.as_bytes()[stack_to..delim],
                                 &enclosing_stack,
@@ -3051,6 +3080,20 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.com/news")
+        );
+        // Balanced brackets inside a query do not close the enclosing
+        // group around it.
+        assert_eq!(
+            first_link_url(
+                "(ssh://example.com/repo?ref=(main)&docs=git+https://a(v1)(https://b)) https://c"
+            )
+            .as_deref(),
+            Some("https://c")
+        );
+        // Quoted rejected tokens do not close enclosing groups either.
+        assert_eq!(
+            first_link_url("[((\"shttp://] shttp://]\" https://example.org/a").as_deref(),
+            Some("https://example.org/a")
         );
         // Delimiters and formatting markers before the scheme still start a URL.
         assert_eq!(
