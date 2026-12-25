@@ -65,7 +65,15 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 /// - `#[attr(name = "attrname", string_enum)]` - Marks a field whose type derives `WireEnum` in unit-string mode (uses `as_str()`/`TryFrom`).
 /// - `#[attr(name = "attrname", u64)]` - Marks a u64 numeric attribute.
 /// - `#[attr(name = "attrname", u32)]` - Marks a u32 numeric attribute.
-///   Numeric fields can also be `Option<u64>` / `Option<u32>` for optional attributes.
+/// - `#[attr(name = "attrname", i32)]` - Marks an i32 numeric attribute.
+///   Numeric fields can also be `Option<...>` for optional attributes; an
+///   optional field reads an unparseable value as absent, and for `u32` an
+///   overflowing value is an error unless `lenient` is added. An optional
+///   field's default covers only a missing attribute, never an unparseable
+///   or (lenient) overflowing one. A required
+///   field without a default reads an unparseable value as missing, matching
+///   the hand-written parsers this derive replaced; `strict` distinguishes
+///   the two (`InvalidInteger`).
 ///   A required numeric field with `default = "0"` reads the default when the
 ///   attribute is missing or does not parse, matching the `unwrap_or(0)` reads
 ///   this crate already had in hand-written parsers. For a `u32` field a value
@@ -80,12 +88,16 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 ///   `Result<(), Error>`. This is where a type keeps validation that depends
 ///   on more than one field, so the wire mapping stays derived and the rule
 ///   stays in one named method instead of moving into a hand-written parser.
+/// - `#[protocol(tag = "...", no_default)]` - Do not generate the `Default`
+///   impl otherwise emitted when every field can default.
 /// - `#[protocol(tag = "...", empty_children)]` - Always emit a children list,
 ///   even when no child field produced a node. Without it, an all-empty child
 ///   set emits no content, matching a node built without `.children(...)`.
 /// - `#[child(name = "tag")]` - Repeated (`Vec<T>`) or optional (`Option<T>`)
 ///   child nodes parsed through `T`'s `ProtocolNode` implementation.
 /// - `#[child(name = "tag", text)]` - Optional text-content child (`Option<String>`).
+/// - `#[child(name = "tag", presence)]` - Flag child (`bool`): the field is
+///   whether an empty `<tag/>` child is present, and `true` emits one.
 ///
 /// # Example
 ///
@@ -118,6 +130,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
         empty_children,
         custom_error,
         validate_method,
+        no_default,
     } = match extract_protocol_config(&input.attrs) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -141,6 +154,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     &error_ty,
                     empty_children,
                     validate_method.as_ref(),
+                    no_default,
                 )
                 .into();
             }
@@ -187,90 +201,81 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
         .map(|info| {
             let field_ident = &info.field_ident;
             let attr_name = &info.attr_name;
-
             match (&info.attr_type, info.optional) {
-                (AttrType::Jid, true) => {
-                    quote! {
-                        if let Some(jid) = self.#field_ident {
-                            builder = builder.attr(#attr_name, jid);
-                        }
+                (AttrType::Jid, true) => quote! {
+                    if let Some(jid) = self.#field_ident {
+                        builder = builder.attr(#attr_name, jid);
                     }
-                }
-                (AttrType::Jid, false) => {
-                    quote! {
-                        builder = builder.attr(#attr_name, self.#field_ident);
+                },
+                (AttrType::StringEnum, true) => quote! {
+                    if let Some(ref v) = self.#field_ident {
+                        builder = builder.attr(#attr_name, v.as_str());
                     }
-                }
-                (AttrType::String, true) => {
-                    quote! {
-                        if let Some(s) = self.#field_ident {
-                            builder = builder.attr(#attr_name, s);
-                        }
+                },
+                (_, true) => quote! {
+                    if let Some(v) = self.#field_ident {
+                        builder = builder.attr(#attr_name, v);
                     }
-                }
-                (AttrType::String, false) => {
-                    quote! {
-                        builder = builder.attr(#attr_name, self.#field_ident);
-                    }
-                }
-                (AttrType::StringEnum, true) => {
-                    quote! {
-                        if let Some(ref v) = self.#field_ident {
-                            builder = builder.attr(#attr_name, v.as_str());
-                        }
-                    }
-                }
-                (AttrType::StringEnum, false) => {
-                    quote! {
-                        builder = builder.attr(#attr_name, self.#field_ident.as_str());
-                    }
-                }
-                (AttrType::U64, true) | (AttrType::U32, true) => {
-                    quote! {
-                        if let Some(v) = self.#field_ident {
-                            builder = builder.attr(#attr_name, v);
-                        }
-                    }
-                }
-                (AttrType::U64, false) | (AttrType::U32, false) => {
-                    quote! {
-                        builder = builder.attr(#attr_name, self.#field_ident);
-                    }
-                }
+                },
+                (AttrType::StringEnum, false) => quote! {
+                    builder = builder.attr(#attr_name, self.#field_ident.as_str());
+                },
+                (_, false) => quote! {
+                    builder = builder.attr(#attr_name, self.#field_ident);
+                },
             }
         })
         .collect();
 
+    // Helpers return `ProtocolNodeError`; this maps it through the node's
+    // factory, which is the one place a custom error records the tag.
+    let factory_map = quote! {
+        .map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, e))?
+    };
+    let missing_attr = |attr_name: &str| {
+        quote! {
+            .ok_or_else(|| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                #tag,
+                ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name },
+            ))?
+        }
+    };
     let field_parsers: Vec<_> = attr_fields
         .iter()
         .map(|info| {
             let field_ident = &info.field_ident;
             let attr_name = &info.attr_name;
-
-            match (&info.attr_type, info.optional, &info.default) {
-                (AttrType::Jid, false, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_jid(#attr_name)
-                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
-                    }
+            let missing = missing_attr(attr_name);
+            // A numeric default is validated when the attribute is parsed, so
+            // the expansion carries the value itself instead of re-parsing
+            // the literal on every node.
+            let numeric_default = match (&info.attr_type, info.default.as_deref()) {
+                (AttrType::U64 | AttrType::U32, Some(literal)) => {
+                    let value: u64 = literal.parse().expect("validated numeric default");
+                    Some(quote!(#value))
                 }
-                (AttrType::Jid, true, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_jid(#attr_name)
-                    }
+                (AttrType::I32, Some(literal)) => {
+                    let value: i32 = literal.parse().expect("validated numeric default");
+                    Some(quote!(#value))
                 }
-                (AttrType::String, false, Some(default)) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_string(#attr_name)
-                            .map(::core::convert::Into::into)
-                            .unwrap_or_else(|| #default.into())
-                    }
-                }
-                (AttrType::String, false, None) => {
+                _ => None,
+            };
+            match (&info.attr_type, info.optional, &info.default, info.strict, info.lenient) {
+                (AttrType::Jid, false, _, _, _) => quote! {
+                    #field_ident: node.attrs().optional_jid(#attr_name)#missing
+                },
+                (AttrType::Jid, true, _, _, _) => quote! {
+                    #field_ident: node.attrs().optional_jid(#attr_name)
+                },
+                (AttrType::String, false, Some(default), _, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .map(::core::convert::Into::into)
+                        .unwrap_or_else(|| #default.into())
+                },
+                (AttrType::String, false, None, _, _) => {
                     if custom_error {
                         quote! {
-                            #field_ident: node.attrs().optional_string(#attr_name)
-                                .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?.into()
+                            #field_ident: node.attrs().optional_string(#attr_name)#missing.into()
                         }
                     } else {
                         quote! {
@@ -278,87 +283,120 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                         }
                     }
                 }
-                (AttrType::String, true, Some(default)) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_string(#attr_name)
-                            .map(::core::convert::Into::into)
-                            .or_else(|| Some(#default.into()))
+                (AttrType::String, true, Some(default), _, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .map(::core::convert::Into::into)
+                        .or_else(|| Some(#default.into()))
+                },
+                (AttrType::String, true, None, _, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .map(::core::convert::Into::into)
+                },
+                (AttrType::StringEnum, false, Some(default), _, _) => quote! {
+                    #field_ident: ::wacore::protocol::parse_string_enum(
+                        node.attrs().optional_string(#attr_name).as_deref().unwrap_or(#default)
+                    ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
+                },
+                (AttrType::StringEnum, false, None, _, _) => quote! {
+                    #field_ident: ::wacore::protocol::parse_string_enum(
+                        &node.attrs().optional_string(#attr_name)#missing
+                    ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
+                },
+                (AttrType::StringEnum, true, Some(default), _, _) => quote! {
+                    #field_ident: Some(::wacore::protocol::parse_string_enum(
+                        node.attrs().optional_string(#attr_name).as_deref().unwrap_or(#default)
+                    ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?)
+                },
+                (AttrType::StringEnum, true, None, _, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .map(|s| ::wacore::protocol::parse_string_enum(&s))
+                        .transpose()
+                        .map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
+                },
+                (AttrType::U64, false, Some(_), _, _) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name).unwrap_or(#numeric_default)
+                },
+                (AttrType::U64, false, None, false, _) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name)#missing
+                },
+                (AttrType::U64, false, None, true, _) => quote! {
+                    #field_ident: ::wacore::protocol::strict_numeric_attr::<u64>(node, #attr_name)#factory_map
+                },
+                // The default covers a missing attribute only: a present but
+                // unparseable value reads as absent, per the docs above.
+                (AttrType::U64, true, Some(_), _, _) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default),
+                        Some(s) => s.parse().ok(),
                     }
-                }
-                (AttrType::String, true, None) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_string(#attr_name)
-                            .map(::core::convert::Into::into)
+                },
+                (AttrType::U64, true, None, _, _) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name)
+                },
+                (AttrType::U32, false, Some(_), _, _) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name)
+                        .map(|v| u32::try_from(v))
+                        .transpose()
+                        .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
+                        .unwrap_or(#numeric_default as u32)
+                },
+                (AttrType::U32, false, None, false, _) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name)
+                        .map(|v| u32::try_from(v))
+                        .transpose()
+                        .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
+                        #missing
+                },
+                (AttrType::U32, false, None, true, _) => quote! {
+                    #field_ident: ::wacore::protocol::strict_numeric_attr::<u32>(node, #attr_name)#factory_map
+                },
+                (AttrType::U32, true, Some(_), _, true) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default as u32),
+                        Some(s) => s.parse().ok(),
                     }
-                }
-                // StringEnum: parse using the `parse_string_enum` helper which tries TryFrom then From.
-                (AttrType::StringEnum, false, Some(default)) => {
-                    quote! {
-                        #field_ident: ::wacore::protocol::parse_string_enum(
-                            node.attrs().optional_string(#attr_name).as_deref().unwrap_or(#default)
-                        ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
+                },
+                (AttrType::U32, true, None, _, true) => quote! {
+                    #field_ident: ::wacore::protocol::optional_u32_lenient_attr(node, #attr_name)
+                },
+                (AttrType::U32, true, Some(_), _, false) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default as u32),
+                        Some(s) => match s.parse::<u64>() {
+                            Ok(v) => Some(u32::try_from(v).map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?),
+                            Err(_) => None,
+                        },
                     }
-                }
-                (AttrType::StringEnum, false, None) => {
-                    quote! {
-                        #field_ident: ::wacore::protocol::parse_string_enum(
-                            &node.attrs().optional_string(#attr_name)
-                                .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
-                        ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
+                },
+                (AttrType::U32, true, None, _, false) => quote! {
+                    #field_ident: node.attrs().optional_u64(#attr_name)
+                        .map(|v| u32::try_from(v))
+                        .transpose()
+                        .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
+                },
+                (AttrType::I32, false, Some(_), _, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(#numeric_default)
+                },
+                (AttrType::I32, false, None, false, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .and_then(|s| s.parse().ok())
+                        #missing
+                },
+                (AttrType::I32, false, None, true, _) => quote! {
+                    #field_ident: ::wacore::protocol::strict_numeric_attr::<i32>(node, #attr_name)#factory_map
+                },
+                (AttrType::I32, true, Some(_), _, _) => quote! {
+                    #field_ident: match node.attrs().optional_string(#attr_name) {
+                        None => Some(#numeric_default),
+                        Some(s) => s.parse().ok(),
                     }
-                }
-                (AttrType::StringEnum, true, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_string(#attr_name)
-                            .map(|s| ::wacore::protocol::parse_string_enum(&s))
-                            .transpose()
-                            .map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
-                    }
-                }
-                // Numeric types
-                (AttrType::U64, false, Some(default)) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_u64(#attr_name)
-                            .unwrap_or_else(|| #default.parse().expect("invalid default for u64 attribute"))
-                    }
-                }
-                (AttrType::U64, false, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_u64(#attr_name)
-                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
-                    }
-                }
-                (AttrType::U64, true, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_u64(#attr_name)
-                    }
-                }
-                (AttrType::U32, false, Some(default)) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_u64(#attr_name)
-                            .map(|v| u32::try_from(v))
-                            .transpose()
-                            .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
-                            .unwrap_or_else(|| #default.parse().expect("invalid default for u32 attribute"))
-                    }
-                }
-                (AttrType::U32, false, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_u64(#attr_name)
-                            .map(|v| u32::try_from(v))
-                            .transpose()
-                            .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
-                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
-                    }
-                }
-                (AttrType::U32, true, _) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_u64(#attr_name)
-                            .map(|v| u32::try_from(v))
-                            .transpose()
-                            .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
-                    }
-                }
+                },
+                (AttrType::I32, true, None, _, _) => quote! {
+                    #field_ident: node.attrs().optional_string(#attr_name)
+                        .and_then(|s| s.parse().ok())
+                },
             }
         })
         .collect();
@@ -387,6 +425,13 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                             ::wacore_binary::builder::NodeBuilder::new(#child_name)
                                 .string_content(text)
                                 .build(),
+                        );
+                    }
+                },
+                ChildKind::Presence => quote! {
+                    if self.#field_ident {
+                        children.push(
+                            ::wacore_binary::builder::NodeBuilder::new(#child_name).build(),
                         );
                     }
                 },
@@ -419,6 +464,9 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 ChildKind::Text => quote! {
                     #field_ident: ::wacore::protocol::optional_child_text(node, #child_name)
                 },
+                ChildKind::Presence => quote! {
+                    #field_ident: node.get_optional_child(#child_name).is_some()
+                },
             }
         })
         .collect();
@@ -434,16 +482,41 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
     };
 
     // Only generate Default impl if all fields have defaults or are optional or have Default impl
-    let all_have_defaults = attr_fields.iter().all(|info| {
-        info.default.is_some() || info.optional || matches!(info.attr_type, AttrType::StringEnum)
-    });
+    let all_have_defaults = !no_default
+        && attr_fields.iter().all(|info| {
+            info.default.is_some()
+                || info.optional
+                || matches!(info.attr_type, AttrType::StringEnum)
+        });
 
     let default_impl = if all_have_defaults {
         let default_fields: Vec<_> = attr_fields
             .iter()
             .map(|info| {
                 let field_ident = &info.field_ident;
+                let numeric_default = match (&info.attr_type, info.default.as_deref()) {
+                    (AttrType::U64, Some(literal)) => {
+                        let value: u64 = literal.parse().expect("validated numeric default");
+                        Some(quote!(#value))
+                    }
+                    (AttrType::U32, Some(literal)) => {
+                        let value: u32 = literal.parse().expect("validated numeric default");
+                        Some(quote!(#value))
+                    }
+                    (AttrType::I32, Some(literal)) => {
+                        let value: i32 = literal.parse().expect("validated numeric default");
+                        Some(quote!(#value))
+                    }
+                    _ => None,
+                };
                 match (&info.attr_type, info.optional, &info.default) {
+                    (AttrType::U64 | AttrType::U32 | AttrType::I32, true, Some(_)) => {
+                        quote! { #field_ident: Some(#numeric_default) }
+                    }
+                    (AttrType::StringEnum, true, Some(default)) => {
+                        quote! { #field_ident: Some(::wacore::protocol::parse_string_enum(#default)
+                        .expect("invalid default for StringEnum field")) }
+                    }
                     (_, true, Some(default)) => quote! { #field_ident: Some(#default.into()) },
                     (_, true, None) => quote! { #field_ident: None },
                     (AttrType::String, false, Some(default)) => {
@@ -456,11 +529,8 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     (AttrType::StringEnum, false, None) => {
                         quote! { #field_ident: ::core::default::Default::default() }
                     }
-                    (AttrType::U64, false, Some(default)) => {
-                        quote! { #field_ident: #default.parse().expect("invalid default for u64 attribute") }
-                    }
-                    (AttrType::U32, false, Some(default)) => {
-                        quote! { #field_ident: #default.parse().expect("invalid default for u32 attribute") }
+                    (AttrType::U64 | AttrType::U32 | AttrType::I32, false, Some(_)) => {
+                        quote! { #field_ident: #numeric_default }
                     }
                     _ => unreachable!("all_have_defaults check should prevent this branch"),
                 }
@@ -470,8 +540,13 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
         default_fields.extend(child_fields.iter().map(|info| {
             let field_ident = &info.field_ident;
             match &info.kind {
-                ChildKind::Many(_) => quote! { #field_ident: ::std::vec::Vec::new() },
-                ChildKind::OptionalSingle(_) | ChildKind::Text => quote! { #field_ident: None },
+                ChildKind::Many(_) => {
+                    quote! { #field_ident: ::std::vec::Vec::new() }
+                }
+                ChildKind::OptionalSingle(_) | ChildKind::Text => {
+                    quote! { #field_ident: None }
+                }
+                ChildKind::Presence => quote! { #field_ident: false },
             }
         }));
 
@@ -531,10 +606,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 if node.tag != #tag {
                     return Err(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
                         #tag,
-                        ::wacore::protocol::ProtocolNodeError::UnexpectedTag {
-                            expected: #tag,
-                            actual: node.tag.as_ref().to_owned(),
-                        },
+                        ::wacore::protocol::unexpected_tag_error(#tag, node.tag.as_ref()),
                     ));
                 }
                 let value = Self {
@@ -589,6 +661,7 @@ pub fn derive_empty_node(input: TokenStream) -> TokenStream {
         &quote!(::wacore::protocol::ProtocolNodeError),
         false,
         None,
+        false,
     )
     .into()
 }
@@ -599,6 +672,7 @@ fn generate_empty_impl(
     error_ty: &proc_macro2::TokenStream,
     empty_children: bool,
     validate_method: Option<&syn::Ident>,
+    no_default: bool,
 ) -> proc_macro2::TokenStream {
     let into_node = if empty_children {
         quote! {
@@ -614,6 +688,17 @@ fn generate_empty_impl(
     let validate_call = match validate_method {
         Some(method) => quote! { value.#method()?; },
         None => quote! {},
+    };
+    let default_impl = if no_default {
+        quote! {}
+    } else {
+        quote! {
+            impl ::core::default::Default for #name {
+                fn default() -> Self {
+                    Self
+                }
+            }
+        }
     };
     quote! {
         impl ::wacore::protocol::ProtocolNode for #name {
@@ -631,10 +716,7 @@ fn generate_empty_impl(
                 if node.tag != #tag {
                     return Err(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
                         #tag,
-                        ::wacore::protocol::ProtocolNodeError::UnexpectedTag {
-                            expected: #tag,
-                            actual: node.tag.as_ref().to_owned(),
-                        },
+                        ::wacore::protocol::unexpected_tag_error(#tag, node.tag.as_ref()),
                     ));
                 }
                 let value = Self;
@@ -643,11 +725,7 @@ fn generate_empty_impl(
             }
         }
 
-        impl ::core::default::Default for #name {
-            fn default() -> Self {
-                Self
-            }
-        }
+        #default_impl
     }
 }
 
@@ -655,6 +733,7 @@ enum ChildKind {
     Many(syn::Type),
     OptionalSingle(syn::Type),
     Text,
+    Presence,
 }
 
 struct ChildFieldInfo {
@@ -669,6 +748,7 @@ struct ProtocolConfig {
     empty_children: bool,
     custom_error: bool,
     validate_method: Option<syn::Ident>,
+    no_default: bool,
 }
 
 fn extract_protocol_config(attrs: &[syn::Attribute]) -> Result<Option<ProtocolConfig>, syn::Error> {
@@ -678,6 +758,7 @@ fn extract_protocol_config(attrs: &[syn::Attribute]) -> Result<Option<ProtocolCo
             let mut error_ty: Option<proc_macro2::TokenStream> = None;
             let mut empty_children = false;
             let mut validate_method: Option<syn::Ident> = None;
+            let mut no_default = false;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("tag") {
                     let value: syn::LitStr = meta.value()?.parse()?;
@@ -688,6 +769,8 @@ fn extract_protocol_config(attrs: &[syn::Attribute]) -> Result<Option<ProtocolCo
                     error_ty = Some(quote!(#path));
                 } else if meta.path.is_ident("empty_children") {
                     empty_children = true;
+                } else if meta.path.is_ident("no_default") {
+                    no_default = true;
                 } else if meta.path.is_ident("validate") {
                     let value: syn::LitStr = meta.value()?.parse()?;
                     validate_method = Some(value.parse()?);
@@ -704,6 +787,7 @@ fn extract_protocol_config(attrs: &[syn::Attribute]) -> Result<Option<ProtocolCo
                     empty_children,
                     custom_error,
                     validate_method,
+                    no_default,
                 }));
             }
         }
@@ -721,12 +805,15 @@ fn extract_child_info(field: &syn::Field) -> Result<Option<ChildFieldInfo>, syn:
         if attr.path().is_ident("child") {
             let mut child_name = None;
             let mut is_text = false;
+            let mut is_presence = false;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("name") {
                     let value: syn::LitStr = meta.value()?.parse()?;
                     child_name = Some(value.value());
                 } else if meta.path.is_ident("text") {
                     is_text = true;
+                } else if meta.path.is_ident("presence") {
+                    is_presence = true;
                 }
                 Ok(())
             })?;
@@ -748,6 +835,15 @@ fn extract_child_info(field: &syn::Field) -> Result<Option<ChildFieldInfo>, syn:
                     return Err(syn::Error::new_spanned(
                         field,
                         "#[child(..., text)] requires an Option<String> field",
+                    ));
+                }
+            } else if is_presence {
+                if is_bool_type(&field.ty) {
+                    ChildKind::Presence
+                } else {
+                    return Err(syn::Error::new_spanned(
+                        field,
+                        "#[child(..., presence)] requires a bool field",
                     ));
                 }
             } else if is_vec_type(&field.ty) {
@@ -783,6 +879,15 @@ fn extract_child_info(field: &syn::Field) -> Result<Option<ChildFieldInfo>, syn:
     Ok(None)
 }
 
+fn is_bool_type(ty: &syn::Type) -> bool {
+    if let syn::Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+    {
+        return segment.ident == "bool";
+    }
+    false
+}
+
 /// Check if a type is Vec<T>
 fn is_vec_type(ty: &syn::Type) -> bool {
     if let syn::Type::Path(type_path) = ty
@@ -813,6 +918,8 @@ enum AttrType {
     U64,
     /// A u32 numeric attribute.
     U32,
+    /// An i32 numeric attribute.
+    I32,
 }
 
 struct AttrFieldInfo {
@@ -821,6 +928,8 @@ struct AttrFieldInfo {
     attr_type: AttrType,
     optional: bool,
     default: Option<String>,
+    strict: bool,
+    lenient: bool,
 }
 
 fn extract_tag(attrs: &[syn::Attribute]) -> Result<Option<String>, syn::Error> {
@@ -859,7 +968,10 @@ fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldInfo>, syn::E
             let mut is_string_enum = false;
             let mut is_u64 = false;
             let mut is_u32 = false;
+            let mut is_i32 = false;
             let mut explicit_optional = false;
+            let mut strict = false;
+            let mut lenient = false;
 
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("name") {
@@ -876,8 +988,14 @@ fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldInfo>, syn::E
                     is_u64 = true;
                 } else if meta.path.is_ident("u32") {
                     is_u32 = true;
+                } else if meta.path.is_ident("i32") {
+                    is_i32 = true;
                 } else if meta.path.is_ident("optional") {
                     explicit_optional = true;
+                } else if meta.path.is_ident("strict") {
+                    strict = true;
+                } else if meta.path.is_ident("lenient") {
+                    lenient = true;
                 }
                 Ok(())
             })?;
@@ -892,32 +1010,26 @@ fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldInfo>, syn::E
                         AttrType::U64
                     } else if is_u32 {
                         AttrType::U32
+                    } else if is_i32 {
+                        AttrType::I32
                     } else {
                         AttrType::String
                     };
 
-                    // A numeric default is parsed again in generated code, so
-                    // reject a literal that cannot parse here, at the attribute.
-                    // The generated `expect` then only fires on a macro bug.
+                    // The expansion carries a numeric default as a literal, so
+                    // reject one that cannot parse here, at the attribute.
                     if let Some(literal) = &default {
-                        match &attr_type {
-                            AttrType::U64 => {
-                                literal.parse::<u64>().map_err(|_| {
-                                    syn::Error::new_spanned(
-                                        attr,
-                                        format!("default `{literal}` is not a valid u64"),
-                                    )
-                                })?;
-                            }
-                            AttrType::U32 => {
-                                literal.parse::<u32>().map_err(|_| {
-                                    syn::Error::new_spanned(
-                                        attr,
-                                        format!("default `{literal}` is not a valid u32"),
-                                    )
-                                })?;
-                            }
-                            _ => {}
+                        let (valid, type_name) = match &attr_type {
+                            AttrType::U64 => (literal.parse::<u64>().is_ok(), "u64"),
+                            AttrType::U32 => (literal.parse::<u32>().is_ok(), "u32"),
+                            AttrType::I32 => (literal.parse::<i32>().is_ok(), "i32"),
+                            _ => (true, ""),
+                        };
+                        if !valid {
+                            return Err(syn::Error::new_spanned(
+                                attr,
+                                format!("default `{literal}` is not a valid {type_name}"),
+                            ));
                         }
                     }
 
@@ -930,6 +1042,8 @@ fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldInfo>, syn::E
                         attr_type,
                         optional,
                         default,
+                        strict,
+                        lenient,
                     }));
                 }
                 None => {
