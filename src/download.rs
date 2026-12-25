@@ -5616,8 +5616,6 @@ mod tests {
                     DownloadUtils::prepare_download_requests(&params, &MediaRoute::default_hosts())
                         .unwrap()
                         .remove(0);
-                // Malformed lengths only exist on the wire form; the owned
-                // DownloadParams container cannot represent them.
                 let mut params = {
                     let mut proto_fixture = wa::message::ImageMessage::default();
                     proto_fixture.direct_path = Some(params.direct_path.clone());

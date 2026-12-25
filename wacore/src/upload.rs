@@ -83,15 +83,30 @@ pub struct EncryptedMediaInfo {
 }
 
 // The typed trio is layout-identical to the three `[u8; 32]` fields it
-// replaced; these are the pre-newtype sizes on each pointer width.
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<EncryptedMedia>() == 144);
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<EncryptedMediaInfo>() == 128);
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<EncryptedMedia>() == 120);
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<EncryptedMediaInfo>() == 120);
+// replaced, on every target: compare against the raw-array layout instead
+// of hard-coding sizes that depend on pointer width and `u64` alignment.
+const _: () = {
+    #[allow(dead_code)]
+    struct RawEncryptedMedia {
+        _data_to_upload: Vec<u8>,
+        _media_key: [u8; 32],
+        _file_sha256: [u8; 32],
+        _file_enc_sha256: [u8; 32],
+        _streaming_sidecar: Option<Vec<u8>>,
+    }
+    #[allow(dead_code)]
+    struct RawEncryptedMediaInfo {
+        _media_key: [u8; 32],
+        _file_sha256: [u8; 32],
+        _file_enc_sha256: [u8; 32],
+        _file_length: u64,
+        _streaming_sidecar: Option<Vec<u8>>,
+    }
+    assert!(size_of::<EncryptedMedia>() == size_of::<RawEncryptedMedia>());
+    assert!(align_of::<EncryptedMedia>() == align_of::<RawEncryptedMedia>());
+    assert!(size_of::<EncryptedMediaInfo>() == size_of::<RawEncryptedMediaInfo>());
+    assert!(align_of::<EncryptedMediaInfo>() == align_of::<RawEncryptedMediaInfo>());
+};
 
 /// Chunk-based AES-256-CBC media encryptor.
 ///
