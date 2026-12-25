@@ -211,6 +211,20 @@ impl Client {
         })
     }
 
+    pub(super) fn pending_message_publication(
+        &self,
+        info: &Arc<MessageInfo>,
+        message: &wa::Message,
+    ) -> bool {
+        let fingerprint = MessageDispatch::fingerprint(message);
+        self.with_message_dispatch(info, false, |claim| {
+            claim.payloads.iter().any(|payload| {
+                payload.fingerprint == fingerprint
+                    && payload.publication.state() == PUBLICATION_PENDING
+            })
+        })
+    }
+
     pub(super) fn hook_publication_from_producer(
         &self,
         info: &Arc<MessageInfo>,

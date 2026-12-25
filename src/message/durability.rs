@@ -251,6 +251,40 @@ impl Client {
         } else {
             let failed = self.inbound_commit_batch.take_failed_publication(info);
             if !failed.is_empty() {
+                // A retained copy can coexist with the original event still
+                // waiting in the capture queue. Replaying now would publish
+                // the same plaintext twice once the mailbox frees, so wait
+                // for that publication to resolve first: completion acks
+                // this redelivery, interruption falls through to replay,
+                // and a still-pending original withholds the ack.
+                if failed
+                    .iter()
+                    .any(|entry| self.pending_message_publication(&entry.info, &entry.message))
+                {
+                    for _ in 0..500 {
+                        if failed.iter().all(|entry| {
+                            self.completed_message_publication(&entry.info, &entry.message)
+                        }) {
+                            self.ack_received_message(info);
+                            return true;
+                        }
+                        if !failed.iter().any(|entry| {
+                            self.pending_message_publication(&entry.info, &entry.message)
+                        }) {
+                            break;
+                        }
+                        self.runtime
+                            .sleep(std::time::Duration::from_millis(10))
+                            .await;
+                    }
+                    if failed
+                        .iter()
+                        .any(|entry| self.pending_message_publication(&entry.info, &entry.message))
+                    {
+                        self.inbound_commit_batch.retain_failed_publication(&failed);
+                        return false;
+                    }
+                }
                 // Restore the copy if replay is cancelled or panics.
                 let client = Arc::clone(self);
                 let restore = failed.clone();
