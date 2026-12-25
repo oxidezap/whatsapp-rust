@@ -478,8 +478,15 @@ fn macro_ranges(code: &str) -> Vec<(usize, usize)> {
             }
             // `macro_rules! name { ... }`: the body is token trees too.
             if code[..i].trim_end().ends_with("macro_rules") {
+                // The definition name may be a raw identifier.
                 while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] > 0x7F)
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || bytes[j] > 0x7F
+                        || (bytes[j] == b'#'
+                            && bytes
+                                .get(j + 1)
+                                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')))
                 {
                     j += 1;
                 }
@@ -1147,6 +1154,13 @@ mod tests {
         std::fs::write(
             dir.path().join("parcel/lib.rs"),
             "#[test]\nfn a() { let _ = stringify /* gap */ ! (#[ignore]); }\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
+        )
+        .unwrap();
+        run(dir.path(), false).unwrap();
+        let dir = fixture_tree();
+        std::fs::write(
+            dir.path().join("parcel/lib.rs"),
+            "macro_rules! r#type { () => { #[ignore] fn fake() {} } }\n#[test]\nfn a() {}\n#[test]\n#[cfg_attr(miri, ignore)]\nfn b() {}\n",
         )
         .unwrap();
         run(dir.path(), false).unwrap();
