@@ -389,11 +389,18 @@ impl Server {
     }
 }
 
+impl FromStr for Server {
+    type Err = JidError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Server::parse_known(s)
+            .ok_or_else(|| JidError::InvalidFormat(format!("unknown server ({} bytes)", s.len())))
+    }
+}
+
 impl TryFrom<&str> for Server {
     type Error = JidError;
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Server::parse_known(s)
-            .ok_or_else(|| JidError::InvalidFormat(format!("unknown server ({} bytes)", s.len())))
+        s.parse()
     }
 }
 
