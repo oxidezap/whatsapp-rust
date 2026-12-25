@@ -37,20 +37,22 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-consumers-${{ matrix.lane }}
-          incremental: 'false'
-          wrap-cargo: 'true'
       - name: Test registry with the CI profile
         if: matrix.lane == 'native'
-        run: mbx nextest run --profile ci --locked -p whatsapp-xtask consumers::tests
+        env:
+          NEXTEST_PROFILE: ci
+          TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
+        run: forge +1.100.1 xt ci nextest-timed consumers -- --locked -p whatsapp-xtask consumers::tests
       # Both independent runners need their own executable. run also validates
       # the registry, so no additional lane-independent check step is necessary.
-      # Delegation checks this command. The setup action already routes cargo through mbx.
+      # Delegation checks this exact driver build command (see the xtask ownership tests).
       - name: Build driver
-        run: cargo build --locked -p whatsapp-xtask
+        run: forge +1.100.1 build --locked -p whatsapp-xtask
       - name: Run isolated native profiles and shared negative controls
         if: matrix.lane == 'native'
         # Bound compilation within a profile; the registry stays sequential.
@@ -63,3 +65,12 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "2"
         run: target/debug/whatsapp-xtask ci consumers run --lane msrv --toolchain 1.95.0 --expected-head "$EXPECTED_SHA"
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}

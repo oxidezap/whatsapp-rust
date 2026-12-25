@@ -50,7 +50,12 @@ jobs:
         with:
           tool: cargo-deny
       # No build here: cargo-deny resolves the graph from Cargo.lock, so it
-      # needs neither protoc nor ALSA nor a warm target dir.
+      # needs neither protoc nor ALSA nor a warm target dir. Advisories stay
+      # on cargo-deny in full: its default policy fails unsound and
+      # unmaintained advisories on direct workspace dependencies only, and
+      # forge audit has no equivalent scope (`--deny-warnings` would also
+      # fail transitive warnings such as rustix RUSTSEC-2026-0486, which
+      # cargo-deny accepts today).
       - name: Run cargo-deny
         run: cargo deny --locked --all-features check
       # Host tooling is unpublished internal tooling, not part of the shipped
