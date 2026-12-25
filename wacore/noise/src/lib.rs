@@ -3,6 +3,11 @@
 //! This crate provides both a generic Noise Protocol XX state machine and
 //! WhatsApp-specific handshake utilities.
 //!
+//! The state machines are a pure core: every entry point that consumes
+//! randomness takes the caller's `&mut impl CryptoRng`, so no ambient RNG
+//! is read here and a seeded RNG reproduces a handshake byte for byte.
+//! The live shell (the handshake runner) supplies the OS-backed RNG.
+//!
 //! # Structure
 //!
 //! - `NoiseState` - Generic Noise XX protocol state machine
