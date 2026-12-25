@@ -1063,36 +1063,35 @@ impl Client {
         let client = Arc::clone(self);
         let guard = self.outbound_flush.try_track();
         self.runtime.spawn_detached(Box::pin(async move {
-            let _guard = guard;
-            // A tracked drain must not hold the teardown flush behind a
-            // full mailbox: once the scope closes, abandon the ack and
-            // let redelivery recover the stanza.
-            let accepted = {
-                let drain = client
-                    .drain_guaranteed_section_in_generation(section, Some(generation))
-                    .fuse();
-                let closed = async {
-                    loop {
-                        if _guard.is_none() || client.outbound_flush.is_closed() {
-                            return _guard.is_some();
-                        }
-                        client.runtime.sleep(Duration::from_millis(10)).await;
-                    }
+            let mut section = section;
+            let outcome = client
+                .drain_guaranteed_section_outcome(
+                    &mut section,
+                    Some(generation),
+                    false,
+                    guard.is_some(),
+                )
+                .await;
+            // Once teardown closes the scope, release its guard so the
+            // flush is not held behind a full mailbox, then keep draining
+            // detached: delivery can still land, only the ack is withheld
+            // for redelivery.
+            let accepted = match outcome {
+                wacore::types::events::SectionDrain::Accepted => true,
+                wacore::types::events::SectionDrain::Waiting
+                    if guard.is_some() && client.outbound_flush.is_closed() =>
+                {
+                    drop(guard);
+                    client
+                        .drain_guaranteed_section_outcome(&mut section, None, false, false)
+                        .await
+                        == wacore::types::events::SectionDrain::Accepted
                 }
-                .fuse();
-                futures::pin_mut!(drain, closed);
-                futures::select_biased! {
-                    accepted = drain => accepted,
-                    abandoned = closed => {
-                        if abandoned {
-                            return;
-                        }
-                        drain.await
-                    }
-                }
+                _ => false,
             };
             if accepted
                 && !shutdown.is_fired()
+                && !client.outbound_flush.is_closed()
                 && let Some(node) = ack
             {
                 client.maybe_deferred_ack(node, &shutdown, offline).await;

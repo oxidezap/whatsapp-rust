@@ -223,7 +223,7 @@ impl Client {
         mut section: wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
     ) -> bool {
-        self.drain_guaranteed_section_outcome(&mut section, generation, false)
+        self.drain_guaranteed_section_outcome(&mut section, generation, false, false)
             .await
             == wacore::types::events::SectionDrain::Accepted
     }
@@ -252,7 +252,7 @@ impl Client {
                 return false;
             }
             let drain = self
-                .drain_guaranteed_section_outcome(&mut section, None, false)
+                .drain_guaranteed_section_outcome(&mut section, None, false, false)
                 .fuse();
             let changed = changed.fuse();
             futures::pin_mut!(drain, changed);
@@ -280,7 +280,7 @@ impl Client {
         use wacore::types::events::SectionDrain;
         {
             let drain = self
-                .drain_guaranteed_section_outcome(section, None, false)
+                .drain_guaranteed_section_outcome(section, None, false, false)
                 .fuse();
             let ended = wacore::runtime::wait_for_shutdown(shutdown).fuse();
             futures::pin_mut!(drain, ended);
@@ -303,6 +303,7 @@ impl Client {
         section: &mut wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
         ignore_shutdown: bool,
+        stop_on_flush_close: bool,
     ) -> wacore::types::events::SectionDrain {
         use wacore::types::events::SectionDrain;
         match section.completed_outcome() {
@@ -312,7 +313,8 @@ impl Client {
         }
         let shutdown = self.shutdown_signal();
         loop {
-            if (!ignore_shutdown && shutdown.is_fired())
+            if (stop_on_flush_close && self.outbound_flush.is_closed())
+                || (!ignore_shutdown && shutdown.is_fired())
                 || generation.is_some_and(|generation| {
                     self.connection_generation.load(Ordering::Acquire) != generation
                 })
@@ -393,7 +395,7 @@ impl Client {
         ignore_shutdown: bool,
     ) -> wacore::types::events::SectionDrain {
         let drain = self
-            .drain_guaranteed_section_outcome(section, None, ignore_shutdown)
+            .drain_guaranteed_section_outcome(section, None, ignore_shutdown, false)
             .fuse();
         let tick = self.runtime.sleep(limit).fuse();
         futures::pin_mut!(drain, tick);
