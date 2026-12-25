@@ -903,6 +903,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_adapter_absorbs_passkey_request_instead_of_retaining_it() {
+        let client = create_test_client().await;
+        let adapter = crate::bot::CallbackEventHandler::from_callback(
+            &client,
+            crate::types::events::EventInterest::ALL,
+            crate::bot::EventDelivery::Ordered { capacity: 1 },
+            |_, _| async {},
+        );
+        let _subscription = client.subscribe_handler(adapter.clone());
+        adapter.cancel();
+
+        let section = client.core.event_bus.begin_guaranteed_section();
+        client.core.event_bus.dispatch(Event::PairPasskeyRequest(
+            PairPasskeyRequest::builder()
+                .request_options_json("{}".to_string())
+                .build(),
+        ));
+        assert!(
+            client
+                .drain_guaranteed_section_in_generation(section, None)
+                .await
+        );
+        assert_eq!(client.core.event_bus.captured_pending(), 0);
+        assert_eq!(adapter.stats().closed, 1);
+    }
+
+    #[tokio::test]
     async fn cancelled_open_releases_the_reservation() {
         let client = create_test_client().await;
         client.passkey().opening.store(true, Ordering::Release);

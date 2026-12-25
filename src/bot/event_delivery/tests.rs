@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_utils::{create_test_client, poll_until};
-use crate::types::events::{Connected, EventKind, PairPasskeyRequest, PairingCode};
+use crate::types::events::{Connected, EventKind, PairingCode};
 use std::time::Duration;
 
 fn event(code: &str) -> Arc<Event> {
@@ -126,33 +126,6 @@ async fn guaranteed_section_backpressures_producer_instead_of_dropping() {
     assert_eq!(adapter.stats().accepted, 500);
     assert_eq!(adapter.stats().dropped_full, 0);
     assert_eq!(client.core.event_bus.captured_pending(), 0);
-}
-
-#[tokio::test]
-async fn cancelled_adapter_absorbs_passkey_request_instead_of_retaining_it() {
-    let client = create_test_client().await;
-    let adapter = CallbackEventHandler::from_callback(
-        &client,
-        EventInterest::ALL,
-        EventDelivery::Ordered { capacity: 1 },
-        |_, _| async {},
-    );
-    let _subscription = client.subscribe_handler(adapter.clone());
-    adapter.cancel();
-
-    let section = client.core.event_bus.begin_guaranteed_section();
-    client.core.event_bus.dispatch(Event::PairPasskeyRequest(
-        PairPasskeyRequest::builder()
-            .request_options_json("{}".to_string())
-            .build(),
-    ));
-    assert!(
-        client
-            .drain_guaranteed_section_in_generation(section, None)
-            .await
-    );
-    assert_eq!(client.core.event_bus.captured_pending(), 0);
-    assert_eq!(adapter.stats().closed, 1);
 }
 
 #[tokio::test]

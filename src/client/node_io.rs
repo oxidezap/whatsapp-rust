@@ -1061,7 +1061,11 @@ impl Client {
         offline: Option<offline_resume::OfflinePendingGuard>,
     ) {
         let client = Arc::clone(self);
+        // Tracked so shutdown flush (and tests draining the scope) wait
+        // for the ack this drain gates; a closed scope withholds it.
+        let guard = self.outbound_flush.try_track();
         self.runtime.spawn_detached(Box::pin(async move {
+            let _guard = guard;
             let accepted = client
                 .drain_guaranteed_section_in_generation(section, Some(generation))
                 .await;
