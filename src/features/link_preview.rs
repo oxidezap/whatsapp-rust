@@ -252,21 +252,21 @@ fn group_closer_end(
         b'[' => 1,
         _ => 2,
     };
-    let mut stack = vec![(opener_kind, opener)];
+    let mut stacks: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    stacks[opener_kind].push(opener);
     for (offset, c) in text[opener + 1..limit].char_indices() {
         let i = opener + 1 + offset;
         match c {
-            '(' => stack.push((0, i)),
-            '[' => stack.push((1, i)),
-            '{' => stack.push((2, i)),
+            '(' => stacks[0].push(i),
+            '[' => stacks[1].push(i),
+            '{' => stacks[2].push(i),
             ')' | ']' | '}' => {
                 let kind = match c {
                     ')' => 0,
                     ']' => 1,
                     _ => 2,
                 };
-                if stack.last().is_some_and(|(top, _)| *top == kind) {
-                    let (_, open_pos) = stack.pop().unwrap_or((kind, opener));
+                if let Some(open_pos) = stacks[kind].pop() {
                     cache.insert((open_pos, limit), i);
                     if open_pos == opener {
                         return i;
@@ -796,23 +796,21 @@ fn first_link_url(text: &str) -> Option<String> {
         let mut candidate_depths = bracket_depths;
         let mut candidate_query = false;
         let mut candidate_fragment = false;
-        let scan_limit = (scheme_len..bound)
-            .find(|pos| {
-                rest.as_bytes()[*pos..bound]
-                    .get(.."https://".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-                    || rest.as_bytes()[*pos..bound]
-                        .get(.."http://".len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-            })
-            .unwrap_or(bound);
         let mut last_closer = [None::<usize>; 3];
-        for (pos, c) in rest[..scan_limit].char_indices() {
-            match c {
-                ')' => last_closer[0] = Some(pos),
-                ']' => last_closer[1] = Some(pos),
-                '}' => last_closer[2] = Some(pos),
-                _ => {}
+        let mut seen_whitespace = false;
+        for (pos, c) in rest[..bound].char_indices() {
+            if c.is_whitespace() || c.is_control() {
+                seen_whitespace = true;
+            }
+            let after_sentence = pos > 0
+                && matches!(rest.as_bytes()[pos - 1], b'.' | b'!' | b'?');
+            if !seen_whitespace || after_sentence {
+                match c {
+                    ')' => last_closer[0] = Some(pos),
+                    ']' => last_closer[1] = Some(pos),
+                    '}' => last_closer[2] = Some(pos),
+                    _ => {}
+                }
             }
         }
         for (i, c) in rest[..bound].char_indices() {
@@ -3657,6 +3655,22 @@ mod tests {
         assert_eq!(
             first_link_url("https://example.org/a hello \u{1f44b}").as_deref(),
             Some("https://example.org/a")
+        );
+        assert_eq!(
+            first_link_url("(https://example.org/a?x=1)&more later)").as_deref(),
+            Some("https://example.org/a?x=1")
+        );
+        assert_eq!(
+            first_link_url("(https://example.org/search?q=:)&docs=https://example.net/guide)")
+                .as_deref(),
+            Some("https://example.org/search?q=:)&docs=https://example.net/guide")
+        );
+        assert_eq!(
+            first_link_url(
+                "https://example.org/search?q=:)(https://example.net/guide?tag=[)&page=2"
+            )
+            .as_deref(),
+            Some("https://example.org/search?q=:)(https://example.net/guide?tag=[)&page=2")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
