@@ -8311,10 +8311,9 @@ impl<'a> Groups<'a> {
         restrict: bool,
     ) -> Result<(), GroupError> {
         let jid = &jid.into();
-        Ok(self
-            .client
-            .execute(SetNoFrequentlyForwardedIq::new(jid, restrict))
-            .await?)
+        let spec = SetNoFrequentlyForwardedIq::new(jid, restrict)
+            .map_err(|error| GroupError::InvalidRequest(error.to_string()))?;
+        Ok(self.client.execute(spec).await?)
     }
 
     /// Enable or disable admin reports in the group.
@@ -8324,10 +8323,9 @@ impl<'a> Groups<'a> {
         allow: bool,
     ) -> Result<(), GroupError> {
         let jid = &jid.into();
-        Ok(self
-            .client
-            .execute(SetAllowAdminReportsIq::new(jid, allow))
-            .await?)
+        let spec = SetAllowAdminReportsIq::new(jid, allow)
+            .map_err(|error| GroupError::InvalidRequest(error.to_string()))?;
+        Ok(self.client.execute(spec).await?)
     }
 
     /// Enable or disable group history sharing.
@@ -8337,10 +8335,9 @@ impl<'a> Groups<'a> {
         enabled: bool,
     ) -> Result<(), GroupError> {
         let jid = &jid.into();
-        Ok(self
-            .client
-            .execute(SetGroupHistoryIq::new(jid, enabled))
-            .await?)
+        let spec = SetGroupHistoryIq::new(jid, enabled)
+            .map_err(|error| GroupError::InvalidRequest(error.to_string()))?;
+        Ok(self.client.execute(spec).await?)
     }
 
     /// Set who can share invite links (via MEX).
