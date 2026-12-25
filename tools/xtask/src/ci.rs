@@ -122,6 +122,12 @@ pub enum Task {
         #[arg(long)]
         seal: bool,
     },
+    /// Verify the 800-line file-size ratchet; `--update` only shrinks
+    /// the baseline in `tools/xtask/file-size-baseline.json`.
+    FileSize {
+        #[arg(long)]
+        update: bool,
+    },
     /// Check/write workflow literals from the canonical Bartender image pin.
     SyncBartenderImage {
         #[arg(long, conflicts_with = "write")]
@@ -468,6 +474,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
         }
         Task::NextestTimed { label, args } => return timed(root, &label, &args),
         Task::SealedContracts { seal } => super::contracts::run(root, seal)?,
+        Task::FileSize { update } => super::file_size::run(root, update)?,
         Task::SyncBartenderImage { write, .. } => sync_bartender(root, write)?,
         Task::MeasureBinarySize {
             out_dir,
