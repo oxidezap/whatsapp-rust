@@ -7341,10 +7341,29 @@ impl Client {
                 }
 
                 listener = self.initial_keys_synced_notifier.listen();
+                // Bound the lookup by the same deadline: polling the request
+                // past it could start peer fanout the caller already gave up
+                // on, and a lookup queued behind a third party would never
+                // observe the deadline at all.
+                let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
+                if remaining.is_zero() {
+                    break;
+                }
                 let check = std::pin::pin!(app_state_keys_available(backend, missing));
-                let (ready, schedule) = match select(check, request.as_mut()).await {
-                    Either::Left((ready, _)) => (ready, None),
-                    Either::Right((schedule, check)) => (check.await, Some(schedule)),
+                let lookup = std::pin::pin!(async {
+                    match select(check, request.as_mut()).await {
+                        Either::Left((ready, _)) => (ready, None),
+                        Either::Right((schedule, check)) => (check.await, Some(schedule)),
+                    }
+                });
+                let expiry = std::pin::pin!(rt_timeout(
+                    &*self.runtime,
+                    remaining,
+                    futures::future::pending::<()>(),
+                ));
+                let (ready, schedule) = match select(lookup, expiry).await {
+                    Either::Left((outcome, _)) => outcome,
+                    Either::Right(_) => break,
                 };
                 if ready {
                     return AppStateKeyRequestProgress::KeysReady;
@@ -11196,6 +11215,52 @@ mod tests {
             .await
             .expect("key lookup blocked behind the parked request");
         assert!(matches!(progress, AppStateKeyRequestProgress::KeysReady));
+    }
+
+    #[tokio::test]
+    async fn key_lookup_deadline_drops_a_request_holding_the_write_permit() {
+        use crate::store::{SqliteDatabase, SqliteDatabaseConfig, traits::AppSyncStore};
+
+        let client = crate::test_utils::create_test_client_with_name("appstate_deadline").await;
+        let notifier = client.initial_keys_synced_notifier.clone();
+        let config = SqliteDatabaseConfig::default().with_commit_barrier(Arc::new(move || {
+            // Wake the key check, then park the write holding its permit:
+            // only the deadline dropping the request can free the lookup.
+            notifier.notify(usize::MAX);
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        }));
+        let uri = "file:appstate-deadline?mode=memory&cache=shared";
+        let database = SqliteDatabase::open(uri, config).await.unwrap();
+        let backend = database.create_device().await.unwrap();
+        let key_id = vec![1, 2, 3, 4];
+        let request = async {
+            backend
+                .set_sync_key(
+                    &key_id,
+                    crate::store::traits::AppStateSyncKey {
+                        key_data: vec![7; 32],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            std::future::pending::<AppStateKeyRequestSchedule>().await
+        };
+
+        let wait = client.await_app_state_key_request(
+            &backend,
+            std::slice::from_ref(&key_id),
+            client.runtime.monotonic_time() + Duration::from_millis(300),
+            client.initial_keys_synced_notifier.listen(),
+            request,
+        );
+        let progress = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("key lookup ignored the deadline behind the parked request");
+        assert!(matches!(progress, AppStateKeyRequestProgress::TimedOut));
     }
 
     #[tokio::test]
