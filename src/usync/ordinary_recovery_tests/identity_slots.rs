@@ -226,8 +226,8 @@ async fn companion_anchor_lock_covers_the_lid_slot() {
     let (client, _transport) = create_iq_test_client().await;
     let (pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
     let companion = pn.with_device(7);
-    assert_eq!(client.lock_companion_anchor(&companion).await.len(), 1);
-    assert!(client.lock_companion_anchor(&pn).await.is_empty());
+    assert_eq!(client.lock_companion_anchor(&companion).await.0.len(), 1);
+    assert!(client.lock_companion_anchor(&pn).await.0.is_empty());
     let entry = LidPnEntry::new(lid.user.as_str(), pn.user.as_str(), LearningSource::Usync);
     client.lid_pn_cache.add(&entry).await;
     let lid_slot = client
@@ -240,7 +240,12 @@ async fn companion_anchor_lock_covers_the_lid_slot() {
     let guards = tokio::time::timeout(Duration::from_secs(5), install)
         .await
         .unwrap();
-    assert_eq!(guards.len(), 2);
+    assert_eq!(guards.0.len(), 2);
+    assert!(guards.1.is_some(), "mapping held through the install");
+    assert!(
+        client.lid_pn_cache.try_lock_mutation().is_none(),
+        "mapping learning cannot move the account mid-install"
+    );
     assert!(lid_slot.try_lock().is_none(), "held through installation");
     drop(guards);
     client.signal_shutdown_sync();
@@ -295,16 +300,7 @@ async fn explicit_group_refresh_recovers_a_disagreeing_contact() {
     for index in 0..5 {
         let iq = decode_sent_iq(&transport, index).await;
         let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
-        answer_iq(
-            &client,
-            &id,
-            if index == 3 {
-                &primary
-            } else {
-                &wire
-            },
-        )
-        .await;
+        answer_iq(&client, &id, if index == 3 { &primary } else { &wire }).await;
     }
     let devices = tokio::time::timeout(Duration::from_secs(5), caller)
         .await
@@ -358,7 +354,7 @@ async fn companion_anchor_lock_skips_a_stale_forward_mapping() {
     )
     .await
     .expect("the unrelated LID lock must not block the install");
-    assert_eq!(guards.len(), 1, "only the PN primary is held");
+    assert_eq!(guards.0.len(), 1, "only the PN primary is held");
     drop(guards);
     client.signal_shutdown_sync();
 }

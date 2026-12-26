@@ -28,7 +28,7 @@
     "src/client/node_io.rs": 7132,
     "src/client/offline_resume.rs": 2130,
     "src/client/sender_keys.rs": 1706,
-    "src/client/sessions.rs": 2199,
+    "src/client/sessions.rs": 2195,
     "src/client/tests.rs": 11048,
     "src/client/tests/owned_waiters.rs": 911,
     "src/client/voip.rs": 4627,

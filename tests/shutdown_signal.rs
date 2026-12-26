@@ -52,7 +52,7 @@ async fn shutdown_signal_resolves_on_sigint_and_sigterm() {
     // --- Reproduction of the original bug: a Ctrl+C-only future (the pre-fix
     //     demo) ignores SIGTERM, which is exactly what `docker stop` sends. ---
     {
-        let mut ctrlc = Box::pin(tokio::signal::ctrl_c());
+        let mut ctrlc = std::pin::pin!(tokio::signal::ctrl_c());
         // First poll registers ctrl_c's SIGINT handler; it must be pending.
         assert_pending(ctrlc.as_mut(), "ctrl_c() resolved before any signal");
         raise(libc::SIGTERM);

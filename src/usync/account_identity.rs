@@ -70,22 +70,31 @@ impl Client {
 
     /// Hold every slot [`Self::companion_account_identity`] may read, so the key
     /// it returns cannot be replaced before the companion session is installed.
-    /// Same order as device-list publication. Only a reciprocal alias can carry
-    /// the anchor, so a stale forward mapping left by a number change does not
-    /// make the install wait on another account's lock; the pair is rechecked
-    /// once locked because a mapping can be learned while waiting.
-    pub(crate) async fn lock_companion_anchor(
-        &self,
+    /// Same order as device-list publication: session locks, then the mapping
+    /// mutation guard, which a phone-number companion also holds through the
+    /// install so mapping learning cannot move the account to another LID
+    /// between the anchor check and committing the session. Only a reciprocal
+    /// alias can carry the anchor, so a stale forward mapping left by a number
+    /// change does not make the install wait on another account's lock; the
+    /// pair is rechecked once locked because a mapping can be learned while
+    /// waiting for the session locks.
+    pub(crate) async fn lock_companion_anchor<'a>(
+        &'a self,
         jid: &Jid,
-    ) -> Vec<async_lock::MutexGuardArc<()>> {
+    ) -> (
+        Vec<async_lock::MutexGuardArc<()>>,
+        Option<crate::lid_pn_cache::LidPnMutationGuard<'a>>,
+    ) {
         if jid.device == 0 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let account = wacore::types::jid::adv_account_jid(jid);
         if account.is_lid() {
-            return self
-                .session_guards_for(std::slice::from_ref(&account))
-                .await;
+            return (
+                self.session_guards_for(std::slice::from_ref(&account))
+                    .await,
+                None,
+            );
         }
         loop {
             let alias = self.reciprocal_identity_alias(&account).await;
@@ -93,8 +102,9 @@ impl Client {
             slots.extend(alias.iter().map(wacore::types::jid::adv_account_jid));
             slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             let guards = self.session_guards_for(&slots).await;
+            let mapping = self.lid_pn_cache.lock_mutation().await;
             if self.reciprocal_identity_alias(&account).await == alias {
-                return guards;
+                return (guards, Some(mapping));
             }
         }
     }

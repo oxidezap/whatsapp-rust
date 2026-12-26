@@ -447,12 +447,8 @@ impl Client {
         let invalidate_classic =
             scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
         let _account_guards = if jid.device == 0 && scoped {
-            vec![
-                self.session_lock_for(ordinary.as_str())
-                    .await
-                    .lock_arc()
-                    .await,
-            ]
+            let lock = self.session_lock_for(ordinary.as_str()).await;
+            (vec![lock.lock_arc().await], None)
         } else {
             self.lock_companion_anchor(jid).await
         };
