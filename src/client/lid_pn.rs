@@ -1149,25 +1149,6 @@ impl Client {
                         && self.lid_pn_cache.get_phone_number(lid).await.as_deref()
                             == Some(phone.as_str());
                 if !authoritative {
-                    // Heal the cache toward durable evidence so the
-                    // next send addresses the current mapping.
-                    if let Some(row) = pn_row.filter(|row| row.lid != *lid)
-                        && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
-                    {
-                        drop(client.spawn_owned_lid_pn_learning(
-                            vec![(row.lid, phone.clone())],
-                            LearningSource::Usync,
-                            MappingLearningMode {
-                                single: true,
-                                migrate_in_worker: true,
-                                repair_existing_tokens: true,
-                                in_hook: false,
-                                resume_only: false,
-                            },
-                            None,
-                            None,
-                        ));
-                    }
                     return Ok(PersistedMappingBatch::default());
                 }
             }
@@ -1597,20 +1578,28 @@ impl Client {
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
-            if resolved.server.is_pn_family()
+            if to.server.is_pn_family()
                 && let Ok(Some(entry)) = self
                     .persistence_manager
                     .backend()
                     .get_pn_mapping(&to.user)
                     .await
+                && (resolved.server.is_pn_family()
+                    || (entry.lid != resolved.user.as_str()
+                        && self
+                            .lid_pn_cache
+                            .get_entry(&to.user, false)
+                            .await
+                            .is_some_and(|cached| entry.updated_at > cached.created_at)))
             {
-                // Retired caller phone: durable pair names the stable LID,
-                // in the caller's hosting namespace. Read-only: cold
+                // Retired caller phone, or durable evidence newer than
+                // the cached pair: address the durable LID, in the
+                // caller's hosting namespace. Read-only: cold
                 // resolution owns recording and migrating the pair.
                 return Jid::new(
                     &entry.lid,
                     wacore_binary::Server::Lid
-                        .with_hosting(resolved.server == wacore_binary::Server::Hosted),
+                        .with_hosting(to.server == wacore_binary::Server::Hosted),
                 );
             }
             return resolved.into_non_ad();
