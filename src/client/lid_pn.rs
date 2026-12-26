@@ -2347,6 +2347,14 @@ impl Client {
             self.lid_pn_cache
                 .mark_persisted(&current.phone_number, &current.lid)
                 .await;
+            // A surviving PN roster row means the registry move never
+            // completed; restore pending instead of declaring the pair
+            // complete. A failed read leaves it pending too.
+            if !matches!(backend.get_devices(&current.phone_number).await, Ok(None)) {
+                self.lid_pn_cache
+                    .mark_registry_pending(&current.phone_number, &current.lid)
+                    .await;
+            }
         }
         Ok(Some(current.unwrap_or(entry)))
     }

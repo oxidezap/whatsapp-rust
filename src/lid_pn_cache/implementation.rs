@@ -1178,6 +1178,20 @@ impl LidPnCache {
         }
     }
 
+    /// Restore registry-pending for a durable pair whose PN roster row
+    /// still exists, so a later learn retries the registry move.
+    pub(crate) async fn mark_registry_pending(&self, phone: &str, lid: &str) {
+        let guard = self.lock_mutation().await;
+        self.transition_persisted_pair_state_guarded(
+            &guard,
+            phone,
+            lid,
+            PersistedPairState::Persisted,
+            PersistedPairState::RegistryPending,
+        )
+        .await;
+    }
+
     pub(crate) async fn mark_persisted(&self, phone: &Arc<str>, lid: &Arc<str>) {
         if let Some(cache) = &self.persisted {
             // Re-persisting a pending pair keeps its pending status

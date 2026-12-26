@@ -40,9 +40,14 @@ impl SendContextResolver for Client {
         let anchor = if jid.device == 0 {
             Ok(None)
         } else if bound_moved {
-            // Only the alias fallback retires; a canonical own-slot key
-            // still anchors under its held lock.
-            self.companion_anchor_identity(jid, None).await
+            // Only the alias fallback retires; a canonical LID own-slot
+            // key still anchors under its held lock. A moved PN account's
+            // own slot is the stale one, so it anchors nothing.
+            if account.server.is_lid_family() {
+                self.companion_anchor_identity(jid, None).await
+            } else {
+                Ok(None)
+            }
         } else {
             match guard.anchor_alias(&account) {
                 Some(alias) => self.companion_anchor_identity(jid, alias).await,
