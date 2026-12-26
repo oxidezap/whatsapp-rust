@@ -329,23 +329,23 @@ pub struct LidPnMemory {
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
     generation: &'a AtomicU64,
-    dirty: std::cell::Cell<bool>,
+    dirty: AtomicBool,
 }
-impl LidPnMutationGuard<'_> {
-    fn new(guard: async_lock::MutexGuard<'_, ()>, generation: &AtomicU64) -> Self {
+impl<'a> LidPnMutationGuard<'a> {
+    fn new(guard: async_lock::MutexGuard<'a, ()>, generation: &'a AtomicU64) -> Self {
         Self {
             _guard: guard,
             generation,
-            dirty: std::cell::Cell::new(false),
+            dirty: AtomicBool::new(false),
         }
     }
     pub(crate) fn mark_write(&self) {
-        self.dirty.set(true);
+        self.dirty.store(true, Ordering::Release);
     }
 }
 impl Drop for LidPnMutationGuard<'_> {
     fn drop(&mut self) {
-        if self.dirty.get() {
+        if self.dirty.load(Ordering::Acquire) {
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
