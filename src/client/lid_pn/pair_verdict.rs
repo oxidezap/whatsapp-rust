@@ -86,6 +86,12 @@ impl Client {
         {
             return PairVerdict::Conflict;
         }
+        if cached
+            .as_ref()
+            .is_some_and(|entry| entry.lid.as_ref() != lid)
+        {
+            return PairVerdict::Conflict;
+        }
         let cache_current = cached
             .as_ref()
             .is_some_and(|entry| entry.lid.as_ref() == lid)

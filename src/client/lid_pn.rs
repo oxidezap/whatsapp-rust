@@ -1123,10 +1123,11 @@ impl Client {
                 return Ok(PersistedMappingBatch::default());
             };
             let verdict = self.pair_verdict(phone, lid).await;
-            let still_selected = matches!(
-                &verdict,
-                PairVerdict::Current | PairVerdict::Superseded { lid: newer } if newer == lid
-            );
+            let still_selected = match &verdict {
+                PairVerdict::Current => true,
+                PairVerdict::Superseded { lid: newer } => newer == lid,
+                _ => false,
+            };
             if !still_selected {
                 return Ok(PersistedMappingBatch::default());
             }
