@@ -784,7 +784,7 @@ impl Client {
         // permanently degraded chat, so only a complete one is stored.
         if complete {
             let members = self
-                .dm_memo_members(recipient_bare, own_jid, own_lid, resolved.devices())
+                .dm_memo_members(to, recipient_bare, own_jid, own_lid, resolved.devices())
                 .await;
             self.dm_devices_memo
                 .insert(
@@ -841,6 +841,9 @@ impl Client {
             && recipient_bare.server.is_lid_family()
             && to.server.is_pn_family()
             && let Some(devices) = self.get_devices_from_registry(to).await
+            && devices
+                .iter()
+                .all(|device| device.server.is_pn_family() && device.user == to.user)
         {
             // Roster still keyed by PN (migration pending): align its
             // devices to the LID wire namespace.
@@ -933,6 +936,7 @@ impl Client {
     /// missing an identifier is what would serve stale.
     async fn dm_memo_members(
         &self,
+        to: &Jid,
         recipient_bare: &Jid,
         own_jid: &Jid,
         own_lid: Option<&Jid>,
@@ -946,10 +950,14 @@ impl Client {
         // have. The set is one fan-out's worth of devices, so a linear scan
         // over borrowed strs beats a hash set.
         let mut probed: Vec<&str> = Vec::with_capacity(devices.len() + 3);
-        for user in [recipient_bare.user.as_str(), own_jid.user.as_str()]
-            .into_iter()
-            .chain(own_lid.map(|lid| lid.user.as_str()))
-            .chain(devices.iter().map(|d| d.user.as_str()))
+        for user in [
+            to.user.as_str(),
+            recipient_bare.user.as_str(),
+            own_jid.user.as_str(),
+        ]
+        .into_iter()
+        .chain(own_lid.map(|lid| lid.user.as_str()))
+        .chain(devices.iter().map(|d| d.user.as_str()))
         {
             members.insert(user);
             if probed.contains(&user) {

@@ -1094,34 +1094,47 @@ impl Client {
             // overwritten by resuming an old pair, however it was
             // cached. A failed remap write retries on its next live
             // learn, not through a send's resume.
-            let durable_conflict = match self
+            let lid_row = self
                 .persistence_manager
                 .backend()
                 .get_lid_mapping(lid)
                 .await
-            {
-                Ok(Some(row)) if row.phone_number != *phone => Some(row.updated_at),
-                _ => match self
-                    .persistence_manager
-                    .backend()
-                    .get_pn_mapping(phone)
-                    .await
-                {
-                    Ok(Some(row)) if row.lid != *lid => Some(row.updated_at),
-                    _ => None,
-                },
-            };
+                .ok()
+                .flatten();
+            let pn_row = self
+                .persistence_manager
+                .backend()
+                .get_pn_mapping(phone)
+                .await
+                .ok()
+                .flatten();
+            // A LID row naming this phone confirms the pair; a PN row
+            // naming another LID at a tied timestamp does not block it.
+            let lid_confirms = lid_row
+                .as_ref()
+                .is_some_and(|row| row.phone_number == *phone);
+            let durable_conflict = [
+                lid_row
+                    .filter(|row| row.phone_number != *phone)
+                    .map(|row| row.updated_at),
+                pn_row
+                    .filter(|row| row.lid != *lid && !lid_confirms)
+                    .map(|row| row.updated_at),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
             if let Some(durable_updated_at) = durable_conflict {
-                // An authoritative reciprocal remap learned after the
-                // durable row, whose write failed, retries here; an
-                // observational or delayed pair does not.
+                // An authoritative reciprocal remap learned no earlier
+                // than the durable row, whose write failed, retries
+                // here; an observational or delayed pair does not.
                 let authoritative =
                     self.lid_pn_cache
                         .get_entry(phone, false)
                         .await
                         .is_some_and(|entry| {
                             entry.lid.as_ref() == lid.as_str()
-                                && entry.created_at > durable_updated_at
+                                && entry.created_at >= durable_updated_at
                                 && matches!(
                                     entry.learning_source,
                                     LearningSource::Usync
