@@ -960,9 +960,13 @@ pub fn generate_reporting_token_from_encoded(
         generate_message_secret()
     };
 
-    let key =
-        derive_reporting_token_key_for_jids(message_secret.as_bytes(), stanza_id, sender_jid, remote_jid)
-            .ok()?;
+    let key = derive_reporting_token_key_for_jids(
+        message_secret.as_bytes(),
+        stanza_id,
+        sender_jid,
+        remote_jid,
+    )
+    .ok()?;
 
     let token = calculate_reporting_token_over_pieces(&key, encoded_message, &pieces)?;
 

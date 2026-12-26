@@ -3002,7 +3002,9 @@ impl SignalStoreCache {
             if previous.as_deref().is_some_and(|known| known.len() != 32) {
                 return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
             }
-            matches &= previous.as_deref().is_none_or(|known| known == data.as_bytes() as &[u8]);
+            matches &= previous
+                .as_deref()
+                .is_none_or(|known| known == data.as_bytes() as &[u8]);
             // Preserve the observed absence/equality for change classification.
             // An uncached first write must not retire another request's epoch.
             observed.push((Arc::from(address.as_str()), previous));
@@ -3032,7 +3034,9 @@ impl SignalStoreCache {
         state.put_dedup(address.as_str(), data.as_bytes());
         // A storage error can follow a commit. Retirement must run on either
         // outcome before an authenticated but revoked anchor can be retried.
-        let write_result = backend.put_identity(address.as_str(), key.into_bytes()).await;
+        let write_result = backend
+            .put_identity(address.as_str(), key.into_bytes())
+            .await;
         if !self.identity_continuity.unchanged_primary_for(
             epoch,
             std::iter::once(address)
@@ -3284,7 +3288,10 @@ impl SignalStoreCache {
     /// This writes no unrelated session ratchets.
     pub async fn persist_identities_if_equal(
         self: &Arc<Self>,
-        identities: &[(ProtocolAddress, Option<crate::types::byte_roles::IdentityKeyBytes>)],
+        identities: &[(
+            ProtocolAddress,
+            Option<crate::types::byte_roles::IdentityKeyBytes>,
+        )],
         data: &crate::types::byte_roles::IdentityKeyBytes,
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
@@ -3296,7 +3303,10 @@ impl SignalStoreCache {
     /// Carry authentication's pre-request epoch through the owned storage ACK.
     pub async fn persist_identities_if_equal_in_epoch(
         self: &Arc<Self>,
-        identities: &[(ProtocolAddress, Option<crate::types::byte_roles::IdentityKeyBytes>)],
+        identities: &[(
+            ProtocolAddress,
+            Option<crate::types::byte_roles::IdentityKeyBytes>,
+        )],
         data: &crate::types::byte_roles::IdentityKeyBytes,
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
@@ -3308,7 +3318,10 @@ impl SignalStoreCache {
 
     async fn persist_identities_if_equal_owned(
         self: &Arc<Self>,
-        identities: &[(ProtocolAddress, Option<crate::types::byte_roles::IdentityKeyBytes>)],
+        identities: &[(
+            ProtocolAddress,
+            Option<crate::types::byte_roles::IdentityKeyBytes>,
+        )],
         data: &crate::types::byte_roles::IdentityKeyBytes,
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
@@ -3337,7 +3350,10 @@ impl SignalStoreCache {
     /// Serialize the complete alias write while retaining old anchors on errors.
     async fn persist_identities_if_equal_inner(
         &self,
-        identities: &[(ProtocolAddress, Option<crate::types::byte_roles::IdentityKeyBytes>)],
+        identities: &[(
+            ProtocolAddress,
+            Option<crate::types::byte_roles::IdentityKeyBytes>,
+        )],
         data: &crate::types::byte_roles::IdentityKeyBytes,
         backend: &dyn SignalStore,
         authentication_epoch: Option<Option<u64>>,
@@ -3435,7 +3451,10 @@ impl SignalStoreCache {
         drop(state);
         let mut write_result = Ok(());
         for (address, _) in identities {
-            if let Err(error) = backend.put_identity(address.as_str(), data.into_bytes()).await {
+            if let Err(error) = backend
+                .put_identity(address.as_str(), data.into_bytes())
+                .await
+            {
                 write_result = Err(error);
                 break;
             }

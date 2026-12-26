@@ -366,7 +366,12 @@ impl PreKeyUtils {
                 .public_key()
                 .verify_signature(&prekey.serialize(), signature)
             {
-                primary_identities.insert(jid, crate::types::byte_roles::IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes()));
+                primary_identities.insert(
+                    jid,
+                    crate::types::byte_roles::IdentityKeyBytes::from_bytes(
+                        *identity.public_key().public_key_bytes(),
+                    ),
+                );
             }
         }
         let mut outcome = PreKeyFetchOutcome {

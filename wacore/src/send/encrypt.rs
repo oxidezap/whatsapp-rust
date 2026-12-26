@@ -301,9 +301,11 @@ pub fn needs_device_identity_for_role(
         }
         SenderIdentityRole::Companion => {
             let acc = account.ok_or(DeviceIdentityError::MissingAccount)?;
-            Ok(Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
-                waproto::codec::adv_signed_device_identity_to_vec(acc),
-            )))
+            Ok(Some(
+                crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                    waproto::codec::adv_signed_device_identity_to_vec(acc),
+                ),
+            ))
         }
         SenderIdentityRole::Unknown => unreachable!("validated above"),
     }
