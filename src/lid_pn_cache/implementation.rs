@@ -1183,7 +1183,9 @@ impl LidPnCache {
     /// exists. No-op when the cached pair has moved on, so a remap
     /// during hydration cannot overwrite the new pair's state.
     pub(crate) async fn mark_hydrated(&self, phone: &Arc<str>, lid: &Arc<str>, pending: bool) {
-        let _guard = self.lock_mutation().await;
+        // Host cache reads run before the mutation guard; the
+        // generation recheck under it proves the pair did not move.
+        let generation = self.mutation_generation();
         let current = self
             .pn_to_entry
             .get(&**phone)
@@ -1197,24 +1199,18 @@ impl LidPnCache {
         if !current {
             return;
         }
+        // Discovery-migration debt is restored too: an absent PN
+        // roster proves only the registry move, not that Signal state
+        // moved. The resume migration is idempotent and clears it.
+        self.set_migration_pending(phone, lid, true).await;
         let state = if pending {
             PersistedPairState::RegistryPending
         } else {
             PersistedPairState::Persisted
         };
-        // Discovery-migration debt is restored too: an absent PN
-        // roster proves only the registry move, not that Signal state
-        // moved. The resume migration is idempotent and clears it.
-        if let Some(entry) = self.pn_to_entry.get(&**phone).await {
-            entry.set_migration_pending(true);
-            if self.persisted.is_none() {
-                let mask = state.to_u8();
-                let _ = entry
-                    .flags
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
-                        Some((flags & FLAG_MIGRATION_PENDING) | mask)
-                    });
-            }
+        let _guard = self.lock_mutation().await;
+        if !generation.is_multiple_of(2) || self.mutation_generation() != generation {
+            return;
         }
         if let Some(cache) = &self.persisted {
             cache
@@ -1226,17 +1222,15 @@ impl LidPnCache {
                     },
                 )
                 .await;
-            let mut buf = [0; 40];
-            let key = pending_marker_key(phone, &mut buf);
-            cache
-                .insert(
-                    Arc::from(key.as_ref()),
-                    PersistedValue {
-                        lid: Arc::clone(lid),
-                        state: PersistedPairState::RegistryPending,
-                    },
-                )
-                .await;
+        } else if let Some(entry) = self.pn_to_entry.get(&**phone).await
+            && &entry.lid == lid
+        {
+            let mask = state.to_u8();
+            let _ = entry
+                .flags
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                    Some((flags & FLAG_MIGRATION_PENDING) | mask)
+                });
         }
     }
 

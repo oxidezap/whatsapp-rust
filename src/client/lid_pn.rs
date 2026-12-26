@@ -177,6 +177,8 @@ enum RecordOutcome {
 enum MigrationWork {
     None,
     RegistryOnly,
+    /// Already durable; only the migration is owed, no storage rewrite.
+    MigrationOnly,
     Full,
 }
 
@@ -588,7 +590,7 @@ impl Client {
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
         let storage = match self
-            .persist_lid_pn_batch_guarded(entries.clone(), false, guard)
+            .persist_lid_pn_batch_guarded(entries.clone(), &migration_work, false, guard)
             .await
         {
             Ok(storage) => storage,
@@ -794,7 +796,7 @@ impl Client {
                         .await
                         .is_some_and(|(current, _, pending)| current == lid && pending)
                     {
-                        MigrationWork::Full
+                        MigrationWork::MigrationOnly
                     } else {
                         MigrationWork::None
                     }
@@ -1087,20 +1089,16 @@ impl Client {
             {
                 return Ok(PersistedMappingBatch::default());
             }
-            // Durable evidence outranks a lone unpersisted forward
-            // entry: a stored row naming a newer number for this LID
-            // must not be overwritten by resuming the old pair. A pair
-            // cached in both directions is a learned remap whose write
-            // may have failed; resuming it retries that write.
-            let reciprocal_cached = self.lid_pn_cache.get_current_lid(phone).await.as_deref()
-                == Some(lid.as_str())
-                && self.lid_pn_cache.get_phone_number(lid).await.as_deref() == Some(phone.as_str());
-            if !reciprocal_cached
-                && let Ok(Some(row)) = self
-                    .persistence_manager
-                    .backend()
-                    .get_lid_mapping(lid)
-                    .await
+            // Durable evidence outranks an unpersisted cached pair: a
+            // stored row naming a newer number for this LID must not be
+            // overwritten by resuming an old pair, however it was
+            // cached. A failed remap write retries on its next live
+            // learn, not through a send's resume.
+            if let Ok(Some(row)) = self
+                .persistence_manager
+                .backend()
+                .get_lid_mapping(lid)
+                .await
                 && row.phone_number != *phone
             {
                 return Ok(PersistedMappingBatch::default());
@@ -1135,7 +1133,7 @@ impl Client {
             let _ = recorded.send(());
         }
         let storage = match self
-            .persist_lid_pn_batch_guarded(entries.clone(), mode.single, &guard)
+            .persist_lid_pn_batch_guarded(entries.clone(), &migration_work, mode.single, &guard)
             .await
         {
             Ok(storage) => storage,
@@ -1221,6 +1219,7 @@ impl Client {
     async fn persist_lid_pn_batch_guarded(
         &self,
         entries: Vec<LidPnEntry>,
+        migration_work: &[MigrationWork],
         single: bool,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
@@ -1238,23 +1237,26 @@ impl Client {
             })
             .collect();
 
-        if storage.is_empty() {
+        let writes: Vec<LidPnMappingEntry> = storage
+            .iter()
+            .zip(migration_work.iter())
+            .filter(|(_, work)| **work != MigrationWork::MigrationOnly)
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        if writes.is_empty() {
             return Ok(storage);
         }
         let backend = self.persistence_manager.backend();
         if single {
-            if storage.len() != 1 {
+            if writes.len() != 1 {
                 return Err(MappingLearningError::InvalidSingleBatch);
             }
-            backend
-                .put_lid_mapping(&storage[0])
-                .await
-                .map_err(|error| {
-                    MappingLearningError::StoreSingle(MappingStoreError::new(error))
-                })?;
+            backend.put_lid_mapping(&writes[0]).await.map_err(|error| {
+                MappingLearningError::StoreSingle(MappingStoreError::new(error))
+            })?;
         } else {
             backend
-                .put_lid_mappings(&storage)
+                .put_lid_mappings(&writes)
                 .await
                 .map_err(|error| MappingLearningError::StoreBatch(MappingStoreError::new(error)))?;
         }
@@ -3336,7 +3338,7 @@ mod tests {
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
         assert_eq!(durable.entries.len(), 1);
-        assert_eq!(durable.migration_work, vec![MigrationWork::Full]);
+        assert_eq!(durable.migration_work, vec![MigrationWork::MigrationOnly]);
     }
 
     /// A transient type-read failure during registry migration must

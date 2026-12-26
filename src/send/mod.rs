@@ -6388,8 +6388,20 @@ impl Client {
             };
 
             // Wire namespace is account-level: unmigrated accounts get
-            // 400-nacks for LID-addressed DMs (issue #941).
-            let recipient_bare = self.resolve_dm_wire_jid(to).await;
+            // 400-nacks for LID-addressed DMs (issue #941). The storage
+            // fallback inside races retirement like cold resolution.
+            let recipient_bare = {
+                use futures::FutureExt as _;
+                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+                let read = self.resolve_dm_wire_jid(to).fuse();
+                futures::pin_mut!(read);
+                futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                        return Err(error);
+                    }
+                    recipient = read.as_mut() => recipient,
+                }
+            };
 
             let stanza_to = dm_stanza_to(&recipient_bare, to);
 
