@@ -6204,10 +6204,16 @@ impl Client {
                     // learn landed, or a reread failed): the wire
                     // must not keep the retired LID, so re-resolve
                     // from the server instead.
-                    if matches!(
-                        self.pair_verdict(&to.user, &lid).await,
-                        crate::client::PairVerdict::Superseded { .. }
-                    ) {
+                    let verdict = self.pair_verdict(&to.user, &lid).fuse();
+                    futures::pin_mut!(verdict);
+                    let verdict = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                            return Err(error);
+                        }
+                        verdict = verdict.as_mut() => verdict,
+                    };
+                    self.ensure_cold_lid_scope_ref_current(&scope)?;
+                    if matches!(verdict, crate::client::PairVerdict::Superseded { .. }) {
                         return Ok(Some(
                             Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
                         ));

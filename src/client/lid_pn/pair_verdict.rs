@@ -86,9 +86,14 @@ impl Client {
         {
             return PairVerdict::Conflict;
         }
-        if cached
-            .as_ref()
-            .is_some_and(|entry| entry.lid.as_ref() != lid)
+        // Cache disagreement vetoes only when no strictly newer
+        // durable row names this LID; that row is the adoption
+        // case, where the stale cached pair must not block it.
+        if let Some(entry) = &cached
+            && entry.lid.as_ref() != lid
+            && by_pn
+                .as_ref()
+                .is_none_or(|row| row.lid != lid || row.updated_at <= entry.created_at)
         {
             return PairVerdict::Conflict;
         }
