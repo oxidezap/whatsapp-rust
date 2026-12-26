@@ -7089,7 +7089,7 @@ mod encoded_tests {
         );
     }
 
-    #[path = "../reaction_tests.rs"]
+    #[path = "reaction_tests.rs"]
     mod reaction_tests;
 
     #[test]
