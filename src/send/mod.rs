@@ -6236,9 +6236,7 @@ impl Client {
             };
             self.ensure_cold_lid_scope_ref_current(&scope)?;
             if verdict != crate::client::PairVerdict::Current {
-                return Ok(Some(
-                    Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
-                ));
+                return Ok(true);
             }
         }
         Ok(false)
