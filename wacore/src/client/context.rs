@@ -570,6 +570,10 @@ impl SessionLockGuard {
         self.holder = Some(guards.into());
         self
     }
+    /// Whether this guard carries anchor bindings at all.
+    pub fn is_bound(&self) -> bool {
+        self.anchors.is_some()
+    }
     /// Alias locked for `account`: outer `None` unbound, inner the alias.
     pub fn anchor_alias(&self, account: &Jid) -> Option<Option<&Jid>> {
         self.anchors

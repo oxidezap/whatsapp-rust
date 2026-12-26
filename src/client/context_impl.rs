@@ -51,6 +51,9 @@ impl SendContextResolver for Client {
         } else {
             match guard.anchor_alias(&account) {
                 Some(alias) => self.companion_anchor_identity(jid, alias).await,
+                // Planning drifted to an account the held locks do not
+                // fence; it anchors nothing this round.
+                None if guard.is_bound() => Ok(None),
                 None => self.companion_account_identity(jid).await,
             }
         };

@@ -1087,14 +1087,20 @@ impl Client {
             {
                 return Ok(PersistedMappingBatch::default());
             }
-            // Durable evidence outranks an unpersisted forward entry:
-            // a stored row naming a newer number for this LID must not
-            // be overwritten by resuming the old pair.
-            if let Ok(Some(row)) = self
-                .persistence_manager
-                .backend()
-                .get_lid_mapping(lid)
-                .await
+            // Durable evidence outranks a lone unpersisted forward
+            // entry: a stored row naming a newer number for this LID
+            // must not be overwritten by resuming the old pair. A pair
+            // cached in both directions is a learned remap whose write
+            // may have failed; resuming it retries that write.
+            let reciprocal_cached = self.lid_pn_cache.get_current_lid(phone).await.as_deref()
+                == Some(lid.as_str())
+                && self.lid_pn_cache.get_phone_number(lid).await.as_deref() == Some(phone.as_str());
+            if !reciprocal_cached
+                && let Ok(Some(row)) = self
+                    .persistence_manager
+                    .backend()
+                    .get_lid_mapping(lid)
+                    .await
                 && row.phone_number != *phone
             {
                 return Ok(PersistedMappingBatch::default());

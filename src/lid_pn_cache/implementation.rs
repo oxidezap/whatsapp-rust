@@ -1202,6 +1202,20 @@ impl LidPnCache {
         } else {
             PersistedPairState::Persisted
         };
+        // Discovery-migration debt is restored too: an absent PN
+        // roster proves only the registry move, not that Signal state
+        // moved. The resume migration is idempotent and clears it.
+        if let Some(entry) = self.pn_to_entry.get(&**phone).await {
+            entry.set_migration_pending(true);
+            if self.persisted.is_none() {
+                let mask = state.to_u8();
+                let _ = entry
+                    .flags
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                        Some((flags & FLAG_MIGRATION_PENDING) | mask)
+                    });
+            }
+        }
         if let Some(cache) = &self.persisted {
             cache
                 .insert(
@@ -1212,13 +1226,17 @@ impl LidPnCache {
                     },
                 )
                 .await;
-        } else if let Some(entry) = self.pn_to_entry.get(&**phone).await {
-            let mask = state.to_u8();
-            let _ = entry
-                .flags
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
-                    Some((flags & FLAG_MIGRATION_PENDING) | mask)
-                });
+            let mut buf = [0; 40];
+            let key = pending_marker_key(phone, &mut buf);
+            cache
+                .insert(
+                    Arc::from(key.as_ref()),
+                    PersistedValue {
+                        lid: Arc::clone(lid),
+                        state: PersistedPairState::RegistryPending,
+                    },
+                )
+                .await;
         }
     }
 

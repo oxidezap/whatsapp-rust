@@ -2540,6 +2540,7 @@ impl Client {
                 }
                 let identity = match guard.and_then(|g| g.anchor_alias(&account)) {
                     Some(alias) => self.companion_anchor_identity(&jid, alias).await,
+                    None if guard.is_some_and(|g| g.is_bound()) => Ok(None),
                     None => self.companion_account_identity(&jid).await,
                 };
                 identity.ok().flatten().map(|identity| (account, identity))
