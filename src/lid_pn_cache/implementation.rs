@@ -251,7 +251,7 @@ impl wacore::stats::HeapSize for CachedMapping {
 async fn yield_once() {
     std::future::poll_fn(|cx| {
         cx.waker().wake_by_ref();
-        std::task::Poll::Pending
+        std::task::Poll::<()>::Pending
     })
     .await;
 }
