@@ -622,7 +622,7 @@ impl Client {
         let (tx, rx) = async_channel::bounded(8);
 
         let device_topology = device_topology::DeviceTopology::new();
-        let sent_frame_tap = Arc::new(SentFrameTap::new(core.event_bus.clone()));
+        let sent_frame_tap = Arc::new(wacore::socket::SentFrameTap::new(core.event_bus.clone()));
         let stream_waiter_count = Arc::new(AtomicUsize::new(0));
         let runtime_cache_config = RuntimeCacheConfig::from(&cache_config);
         let snapshot = persistence_manager.get_device_snapshot();
@@ -4206,7 +4206,7 @@ mod tests {
         // The stale finisher passed its announcement check here.
         assert!(client.still_announceable(stale_generation));
 
-        let mut survivor = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
+        let mut survivor = std::pin::pin!(client.wait_for_session_ready(Duration::from_secs(5)));
         let mut cancelled = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
         assert!(futures::poll!(survivor.as_mut()).is_pending());
         assert!(futures::poll!(cancelled.as_mut()).is_pending());
@@ -6347,7 +6347,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_policy_wait_ignores_unrelated_session_notifications() {
         let client = crate::test_utils::create_test_client().await;
-        let mut disabled = Box::pin(client.wait_for_auto_reconnect_disabled());
+        let mut disabled = std::pin::pin!(client.wait_for_auto_reconnect_disabled());
         assert!(futures::poll!(disabled.as_mut()).is_pending());
         client.notify_session_state();
         assert!(futures::poll!(disabled.as_mut()).is_pending());

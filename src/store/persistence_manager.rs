@@ -3407,7 +3407,7 @@ mod tests {
             let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
             let pm = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
             let before = pm.get_device_snapshot();
-            let mut notified = Box::pin(pm.save_notify.listen());
+            let mut notified = std::pin::pin!(pm.save_notify.listen());
             assert!(futures::poll!(notified.as_mut()).is_pending());
             let modifying = pm.clone();
             let task = tokio::spawn(async move {
@@ -3515,7 +3515,7 @@ mod tests {
             .await;
         pm.flush().await.unwrap();
         let before = pm.get_device_snapshot();
-        let mut notified = Box::pin(pm.save_notify.listen());
+        let mut notified = std::pin::pin!(pm.save_notify.listen());
         assert!(futures::poll!(notified.as_mut()).is_pending());
 
         let mut mutation = Box::pin(pm.modify_device_async(|device| {
@@ -3547,7 +3547,7 @@ mod tests {
     async fn scoped_mutations_notify_saving_even_when_cancelled() {
         let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
         let pm = PersistenceManager::new(backend.clone()).await.unwrap();
-        let mut notified = Box::pin(pm.save_notify.listen());
+        let mut notified = std::pin::pin!(pm.save_notify.listen());
         assert!(futures::poll!(notified.as_mut()).is_pending());
         pm.modify_device(|device| device.push_name = "sync".into())
             .await;
@@ -3555,7 +3555,7 @@ mod tests {
         assert!(pm.is_dirty());
         pm.flush().await.unwrap();
 
-        let mut notified = Box::pin(pm.save_notify.listen());
+        let mut notified = std::pin::pin!(pm.save_notify.listen());
         let mut mutation = Box::pin(pm.modify_device_async(|device| {
             Box::pin(async move {
                 device.push_name = "cancelled".into();

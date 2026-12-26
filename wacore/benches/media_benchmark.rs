@@ -13,7 +13,7 @@
 
 use divan::counter::BytesCount;
 use divan::{Bencher, black_box};
-use wacore::download::{DownloadUtils, MediaType};
+use wacore::download::{DownloadUtils, MediaKey, MediaType};
 use wacore::upload::{
     MediaEncryptor, encrypt_media_owned, encrypt_media_streaming_with_key,
     encrypt_media_with_key_and_sidecar, encrypted_len,
@@ -24,7 +24,7 @@ fn main() {
 }
 
 const MB: usize = 1024 * 1024;
-const MEDIA_KEY: [u8; 32] = [0x3C; 32];
+const MEDIA_KEY: MediaKey = MediaKey::from_bytes([0x3C; 32]);
 
 /// Deterministic payload. Content does not affect AES or SHA-256 cost, but a
 /// fixed pattern keeps runs comparable.
@@ -163,7 +163,7 @@ fn media_decrypt_stream_10mb(bencher: Bencher) {
             black_box(
                 DownloadUtils::decrypt_stream_to_writer(
                     std::io::Cursor::new(black_box(&ciphertext)),
-                    &MEDIA_KEY,
+                    MEDIA_KEY.as_bytes(),
                     MediaType::Video,
                     out,
                 )
@@ -181,8 +181,12 @@ fn bench_decrypt_in_place(bencher: Bencher, len: usize, media_type: MediaType) {
         .counter(BytesCount::new(len))
         .with_inputs(|| ciphertext.clone())
         .bench_refs(|buf| {
-            DownloadUtils::verify_and_decrypt_in_place(black_box(buf), &MEDIA_KEY, media_type)
-                .unwrap();
+            DownloadUtils::verify_and_decrypt_in_place(
+                black_box(buf),
+                MEDIA_KEY.as_bytes(),
+                media_type,
+            )
+            .unwrap();
             black_box(&*buf);
         });
 }
@@ -210,7 +214,7 @@ fn bench_decrypt_copy(bencher: Bencher, len: usize, media_type: MediaType) {
         .with_inputs(|| ciphertext.clone())
         .bench_refs(|buf| {
             black_box(
-                DownloadUtils::verify_and_decrypt(black_box(buf), &MEDIA_KEY, media_type)
+                DownloadUtils::verify_and_decrypt(black_box(buf), MEDIA_KEY.as_bytes(), media_type)
                     .expect("fixture decrypt"),
             );
         });

@@ -1420,9 +1420,9 @@ async fn durable_history_cancelled_download_keeps_cpu_and_replay_leases() {
     let encrypted =
         wacore::upload::encrypt_media(&compressed, wacore::download::MediaType::History).unwrap();
     notification.direct_path = Some("/synthetic-history".into());
-    notification.media_key = Some(encrypted.media_key.to_vec());
-    notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
-    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    notification.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+    notification.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
     let (client, hook, transport, _) = client_with_http_and_runtime(
         Arc::new(wacore::store::in_memory::InMemoryBackend::new()),
         runtime.clone(),
@@ -1767,7 +1767,8 @@ async fn durable_history_cancelled_blocking_replay_reserves_normal_capacity_unti
             1024 * 1024
         );
         client.offline_sync_completed.store(true, Ordering::Relaxed);
-        let mut startup = Box::pin(client.wait_for_startup_sync(std::time::Duration::from_secs(5)));
+        let mut startup =
+            std::pin::pin!(client.wait_for_startup_sync(std::time::Duration::from_secs(5)));
         assert!(futures::poll!(startup.as_mut()).is_pending());
         let before = hook.notifications.load(Ordering::SeqCst);
         assert_eq!(before, usize::from(parsing));
@@ -2159,9 +2160,9 @@ fn on_demand_external_notification() -> (wa::message::HistorySyncNotification, V
     let encrypted =
         wacore::upload::encrypt_media(&compressed, wacore::download::MediaType::History).unwrap();
     notification.direct_path = Some("/synthetic-history".to_string());
-    notification.media_key = Some(encrypted.media_key.to_vec());
-    notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
-    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    notification.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+    notification.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
     (notification, encrypted.data_to_upload)
 }
 

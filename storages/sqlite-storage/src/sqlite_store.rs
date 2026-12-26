@@ -1613,10 +1613,7 @@ fn percent_decode(path: &str) -> std::borrow::Cow<'_, str> {
     }
     // A decoded escape can only be invalid UTF-8 if the URI carried one, in
     // which case the original text is the closest thing to a usable path.
-    String::from_utf8(out).map_or_else(
-        |_| std::borrow::Cow::Borrowed(path),
-        std::borrow::Cow::Owned,
-    )
+    String::from_utf8(out).map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned)
 }
 
 /// Whether the URI asks SQLite for shared cache.

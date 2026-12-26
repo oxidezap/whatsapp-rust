@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use subtle::ConstantTimeEq;
+#[cfg(test)]
+use wacore::download::FileEncSha256;
+use wacore::download::{FileSha256, MediaKey};
 use wacore::mobile::primary::*;
 use wacore::store::MobileSessionBinding;
 use wacore::types::jid::JidExt as _;
@@ -508,11 +511,11 @@ impl PreparedBootstrapHistory {
         let bytes = bounded_history_bytes(history, 16 * 1024 * 1024)?;
         let payload_hash = Sha256::digest(&bytes).into();
         let compressed = compress_history(&bytes)?;
-        if upload.media_key == [0; 32]
+        if upload.media_key == MediaKey::from_bytes([0; 32])
             || upload.direct_path.is_empty()
             || upload.direct_path.len() > 4096
             || upload.file_length != compressed.len() as u64
-            || upload.file_sha256 != <[u8; 32]>::from(Sha256::digest(&compressed))
+            || upload.file_sha256 != FileSha256::from_bytes(Sha256::digest(&compressed).into())
         {
             return Err(PrimaryManagementError::Invalid(
                 "external history descriptor does not match payload",
@@ -2011,10 +2014,10 @@ impl MobilePrimaryApi<'_> {
     pub async fn prepare_external_bootstrap_history(
         &self,
         history: &wa::HistorySync,
-        media_key: [u8; 32],
+        media_key: MediaKey,
     ) -> Result<PreparedBootstrapHistory, PrimaryManagementError> {
         validate_initial_history(history)?;
-        if media_key == [0; 32] {
+        if media_key == MediaKey::from_bytes([0; 32]) {
             return Err(PrimaryManagementError::Invalid("history media key"));
         }
         let bytes = bounded_history_bytes(history, 16 * 1024 * 1024)?;
@@ -2075,7 +2078,7 @@ impl MobilePrimaryApi<'_> {
             ));
         }
         let media_key_fingerprint =
-            prepared.map(|value| Sha256::digest(value.upload.media_key).into());
+            prepared.map(|value| Sha256::digest(value.upload.media_key.as_bytes()).into());
         let (_, journal, accounts) = self.confirmed_state(device).await?;
         validate_owned(device, &accounts)?;
         let record = journal
@@ -2359,7 +2362,7 @@ impl MobilePrimaryApi<'_> {
             .await;
         self.client.persistence_manager.flush().await?;
         if metadata.progress > 100
-            || upload.media_key == [0; 32]
+            || upload.media_key == MediaKey::from_bytes([0; 32])
             || upload.direct_path.is_empty()
             || upload.direct_path.len() > 4096
         {
@@ -2385,7 +2388,7 @@ impl MobilePrimaryApi<'_> {
             sync_type: metadata.sync_type.to_i32(),
             chunk_order: metadata.chunk_order,
             progress: metadata.progress,
-            file_sha256: upload.file_sha256,
+            file_sha256: upload.file_sha256.into_bytes(),
         };
         if let Some(previous) = record
             .history_cursors
@@ -2680,9 +2683,9 @@ fn external_history_message(
     notification.sync_type = Some(metadata.sync_type);
     notification.chunk_order = Some(metadata.chunk_order);
     notification.progress = Some(metadata.progress);
-    notification.file_sha256 = Some(upload.file_sha256.to_vec());
-    notification.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-    notification.media_key = Some(upload.media_key.to_vec());
+    notification.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+    notification.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
+    notification.media_key = Some(upload.media_key.as_bytes().to_vec());
     notification.file_length = Some(upload.file_length);
     notification.direct_path = Some(upload.direct_path.clone());
     let mut protocol = wa::message::ProtocolMessage::default();
@@ -2828,9 +2831,9 @@ mod tests {
         let upload = crate::upload::UploadResponse {
             url: "https://synthetic.invalid/history".into(),
             direct_path: "/history/synthetic".into(),
-            media_key: [1; 32],
-            file_enc_sha256: [2; 32],
-            file_sha256: [3; 32],
+            media_key: MediaKey::from_bytes([1; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([2; 32]),
+            file_sha256: FileSha256::from_bytes([3; 32]),
             file_length: 123,
             media_key_timestamp: 9,
             streaming_sidecar: None,
@@ -2854,15 +2857,15 @@ mod tests {
         assert_eq!(notification.chunk_order, Some(4));
         assert_eq!(
             notification.file_sha256.as_deref(),
-            Some(upload.file_sha256.as_slice())
+            Some(upload.file_sha256.as_bytes().as_slice())
         );
         assert_eq!(
             notification.file_enc_sha256.as_deref(),
-            Some(upload.file_enc_sha256.as_slice())
+            Some(upload.file_enc_sha256.as_bytes().as_slice())
         );
         assert_eq!(
             notification.media_key.as_deref(),
-            Some(upload.media_key.as_slice())
+            Some(upload.media_key.as_bytes().as_slice())
         );
         assert_eq!(notification.file_length, Some(123));
         assert!(notification.initial_hist_bootstrap_inline_payload.is_none());
@@ -5041,9 +5044,9 @@ mod tests {
             crate::upload::UploadResponse {
                 url: "https://synthetic.invalid/history".into(),
                 direct_path: path.into(),
-                media_key: [1; 32],
-                file_sha256: Sha256::digest(&compressed).into(),
-                file_enc_sha256: [2; 32],
+                media_key: MediaKey::from_bytes([1; 32]),
+                file_sha256: FileSha256::from_bytes(Sha256::digest(&compressed).into()),
+                file_enc_sha256: FileEncSha256::from_bytes([2; 32]),
                 file_length: compressed.len() as u64,
                 media_key_timestamp: 100,
                 streaming_sidecar: None,

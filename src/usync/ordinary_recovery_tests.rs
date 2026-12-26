@@ -9173,7 +9173,7 @@ async fn adv_review_paired_ownership_waits_through_recovery_persistence() {
     ));
     let blocked = futures::poll!(paired.as_mut()).is_pending();
     let watermarks = client.persistence_manager.get_device_snapshot();
-    let mut unrelated = Box::pin(client.persistence_manager.process_command(
+    let mut unrelated = std::pin::pin!(client.persistence_manager.process_command(
         wacore::store::commands::DeviceCommand::SetPreKeyWatermarks {
             next_pre_key_id: watermarks.next_pre_key_id + 1,
             first_unupload_pre_key_id: watermarks.first_unupload_pre_key_id,

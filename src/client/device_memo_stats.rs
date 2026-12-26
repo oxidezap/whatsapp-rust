@@ -328,7 +328,7 @@ impl SkdmTargetsMemoStats {
     /// under exactly the condition worth noticing.
     pub fn hit_rate(&self) -> Option<f64> {
         let calls = self.calls();
-        (calls > 0).then(|| self.hits as f64 / calls as f64)
+        (calls > 0).then_some(self.hits as f64 / calls as f64)
     }
 }
 

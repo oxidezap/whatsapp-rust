@@ -2,6 +2,7 @@ use crate::handshake::{NoiseCipher, NoiseError};
 use crate::net::Transport;
 use crate::runtime::{AbortHandle, Runtime};
 use crate::socket::error::{EncryptSendError, Result, SocketError};
+use crate::socket::sent_frame_tap::SentFrameTap;
 use async_channel;
 use bytes::BytesMut;
 use futures::channel::oneshot;
@@ -134,17 +135,6 @@ type SendWaiter = (
     Option<Arc<dyn SendObserver>>,
 );
 
-/// Observer for plaintext frames sent over the wire before encryption.
-pub trait FrameTap: crate::sync_marker::MaybeSendSync + 'static {
-    /// Whether the tap is currently active.
-    fn enabled(&self) -> bool {
-        true
-    }
-
-    /// Receives a copy of the plaintext frame that was just sent.
-    fn publish(&self, plaintext: bytes::Bytes);
-}
-
 /// What a socket reports its sends to. Both halves belong to the caller; a
 /// light client or VoIP relay socket passes [`Default`], reporting to neither.
 #[derive(Default, Clone)]
@@ -152,7 +142,7 @@ pub struct SendObservers {
     /// Wire-byte accounting, recorded after the transport write.
     stats: Option<Arc<crate::stats::SessionStats>>,
     /// Publisher for the plaintext of each frame that reached the transport.
-    sent_frames: Option<Arc<dyn FrameTap>>,
+    sent_frames: Option<Arc<SentFrameTap>>,
 }
 
 impl SendObservers {
@@ -171,7 +161,7 @@ impl SendObservers {
     }
 
     #[must_use]
-    pub fn with_sent_frames(mut self, tap: Arc<dyn FrameTap>) -> Self {
+    pub fn with_sent_frames(mut self, tap: Arc<SentFrameTap>) -> Self {
         self.sent_frames = Some(tap);
         self
     }
@@ -180,7 +170,7 @@ impl SendObservers {
         self.stats.as_ref()
     }
 
-    pub fn sent_frames(&self) -> Option<&Arc<dyn FrameTap>> {
+    pub fn sent_frames(&self) -> Option<&Arc<SentFrameTap>> {
         self.sent_frames.as_ref()
     }
 }

@@ -151,6 +151,23 @@ pub fn validated_params() -> Result<(), whatsapp_rust::download::DownloadPrepara
     Ok(())
 }
 
+/// The media key and the two file digests are distinct role types: an
+/// upload result's fields cannot be swapped into each other's slots.
+pub fn media_role_types() {
+    use whatsapp_rust::download::{FileEncSha256, FileSha256, MediaDecryption, MediaKey};
+    let key = MediaKey::from_bytes([1; 32]);
+    let plain = FileSha256::try_from(&[2; 32][..]).unwrap();
+    let encrypted = FileEncSha256::from([3; 32]);
+    assert_eq!(key.as_bytes(), &[1; 32]);
+    assert_eq!(plain.into_bytes(), [2; 32]);
+    assert_eq!(encrypted.as_bytes(), &[3; 32]);
+    assert!(!format!("{key:?}").contains('1'));
+    let options = whatsapp_rust::UploadOptions::new().with_media_key(key);
+    assert_eq!(options.media_key, Some(key));
+    let decryption = MediaDecryption::Plaintext { file_sha256: plain };
+    assert!(matches!(decryption, MediaDecryption::Plaintext { .. }));
+}
+
 /// DownloadParams cannot be invalidated after construction.
 ///
 /// ```compile_fail,E0616
@@ -162,10 +179,10 @@ pub fn validated_params() -> Result<(), whatsapp_rust::download::DownloadPrepara
 /// Raw struct literals are no longer a second construction interface.
 ///
 /// ```compile_fail,E0451
-/// use whatsapp_rust::download::{DownloadParams, MediaType};
+/// use whatsapp_rust::download::{DownloadParams, FileSha256, MediaType};
 /// let params = DownloadParams {
 ///     direct_path: "/file".into(), media_key: None,
-///     file_sha256: vec![2; 32], file_enc_sha256: None,
+///     file_sha256: FileSha256::from_bytes([2; 32]), file_enc_sha256: None,
 ///     file_length: 16, media_type: MediaType::Image,
 /// };
 /// ```

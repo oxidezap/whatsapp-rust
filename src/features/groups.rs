@@ -17,6 +17,8 @@ use std::sync::Arc;
 use thiserror::Error;
 use wacore::client::context::GroupRoutingInfo;
 use wacore::download::MediaType;
+#[cfg(test)]
+use wacore::download::{FileEncSha256, FileSha256, MediaKey};
 pub use wacore::iq::contacts::SetProfilePictureResponse;
 use wacore::iq::contacts::SetProfilePictureSpec;
 use wacore::iq::groups::{
@@ -718,9 +720,9 @@ fn group_history_bundle_message(
         proto_.message_history_bundle = waproto::protobuf::MessageField::some({
             let mut proto_ = wa::message::MessageHistoryBundle::default();
             proto_.mimetype = Some("application/protobuf".into());
-            proto_.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto_.media_key = Some(upload.media_key.to_vec());
-            proto_.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            proto_.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+            proto_.media_key = Some(upload.media_key.as_bytes().to_vec());
+            proto_.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto_.direct_path = Some(upload.direct_path.clone());
             proto_.media_key_timestamp = Some(upload.media_key_timestamp);
             proto_.message_history_metadata =
@@ -8913,9 +8915,9 @@ mod tests {
         let upload = crate::upload::UploadResponse {
             url: "https://example.invalid/group-history".into(),
             direct_path: "/mms/group-history/synthetic".into(),
-            media_key: [0x5a; 32],
-            file_enc_sha256: [0xa5; 32],
-            file_sha256: [0x42; 32],
+            media_key: MediaKey::from_bytes([0x5a; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([0xa5; 32]),
+            file_sha256: FileSha256::from_bytes([0x42; 32]),
             file_length: 12,
             media_key_timestamp: 1000,
             streaming_sidecar: None,
@@ -8933,11 +8935,11 @@ mod tests {
         assert_ne!(bundle.mimetype.as_deref(), Some("application/x-protobuf"));
         assert_eq!(
             bundle.media_key.as_deref(),
-            Some(upload.media_key.as_slice())
+            Some(upload.media_key.as_bytes().as_slice())
         );
         assert_eq!(
             bundle.file_sha256.as_deref(),
-            Some(upload.file_sha256.as_slice())
+            Some(upload.file_sha256.as_bytes().as_slice())
         );
         assert_eq!(bundle.message_history_metadata.as_option(), Some(&metadata));
     }
@@ -9031,9 +9033,9 @@ mod tests {
             upload: crate::upload::UploadResponse {
                 url: "https://cdn.example.invalid/x".into(),
                 direct_path: "/v/synthetic.enc".into(),
-                media_key: [0x5A; 32],
-                file_enc_sha256: [0x51; 32],
-                file_sha256: [0x52; 32],
+                media_key: MediaKey::from_bytes([0x5A; 32]),
+                file_enc_sha256: FileEncSha256::from_bytes([0x51; 32]),
+                file_sha256: FileSha256::from_bytes([0x52; 32]),
                 file_length: 7,
                 media_key_timestamp: 1_700_000_000,
                 streaming_sidecar: None,

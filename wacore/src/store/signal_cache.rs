@@ -11918,7 +11918,7 @@ mod flush_contention_reproduction_tests {
             match race {
                 Race::None => {}
                 Race::Checkout => {
-                    let mut checkout = Box::pin(cache.checkout_session(&address, &backend));
+                    let mut checkout = std::pin::pin!(cache.checkout_session(&address, &backend));
                     let Poll::Ready(Ok((record, token))) = futures::poll!(checkout.as_mut()) else {
                         panic!("readonly durability probe blocked session checkout");
                     };
@@ -11930,11 +11930,11 @@ mod flush_contention_reproduction_tests {
                         .is_ok()
                 ),
                 Race::Delete => {
-                    let mut delete = Box::pin(cache.delete_session(&address));
+                    let mut delete = std::pin::pin!(cache.delete_session(&address));
                     assert!(futures::poll!(delete.as_mut()).is_ready());
                 }
                 Race::Reconsume => {
-                    let mut reconsume = Box::pin(cache.remove_prekey(9301, address.as_str()));
+                    let mut reconsume = std::pin::pin!(cache.remove_prekey(9301, address.as_str()));
                     assert!(futures::poll!(reconsume.as_mut()).is_ready());
                 }
             }
@@ -11985,7 +11985,7 @@ mod flush_contention_reproduction_tests {
             } else {
                 let mut record = SenderKeyRecord::new_empty();
                 record.mark_wire_gated();
-                let mut put = Box::pin(cache.put_sender_key(&name, record));
+                let mut put = std::pin::pin!(cache.put_sender_key(&name, record));
                 assert!(futures::poll!(put.as_mut()).is_ready());
             }
             release_tx.try_send(()).unwrap();
@@ -12052,7 +12052,7 @@ mod flush_contention_reproduction_tests {
             } else {
                 let mut record = SenderKeyRecord::new_empty();
                 record.mark_wire_gated();
-                let mut put = Box::pin(cache.put_sender_key(&name, record));
+                let mut put = std::pin::pin!(cache.put_sender_key(&name, record));
                 assert!(futures::poll!(put.as_mut()).is_ready());
             }
             release_tx.try_send(()).unwrap();
@@ -12097,7 +12097,7 @@ mod flush_contention_reproduction_tests {
         let mut flush = Box::pin(cache.flush(&backend));
         assert!(futures::poll!(flush.as_mut()).is_pending());
         entered_rx.try_recv().unwrap();
-        let mut delete = Box::pin(cache.delete_session(&address));
+        let mut delete = std::pin::pin!(cache.delete_session(&address));
         assert!(futures::poll!(delete.as_mut()).is_ready());
         release_tx.try_send(()).unwrap();
         flush.await.unwrap();
@@ -12469,7 +12469,7 @@ mod flush_contention_reproduction_tests {
         let mut flush = Box::pin(cache.flush(&backend));
         assert!(futures::poll!(flush.as_mut()).is_pending());
         entered_rx.try_recv().unwrap();
-        let mut cold = Box::pin(cache.checkout_session(&c, &backend));
+        let mut cold = std::pin::pin!(cache.checkout_session(&c, &backend));
         let Poll::Ready(Ok((record, token))) = futures::poll!(cold.as_mut()) else {
             panic!("cold read blocked before reaching an independent backend read");
         };
