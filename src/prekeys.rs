@@ -2377,7 +2377,7 @@ impl Client {
             // fills the LID slot, so sibling companions reuse it instead of
             // reading the now-filled slot as a reason to skip the re-fetch.
             let mut rescued: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
-            for companion in &cold_companions {
+            for companion in cold_companions {
                 if outcome.bundles.contains_key(companion) {
                     continue;
                 }
