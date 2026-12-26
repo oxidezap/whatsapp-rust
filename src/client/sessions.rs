@@ -378,7 +378,7 @@ impl Client {
         if jid.device != 0
             && let Some(expected) = bundle.account_identity()
             && self
-                .cached_adv_account_identity(jid)
+                .companion_account_identity(jid)
                 .await
                 .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
                 != Some(*expected.public_key().public_key_bytes())

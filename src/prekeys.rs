@@ -2368,7 +2368,7 @@ impl Client {
         futures::stream::iter(companions)
             .map(|jid| async move {
                 Ok(self
-                    .cached_adv_account_identity(&jid)
+                    .companion_account_identity(&jid)
                     .await?
                     .map(|identity| (jid, identity)))
             })

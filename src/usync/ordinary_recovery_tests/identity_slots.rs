@@ -179,3 +179,40 @@ fn replaced_identity_reports_the_lid_slot() {
     );
     assert_eq!(replaced_identity(&pn, &[slot(&pn, new)], new), None);
 }
+
+/// The companions of a phone-number roster are certified by the key that
+/// verified the roster, not by the one left in the phone-number slot.
+#[tokio::test]
+async fn companion_anchor_matches_the_key_that_verified_the_list() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, _transport) = create_iq_test_client().await;
+    let (pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
+    let stale = [42; 32];
+    client
+        .signal_cache
+        .put_identity(&pn.to_protocol_address(), &stale)
+        .await;
+    crate::test_utils::seed_adv_primary(&client, &lid).await;
+    let anchor = async |jid: Jid| client.companion_account_identity(&jid).await.unwrap();
+    assert_eq!(
+        anchor(pn.with_device(7)).await,
+        Some(stale),
+        "an unknown pair proves nothing about the LID slot"
+    );
+    let entry = LidPnEntry::new(lid.user.as_str(), pn.user.as_str(), LearningSource::Usync);
+    client.lid_pn_cache.add(&entry).await;
+    let trusted = client.device_list_account_identity(&pn).await.unwrap();
+    assert!(trusted.is_some_and(|key| key != stale));
+    assert_eq!(anchor(pn.with_device(7)).await, trusted);
+    assert_eq!(anchor(lid.with_device(7)).await, trusted);
+    client
+        .signal_cache
+        .delete_identity(&pn.to_protocol_address())
+        .await;
+    assert_eq!(
+        anchor(pn.with_device(7)).await,
+        None,
+        "a cold slot bootstraps instead of borrowing the other one"
+    );
+    client.signal_shutdown_sync();
+}

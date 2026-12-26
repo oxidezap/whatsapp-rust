@@ -54,4 +54,25 @@ impl Client {
         let other = self.cached_adv_account_identity(&alias).await?;
         Ok(lid_slot_first(user, primary, other))
     }
+
+    /// The primary a companion's prekey bundle must be certified by: the one its
+    /// device list was verified against, even when the bundle is fetched under
+    /// the phone-number address. An empty slot stays a miss, so a cold companion
+    /// still bootstraps its primary behind any publication or reset in flight.
+    /// A pair that does not resolve both ways proves nothing about the other slot.
+    pub(crate) async fn companion_account_identity(
+        &self,
+        jid: &Jid,
+    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+        let own = self.cached_adv_account_identity(jid).await?;
+        if own.is_none() || jid.is_lid() {
+            return Ok(own);
+        }
+        let account = wacore::types::jid::adv_account_jid(jid);
+        match self.device_list_account_identity(&account).await {
+            Ok(identity) => Ok(identity),
+            Err(DeviceListIdentityError::Cached(error)) => Err(error),
+            Err(DeviceListIdentityError::Conflict(_)) => Ok(own),
+        }
+    }
 }
