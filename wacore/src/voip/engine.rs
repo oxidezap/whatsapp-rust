@@ -1522,6 +1522,10 @@ impl CallEngine {
             VIDEO_TS_STRIDE_15FPS,
         )?;
         let direct_fallback_active = config.direct_peer.is_some();
+        let direct_peer_device_jid = config
+            .direct_peer
+            .as_ref()
+            .map(|peer| peer.device_jid.clone());
         if let Some(DirectPeer {
             user_jid,
             device_jid,
@@ -1574,20 +1578,65 @@ impl CallEngine {
             ssrc::APP_DATA_SSRC_SLOT_WORD,
         );
         let stream_ssrcs = self.prepare_group_stream_ssrcs(&local_participant_id, app_data_ssrc)?;
-        let media = self.media.as_ref().ok_or(GroupMediaError::Pipeline)?;
-        let mut app_data = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &media.call_key,
-            self_lid: &local_sender,
-            peer_lid: &media.recv_peer_lid,
-            ssrc: app_data_ssrc,
-            samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
-            warp_mi_tag_len: media.warp_mi_tag_len,
-        })
-        .ok_or(GroupMediaError::Pipeline)?;
-        if !app_data.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
-            return Err(GroupMediaError::Pipeline.into());
+        let media = self.media.as_mut().ok_or(GroupMediaError::Pipeline)?;
+        let carried_app_data = if live_sender {
+            media.app_data.take()
+        } else {
+            None
+        };
+        let carried_tx = if live_sender {
+            std::mem::take(&mut media.reaction_transaction)
+        } else {
+            0
+        };
+        let carried_pending = if live_sender {
+            std::mem::take(&mut media.pending_reactions)
+        } else {
+            VecDeque::new()
+        };
+        let carried_last_seen = if live_sender {
+            std::mem::take(&mut media.reaction_last_seen)
+        } else {
+            0
+        };
+        let app_data = if let Some(existing) = carried_app_data {
+            existing
+        } else {
+            let mut pipe = MediaPipeline::new(&MediaPipelineParams {
+                call_key: &media.call_key,
+                self_lid: &local_sender,
+                peer_lid: &media.recv_peer_lid,
+                ssrc: app_data_ssrc,
+                samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
+                warp_mi_tag_len: media.warp_mi_tag_len,
+            })
+            .ok_or(GroupMediaError::Pipeline)?;
+            if !pipe.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
+                return Err(GroupMediaError::Pipeline.into());
+            }
+            pipe.set_audio_mlow_profile(false);
+            pipe
+        };
+        let mut reaction_last_seen = HashMap::new();
+        if carried_last_seen > 0
+            && let Some(direct_device_jid) = direct_peer_device_jid
+        {
+            let peer_id = ssrc::format_e2e_srtp_participant_id(&direct_device_jid.to_string());
+            let adopted_pid = config
+                .initial_update
+                .participants
+                .iter()
+                .flat_map(|p| &p.devices)
+                .find(|d| d.jid == direct_device_jid)
+                .and_then(|d| d.pid);
+            reaction_last_seen.insert(
+                peer_id,
+                ReactionWatermark {
+                    pid: adopted_pid,
+                    transaction_id: carried_last_seen,
+                },
+            );
         }
-        app_data.set_audio_mlow_profile(false);
         let hbh_fec_ssrcs = [
             ssrc::derive_wasm_participant_ssrc(
                 &self.call_id,
@@ -1625,9 +1674,9 @@ impl CallEngine {
             app_data_ssrc,
             hbh_fec_ssrcs,
             app_data,
-            reaction_transaction: 0,
-            reaction_last_seen: HashMap::new(),
-            pending_reactions: VecDeque::new(),
+            reaction_transaction: carried_tx,
+            reaction_last_seen,
+            pending_reactions: carried_pending,
             mixer: ParticipantAudioMixer::new(),
             video_orientations: HashMap::new(),
             audio_reception: HashMap::new(),
@@ -2139,6 +2188,9 @@ impl CallEngine {
         }
         // The video recv keys derive from the same participant id and go stale together with the
         // audio ones; a video plane enabled after this rekey must also start from the new LID.
+        if m.recv_peer_lid != answering_peer_lid {
+            m.reaction_last_seen = 0;
+        }
         m.recv_peer_lid = answering_peer_lid.to_string();
         if let Some(app_data) = m.app_data.as_mut()
             && !app_data.rekey_recv(&m.call_key, answering_peer_lid)
@@ -3716,10 +3768,14 @@ impl CallEngine {
         // and bury the one reason the counters can actually name. Video has already returned above.
         // A caller whose media arrives without a `<accept>` ever reaching the drive loop would
         // otherwise carry a disarmed watchdog for the whole call. Idempotent.
-        if self.group.is_none() {
+        let is_pure_app_data =
+            wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA && !audio_carrier;
+        if self.group.is_none() && !is_pure_app_data {
             self.health.media_started(now);
         }
-        self.health.on_rtp(now);
+        if !is_pure_app_data {
+            self.health.on_rtp(now);
+        }
         // Gated on the ACTIVE format, which is what every step below decodes with. Read from the
         // negotiated one, an MLow call switched to standard Opus would keep admitting PT 121 --
         // MLow's redundancy type, which standard Opus does not have -- and hand the RED wrapper to
@@ -3731,11 +3787,14 @@ impl CallEngine {
             // A payload type outside the active profile is indistinguishable from a peer who
             // stopped talking unless it is counted: this discard is how a profile mismatch hides.
             // The type itself is kept as well, so a report names it rather than only counting it.
-            self.media_stats.rtp_payload_type_unexpected = self
-                .media_stats
-                .rtp_payload_type_unexpected
-                .saturating_add(1);
-            self.media_stats.last_unexpected_payload_type = wire_header.payload_type;
+            // Pure PT 119 app-data reactions are expected auxiliary traffic, not a format mismatch.
+            if !is_pure_app_data {
+                self.media_stats.rtp_payload_type_unexpected = self
+                    .media_stats
+                    .rtp_payload_type_unexpected
+                    .saturating_add(1);
+                self.media_stats.last_unexpected_payload_type = wire_header.payload_type;
+            }
             // Not necessarily noise. The peer's video FEC, retransmission and app-data streams land
             // here too, under the same keys, and in a video call they carry its audio piggybacked
             // just as its video does.
@@ -7108,9 +7167,131 @@ mod encoded_tests {
             }) if *participant == peer_jid.to_non_ad()
         )));
 
-        // Companion-device rekey keeps direct send pipeline valid.
+        // Standalone PT 119 reactions must not increment unexpected payload counters.
+        assert_eq!(engine.media_stats().rtp_payload_type_unexpected, 0);
+
+        // Companion-device rekey resets watermark and decodes fresh companion reactions (tx=1).
         let companion_lid = "222222222222222:7@lid";
+        let companion_jid: Jid = companion_lid.parse().expect("companion jid");
         assert!(engine.rekey_recv(companion_lid));
+        let companion_id = ssrc::format_e2e_srtp_participant_id(companion_lid);
+        let mut companion_sender = MediaPipeline::new(&MediaPipelineParams {
+            call_key: &call_key,
+            self_lid: companion_lid,
+            peer_lid: &self_lid,
+            ssrc: ssrc::derive_wasm_participant_ssrc(
+                &call_id,
+                &companion_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            ),
+            samples_per_packet: 50,
+            warp_mi_tag_len: 4,
+        })
+        .unwrap();
+        assert!(companion_sender.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA));
+        companion_sender.set_audio_mlow_profile(false);
+        let companion_pkt =
+            companion_sender.protect_audio(&app_data::encode_reaction(1, "🎉").unwrap());
+        engine.handle_input(750, Input::RelayPacket(&companion_pkt));
+        assert_eq!(
+            drain(&mut engine)
+                .iter()
+                .filter(|output| matches!(
+                    output,
+                    Output::Event(CallEvent::Reaction {
+                        participant,
+                        device,
+                        emoji,
+                        removed: false,
+                        ..
+                    }) if *participant == companion_jid.to_non_ad()
+                        && *device == companion_jid
+                        && emoji.as_deref() == Some("🎉")
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn direct_reaction_state_carries_across_group_promotion() {
+        let mut update = group_update();
+        let mut cfg = config();
+        let self_lid = cfg.self_lid.clone();
+        let self_id = ssrc::format_e2e_srtp_participant_id(&self_lid);
+        cfg.ssrc = ssrc::derive_wasm_relay_stream_ssrcs(&cfg.call_id, &self_id)[0];
+        let peer_lid = cfg.peer_lid.clone();
+        let call_key = cfg.call_key.clone();
+        let call_id = cfg.call_id.clone();
+        update.call_id = call_id.clone();
+        update.rekey_requested = false;
+        let self_jid: Jid = self_lid.parse().expect("self jid");
+        let peer_jid: Jid = peer_lid.parse().expect("peer jid");
+        update.participants[0].jid = self_jid.to_non_ad();
+        update.participants[0].devices[0].jid = self_jid.clone();
+        update.participants[1].jid = peer_jid.to_non_ad();
+        update.participants[1].devices[0].jid = peer_jid.clone();
+        update.participants[1].devices[0].pid = Some(2);
+
+        let mut engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        engine.start(0, 1_700_000_000_000);
+        let _ = drain(&mut engine);
+
+        // Send and receive one reaction before promotion.
+        engine.send_group_reaction(10, "👍").unwrap();
+        let first_tx = drain(&mut engine)
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Transmit(p) => Some(p),
+                _ => None,
+            })
+            .expect("first direct packet");
+        let first_header = parse_rtp_header(&first_tx).expect("first header");
+
+        let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_lid);
+        let mut peer_sender = MediaPipeline::new(&MediaPipelineParams {
+            call_key: &call_key,
+            self_lid: &peer_lid,
+            peer_lid: &self_lid,
+            ssrc: ssrc::derive_wasm_participant_ssrc(
+                &call_id,
+                &peer_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            ),
+            samples_per_packet: 50,
+            warp_mi_tag_len: 4,
+        })
+        .unwrap();
+        assert!(peer_sender.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA));
+        peer_sender.set_audio_mlow_profile(false);
+        let inbound = peer_sender.protect_audio(&app_data::encode_reaction(3, "🔥").unwrap());
+        engine.handle_input(20, Input::RelayPacket(&inbound));
+        let _ = drain(&mut engine);
+
+        // Promote without rotating epoch; sequence, tx counter, retries, and watermark must carry over.
+        engine.apply_group_update(30, &update).expect("promotion");
+        let _ = drain(&mut engine);
+        let group = engine.group.as_ref().expect("group state");
+        assert_eq!(group.reaction_transaction, 1);
+        assert_eq!(group.pending_reactions.len(), 1);
+        assert_eq!(
+            group
+                .reaction_last_seen
+                .get(&peer_id)
+                .map(|w| (w.pid, w.transaction_id)),
+            Some((Some(2), 3))
+        );
+
+        engine.send_group_reaction(40, "👏").unwrap();
+        let second_tx = drain(&mut engine)
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Transmit(p) => Some(p),
+                _ => None,
+            })
+            .expect("post-promotion packet");
+        let second_header = parse_rtp_header(&second_tx).expect("second header");
+        assert!(second_header.sequence_number > first_header.sequence_number);
     }
 
     #[test]
