@@ -8,20 +8,15 @@
 //! - LID -> Entry (for getting phone number from LID)
 //! - Phone Number -> Entry (for getting LID from phone number)
 //!
-//! When multiple LIDs exist for the same phone number (rare), the most recent one
-//! (by `created_at` timestamp) is considered "current".
-//!
-//! Both maps are unbounded by default and never expire. WA Web
-//! (`WAWebLidPnCache`) uses plain `Map`s, so a mapping learned at startup or
-//! via usync stays available for every subsequent Signal-address resolution.
-//! A custom `CacheEntryConfig` can impose a capacity bound if memory pressure
-//! requires it, accepting the trade-off that capacity-LRU eviction silently
-//! downgrades Signal addresses to `@c.us`.
+//! When multiple LIDs exist for one phone number, the most recent
+//! (`created_at`) is "current". Both maps are unbounded and never expire
+//! by default, like WA Web's plain `Map`s; a capacity bound trades memory
+//! for LRU eviction silently downgrading Signal addresses to `@c.us`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use wacore_binary::CompactString;
 
@@ -286,49 +281,32 @@ impl wacore::stats::HeapSize for CachedMapping {
 ///
 /// The cache is thread-safe and can be shared across async tasks.
 pub struct LidPnCache {
-    /// LID -> Entry mapping. `Arc` so the hot `get_*` lookups clone a refcount,
-    /// not the entry's strings; only the owned-`LidPnEntry` accessors deep-clone.
-    /// Keys are `Arc<str>` sharing the entry's own allocations — each identifier
-    /// is stored once per mapping, not once as key and again inside the entry
-    /// (this cache is unbounded by design, so per-entry bytes compound).
+    /// LID -> Entry; `Arc` values and `Arc<str>` keys share the entry's
+    /// allocations so each identifier is stored once per mapping.
     lid_to_entry: TypedCache<Arc<str>, Arc<CachedMapping>>,
     /// Phone number -> Entry mapping (stores the most recent LID for that PN)
     pn_to_entry: TypedCache<Arc<str>, Arc<CachedMapping>>,
-    /// Serializes mapping writers. Reads remain lock-free; the guard exists so
-    /// an authoritative device refresh can compare topology and publish its
-    /// mappings plus registry snapshot without a concurrent writer slipping
-    /// between those steps.
+    /// Serializes mapping writers; reads remain lock-free.
     mutation: async_lock::Mutex<()>,
     #[cfg(test)]
     mutation_waiters: std::sync::atomic::AtomicUsize,
-    // This instance's startup writes break bootstrap ties. Retained external
-    // cache rows carry no such provenance. Drop this state
-    // after bootstrap; ordinary learning never grows a permanent shadow index.
-    // Allocate the two map headers only on the first live startup write, so
-    // clients without one do not retain their fixed cost for their lifetime.
+    // Startup writes break bootstrap ties; dropped after bootstrap, and
+    // allocated only on the first live startup write.
     startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
     startup_finished: AtomicBool,
     pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
-    /// Device-topology tracker (attached by Client construction): a mapping
-    /// change alters which canonical record either key resolves to, so adds
-    /// record both identifiers. Recording lives here, at the write
-    /// chokepoint, so callers cannot forget it.
+    /// Device-topology tracker; adds record both identifiers here, at the
+    /// write chokepoint, so callers cannot forget it.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
-    /// Contact hash -> LID, for the `<devices>` `<update hash>` notification
-    /// whose 3-byte hash is the only identifier it carries. Both sides of a pair
-    /// are indexed because the hashed id is LID-namespaced only for migrated
-    /// contacts, and both resolve to the LID. Always in-process: derived state
-    /// each process rebuilds from its own warm-up. A 3-byte hash collides for
-    /// ~1 pair in a few thousand contacts, where the newest write wins.
+    /// Contact hash -> LID for `<devices>` hash updates; both pair sides
+    /// indexed, always in-process derived state, newest write wins collisions.
     contact_hash_to_lid: TypedCache<u32, Arc<str>>,
-    /// PN -> the pair this process durably persisted for it, plus its
-    /// registry-move status. Lets the learn hot path skip a re-persist
-    /// without swallowing the first live persist of a mapping an
-    /// offline replay only warmed in memory. Keyed by the pair so a
-    /// remap (or a stale detached write that marks late) only matches
-    /// its own LID, never a newer un-persisted one. In-memory only;
-    /// mappings loaded from persistent storage are marked during warm-up.
+    /// PN -> pair this process durably persisted, plus registry-move status,
+    /// so the learn path can skip re-persists. In-memory only.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
+    /// Bumped when a mutation guard that changed a direction drops, after
+    /// the write is visible; always available, unlike identity continuity.
+    mutation_generation: AtomicU64,
 }
 
 /// What [`LidPnCache::memory_stats`] reports: one figure per internal map.
@@ -344,9 +322,33 @@ pub struct LidPnMemory {
     pub persisted: wacore::stats::CollectionStats,
 }
 
-/// Proof that LID/PN mapping mutations are serialized.
+/// Proof that LID/PN mapping mutations are serialized. A guard that
+/// changed a direction bumps the cache generation on drop, after the
+/// write is visible, so a reader can validate a pair it read earlier
+/// without rereading the cache under this lock.
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
+    generation: &'a AtomicU64,
+    dirty: std::cell::Cell<bool>,
+}
+impl LidPnMutationGuard<'_> {
+    fn new(guard: async_lock::MutexGuard<'_, ()>, generation: &AtomicU64) -> Self {
+        Self {
+            _guard: guard,
+            generation,
+            dirty: std::cell::Cell::new(false),
+        }
+    }
+    pub(crate) fn mark_write(&self) {
+        self.dirty.set(true);
+    }
+}
+impl Drop for LidPnMutationGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty.get() {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -391,11 +393,8 @@ impl LidPnCache {
         Self::with_config(&CacheConfig::default().lid_pn_cache, None)
     }
 
-    /// Create a new cache with custom configuration (uses time_to_idle semantics
-    /// when a timeout is set; default config has none).
-    ///
-    /// When `store` is `Some`, both internal maps use the custom backend.
-    /// When `store` is `None`, both maps use in-process caches.
+    /// Create a cache with custom configuration; `store` backs both maps
+    /// when present, otherwise they are in-process.
     pub fn with_config(
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
@@ -413,6 +412,7 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
                 pn_to_entry: TypedCache::from_store(s, NS_PN, config.timeout),
                 mutation: async_lock::Mutex::new(()),
+                mutation_generation: AtomicU64::new(0),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
@@ -428,6 +428,7 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_local(config.build_with_tti()),
                 pn_to_entry: TypedCache::from_local(config.build_with_tti()),
                 mutation: async_lock::Mutex::new(()),
+                mutation_generation: AtomicU64::new(0),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
@@ -507,7 +508,7 @@ impl LidPnCache {
             Waiter(&self.mutation_waiters)
         };
         let guard = self.mutation.lock().await;
-        LidPnMutationGuard { _guard: guard }
+        LidPnMutationGuard::new(guard, &self.mutation_generation)
     }
 
     #[cfg(test)]
@@ -515,22 +516,22 @@ impl LidPnCache {
         self.mutation_waiters.load(Ordering::Acquire)
     }
 
-    /// Current mapping write generation, folded into the already
-    /// allocated identity-continuity counter: guarded writes that
-    /// change a direction (and `clear`) increment it before any
-    /// direction becomes visible. This is only a coarse hint for
-    /// multi-lookup readers; freshness comes from re-resolving the
-    /// mappings they read, because capacity or TTL eviction inside
-    /// the maps does not bump it. Unavailable continuity reports a
-    /// constant maximum, leaving re-resolution as the only signal.
+    /// Identity-continuity write generation: a coarse hint only, bumped
+    /// before directions are visible and constant when continuity is
+    /// unavailable; freshness comes from re-resolving mappings.
     pub(crate) fn mapping_generation(&self) -> u64 {
         self.identity_continuity.write_generation()
+    }
+    /// Direction-write generation, bumped on guard drop after the write
+    /// is visible; validates a pair read before the guard was taken.
+    pub(crate) fn mutation_generation(&self) -> u64 {
+        self.mutation_generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()
-            .map(|guard| LidPnMutationGuard { _guard: guard })
+            .map(|guard| LidPnMutationGuard::new(guard, &self.mutation_generation))
     }
 
     #[cfg(test)]
@@ -540,14 +541,16 @@ impl LidPnCache {
 
     #[cfg(test)]
     pub(crate) async fn evict_reverse_for_tests(&self, lid: &str) {
-        let _guard = self.lock_mutation().await;
+        let guard = self.lock_mutation().await;
+        guard.mark_write();
         let _change = self.identity_continuity.changing([lid]);
         self.lid_to_entry.invalidate(lid).await;
     }
 
     #[cfg(test)]
     pub(crate) async fn evict_forward_for_tests(&self, pn: &str) {
-        let _guard = self.lock_mutation().await;
+        let guard = self.lock_mutation().await;
+        guard.mark_write();
         let _change = self.identity_continuity.changing([pn]);
         self.pn_to_entry.invalidate(pn).await;
     }
@@ -564,15 +567,9 @@ impl LidPnCache {
         .collect()
     }
 
-    /// Approximate entry counts plus estimated retained bytes for the LID and
-    /// PN maps. Bytes are `0` when backed by a custom store (entries live
-    /// outside this process).
-    ///
-    /// `add()` stores the same `Arc<CachedMapping>` under both directions, so the
-    /// payload is attributed to the LID map; the PN side counts only entries
-    /// the LID map no longer holds (transient eviction asymmetry), keeping
-    /// every entry counted exactly once. `Arc<T>`'s `HeapSize` already
-    /// includes `size_of::<CachedMapping>()`.
+    /// Entry counts plus estimated retained bytes per map (bytes `0` for a
+    /// custom store). The shared `Arc<CachedMapping>` payload is attributed
+    /// to the LID map so every entry is counted exactly once.
     #[inline(never)]
     pub async fn memory_stats(&self) -> LidPnMemory {
         use wacore::stats::HeapSize;
@@ -841,14 +838,8 @@ impl LidPnCache {
         self.pn_to_entry.get(phone).await.map(|e| e.to_entry())
     }
 
-    /// Add or update a mapping in the cache.
-    ///
-    /// For the LID -> Entry map, this always updates.
-    /// For the PN -> Entry map, this only updates if the new entry has a
-    /// newer or equal `created_at` timestamp (matching WhatsApp Web behavior).
-    ///
-    /// The writer guard keeps the get-then-insert sequence ordered within this
-    /// client, including when the cache uses an external backend.
+    /// Add or update a mapping: LID direction always, PN direction only
+    /// for newer-or-equal `created_at` (WA Web behavior), under the guard.
     pub async fn add(&self, entry: &LidPnEntry) {
         let guard = self.lock_mutation().await;
         self.add_guarded(entry, &guard).await;
@@ -867,7 +858,7 @@ impl LidPnCache {
     async fn add_guarded_impl(
         &self,
         entry: &LidPnEntry,
-        _guard: &LidPnMutationGuard<'_>,
+        guard: &LidPnMutationGuard<'_>,
         write: MappingWrite,
     ) {
         let (write_lid, live_pn_created_at, record_topology) = match write {
@@ -918,6 +909,9 @@ impl LidPnCache {
                 .as_ref()
                 .is_none_or(|existing| existing.lid != entry.lid);
         let mapping_changed = reverse_changed || forward_changed;
+        if mapping_changed {
+            guard.mark_write();
+        }
         // A durable marker belongs to the current reciprocal pair. Rebinding
         // either direction must revoke it before publishing the new cache row,
         // otherwise a concurrent relearn could return before its backend ACK.
@@ -1273,7 +1267,8 @@ impl LidPnCache {
     /// `invalidate_all` which is fire-and-forget).
     #[cfg_attr(not(any(test, feature = "bench-harness")), allow(dead_code))]
     pub async fn clear(&self) {
-        let _guard = self.lock_mutation().await;
+        let guard = self.lock_mutation().await;
+        guard.mark_write();
         let _identity_change = self.identity_continuity.changing([]);
         self.lid_to_entry.clear().await;
         self.pn_to_entry.clear().await;

@@ -75,12 +75,13 @@ impl Client {
     /// move the account to another alias between the anchor check and
     /// committing the session. Only a reciprocal alias can carry the anchor,
     /// so a stale forward mapping left by a number change does not make the
-    /// install wait on another account's lock. The pair is re-resolved under
-    /// the guard, as device-list publication does: the mapping generation is
-    /// only a coarse hint (writers bump it before either direction is
-    /// visible, and bounded/custom caches report a constant), so it cannot
-    /// validate the pair. The returned alias binds the anchor check to the
-    /// locked pair, reading only identity slots.
+    /// install wait on another account's lock. The pair is validated by the
+    /// cache's direction-write generation, sampled before the alias read
+    /// and rechecked under the guard: a writer that changed a direction
+    /// bumps it on guard drop, after the write is visible, in every cache
+    /// configuration. No cache read runs under the guard, so a custom
+    /// store callback cannot deadlock learning a mapping through it. The
+    /// returned alias binds the anchor check to the locked pair.
     pub(crate) async fn lock_companion_anchor<'a>(
         &'a self,
         jid: &Jid,
@@ -94,13 +95,14 @@ impl Client {
         }
         let account = wacore::types::jid::adv_account_jid(jid);
         loop {
+            let generation = self.lid_pn_cache.mutation_generation();
             let alias = self.reciprocal_identity_alias(&account).await;
             let mut slots = vec![account.clone()];
             slots.extend(alias.iter().map(wacore::types::jid::adv_account_jid));
             slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             let guards = self.session_guards_for(&slots).await;
             let mapping = self.lid_pn_cache.lock_mutation().await;
-            if self.reciprocal_identity_alias(&account).await == alias {
+            if self.lid_pn_cache.mutation_generation() == generation {
                 return (guards, Some(mapping), alias);
             }
         }
