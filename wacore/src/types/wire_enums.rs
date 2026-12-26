@@ -216,4 +216,3 @@ pub enum GroupParticipantType {
     #[wire = "participant"]
     Participant,
 }
-
