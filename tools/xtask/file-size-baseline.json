@@ -55,7 +55,7 @@
     "src/handlers/call.rs": 5860,
     "src/handlers/ib.rs": 2451,
     "src/handlers/message.rs": 1421,
-    "src/handlers/notification/device.rs": 997,
+    "src/handlers/notification/device.rs": 962,
     "src/handlers/notification/durability_tests.rs": 5957,
     "src/handlers/notification/groups.rs": 3923,
     "src/handlers/notification/mod.rs": 3081,
