@@ -502,7 +502,6 @@ impl crate::stats::HeapSize for GroupRoutingInfo {
 /// Account -> alias primary locked with it, captured when the locks were
 /// taken; validation binds to that alias instead of re-resolving it.
 pub type AnchorBindings = Vec<(Jid, Option<Jid>)>;
-type AnchorSlice = [(Jid, Option<Jid>)];
 
 /// Opaque RAII holder for per-device session locks held across a fan-out;
 /// clones share ownership, releasing after the last chunk drops.
@@ -513,7 +512,7 @@ pub struct SessionLockGuard {
     #[allow(dead_code)]
     holder: Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
     /// Account -> alias locked with it; validation binds to that alias.
-    anchors: Option<Arc<AnchorSlice>>,
+    anchors: Option<Arc<HashMap<Jid, Option<Jid>>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -544,9 +543,15 @@ impl SessionLockGuard {
         holder: Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
         anchors: AnchorBindings,
     ) -> Self {
+        // First binding wins, as the linear scan this replaces did;
+        // keyed lookup keeps fan-out validation off the O(n^2) path.
+        let mut keyed = HashMap::with_capacity(anchors.len());
+        for (account, alias) in anchors {
+            keyed.entry(account).or_insert(alias);
+        }
         Self {
             holder,
-            anchors: (!anchors.is_empty()).then(|| anchors.into()),
+            anchors: (!keyed.is_empty()).then(|| Arc::new(keyed)),
         }
     }
     /// No locks held; caller serializes pairwise session access itself.
@@ -554,13 +559,7 @@ impl SessionLockGuard {
         Self::new(None, Vec::new())
     }
     pub fn hold(guards: Box<dyn crate::sync_marker::MaybeSendSync>) -> Self {
-        Self::hold_with_anchors(guards, Vec::new())
-    }
-    pub fn hold_with_anchors(
-        guards: Box<dyn crate::sync_marker::MaybeSendSync>,
-        anchors: AnchorBindings,
-    ) -> Self {
-        Self::new(Some(guards.into()), anchors)
+        Self::new(Some(guards.into()), Vec::new())
     }
     pub fn with_anchors(anchors: AnchorBindings) -> Self {
         Self::new(None, anchors)
@@ -576,11 +575,7 @@ impl SessionLockGuard {
     }
     /// Alias locked for `account`: outer `None` unbound, inner the alias.
     pub fn anchor_alias(&self, account: &Jid) -> Option<Option<&Jid>> {
-        self.anchors
-            .as_deref()?
-            .iter()
-            .find(|(b, _)| b == account)
-            .map(|(_, a)| a.as_ref())
+        self.anchors.as_deref()?.get(account).map(Option::as_ref)
     }
 }
 

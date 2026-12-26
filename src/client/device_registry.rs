@@ -844,6 +844,8 @@ impl Client {
             && devices
                 .iter()
                 .all(|device| device.server.is_pn_family() && device.user == to.user)
+            && self.pair_verdict(&to.user, &recipient_bare.user).await
+                == crate::client::PairVerdict::Current
         {
             // Roster still keyed by PN (migration pending): align its
             // devices to the LID wire namespace.

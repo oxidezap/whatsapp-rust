@@ -18,7 +18,11 @@ use wacore::store::traits::{LidPnMappingEntry, SignalStore};
 use wacore_binary::Jid;
 
 use super::Client;
+
+mod pair_verdict;
+
 use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+pub(crate) use pair_verdict::PairVerdict;
 
 /// Failure while recording or persisting LID and phone-number mappings.
 #[derive(thiserror::Error)]
@@ -1094,20 +1098,22 @@ impl Client {
             // overwritten by resuming an old pair, however it was
             // cached. A failed remap write retries on its next live
             // learn, not through a send's resume.
-            let lid_row = self
+            let Ok(lid_row) = self
                 .persistence_manager
                 .backend()
                 .get_lid_mapping(lid)
                 .await
-                .ok()
-                .flatten();
-            let pn_row = self
+            else {
+                return Ok(PersistedMappingBatch::default());
+            };
+            let Ok(pn_row) = self
                 .persistence_manager
                 .backend()
                 .get_pn_mapping(phone)
                 .await
-                .ok()
-                .flatten();
+            else {
+                return Ok(PersistedMappingBatch::default());
+            };
             // A LID row naming this phone confirms the pair; a PN row
             // naming another LID at a tied timestamp does not block it.
             let lid_confirms = lid_row.as_ref().is_some_and(|row| {
@@ -1578,28 +1584,20 @@ impl Client {
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
-            if to.server.is_pn_family()
+            if resolved.server.is_pn_family()
                 && let Ok(Some(entry)) = self
                     .persistence_manager
                     .backend()
                     .get_pn_mapping(&to.user)
                     .await
-                && (resolved.server.is_pn_family()
-                    || (entry.lid != resolved.user.as_str()
-                        && self
-                            .lid_pn_cache
-                            .get_entry(&to.user, false)
-                            .await
-                            .is_some_and(|cached| entry.updated_at > cached.created_at)))
             {
-                // Retired caller phone, or durable evidence newer than
-                // the cached pair: address the durable LID, in the
-                // caller's hosting namespace. Read-only: cold
-                // resolution owns recording and migrating the pair.
+                // Retired caller phone: durable pair names the stable
+                // LID, in the caller's hosting namespace. Read-only:
+                // cold resolution owns recording and migrating it.
                 return Jid::new(
                     &entry.lid,
                     wacore_binary::Server::Lid
-                        .with_hosting(to.server == wacore_binary::Server::Hosted),
+                        .with_hosting(resolved.server == wacore_binary::Server::Hosted),
                 );
             }
             return resolved.into_non_ad();
@@ -2273,12 +2271,17 @@ impl Client {
                 }
             }
 
+            // Discovery proves the standard pair only; the hosted
+            // sibling is a distinct namespace and never inherits
+            // that proof for a continuity-preserving identity move.
             let known_primary_alias = device_id == 0
                 && from.server.is_pn_family()
                 && to.server.is_lid_family()
-                && (discovery
-                    || (self
-                        .lid_pn_cache
+                && if discovery {
+                    from.server == wacore_binary::Server::Pn
+                        && to.server == wacore_binary::Server::Lid
+                } else {
+                    self.lid_pn_cache
                         .get_current_lid(&from.user)
                         .await
                         .as_deref()
@@ -2288,7 +2291,8 @@ impl Client {
                             .get_phone_number(&to.user)
                             .await
                             .as_deref()
-                            == Some(from.user.as_str())));
+                            == Some(from.user.as_str())
+                };
 
             // Identity uses LID-wins (the inverse of session). For the same
             // physical device the identity_key is stable across PN/LID, so

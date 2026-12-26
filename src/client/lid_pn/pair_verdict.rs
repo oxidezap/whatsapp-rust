@@ -1,0 +1,122 @@
+//! Cache-versus-durable precedence verdict for PN/LID pairs.
+
+use super::Client;
+
+/// Cache-versus-durable precedence for one PN/LID pair; see
+/// [`Client::pair_verdict`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PairVerdict {
+    Current,
+    Superseded { lid: String },
+    Conflict,
+    Absent,
+    Unknown,
+}
+
+impl Client {
+    /// The single cache-versus-durable precedence verdict for a
+    /// PN/LID pair. Both cache directions and both durable rows are
+    /// read overlapped; consumers act on the verdict instead of
+    /// re-deriving precedence from one direction. A durable PN row
+    /// naming another LID supersedes only when strictly newer than
+    /// the cached pair; any conflicting owner vetoes; a read error
+    /// is `Unknown`, never absence.
+    pub(crate) async fn pair_verdict(&self, pn: &str, lid: &str) -> PairVerdict {
+        let backend = self.persistence_manager.backend();
+        let (cached, reverse, by_pn, by_lid) = futures::join!(
+            self.lid_pn_cache.get_entry_by_phone(pn),
+            self.lid_pn_cache.get_phone_number(lid),
+            backend.get_pn_mapping(pn),
+            backend.get_lid_mapping(lid),
+        );
+        let (by_pn, by_lid) = match (by_pn, by_lid) {
+            (Ok(by_pn), Ok(by_lid)) => (by_pn, by_lid),
+            _ => return PairVerdict::Unknown,
+        };
+        if reverse.as_deref().is_some_and(|owner| owner != pn)
+            || by_lid
+                .as_ref()
+                .is_some_and(|row| row.lid != lid || row.phone_number != pn)
+        {
+            return PairVerdict::Conflict;
+        }
+        if let Some(row) = &by_pn
+            && row.lid != lid
+        {
+            return match &cached {
+                Some(entry) if entry.lid.as_ref() == lid && row.updated_at <= entry.created_at => {
+                    PairVerdict::Current
+                }
+                _ => PairVerdict::Superseded {
+                    lid: row.lid.clone(),
+                },
+            };
+        }
+        let cache_current = cached
+            .as_ref()
+            .is_some_and(|entry| entry.lid.as_ref() == lid)
+            && reverse.as_deref() == Some(pn);
+        let durable_current = by_pn
+            .as_ref()
+            .is_some_and(|row| row.lid == lid && row.phone_number == pn)
+            || by_lid.is_some();
+        if cache_current || durable_current {
+            PairVerdict::Current
+        } else if cached.is_none() && reverse.is_none() && by_pn.is_none() {
+            PairVerdict::Absent
+        } else {
+            PairVerdict::Conflict
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lid_pn_cache::LearningSource;
+    use crate::test_utils::create_test_client;
+    use wacore::store::traits::LidPnMappingEntry;
+
+    /// Precedence verdict cycle, repeated: absent, current after a
+    /// learn, superseded by a strictly newer durable row, current
+    /// again after adopting it. An older durable row never
+    /// supersedes, and a conflicting reverse owner vetoes.
+    #[tokio::test]
+    async fn pair_verdict_cycle_repeats() {
+        let client = create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let pn = "15555550130";
+        let mut current = "100000000000130";
+        assert_eq!(client.pair_verdict(pn, current).await, PairVerdict::Absent);
+        for (next, updated_at) in [
+            ("100000000000131", i64::MAX - 1),
+            ("100000000000132", i64::MAX),
+        ] {
+            client
+                .add_lid_pn_mapping(current, pn, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(client.pair_verdict(pn, current).await, PairVerdict::Current);
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: next.into(),
+                    phone_number: pn.into(),
+                    created_at: updated_at,
+                    updated_at,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                client.pair_verdict(pn, current).await,
+                PairVerdict::Superseded { lid: next.into() }
+            );
+            client
+                .add_lid_pn_mapping(next, pn, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(client.pair_verdict(pn, next).await, PairVerdict::Current);
+            current = next;
+        }
+    }
+}

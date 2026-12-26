@@ -6098,7 +6098,14 @@ impl Client {
                 };
                 match entry {
                     Ok(Some(entry)) => Some((entry.lid.into(), false, true)),
-                    _ => None,
+                    Ok(None) => None,
+                    Err(e) => {
+                        // Not absence: the cold query below re-resolves
+                        // from the server instead of trusting a failed
+                        // durable read as an unmapped peer.
+                        log::warn!("Durable LID lookup for {} failed: {e:?}", to.observe());
+                        None
+                    }
                 }
             }
         };
@@ -6109,44 +6116,94 @@ impl Client {
                     Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
                 ));
             }
-            Some((lid, persisted, migration_pending)) if !persisted || migration_pending => {
-                // Mapping landed but its discovery migration
-                // is still pending (skipped or interrupted
-                // under a retired scope, or failed
-                // transiently), or the mapping itself is not
-                // durable yet. Resume under this send's scope
-                // instead of treating the hit as fully
-                // learned. Admission is nonblocking and the
-                // worker revalidates that the pair is still
-                // current and reciprocal, so a send never
-                // queues behind another learn and a stale
-                // alias is never replayed over a newer
-                // mapping; unfinished work stays pending for
-                // the next send. The wait races retirement
-                // like the cold query; the detached worker
-                // keeps running.
-                let resume = self
-                    .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
-                    .fuse();
-                futures::pin_mut!(resume);
-                let outcome = futures::select_biased! {
+            Some((lid, persisted, migration_pending)) => {
+                if !persisted || migration_pending {
+                    // Mapping landed but its discovery migration
+                    // is still pending (skipped or interrupted
+                    // under a retired scope, or failed
+                    // transiently), or the mapping itself is not
+                    // durable yet. Resume under this send's scope
+                    // instead of treating the hit as fully
+                    // learned. Admission is nonblocking and the
+                    // worker revalidates that the pair is still
+                    // current and reciprocal, so a send never
+                    // queues behind another learn and a stale
+                    // alias is never replayed over a newer
+                    // mapping; unfinished work stays pending for
+                    // the next send. The wait races retirement
+                    // like the cold query; the detached worker
+                    // keeps running.
+                    let resume = self
+                        .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
+                        .fuse();
+                    futures::pin_mut!(resume);
+                    let outcome = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                            return Err(error);
+                        }
+                        outcome = resume.as_mut() => outcome,
+                    };
+                    match outcome {
+                        Ok(()) => {}
+                        Err(crate::client::ScopedLearnError::Stale) => {
+                            return Err(ClientError::StaleConnectionGeneration.into());
+                        }
+                        Err(crate::client::ScopedLearnError::Learn(e)) => {
+                            log::warn!(
+                                "Failed to resume LID migration for {}: {e:?}",
+                                to.observe()
+                            );
+                        }
+                    }
+                    self.ensure_cold_lid_scope_ref_current(&scope)?;
+                }
+                // One precedence verdict for every cached hit,
+                // persisted or not: a strictly newer durable pair
+                // is adopted scoped (record + migrate), because a
+                // resume-only repair refuses to replace the cached
+                // pair and the wire would keep the retired LID.
+                // Unknown/Conflict keep the cached pair, which is
+                // the namespace sessions and roster already use.
+                let verdict = self.pair_verdict(&to.user, &lid).fuse();
+                futures::pin_mut!(verdict);
+                let verdict = futures::select_biased! {
                     error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
                         return Err(error);
                     }
-                    outcome = resume.as_mut() => outcome,
+                    verdict = verdict.as_mut() => verdict,
                 };
-                match outcome {
-                    Ok(()) => {}
-                    Err(crate::client::ScopedLearnError::Stale) => {
-                        return Err(ClientError::StaleConnectionGeneration.into());
-                    }
-                    Err(crate::client::ScopedLearnError::Learn(e)) => {
-                        log::warn!("Failed to resume LID migration for {}: {e:?}", to.observe());
-                    }
-                }
                 self.ensure_cold_lid_scope_ref_current(&scope)?;
+                if let crate::client::PairVerdict::Superseded { lid: newer } = verdict {
+                    let learn = self
+                        .add_lid_pn_mapping_scoped(
+                            &newer,
+                            &to.user,
+                            wacore::types::LearningSource::Usync,
+                            scope.to_owned(),
+                        )
+                        .fuse();
+                    futures::pin_mut!(learn);
+                    let outcome = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                            return Err(error);
+                        }
+                        outcome = learn.as_mut() => outcome,
+                    };
+                    match outcome {
+                        Ok(()) => {}
+                        Err(crate::client::ScopedLearnError::Stale) => {
+                            return Err(ClientError::StaleConnectionGeneration.into());
+                        }
+                        Err(crate::client::ScopedLearnError::Learn(e)) => {
+                            log::warn!(
+                                "Failed to adopt durable LID mapping for {}: {e:?}",
+                                to.observe()
+                            );
+                        }
+                    }
+                    self.ensure_cold_lid_scope_ref_current(&scope)?;
+                }
             }
-            Some(_) => {}
         }
         Ok(None)
     }
