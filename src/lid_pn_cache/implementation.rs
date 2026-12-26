@@ -1,22 +1,13 @@
-//! LID-PN (Linked ID to Phone Number) Cache
-//!
-//! This module implements a cache for mapping between WhatsApp's Linked IDs (LIDs)
-//! and phone numbers. The cache is used for Signal address resolution - WhatsApp Web
-//! uses LID-based addresses for Signal sessions when available.
-//!
-//! The cache maintains bidirectional mappings:
-//! - LID -> Entry (for getting phone number from LID)
-//! - Phone Number -> Entry (for getting LID from phone number)
-//!
-//! When multiple LIDs exist for one phone number, the most recent
-//! (`created_at`) is "current". Both maps are unbounded and never expire
-//! by default, like WA Web's plain `Map`s; a capacity bound trades memory
-//! for LRU eviction silently downgrading Signal addresses to `@c.us`.
+//! Bidirectional LID/phone-number mapping cache for Signal address
+//! resolution. The most recent (`created_at`) LID for a phone number is
+//! "current"; both maps are unbounded and never expire by default, like
+//! WA Web's plain `Map`s (a capacity bound trades memory for LRU eviction
+//! silently downgrading Signal addresses to `@c.us`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use wacore_binary::CompactString;
 
@@ -273,13 +264,8 @@ impl wacore::stats::HeapSize for CachedMapping {
     }
 }
 
-/// Cache for LID to Phone Number mappings.
-///
-/// This cache maintains bidirectional mappings between LIDs and phone numbers,
-/// similar to WhatsApp Web's LidPnCache class. It provides fast lookups for
-/// Signal address resolution.
-///
-/// The cache is thread-safe and can be shared across async tasks.
+/// Bidirectional LID/phone-number cache, like WA Web's `LidPnCache`.
+/// Thread-safe; shareable across async tasks.
 pub struct LidPnCache {
     /// LID -> Entry; `Arc` values and `Arc<str>` keys share the entry's
     /// allocations so each identifier is stored once per mapping.
@@ -306,7 +292,7 @@ pub struct LidPnCache {
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
     /// Bumped when a mutation guard that changed a direction drops, after
     /// the write is visible; always available, unlike identity continuity.
-    mutation_generation: AtomicU64,
+    mutation_generation: portable_atomic::AtomicU64,
 }
 
 /// What [`LidPnCache::memory_stats`] reports: one figure per internal map.
@@ -328,11 +314,14 @@ pub struct LidPnMemory {
 /// without rereading the cache under this lock.
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
-    generation: &'a AtomicU64,
+    generation: &'a portable_atomic::AtomicU64,
     dirty: AtomicBool,
 }
 impl<'a> LidPnMutationGuard<'a> {
-    fn new(guard: async_lock::MutexGuard<'a, ()>, generation: &'a AtomicU64) -> Self {
+    fn new(
+        guard: async_lock::MutexGuard<'a, ()>,
+        generation: &'a portable_atomic::AtomicU64,
+    ) -> Self {
         Self {
             _guard: guard,
             generation,
@@ -412,7 +401,7 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
                 pn_to_entry: TypedCache::from_store(s, NS_PN, config.timeout),
                 mutation: async_lock::Mutex::new(()),
-                mutation_generation: AtomicU64::new(0),
+                mutation_generation: portable_atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
@@ -428,7 +417,7 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_local(config.build_with_tti()),
                 pn_to_entry: TypedCache::from_local(config.build_with_tti()),
                 mutation: async_lock::Mutex::new(()),
-                mutation_generation: AtomicU64::new(0),
+                mutation_generation: portable_atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
@@ -482,9 +471,7 @@ impl LidPnCache {
         }
     }
 
-    /// Attach the device-topology tracker. Mapping writes before the attach
-    /// (none in practice: Client construction attaches before warm-up) are
-    /// simply not scoped.
+    /// Attach the device-topology tracker; earlier writes are not scoped.
     pub(crate) fn attach_topology(
         &self,
         topology: Arc<crate::client::device_topology::DeviceTopology>,
@@ -810,22 +797,38 @@ impl LidPnCache {
     }
 
     /// The phone number for `lid` only when the pair is reciprocal in one
-    /// snapshot. A stale reverse row can survive a phone number remap
-    /// (`lid -> pn` kept after `pn -> newer lid`), and converting through it
-    /// would re-derive the newer LID for a different account. The mutation
-    /// guard excludes local writers between the two lookups.
+    /// snapshot: a stale reverse row surviving a remap must not convert.
+    /// Optimistic, validated by the direction-write generation, so no
+    /// cache read runs under the mutation mutex a custom store callback
+    /// could deadlock learning a mapping through.
     pub(crate) async fn reciprocal_phone_number(&self, lid: &str) -> Option<CompactString> {
-        let _guard = self.lock_mutation().await;
-        let pn = self.get_phone_number_compact(lid).await?;
-        (self.get_current_lid(&pn).await.as_deref() == Some(lid)).then_some(pn)
+        loop {
+            let generation = self.mutation_generation();
+            let pn = self.get_phone_number_compact(lid).await;
+            let reciprocal = match &pn {
+                Some(pn) => self.get_current_lid(pn).await.as_deref() == Some(lid),
+                None => false,
+            };
+            if self.mutation_generation() == generation {
+                return pn.filter(|_| reciprocal);
+            }
+        }
     }
 
     /// The LID for `phone` only when the pair is reciprocal in one snapshot.
     /// Mirror of [`Self::reciprocal_phone_number`].
     pub(crate) async fn reciprocal_lid(&self, phone: &str) -> Option<CompactString> {
-        let _guard = self.lock_mutation().await;
-        let lid = self.get_current_lid(phone).await?;
-        (self.get_phone_number_compact(&lid).await.as_deref() == Some(phone)).then_some(lid)
+        loop {
+            let generation = self.mutation_generation();
+            let lid = self.get_current_lid(phone).await;
+            let reciprocal = match &lid {
+                Some(lid) => self.get_phone_number_compact(lid).await.as_deref() == Some(phone),
+                None => false,
+            };
+            if self.mutation_generation() == generation {
+                return lid.filter(|_| reciprocal);
+            }
+        }
     }
 
     /// Get the full entry for a LID.
