@@ -6459,18 +6459,11 @@ impl Client {
                     }
                 }
             };
-            // An answered LID lookup with no mapping leaves only a PN
-            // session to establish, and the server refuses a prekey fetch
-            // in the PN namespace. Fail typed here instead of spending
-            // that IQ. The lookup answer is re-checked against the cache
-            // because device resolution (or a concurrent send) may have
-            // learned the mapping since. Only the recipient's own devices
-            // count: own companions ride the same fan-out and resolve to
-            // LID from the pairing-time mapping, which says nothing about
-            // the recipient namespace. One sessionless recipient device
-            // (PN or hosted, both PN-family) is enough to spend the fetch.
-            // A failed lookup keeps the fallback below, and sessions for
-            // every recipient device make the ensure a no-op either way.
+            // Answered no-LID leaves only a PN session, whose prekey fetch
+            // the server refuses: fail typed instead of spending that IQ.
+            // Recheck the cache (a mapping may have been learned since) and
+            // count only recipient devices: own companions resolving to LID
+            // say nothing about the recipient namespace.
             if cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
                 && self.lid_pn_cache.get_current_lid(&to.user).await.is_none()
             {
@@ -6479,10 +6472,7 @@ impl Client {
                     if device.user != to.user || device.is_lid() {
                         continue;
                     }
-                    // A failed probe propagates instead of reading as
-                    // "session present": the store error is the more
-                    // truthful failure, and skipping the gate here would
-                    // spend the refused PN fetch anyway.
+                    // A failed probe propagates: it is not "session present".
                     if !self
                         .signal_cache
                         .has_session(&device.to_protocol_address(), &*device_snapshot.backend)
@@ -6962,8 +6952,14 @@ impl Client {
 
     /// Sorted, deduplicated session lock keys (deadlock-free order).
     pub(crate) async fn build_session_lock_keys(&self, device_jids: &[Jid]) -> Vec<Jid> {
-        let mut keys = self.resolve_encryption_jids(device_jids).await;
-        // Fence the reciprocal alias primary a bundle may anchor on too.
+        let keys = self.resolve_encryption_jids(device_jids).await;
+        self.selected_lock_keys(keys).await
+    }
+
+    /// Lock keys for already-selected encryption addresses, preserved
+    /// as-is: re-resolving could upgrade a PN address whose session the
+    /// send still uses, dropping its lock. Alias primaries are added.
+    async fn selected_lock_keys(&self, mut keys: Vec<Jid>) -> Vec<Jid> {
         let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
         for companion in &companions {
             let account = wacore::types::jid::adv_account_jid(companion);
@@ -6976,7 +6972,7 @@ impl Client {
     }
 
     async fn dm_signal_addressing(&self, encryption: Vec<Jid>) -> wacore::send::DmSignalAddressing {
-        let keys = self.build_session_lock_keys(&encryption).await;
+        let keys = self.selected_lock_keys(encryption.clone()).await;
         wacore::send::DmSignalAddressing::new(encryption, keys)
     }
 
@@ -6988,7 +6984,9 @@ impl Client {
     ) -> Vec<async_lock::MutexGuardArc<()>> {
         loop {
             let generation = self.lid_pn_cache.mutation_generation();
-            let mut keys = self.build_session_lock_keys(addressing.encryption()).await;
+            let mut keys = self
+                .selected_lock_keys(addressing.encryption().to_vec())
+                .await;
             keys.extend(addressing.lock_keys().iter().cloned());
             sort_session_lock_keys(&mut keys);
             let guards = self.session_guards_for(&keys).await;
