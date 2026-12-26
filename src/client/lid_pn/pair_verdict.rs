@@ -33,24 +33,50 @@ impl Client {
             (Ok(by_pn), Ok(by_lid)) => (by_pn, by_lid),
             _ => return PairVerdict::Unknown,
         };
+        if let Some(row) = &by_pn
+            && row.lid != lid
+        {
+            let cache_outranks = cached.as_ref().is_some_and(|entry| {
+                entry.lid.as_ref() == lid && row.updated_at <= entry.created_at
+            });
+            if cache_outranks {
+                // One-way forward evidence never proves ownership.
+                return if reverse.as_deref() == Some(pn) {
+                    PairVerdict::Current
+                } else {
+                    PairVerdict::Conflict
+                };
+            }
+            // The replacement must not overwrite another phone's
+            // pair, in either tier, before it can supersede. This
+            // also covers the old LID having been reassigned: a
+            // strictly newer durable replacement still wins.
+            let (replacement_reverse, replacement_row) = futures::join!(
+                self.lid_pn_cache.get_phone_number(&row.lid),
+                backend.get_lid_mapping(&row.lid),
+            );
+            let Ok(replacement_row) = replacement_row else {
+                return PairVerdict::Unknown;
+            };
+            if replacement_reverse
+                .as_deref()
+                .is_some_and(|owner| owner != pn)
+                || replacement_row
+                    .as_ref()
+                    .is_some_and(|owner| owner.phone_number != pn)
+            {
+                return PairVerdict::Conflict;
+            }
+            return PairVerdict::Superseded {
+                lid: row.lid.clone(),
+            };
+        }
         if reverse.as_deref().is_some_and(|owner| owner != pn)
             || by_lid
                 .as_ref()
                 .is_some_and(|row| row.lid != lid || row.phone_number != pn)
         {
             return PairVerdict::Conflict;
-        }
-        if let Some(row) = &by_pn
-            && row.lid != lid
-        {
-            return match &cached {
-                Some(entry) if entry.lid.as_ref() == lid && row.updated_at <= entry.created_at => {
-                    PairVerdict::Current
-                }
-                _ => PairVerdict::Superseded {
-                    lid: row.lid.clone(),
-                },
-            };
         }
         // A cached pair learned no earlier than the durable row
         // owns the phone number; the row does not supersede it.

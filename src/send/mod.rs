@@ -6157,13 +6157,9 @@ impl Client {
                     }
                     self.ensure_cold_lid_scope_ref_current(&scope)?;
                 }
-                // One precedence verdict for every cached hit,
-                // persisted or not: a strictly newer durable pair
-                // is adopted scoped (record + migrate), because a
-                // resume-only repair refuses to replace the cached
-                // pair and the wire would keep the retired LID.
-                // Unknown/Conflict keep the cached pair, which is
-                // the namespace sessions and roster already use.
+                // Every cached hit, persisted or not, gets the
+                // precedence verdict; adoption is scoped like the
+                // resume above.
                 let verdict = self.pair_verdict(&to.user, &lid).fuse();
                 futures::pin_mut!(verdict);
                 let verdict = futures::select_biased! {
@@ -6173,6 +6169,13 @@ impl Client {
                     verdict = verdict.as_mut() => verdict,
                 };
                 self.ensure_cold_lid_scope_ref_current(&scope)?;
+                if verdict == crate::client::PairVerdict::Unknown && !persisted {
+                    // An unvalidated storage-only pair must not
+                    // reach the wire; re-resolve from the server.
+                    return Ok(Some(
+                        Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
+                    ));
+                }
                 if let crate::client::PairVerdict::Superseded { lid: newer } = verdict {
                     let learn = self
                         .adopt_durable_lid_pn_mapping_scoped(&newer, &to.user, scope.to_owned())
