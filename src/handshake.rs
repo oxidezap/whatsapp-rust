@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wacore::noise::NoiseCipher;
 use wacore::runtime::Runtime;
 use wacore::store::DeviceCommand;
+#[cfg(test)]
+use wacore::types::byte_roles::{
+    IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
+};
 
 pub use wacore::handshake::HandshakeError as CoreHandshakeError;
 pub use wacore::handshake::NoiseCertPolicy;
@@ -99,7 +103,7 @@ pub(crate) async fn do_mobile_handshake_for_session(
         let outcome = handshake
             .receive_server_hello(&response, read_time()?)
             .map_err(HandshakeError::Mobile)?;
-        let finish = wacore::framing::encode_frame(&outcome.client_finish, None)?;
+        let finish = wacore::framing::encode_frame(outcome.client_finish.as_slice(), None)?;
         transport.send(bytes::Bytes::from(finish)).await?;
         Ok::<_, HandshakeError>((outcome, buffered))
     };
@@ -275,13 +279,13 @@ mod tests {
     use wacore::store::CachedServerCertChain;
 
     fn cached_chain(
-        leaf_key: [u8; 32],
+        leaf_key: wacore::types::byte_roles::NoiseCertKey,
         leaf_not_after: i64,
         intermediate_not_after: i64,
     ) -> CachedServerCertChain {
         CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xCC; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCC; 32]),
                 not_before: 1_700_000_000,
                 not_after: intermediate_not_after,
             },
@@ -335,7 +339,7 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_valid_cache_returns_ik() {
         let pm = paired_pm().await;
-        let pub_key = [0xAA; 32];
+        let pub_key = wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]);
         let device =
             snapshot_with_chain(&pm, cached_chain(pub_key, 1_900_000_000, 1_900_000_000)).await;
         assert_eq!(
@@ -347,8 +351,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_after_one_failure_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(
                 &device,
@@ -363,8 +374,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_expired_leaf_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_700_000_500, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_700_000_500,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(&device, 0, 1_800_000_000, NoiseCertPolicy::Strict),
             HandshakePattern::Xx
@@ -374,8 +392,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_expired_intermediate_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_700_000_500)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_700_000_500,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(&device, 0, 1_800_000_000, NoiseCertPolicy::Strict),
             HandshakePattern::Xx
@@ -385,8 +410,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_clock_before_leaf_not_before_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(&device, 0, 1_699_999_999, NoiseCertPolicy::Strict),
             HandshakePattern::Xx
@@ -396,7 +428,11 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_clock_before_intermediate_not_before_returns_xx() {
         let pm = paired_pm().await;
-        let mut chain = cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000);
+        let mut chain = cached_chain(
+            wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+            1_900_000_000,
+            1_900_000_000,
+        );
         chain.intermediate.not_before = 1_800_000_001;
         let device = snapshot_with_chain(&pm, chain).await;
         assert_eq!(
@@ -412,8 +448,15 @@ mod tests {
                 .await
                 .expect("persistence manager"),
         );
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert!(!device.is_registered(), "fresh backend must be unpaired");
         assert_eq!(
             select_pattern(&device, 0, 1_800_000_000, NoiseCertPolicy::Strict),
@@ -424,8 +467,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_bypass_ignores_valid_cache() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(
                 &device,
@@ -440,7 +490,11 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_unmarked_cache_returns_xx() {
         let pm = paired_pm().await;
-        let mut chain = cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000);
+        let mut chain = cached_chain(
+            wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+            1_900_000_000,
+            1_900_000_000,
+        );
         chain.signature_verified = false;
         let device = snapshot_with_chain(&pm, chain).await;
         assert_eq!(
@@ -607,19 +661,23 @@ mod mobile_transport_tests {
             "synthetic-sdk",
             RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
             TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-            MobileTrust::new([1; 32], *root.public_key.public_key_bytes()).unwrap(),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([1; 32]),
+                MobileNoiseRoot::from_bytes(*root.public_key.public_key_bytes()),
+            )
+            .unwrap(),
         )
         .unwrap();
         let device = pm.get_device_snapshot();
         let identity = RegistrationIdentity::from_public_keys(
-            device.identity_key.public_key.public_key_bytes(),
-            device.noise_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
+            &MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes()),
         );
         let binding = MobileSessionBinding::new(
-            *environment.binding().as_bytes(),
-            *identity.as_bytes(),
+            environment.binding().hash(),
+            identity.hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            wacore::types::byte_roles::MobileRegistrationContext::default(),
             None,
         )
         .unwrap();
@@ -980,9 +1038,10 @@ mod mobile_transport_tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let f = fixture().await;
             let device = f.pm.get_device_snapshot();
-            let expected_static = *device.noise_key.public_key.public_key_bytes();
+            let expected_static =
+                MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes());
             let identity = RegistrationIdentity::from_public_keys(
-                device.identity_key.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
                 &expected_static,
             );
             let mut props = wa::DeviceProps::default();

@@ -23,7 +23,7 @@ async fn rotate_companion_registration(client: &Arc<Client>) {
     client
         .persistence_manager
         .process_command(wacore::store::commands::DeviceCommand::SetAdvSecretKey(
-            secret,
+            wacore::types::byte_roles::AdvSecretKey::from_bytes(secret),
         ))
         .await;
     debug!(

@@ -383,12 +383,7 @@ impl MsgSecretWriteBuffer {
                 sender,
                 msg_id,
             })
-            .map(|e| {
-                wacore::store::traits::StoredMessageSecret::new(
-                    wacore::store::traits::MessageSecret::from_bytes(e.secret),
-                    Some(e.message_ts),
-                )
-            })
+            .map(|e| wacore::store::traits::StoredMessageSecret::new(e.secret, Some(e.message_ts)))
     }
 
     /// Signal the drain worker, starting it on first use.

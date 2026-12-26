@@ -7,6 +7,8 @@
 //! Node `dgram` socket (JS owns the socket; drop on overflow since VoIP is loss tolerant), and an
 //! embedded consumer could wrap a UDP `Conn`. The sans-IO `CallEngine` never touches this trait; the
 //! shell pumps `PacketReceived` events into `handle_input` and runs `Output::Transmit` via `send`.
+#[cfg(test)]
+use crate::types::byte_roles::{RelayToken, VoipAuthToken};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -219,7 +221,7 @@ impl RelayEndpointParams {
         Some(Self {
             addr,
             ice_ufrag: super::relay_parse::endpoint_ice_ufrag(&spec.auth_token, &spec.relay_token),
-            ice_pwd: String::from_utf8_lossy(&spec.integrity_key).into_owned(),
+            ice_pwd: String::from_utf8_lossy(spec.integrity_key.as_slice()).into_owned(),
         })
     }
 }
@@ -282,8 +284,8 @@ mod tests {
     use std::error::Error as _;
 
     fn spec_with_tokens(
-        relay_token: Vec<u8>,
-        auth_token: Vec<u8>,
+        relay_token: RelayToken,
+        auth_token: VoipAuthToken,
     ) -> super::super::MediaSessionSpec {
         use super::super::{
             CallDirection, MediaAudioFormat, MediaAudioIo, MediaAudioSpec, MediaSessionKey,

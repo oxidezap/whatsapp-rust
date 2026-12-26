@@ -1,6 +1,7 @@
 //! Native call builders and the shared lifecycle used by injected hosts. Signal sessions stay
 //! host-owned; media runs through the registry's selected backend. Native group extensions
 //! retain their Client access, while direct audio and video calls use the same host-neutral startup and handle.
+use wacore::types::byte_roles::CallKey;
 
 use std::future::Future;
 #[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
@@ -246,7 +247,7 @@ async fn build_direct_spec(
         key,
         &self_lid,
         &peer_lid,
-        call_key,
+        CallKey::from_vec(call_key),
         relay,
     )
     .map_err(|e| CallError::Setup(e.to_string()))?;
@@ -2192,7 +2193,7 @@ async fn publish_group_epoch_ciphertexts(
                     call_creator: &update.call_creator,
                     transaction_id: update.transaction_id,
                     device_key,
-                    device_identity: encrypted.device_identity.as_deref(),
+                    device_identity: encrypted.device_identity.as_ref(),
                 },
                 sender_role,
             )
@@ -2249,7 +2250,7 @@ async fn place_call(
     video: Option<VideoEndpoints>,
 ) -> Result<CallHandle, CallError> {
     let epoch = client.call_state().epoch();
-    let call_key = rand::random::<[u8; 32]>();
+    let call_key = CallKey::from_vec(rand::random::<[u8; 32]>().to_vec());
     let plaintext = encode_call_key(&call_key);
     let keys =
         super::direct_client::encrypt_known_call_keys(client, devices, ring_devices, &plaintext)
@@ -2262,7 +2263,7 @@ async fn place_call(
         own_lid,
         audio,
         video,
-        call_key.to_vec(),
+        call_key,
         keys,
         epoch,
     )
@@ -2271,10 +2272,10 @@ async fn place_call(
     Ok(handle)
 }
 
-fn encode_call_key(call_key: &[u8]) -> Vec<u8> {
+fn encode_call_key(call_key: &CallKey) -> Vec<u8> {
     let mut message = wa::Message::default();
     let mut call = wa::message::Call::default();
-    call.call_key = Some(call_key.to_vec());
+    call.call_key = Some(call_key.as_slice().to_vec());
     message.call = waproto::protobuf::MessageField::some(call);
     MessageUtils::encode_and_pad(&message)
 }
@@ -2307,7 +2308,7 @@ async fn start_direct_outgoing(
             "resolved call peer must be a LID user JID",
         ));
     }
-    let call_key = rand::random::<[u8; 32]>();
+    let call_key = CallKey::from_vec(rand::random::<[u8; 32]>().to_vec());
     let keys = client
         .prepare_keys(&peer, &encode_call_key(&call_key))
         .await?;
@@ -2320,7 +2321,7 @@ async fn start_direct_outgoing(
         &own_lid,
         audio,
         video,
-        call_key.to_vec(),
+        call_key,
         keys,
         epoch,
     )
@@ -2336,7 +2337,7 @@ async fn place_call_prepared(
     own_lid: &Jid,
     audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
-    call_key: Vec<u8>,
+    call_key: CallKey,
     keys: DirectCallKeys,
     epoch: u64,
 ) -> Result<CallHandle, CallError> {
@@ -2365,9 +2366,9 @@ async fn place_call_prepared(
         to: peer,
         call_creator,
         device_keys: &device_keys,
-        privacy_token: privacy_token.as_deref(),
+        privacy_token: privacy_token.as_ref(),
         capability: Some(offer_capability(video.is_some(), audio.config().format)),
-        device_identity: device_identity.as_deref(),
+        device_identity: device_identity.as_ref(),
         id: Some(&offer_stanza_id),
         // Keep the addressed `<destination>` shape for a multi-device callee even if encryption
         // failures left a single surviving key, so that key stays tied to its device.
@@ -2915,7 +2916,7 @@ pub(crate) struct PendingOutgoing {
     generation: u64,
     self_lid: String,
     peer_lid: String,
-    call_key: Vec<u8>,
+    call_key: CallKey,
     audio: AudioEndpoints,
     /// `.video()` endpoints for a video-from-the-start call; `None` for audio-only.
     video: Option<VideoEndpoints>,

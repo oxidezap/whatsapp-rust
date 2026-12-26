@@ -36,6 +36,10 @@
 //!   <count value="42"/>
 //! </iq>
 //! ```
+use crate::types::byte_roles::{
+    DeviceIdentityBytes, IdentityKeyBytes, KyberPreKeySignature, KyberPublicKey,
+    OneTimePreKeyPublicKey, PreKeyBundleHash, SignedPreKeyPublicKey, SignedPreKeySignature,
+};
 
 use crate::iq::node::{extract_content_bytes, extract_content_uint, required_child};
 use crate::iq::spec::IqSpec;
@@ -143,7 +147,7 @@ pub struct PreKeyFetchSpec {
     /// Per-companion-JID account (device 0) identity keys, used as the ADV
     /// `account_signature_key` fallback when the server omits it from
     /// `<device-identity>`. Empty when the caller has no stored fallback.
-    pub account_identities: std::collections::HashMap<Jid, [u8; 32]>,
+    pub account_identities: std::collections::HashMap<Jid, IdentityKeyBytes>,
     /// Ask for each device's signed Kyber prekey (`<key pqsupport="true">`).
     pub pq_support: bool,
 }
@@ -178,7 +182,7 @@ impl PreKeyFetchSpec {
     /// Attach the ADV account-identity fallbacks (see [`Self::account_identities`]).
     pub fn with_account_identities(
         mut self,
-        account_identities: std::collections::HashMap<Jid, [u8; 32]>,
+        account_identities: std::collections::HashMap<Jid, IdentityKeyBytes>,
     ) -> Self {
         self.account_identities = account_identities;
         self
@@ -248,7 +252,7 @@ impl IdentityKeysSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityKeyEntry {
     pub jid: Jid,
-    pub identity: Result<[u8; 32], IdentityKeyUserError>,
+    pub identity: Result<IdentityKeyBytes, IdentityKeyUserError>,
 }
 
 /// Why one `<user>` of an otherwise successful identity-keys answer has no key.
@@ -335,7 +339,7 @@ impl IqSpec for IdentityKeysSpec {
                     .map(|node| node.content.as_ref())
                 {
                     Some(Some(NodeContentRef::Bytes(bytes))) => {
-                        <[u8; 32]>::try_from(bytes.as_ref())
+                        IdentityKeyBytes::try_from(bytes.as_ref())
                             .map_err(|_| IdentityKeyUserError::Malformed)
                     }
                     _ => Err(IdentityKeyUserError::Malformed),
@@ -396,13 +400,13 @@ pub struct DigestKeyBundleResponse {
     /// Registration ID (4-byte big-endian uint).
     pub reg_id: u32,
     /// Identity public key (32 bytes).
-    pub identity: Vec<u8>,
+    pub identity: IdentityKeyBytes,
     /// Signed pre-key ID (3-byte big-endian uint).
     pub skey_id: u32,
     /// Signed pre-key public key (32 bytes).
-    pub skey_pubkey: Vec<u8>,
+    pub skey_pubkey: Option<SignedPreKeyPublicKey>,
     /// Signed pre-key signature (64 bytes).
-    pub skey_signature: Vec<u8>,
+    pub skey_signature: Option<SignedPreKeySignature>,
     /// List of pre-key IDs currently on the server (each 3-byte big-endian uint).
     pub prekey_ids: Vec<u32>,
     /// One-time Kyber prekey IDs on the server (`<pq_list>`), in server order.
@@ -411,7 +415,7 @@ pub struct DigestKeyBundleResponse {
     pub pq_last_resort_id: Option<u32>,
     /// Hash of the key bundle: 20 bytes (SHA-1, classic keys only) or 32
     /// bytes (SHA-256, classic and Kyber keys).
-    pub hash: Vec<u8>,
+    pub hash: PreKeyBundleHash,
 }
 
 impl DigestKeyBundleResponse {
@@ -447,7 +451,14 @@ impl IqSpec for DigestKeyBundleSpec {
 
         let identity_node = required_child(digest_node, "identity")?;
         let identity = match identity_node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => b.to_vec(),
+            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => {
+                IdentityKeyBytes::try_from(b.as_ref()).map_err(|_| {
+                    PreKeyParseError::InvalidLength {
+                        name: "identity key",
+                        length: 32,
+                    }
+                })?
+            }
             _ => return Err(PreKeyParseError::MissingOrEmptyBytes("identity")),
         };
 
@@ -455,11 +466,17 @@ impl IqSpec for DigestKeyBundleSpec {
         let (skey_id, skey_pubkey, skey_signature) = if let Some(skey) = skey_node {
             (
                 extract_content_uint(skey.get_optional_child("id")),
-                extract_content_bytes(skey.get_optional_child("value")),
-                extract_content_bytes(skey.get_optional_child("signature")),
+                SignedPreKeyPublicKey::try_from(
+                    extract_content_bytes(skey.get_optional_child("value")).as_slice(),
+                )
+                .ok(),
+                SignedPreKeySignature::try_from(
+                    extract_content_bytes(skey.get_optional_child("signature")).as_slice(),
+                )
+                .ok(),
             )
         } else {
-            (0, Vec::new(), Vec::new())
+            (0, None, None)
         };
 
         // Parse all children of <list> as 3-byte prekey IDs.
@@ -493,7 +510,9 @@ impl IqSpec for DigestKeyBundleSpec {
 
         let hash_node = required_child(digest_node, "hash")?;
         let hash = match hash_node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => b.to_vec(),
+            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => {
+                PreKeyBundleHash::from_vec(b.to_vec())
+            }
             _ => return Err(PreKeyParseError::MissingOrEmptyBytes("hash")),
         };
 
@@ -545,7 +564,7 @@ pub struct PreKeyUploadSpec {
     /// Signed pre-key public
     pub signed_pre_key_public: PublicKey,
     /// 64-byte signature
-    pub signed_pre_key_signature: Vec<u8>,
+    pub signed_pre_key_signature: SignedPreKeySignature,
     /// Pre-keys to upload: (id, public key)
     pub pre_keys: Vec<(u32, PublicKey)>,
 }
@@ -557,7 +576,7 @@ impl PreKeyUploadSpec {
         identity_key: PublicKey,
         signed_pre_key_id: u32,
         signed_pre_key_public: PublicKey,
-        signed_pre_key_signature: Vec<u8>,
+        signed_pre_key_signature: SignedPreKeySignature,
         pre_keys: Vec<(u32, PublicKey)>,
     ) -> Self {
         Self {
@@ -661,7 +680,7 @@ impl EncodeNode for PreKeyUploadIqNode<'_> {
         encoder.write_bytes_with_len(spec.signed_pre_key_public.public_key_bytes())?;
         encoder.write_list_start(2)?;
         encoder.write_string("signature")?;
-        encoder.write_bytes_with_len(&spec.signed_pre_key_signature)?;
+        encoder.write_bytes_with_len(spec.signed_pre_key_signature.as_bytes())?;
 
         Ok(())
     }
@@ -677,7 +696,7 @@ impl IqSpec for PreKeyUploadSpec {
             self.identity_key.public_key_bytes(),
             self.signed_pre_key_id,
             self.signed_pre_key_public.public_key_bytes(),
-            &self.signed_pre_key_signature,
+            self.signed_pre_key_signature.as_bytes(),
             self.pre_keys
                 .iter()
                 .map(|(id, pk)| (*id, pk.public_key_bytes().as_slice())),
@@ -730,11 +749,11 @@ impl IqSpec for PreKeyUploadSpec {
 pub struct RotateSignedPreKeySpec {
     pub id: u32,
     pub public: PublicKey,
-    pub signature: Vec<u8>,
+    pub signature: SignedPreKeySignature,
 }
 
 impl RotateSignedPreKeySpec {
-    pub fn new(id: u32, public: PublicKey, signature: Vec<u8>) -> Self {
+    pub fn new(id: u32, public: PublicKey, signature: SignedPreKeySignature) -> Self {
         Self {
             id,
             public,
@@ -752,7 +771,7 @@ impl IqSpec for RotateSignedPreKeySpec {
         // signature 64-byte) so the two wire encoders can never drift.
         let skey = SignedPreKeyNode::new(
             self.id,
-            self.public.public_key_bytes().to_vec(),
+            SignedPreKeyPublicKey::from_bytes(*self.public.public_key_bytes()),
             self.signature.clone(),
         )
         .into_node();
@@ -777,16 +796,16 @@ impl IqSpec for RotateSignedPreKeySpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KyberPreKeyNode {
     pub id: u32,
-    pub public: Vec<u8>,
-    pub signature: [u8; 64],
+    pub public: KyberPublicKey,
+    pub signature: KyberPreKeySignature,
 }
 
 impl KyberPreKeyNode {
     pub fn from_record(record: &crate::libsignal::protocol::KyberPreKeyRecord) -> Self {
         Self {
             id: record.id().into(),
-            public: record.public_key(),
-            signature: *record.signature(),
+            public: KyberPublicKey::from_vec(record.public_key()),
+            signature: KyberPreKeySignature::from_bytes(*record.signature()),
         }
     }
 
@@ -796,9 +815,11 @@ impl KyberPreKeyNode {
                 NodeBuilder::new("id")
                     .bytes(truncate_to_3bytes(self.id))
                     .build(),
-                NodeBuilder::new("value").bytes(self.public.clone()).build(),
+                NodeBuilder::new("value")
+                    .bytes(self.public.clone().into_vec())
+                    .build(),
                 NodeBuilder::new("signature")
-                    .bytes(self.signature.to_vec())
+                    .bytes(self.signature.as_bytes().to_vec())
                     .build(),
             ])
             .build()
@@ -826,8 +847,8 @@ impl KyberPreKeyNode {
         let signature = bytes(node, "signature")?.try_into().ok()?;
         Some(Self {
             id,
-            public: public.to_vec(),
-            signature,
+            public: KyberPublicKey::from_vec(public.to_vec()),
+            signature: KyberPreKeySignature::from_bytes(signature),
         })
     }
 
@@ -948,12 +969,16 @@ fn expand_from_3bytes(bytes: &[u8]) -> Result<u32, PreKeyParseError> {
 #[derive(Debug, Clone)]
 pub struct SignedPreKeyNode {
     pub id: u32,
-    pub public_bytes: Vec<u8>,
-    pub signature: Vec<u8>,
+    pub public_bytes: SignedPreKeyPublicKey,
+    pub signature: SignedPreKeySignature,
 }
 
 impl SignedPreKeyNode {
-    pub fn new(id: u32, public_bytes: Vec<u8>, signature: Vec<u8>) -> Self {
+    pub fn new(
+        id: u32,
+        public_bytes: SignedPreKeyPublicKey,
+        signature: SignedPreKeySignature,
+    ) -> Self {
         Self {
             id,
             public_bytes,
@@ -975,8 +1000,12 @@ impl ProtocolNode for SignedPreKeyNode {
                 NodeBuilder::new("id")
                     .bytes(truncate_to_3bytes(self.id))
                     .build(),
-                NodeBuilder::new("value").bytes(self.public_bytes).build(),
-                NodeBuilder::new("signature").bytes(self.signature).build(),
+                NodeBuilder::new("value")
+                    .bytes(self.public_bytes.as_bytes().to_vec())
+                    .build(),
+                NodeBuilder::new("signature")
+                    .bytes(self.signature.as_bytes().to_vec())
+                    .build(),
             ])
             .build()
     }
@@ -1022,8 +1051,10 @@ impl ProtocolNode for SignedPreKeyNode {
 
         Ok(Self {
             id,
-            public_bytes,
-            signature,
+            public_bytes: SignedPreKeyPublicKey::try_from(public_bytes.as_slice())
+                .expect("length checked above"),
+            signature: SignedPreKeySignature::try_from(signature.as_slice())
+                .expect("length checked above"),
         })
     }
 }
@@ -1040,11 +1071,11 @@ impl ProtocolNode for SignedPreKeyNode {
 #[derive(Debug, Clone)]
 pub struct OneTimePreKeyNode {
     pub id: u32,
-    pub public_bytes: Vec<u8>,
+    pub public_bytes: OneTimePreKeyPublicKey,
 }
 
 impl OneTimePreKeyNode {
-    pub fn new(id: u32, public_bytes: Vec<u8>) -> Self {
+    pub fn new(id: u32, public_bytes: OneTimePreKeyPublicKey) -> Self {
         Self { id, public_bytes }
     }
 }
@@ -1062,7 +1093,9 @@ impl ProtocolNode for OneTimePreKeyNode {
                 NodeBuilder::new("id")
                     .bytes(truncate_to_3bytes(self.id))
                     .build(),
-                NodeBuilder::new("value").bytes(self.public_bytes).build(),
+                NodeBuilder::new("value")
+                    .bytes(self.public_bytes.as_bytes().to_vec())
+                    .build(),
             ])
             .build()
     }
@@ -1094,7 +1127,11 @@ impl ProtocolNode for OneTimePreKeyNode {
             });
         }
 
-        Ok(Self { id, public_bytes })
+        Ok(Self {
+            id,
+            public_bytes: OneTimePreKeyPublicKey::try_from(public_bytes.as_slice())
+                .expect("length checked above"),
+        })
     }
 }
 
@@ -1120,12 +1157,12 @@ impl ProtocolNode for OneTimePreKeyNode {
 pub struct PreKeyBundleUserNode {
     pub jid: Jid,
     pub registration_id: u32,
-    pub identity_key: Vec<u8>, // Must be 32 bytes (raw key, not 33-byte serialized)
+    pub identity_key: IdentityKeyBytes,
     pub signed_pre_key: SignedPreKeyNode,
     pub one_time_pre_key: Option<OneTimePreKeyNode>,
     /// Signed Kyber prekey (`<pqkey>`), sent only for a `pqsupport` fetch.
     pub kyber_pre_key: Option<KyberPreKeyNode>,
-    pub device_identity: Option<Vec<u8>>, // ADVSignedDeviceIdentity protobuf (companion only)
+    pub device_identity: Option<DeviceIdentityBytes>,
 }
 
 impl PreKeyBundleUserNode {
@@ -1136,21 +1173,21 @@ impl PreKeyBundleUserNode {
     pub fn from_bundle(
         jid: Jid,
         bundle: &PreKeyBundle,
-        device_identity: Option<Vec<u8>>,
+        device_identity: Option<DeviceIdentityBytes>,
     ) -> Result<Self, crate::libsignal::protocol::SignalProtocolError> {
         let registration_id = bundle.registration_id()?;
 
         // Identity key must be 32 bytes (raw key).
         // PublicKey::public_key_bytes() returns the raw 32-byte key without the 0x05 prefix.
-        let identity_key = bundle
-            .identity_key()?
-            .public_key()
-            .public_key_bytes()
-            .to_vec();
+        let identity_key =
+            IdentityKeyBytes::from_bytes(*bundle.identity_key()?.public_key().public_key_bytes());
 
         let signed_pre_key_id: u32 = bundle.signed_pre_key_id()?.into();
-        let signed_pre_key_public = bundle.signed_pre_key_public()?.public_key_bytes().to_vec();
-        let signed_pre_key_signature = bundle.signed_pre_key_signature()?.to_vec();
+        let signed_pre_key_public =
+            SignedPreKeyPublicKey::from_bytes(*bundle.signed_pre_key_public()?.public_key_bytes());
+        let signed_pre_key_signature =
+            SignedPreKeySignature::try_from(bundle.signed_pre_key_signature()?)
+                .expect("bundle signature is 64 bytes");
 
         let signed_pre_key = SignedPreKeyNode::new(
             signed_pre_key_id,
@@ -1162,7 +1199,7 @@ impl PreKeyBundleUserNode {
         let one_time_pre_key = match (bundle.pre_key_id()?, bundle.pre_key_public()?) {
             (Some(id), Some(pk)) => {
                 let pre_key_id: u32 = id.into();
-                let public_bytes = pk.public_key_bytes().to_vec();
+                let public_bytes = OneTimePreKeyPublicKey::from_bytes(*pk.public_key_bytes());
                 Some(OneTimePreKeyNode::new(pre_key_id, public_bytes))
             }
             _ => None,
@@ -1175,8 +1212,8 @@ impl PreKeyBundleUserNode {
         ) {
             (Some(id), Some(public), Some(signature)) => Some(KyberPreKeyNode {
                 id: id.into(),
-                public: public.to_vec(),
-                signature: *signature,
+                public: KyberPublicKey::from_vec(public.to_vec()),
+                signature: KyberPreKeySignature::from_bytes(*signature),
             }),
             _ => None,
         };
@@ -1210,7 +1247,7 @@ impl ProtocolNode for PreKeyBundleUserNode {
             NodeBuilder::new("type").bytes(vec![5]).build(),
             // Identity key (32 bytes raw public key)
             NodeBuilder::new("identity")
-                .bytes(self.identity_key)
+                .bytes(self.identity_key.as_bytes().to_vec())
                 .build(),
             // Signed prekey
             self.signed_pre_key.into_node(),
@@ -1227,7 +1264,11 @@ impl ProtocolNode for PreKeyBundleUserNode {
 
         // Add optional device identity (required for companion devices)
         if let Some(dev_id) = self.device_identity {
-            children.push(NodeBuilder::new("device-identity").bytes(dev_id).build());
+            children.push(
+                NodeBuilder::new("device-identity")
+                    .bytes(dev_id.into_vec())
+                    .build(),
+            );
         }
 
         NodeBuilder::new("user")
@@ -1268,16 +1309,16 @@ impl ProtocolNode for PreKeyBundleUserNode {
         // Parse identity key (32 bytes)
         let identity_node = required_child(node, "identity")?;
         let identity_key = match identity_node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) => b.to_vec(),
+            Some(NodeContentRef::Bytes(b)) => {
+                IdentityKeyBytes::try_from(b.as_ref()).map_err(|_| {
+                    PreKeyParseError::InvalidLength {
+                        name: "identity key",
+                        length: 32,
+                    }
+                })?
+            }
             _ => return Err(PreKeyParseError::MissingBytes("identity")),
         };
-        if identity_key.len() != 32 {
-            return Err(PreKeyParseError::InvalidLength {
-                name: "identity key",
-                length: 32,
-            });
-        }
-
         // Parse signed prekey
         let skey_node = required_child(node, "skey")?;
         let signed_pre_key = SignedPreKeyNode::try_from_node_ref(skey_node)?;
@@ -1293,7 +1334,7 @@ impl ProtocolNode for PreKeyBundleUserNode {
         // Parse optional device identity
         let device_identity = match node.get_optional_child("device-identity") {
             Some(n) => match n.content.as_ref() {
-                Some(NodeContentRef::Bytes(b)) => Some(b.to_vec()),
+                Some(NodeContentRef::Bytes(b)) => Some(DeviceIdentityBytes::from_vec(b.to_vec())),
                 _ => return Err(PreKeyParseError::InvalidDeviceIdentity),
             },
             None => None,
@@ -1365,7 +1406,7 @@ mod tests {
             vec![
                 IdentityKeyEntry {
                     jid: ok,
-                    identity: Ok([7; 32]),
+                    identity: Ok(IdentityKeyBytes::from_bytes([7; 32])),
                 },
                 IdentityKeyEntry {
                     jid: refused,

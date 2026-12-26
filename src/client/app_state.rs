@@ -9740,10 +9740,11 @@ impl Client {
                         AppStateDispatchOutcome::Skipped("empty-salt")
                     } else {
                         debug!(target: "Client/AppState", "Stored NCT salt via app state sync ({} bytes)", salt.len());
-                        Box::pin(
-                            self.persistence_manager
-                                .process_command(DeviceCommand::SetNctSalt(Some(salt.clone()))),
-                        )
+                        Box::pin(self.persistence_manager.process_command(
+                            DeviceCommand::SetNctSalt(Some(
+                                wacore::types::byte_roles::NctSalt::from_vec(salt.clone()),
+                            )),
+                        ))
                         .await;
                         AppStateDispatchOutcome::Event("NctSaltStored")
                     }

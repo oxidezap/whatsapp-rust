@@ -147,7 +147,7 @@ impl<'a> ProfilePictureRequest<'a> {
         self
     }
 
-    fn spec(&self, token: Option<Vec<u8>>) -> ProfilePictureSpec {
+    fn spec(&self, token: Option<wacore::types::byte_roles::TcToken>) -> ProfilePictureSpec {
         let mut spec = match self.target {
             ProfilePictureTarget::Community(jid) => {
                 ProfilePictureSpec::community(jid, self.picture_type)

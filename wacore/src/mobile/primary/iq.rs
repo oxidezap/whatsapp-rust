@@ -5,6 +5,10 @@ use waproto::whatsapp as wa;
 
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
+use crate::types::byte_roles::{
+    AdvSecretKey, IdentityKeyBytes, MobileStaticKey, PairDevicePemKey, SignedKeyIndexBytes,
+    WrappedEphemeralKey,
+};
 
 use super::{
     PairDeviceContinuation, PairDeviceOutcome, PairingChallengeResponse, PrimaryLinkError,
@@ -22,7 +26,7 @@ pub struct PairDeviceAcknowledgement {
 /// key identifier, algorithm or version is selected implicitly.
 #[derive(Clone)]
 pub struct PairDevicePem {
-    key: zeroize::Zeroizing<[u8; 32]>,
+    key: zeroize::Zeroizing<PairDevicePemKey>,
     ttl_seconds: u64,
     key_id: Vec<u8>,
     algorithm: String,
@@ -30,13 +34,13 @@ pub struct PairDevicePem {
 }
 impl PairDevicePem {
     pub fn new(
-        key: [u8; 32],
+        key: PairDevicePemKey,
         ttl_seconds: u64,
         key_id: &[u8],
         algorithm: &str,
         version: &str,
     ) -> Result<Self, PrimaryLinkError> {
-        if key == [0; 32]
+        if key.as_bytes() == &[0; 32]
             || ttl_seconds == 0
             || key_id.is_empty()
             || key_id.len() > 128
@@ -57,15 +61,15 @@ impl PairDevicePem {
 /// Reference-derived optional PEM key derivation; callers select whether their
 /// qualified mobile profile requires this extension.
 pub fn derive_companion_pem_key(
-    adv_secret: &[u8; 32],
-    noise_public: &[u8; 32],
-) -> Result<zeroize::Zeroizing<[u8; 32]>, PrimaryLinkError> {
-    let mut key = zeroize::Zeroizing::new([0; 32]);
+    adv_secret: &AdvSecretKey,
+    noise_public: &MobileStaticKey,
+) -> Result<zeroize::Zeroizing<PairDevicePemKey>, PrimaryLinkError> {
+    let mut key = zeroize::Zeroizing::new(PairDevicePemKey::from_bytes([0; 32]));
     crate::crypto::hkdf_sha256_into(
-        adv_secret,
-        Some(noise_public),
+        adv_secret.as_bytes(),
+        Some(noise_public.as_bytes() as &[u8]),
         b"Canonical Ent Companion Nonce Encrypt",
-        key.as_mut(),
+        key.as_mut_bytes(),
     )
     .map_err(|_| PrimaryLinkError::KeyDerivation)?;
     Ok(key)
@@ -74,7 +78,7 @@ pub struct PairDeviceSpec {
     server: Jid,
     own_accounts: Vec<Jid>,
     reference: Vec<u8>,
-    companion_noise: [u8; 32],
+    companion_noise: MobileStaticKey,
     identity: SignedCompanionIdentity,
     timestamp_seconds: u64,
     client_props: Option<wa::ClientPairingProps>,
@@ -87,18 +91,20 @@ impl PairDeviceSpec {
         server: &Jid,
         own_accounts: &[Jid],
         reference: &[u8],
-        companion_noise: &[u8; 32],
+        companion_noise: &MobileStaticKey,
         identity: SignedCompanionIdentity,
         timestamp_seconds: u64,
         client_props: Option<wa::ClientPairingProps>,
     ) -> Result<Self, PrimaryLinkError> {
         validate_accounts(own_accounts)?;
         validate_reference(reference)?;
-        validate_signed_list(&identity.key_index_list, timestamp_seconds)?;
+        validate_signed_list(identity.key_index_list.as_slice(), timestamp_seconds)?;
         if identity.device_identity.is_empty() || identity.device_identity.len() > 16384 {
             return Err(PrimaryLinkError::InvalidInput("signed companion identity"));
         }
-        waproto::codec::adv_signed_device_identity_hmac_decode(&identity.device_identity)?;
+        waproto::codec::adv_signed_device_identity_hmac_decode(
+            identity.device_identity.as_slice(),
+        )?;
         if client_props
             .as_ref()
             .is_some_and(|props| !matches!(props.try_encoded_len(), Ok(0..=16384)))
@@ -166,12 +172,15 @@ impl IqSpec for PairDeviceSpec {
                 .bytes(self.reference.clone())
                 .build(),
             NodeBuilder::new("pub-key")
-                .bytes(self.companion_noise)
+                .bytes(self.companion_noise.into_bytes())
                 .build(),
             NodeBuilder::new("device-identity")
-                .bytes(self.identity.device_identity.clone())
+                .bytes(self.identity.device_identity.clone().into_vec())
                 .build(),
-            key_index_node(&self.identity.key_index_list, self.timestamp_seconds),
+            key_index_node(
+                self.identity.key_index_list.as_slice(),
+                self.timestamp_seconds,
+            ),
         ];
         if let Some(props) = &self.client_props {
             children.push(
@@ -186,7 +195,9 @@ impl IqSpec for PairDeviceSpec {
                     .attr("version", pem.version.clone())
                     .attr("algorithm", pem.algorithm.clone())
                     .children([
-                        NodeBuilder::new("pem").bytes(pem.key.to_vec()).build(),
+                        NodeBuilder::new("pem")
+                            .bytes(pem.key.as_bytes().to_vec())
+                            .build(),
                         NodeBuilder::new("ttl")
                             .attr("ts_s", pem.ttl_seconds.to_string())
                             .build(),
@@ -235,16 +246,16 @@ impl IqSpec for PairDeviceSpec {
 
 pub struct PublishKeyIndexListSpec {
     server: Jid,
-    signed: Vec<u8>,
+    signed: SignedKeyIndexBytes,
     timestamp_seconds: u64,
 }
 impl PublishKeyIndexListSpec {
     pub fn new(
         server: &Jid,
-        signed: Vec<u8>,
+        signed: SignedKeyIndexBytes,
         timestamp_seconds: u64,
     ) -> Result<Self, PrimaryLinkError> {
-        validate_signed_list(&signed, timestamp_seconds)?;
+        validate_signed_list(signed.as_slice(), timestamp_seconds)?;
         Ok(Self {
             server: server.clone(),
             signed,
@@ -258,7 +269,7 @@ impl IqSpec for PublishKeyIndexListSpec {
     fn build_iq(&self) -> InfoQuery<'static> {
         query(
             &self.server,
-            key_index_node(&self.signed, self.timestamp_seconds),
+            key_index_node(self.signed.as_slice(), self.timestamp_seconds),
         )
     }
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<(), Self::Error> {
@@ -343,15 +354,15 @@ impl IqSpec for RemoveAllCompanionsSpec {
 pub struct PrimaryHelloSpec {
     server: Jid,
     reference: Vec<u8>,
-    wrapped: [u8; 80],
-    identity: [u8; 32],
+    wrapped: WrappedEphemeralKey,
+    identity: IdentityKeyBytes,
 }
 impl PrimaryHelloSpec {
     pub fn new(
         server: &Jid,
         reference: &[u8],
-        wrapped: &[u8; 80],
-        identity: &[u8; 32],
+        wrapped: &WrappedEphemeralKey,
+        identity: &IdentityKeyBytes,
     ) -> Result<Self, PrimaryLinkError> {
         validate_reference(reference)?;
         Ok(Self {
@@ -372,10 +383,10 @@ impl IqSpec for PrimaryHelloSpec {
                 .attr("stage", "primary_hello")
                 .children([
                     NodeBuilder::new("link_code_pairing_wrapped_primary_ephemeral_pub")
-                        .bytes(self.wrapped)
+                        .bytes(self.wrapped.into_bytes())
                         .build(),
                     NodeBuilder::new("primary_identity_pub")
-                        .bytes(self.identity)
+                        .bytes(self.identity.into_bytes())
                         .build(),
                     NodeBuilder::new("link_code_pairing_ref")
                         .bytes(self.reference.clone())

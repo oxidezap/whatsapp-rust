@@ -740,7 +740,7 @@ impl Session {
             None,
             receiver.signed_pre_key_id.into(),
             receiver.signed_pre_key.public_key,
-            receiver.signed_pre_key_signature,
+            receiver.signed_pre_key_signature.into_bytes(),
             IdentityKey::new(receiver.identity_key.public_key),
         )?;
         ensure!(

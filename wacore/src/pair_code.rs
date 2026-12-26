@@ -26,6 +26,7 @@ use crate::companion_reg::{
 use crate::libsignal::crypto::{CryptoProviderError, aes_256_gcm_encrypt};
 use crate::libsignal::protocol::{CurveError, KeyPair, PublicKey};
 use crate::time::Instant;
+use crate::types::byte_roles::WrappedEphemeralKey;
 use aes::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use hmac::{Hmac, Mac};
@@ -430,7 +431,7 @@ impl PairCodeUtils {
     /// Encrypts the companion ephemeral public key for stage 1.
     ///
     /// Returns the wrapped ephemeral data: `salt (32) || iv (16) || ciphertext (32)` = 80 bytes.
-    pub fn encrypt_ephemeral_pub(ephemeral_pub: &[u8; 32], code: &str) -> [u8; 80] {
+    pub fn encrypt_ephemeral_pub(ephemeral_pub: &[u8; 32], code: &str) -> WrappedEphemeralKey {
         // Generate random salt and IV
         let mut salt = [0u8; PAIR_CODE_SALT_SIZE];
         let mut iv = [0u8; PAIR_CODE_IV_SIZE];
@@ -449,7 +450,7 @@ impl PairCodeUtils {
         result[32..48].copy_from_slice(&iv);
         result[48..80].copy_from_slice(&ciphertext);
 
-        result
+        WrappedEphemeralKey::from_bytes(result)
     }
 
     /// Decrypts the primary device's ephemeral public key received in stage 2.
@@ -501,7 +502,7 @@ impl PairCodeUtils {
     pub fn build_companion_hello_iq(
         phone_number: &str,
         noise_static_pub: &[u8; 32],
-        wrapped_ephemeral: &[u8; 80],
+        wrapped_ephemeral: &WrappedEphemeralKey,
         platform_id: &str,
         platform_display: &str,
         show_push_notification: bool,
@@ -518,7 +519,7 @@ impl PairCodeUtils {
             ])
             .children([
                 NodeBuilder::new("link_code_pairing_wrapped_companion_ephemeral_pub")
-                    .bytes(wrapped_ephemeral.to_vec())
+                    .bytes(wrapped_ephemeral.as_bytes().to_vec())
                     .build(),
                 NodeBuilder::new("companion_server_auth_key_pub")
                     .bytes(noise_static_pub.to_vec())
@@ -1003,12 +1004,12 @@ mod tests {
     fn test_encrypt_ephemeral_output_size() {
         let ephemeral_pub = [0x42u8; 32];
         let wrapped = PairCodeUtils::encrypt_ephemeral_pub(&ephemeral_pub, "ABCD1234");
-        assert_eq!(wrapped.len(), 80);
+        assert_eq!(wrapped.as_bytes().len(), 80);
 
         // Verify structure: salt (32) || iv (16) || ciphertext (32)
-        assert_eq!(wrapped[0..32].len(), 32); // salt
-        assert_eq!(wrapped[32..48].len(), 16); // iv
-        assert_eq!(wrapped[48..80].len(), 32); // ciphertext
+        assert_eq!(wrapped.as_bytes()[0..32].len(), 32); // salt
+        assert_eq!(wrapped.as_bytes()[32..48].len(), 16); // iv
+        assert_eq!(wrapped.as_bytes()[48..80].len(), 32); // ciphertext
     }
 
     #[test]
@@ -1019,7 +1020,7 @@ mod tests {
         let wrapped = PairCodeUtils::encrypt_ephemeral_pub(&ephemeral_pub, code);
 
         // Decrypt using the pair code (extracts salt from wrapped data)
-        let decrypted = PairCodeUtils::decrypt_primary_ephemeral_pub(&wrapped, code)
+        let decrypted = PairCodeUtils::decrypt_primary_ephemeral_pub(wrapped.as_bytes(), code)
             .expect("Decryption should succeed");
 
         assert_eq!(decrypted, ephemeral_pub);
@@ -1403,8 +1404,8 @@ mod tests {
         let wrapped2 = PairCodeUtils::encrypt_ephemeral_pub(&ephemeral_pub, code);
 
         // Salt and IV should be different
-        assert_ne!(&wrapped1[0..32], &wrapped2[0..32]); // Salt differs
-        assert_ne!(&wrapped1[32..48], &wrapped2[32..48]); // IV differs
+        assert_ne!(&wrapped1.as_bytes()[0..32], &wrapped2.as_bytes()[0..32]); // Salt differs
+        assert_ne!(&wrapped1.as_bytes()[32..48], &wrapped2.as_bytes()[32..48]); // IV differs
     }
 
     #[test]
@@ -1416,8 +1417,9 @@ mod tests {
         let wrapped = PairCodeUtils::encrypt_ephemeral_pub(&ephemeral_pub, correct_code);
 
         // Decrypt with wrong code - should succeed but produce garbage
-        let decrypted = PairCodeUtils::decrypt_primary_ephemeral_pub(&wrapped, wrong_code)
-            .expect("Decryption should succeed structurally");
+        let decrypted =
+            PairCodeUtils::decrypt_primary_ephemeral_pub(wrapped.as_bytes(), wrong_code)
+                .expect("Decryption should succeed structurally");
 
         // The decrypted data should NOT match the original
         assert_ne!(decrypted, ephemeral_pub);
@@ -1544,7 +1546,7 @@ mod tests {
 
     fn build_iq(pid: &str, pdisp: &str) -> Node {
         let noise = [0xAAu8; 32];
-        let wrapped = [0xBBu8; 80];
+        let wrapped = WrappedEphemeralKey::from_bytes([0xBBu8; 80]);
         PairCodeUtils::build_companion_hello_iq(
             "15551234567",
             &noise,

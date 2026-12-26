@@ -8,6 +8,9 @@ use wacore::mobile::{
 };
 use wacore::store::{Device, StoredMobilePlatform, StoredMobileRole};
 use wacore::sync_marker::MaybeSendSync;
+use wacore::types::byte_roles::{IdentityKeyBytes, MobileStaticKey};
+#[cfg(test)]
+use wacore::types::byte_roles::{MobileNoiseRoot, MobileRegistrationKey};
 
 #[path = "mobile/companion_session.rs"]
 mod companion;
@@ -490,8 +493,10 @@ impl MobileConnectionConfiguration {
         device
             .validate_mobile_session()
             .map_err(|_| MobileSessionError::InvalidKeyMaterial)?;
-        let identity_key: [u8; 32] = *device.identity_key.public_key.public_key_bytes();
-        let noise_key: [u8; 32] = *device.noise_key.public_key.public_key_bytes();
+        let identity_key =
+            IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes());
+        let noise_key =
+            MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes());
         if RegistrationIdentity::from_public_keys(&identity_key, &noise_key) != identity {
             return Err(MobileSessionError::InvalidKeyMaterial);
         }
@@ -502,8 +507,8 @@ impl MobileConnectionConfiguration {
         binding
             .validate()
             .map_err(|_| MobileSessionError::InvalidProfile("mobile_session"))?;
-        if binding.environment_hash != *self.environment.binding().as_bytes()
-            || binding.identity_hash != *identity.as_bytes()
+        if binding.environment_hash != self.environment.binding().hash()
+            || binding.identity_hash != identity.hash()
             || binding.platform != self.stored_platform()?
             || binding.role != role
             || role == StoredMobileRole::Companion
@@ -590,7 +595,11 @@ mod tests {
             env_id,
             RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
             TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-            MobileTrust::new([1; 32], root).unwrap(),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([1; 32]),
+                MobileNoiseRoot::from_bytes(root),
+            )
+            .unwrap(),
         )
         .unwrap();
         let profile = MobileLoginProfile::new(
@@ -613,8 +622,8 @@ mod tests {
             MobileLoginOptions::default(),
             15550000001,
             RegistrationIdentity::from_public_keys(
-                device.identity_key.public_key.public_key_bytes(),
-                device.noise_key.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
+                &MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes()),
             ),
             MobileNoisePrologue::new(3),
             Arc::new(Keys),
@@ -807,21 +816,21 @@ mod tests {
         assert!(
             session
                 .trust()
-                .verify_certificate(&missing, &server_public, 100)
+                .verify_certificate(&missing, &MobileStaticKey::from_bytes(server_public), 100)
                 .is_err()
         );
         let session =
             session.with_certificate_expiry_policy(MobileCertificateExpiryPolicy::IfPresent);
         session
             .trust()
-            .verify_certificate(&missing, &server_public, 100)
+            .verify_certificate(&missing, &MobileStaticKey::from_bytes(server_public), 100)
             .unwrap();
         assert!(
             session
                 .trust()
                 .verify_certificate(
                     &certificate(&foreign_root, &server_public, &[]),
-                    &server_public,
+                    &MobileStaticKey::from_bytes(server_public),
                     100
                 )
                 .is_err()
@@ -843,7 +852,7 @@ mod tests {
             .trust()
             .verify_certificate(
                 &certificate(&root, &server_public, &[24, 101]),
-                &server_public,
+                &MobileStaticKey::from_bytes(server_public),
                 100,
             )
             .unwrap();
@@ -851,7 +860,7 @@ mod tests {
         assert!(
             session
                 .trust()
-                .verify_certificate(&missing, &wrong_static, 100)
+                .verify_certificate(&missing, &MobileStaticKey::from_bytes(wrong_static), 100)
                 .is_err()
         );
         assert_eq!(
@@ -900,10 +909,10 @@ mod tests {
         // Reject unbound state before invoking the host's entropy-producing provider.
         assert!(session.encode_attempt_payload(&device, 0).is_err());
         let binding = MobileSessionBinding::new(
-            *session.environment().binding().as_bytes(),
+            session.environment().binding().hash(),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            wacore::types::byte_roles::MobileRegistrationContext::default(),
             None,
         )
         .unwrap();
@@ -937,10 +946,10 @@ mod tests {
         let session =
             session.with_primary_identity_policy(wacore::send::PrimaryDeviceIdentityPolicy::Omit);
         let binding = MobileSessionBinding::new(
-            *session.environment().binding().as_bytes(),
+            session.environment().binding().hash(),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            wacore::types::byte_roles::MobileRegistrationContext::default(),
             None,
         )
         .unwrap();

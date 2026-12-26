@@ -37,6 +37,7 @@
 //! ```xml
 //! <tctoken><!-- raw token bytes --></tctoken>
 //! ```
+use crate::types::byte_roles::TcToken;
 
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
@@ -210,7 +211,7 @@ pub struct ReceivedTcToken {
     /// The JID this token belongs to.
     pub jid: Jid,
     /// Raw token bytes.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Timestamp from the `t` attribute.
     pub timestamp: i64,
 }
@@ -219,7 +220,7 @@ pub struct ReceivedTcToken {
 #[derive(Debug, Clone)]
 pub struct ParsedTokenData {
     /// Raw token bytes.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Timestamp from the `t` attribute.
     pub timestamp: i64,
 }
@@ -341,7 +342,7 @@ impl IqSpec for IssuePrivacyTokensSpec {
 
             tokens.push(ReceivedTcToken {
                 jid,
-                token: token_data.to_vec(),
+                token: TcToken::from_vec(token_data.to_vec()),
                 timestamp,
             });
         }
@@ -390,7 +391,7 @@ pub fn parse_privacy_token_notification(
         };
 
         tokens.push(ParsedTokenData {
-            token: token_data.to_vec(),
+            token: TcToken::from_vec(token_data.to_vec()),
             timestamp,
         });
     }
@@ -420,8 +421,10 @@ pub fn build_cs_token_node(token: &[u8]) -> Node {
 }
 
 /// Build a `<tctoken>` stanza child for including in outgoing messages.
-pub fn build_tc_token_node(token: &[u8]) -> Node {
-    NodeBuilder::new("tctoken").bytes(token.to_vec()).build()
+pub fn build_tc_token_node(token: &TcToken) -> Node {
+    NodeBuilder::new("tctoken")
+        .bytes(token.as_slice().to_vec())
+        .build()
 }
 
 /// Which privacy token (if any) to attach to an outgoing 1:1 message stanza.
@@ -835,7 +838,9 @@ mod tests {
 
     #[test]
     fn test_build_tc_token_node() {
-        let node = build_tc_token_node(&[0x01, 0x02, 0x03]);
+        let node = build_tc_token_node(&crate::types::byte_roles::TcToken::from_vec(vec![
+            0x01, 0x02, 0x03,
+        ]));
         assert_eq!(node.tag, "tctoken");
         match &node.content {
             Some(NodeContent::Bytes(data)) => assert_eq!(data, &[0x01, 0x02, 0x03]),

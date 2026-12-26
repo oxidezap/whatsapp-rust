@@ -502,8 +502,10 @@ impl Client {
                 rows.push(kyber_row(&record));
                 keys.push(KyberPreKeyNode {
                     id,
-                    public,
-                    signature: *record.signature(),
+                    public: wacore::types::byte_roles::KyberPublicKey::from_vec(public),
+                    signature: wacore::types::byte_roles::KyberPreKeySignature::from_bytes(
+                        *record.signature(),
+                    ),
                 });
             }
             Ok::<_, SignalProtocolError>((rows, keys))
@@ -597,8 +599,8 @@ impl Client {
         };
         let bundle = match classic.clone().with_kyber_pre_key(
             kyber.id.into(),
-            kyber.public,
-            &kyber.signature,
+            kyber.public.into_vec(),
+            kyber.signature.as_bytes(),
         ) {
             Ok(bundle) => bundle,
             Err(error) => {

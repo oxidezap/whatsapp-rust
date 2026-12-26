@@ -241,7 +241,7 @@ impl Client {
             chat,
             sender,
             msg_id,
-            *secret,
+            wacore::store::traits::MessageSecret::from_bytes(*secret),
             expires_at,
             message_ts.and_then(|t| i64::try_from(t).ok()).unwrap_or(0),
         ))
@@ -444,7 +444,7 @@ impl Client {
                     )
                     .await
                 {
-                    Some(found) => (found.secret.to_vec(), found.message_ts_or_zero()),
+                    Some(found) => (found.secret.as_bytes().to_vec(), found.message_ts_or_zero()),
                     None => return Ok(None),
                 }
             }
@@ -891,7 +891,7 @@ impl Client {
                     )
                     .await
                 {
-                    Some(found) => found.secret.to_vec(),
+                    Some(found) => found.secret.as_bytes().to_vec(),
                     None => {
                         // For a group bot invocation initiated by our PRIMARY
                         // device, the messageSecret lives in the bot-addressed
@@ -1363,7 +1363,7 @@ impl Client {
                             target_id,
                         )
                         .await
-                        .map(|found| found.secret.to_vec())
+                        .map(|found| found.secret.as_bytes().to_vec())
                     {
                         Some(s) => s,
                         None => {

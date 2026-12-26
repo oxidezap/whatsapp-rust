@@ -118,8 +118,12 @@ impl Client {
         for key in &keys.keys {
             if let Some(components) = extract_key_components(key) {
                 let new_key = crate::store::traits::AppStateSyncKey {
-                    key_data: components.data.to_vec(),
-                    fingerprint: components.fingerprint_bytes,
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(
+                        components.data.to_vec(),
+                    ),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(
+                        components.fingerprint_bytes,
+                    ),
                     timestamp: components.timestamp,
                 };
 
@@ -192,10 +196,12 @@ impl Client {
                 continue;
             };
             let key_data = if let Some(stored) = key_store.get_sync_key(key_id).await? {
-                match waproto::codec::app_state_sync_key_fingerprint_decode(&stored.fingerprint) {
+                match waproto::codec::app_state_sync_key_fingerprint_decode(
+                    stored.fingerprint.as_slice(),
+                ) {
                     Ok(fingerprint) => waproto::protobuf::MessageField::some({
                         let mut proto = wa::message::AppStateSyncKeyData::default();
-                        proto.key_data = Some(stored.key_data);
+                        proto.key_data = Some(stored.key_data.into_vec());
                         proto.fingerprint = waproto::protobuf::MessageField::some(fingerprint);
                         proto.timestamp = Some(stored.timestamp);
                         proto

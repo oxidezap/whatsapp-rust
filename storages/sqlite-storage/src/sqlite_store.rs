@@ -284,8 +284,8 @@ impl FreshDeviceRow {
             identity_key: serialize_keypair(&device.identity_key)?,
             signed_pre_key: serialize_keypair(&device.signed_pre_key)?,
             signed_pre_key_id: device.signed_pre_key_id as i32,
-            signed_pre_key_signature: device.signed_pre_key_signature.to_vec(),
-            adv_secret_key: device.adv_secret_key.to_vec(),
+            signed_pre_key_signature: device.signed_pre_key_signature.as_bytes().to_vec(),
+            adv_secret_key: device.adv_secret_key.as_bytes().to_vec(),
             account: None,
             push_name: device.push_name,
             app_version_primary: device.app_version_primary as i32,
@@ -332,9 +332,15 @@ impl FreshDeviceRow {
             .account
             .as_ref()
             .map(|v| wacore::store::device::account_serde::to_bytes(v));
-        row.edge_routing_info = supplied.edge_routing_info.clone();
+        row.edge_routing_info = supplied
+            .edge_routing_info
+            .as_ref()
+            .map(|info| info.as_slice().to_vec());
         row.props_hash = supplied.props_hash.clone();
-        row.nct_salt = supplied.nct_salt.clone();
+        row.nct_salt = supplied
+            .nct_salt
+            .as_ref()
+            .map(|salt| salt.as_slice().to_vec());
         row.server_cert_chain = supplied
             .server_cert_chain
             .as_ref()
@@ -2557,15 +2563,17 @@ impl SqliteStore {
         let registration_id = device_data.registration_id as i32;
         let signed_pre_key_id = device_data.signed_pre_key_id as i32;
         let signed_pre_key_signature: Arc<[u8]> =
-            Arc::from(&device_data.signed_pre_key_signature[..]);
-        let adv_secret_key: Arc<[u8]> = Arc::from(&device_data.adv_secret_key[..]);
+            Arc::from(device_data.signed_pre_key_signature.as_bytes() as &[u8]);
+        let adv_secret_key: Arc<[u8]> = Arc::from(device_data.adv_secret_key.as_bytes() as &[u8]);
         let push_name: Arc<str> = Arc::from(device_data.push_name.as_str());
         let app_version_primary = device_data.app_version_primary as i32;
         let app_version_secondary = device_data.app_version_secondary as i32;
         let app_version_tertiary = device_data.app_version_tertiary as i64;
         let app_version_last_fetched_ms = device_data.app_version_last_fetched_ms;
-        let edge_routing_info: Option<Arc<[u8]>> =
-            device_data.edge_routing_info.as_deref().map(Arc::from);
+        let edge_routing_info: Option<Arc<[u8]>> = device_data
+            .edge_routing_info
+            .as_ref()
+            .map(|info| Arc::from(info.as_slice()));
         let props_hash: Option<Arc<str>> = device_data.props_hash.as_deref().map(Arc::from);
         // JSON rather than a column per field: the record is a deadline plus
         // the build it was issued for, and splitting a version triple across
@@ -2578,7 +2586,10 @@ impl SqliteStore {
         let next_pre_key_id = device_data.next_pre_key_id as i32;
         let first_unupload_pre_key_id = device_data.first_unupload_pre_key_id as i32;
         let server_has_prekeys = device_data.server_has_prekeys;
-        let nct_salt: Option<Arc<[u8]>> = device_data.nct_salt.as_deref().map(Arc::from);
+        let nct_salt: Option<Arc<[u8]>> = device_data
+            .nct_salt
+            .as_ref()
+            .map(|salt| Arc::from(salt.as_slice()));
         let status_privacy: Option<Arc<[u8]>> = device_data.status_privacy.as_ref().map(|action| {
             Arc::from(wacore::store::device::status_privacy_serde::to_bytes(
                 action,
@@ -2678,8 +2689,8 @@ impl SqliteStore {
         let registration_id = new_device.registration_id as i32;
         let signed_pre_key_id = new_device.signed_pre_key_id as i32;
         let signed_pre_key_signature: Arc<[u8]> =
-            Arc::from(&new_device.signed_pre_key_signature[..]);
-        let adv_secret_key: Arc<[u8]> = Arc::from(&new_device.adv_secret_key[..]);
+            Arc::from(new_device.signed_pre_key_signature.as_bytes() as &[u8]);
+        let adv_secret_key: Arc<[u8]> = Arc::from(new_device.adv_secret_key.as_bytes() as &[u8]);
         let push_name: Arc<str> = Arc::from(new_device.push_name.as_str());
         let app_version_primary = new_device.app_version_primary as i32;
         let app_version_secondary = new_device.app_version_secondary as i32;
@@ -2943,18 +2954,19 @@ impl SqliteStore {
             let identity_key = self.deserialize_keypair(&row.identity_key)?;
             let signed_pre_key = self.deserialize_keypair(&row.signed_pre_key)?;
 
-            let signed_pre_key_signature: [u8; 64] = row
-                .signed_pre_key_signature
-                .as_slice()
-                .try_into()
+            let signed_pre_key_signature =
+                wacore::types::byte_roles::SignedPreKeySignature::try_from(
+                    row.signed_pre_key_signature.as_slice(),
+                )
                 .map_err(|_| {
                     StoreError::Validation("Invalid signed_pre_key_signature length".to_string())
                 })?;
 
-            let adv_secret_key: [u8; 32] =
-                row.adv_secret_key.as_slice().try_into().map_err(|_| {
-                    StoreError::Validation("Invalid adv_secret_key length".to_string())
-                })?;
+            let adv_secret_key =
+                wacore::types::byte_roles::AdvSecretKey::try_from(row.adv_secret_key.as_slice())
+                    .map_err(|_| {
+                        StoreError::Validation("Invalid adv_secret_key length".to_string())
+                    })?;
 
             let account = row
                 .account
@@ -2986,12 +2998,12 @@ impl SqliteStore {
                 app_version_last_fetched_ms: row.app_version_last_fetched_ms,
                 device_props: wacore::store::device::default_device_props(),
                 client_profile: wacore::client_profile::ClientProfile::web(),
-                edge_routing_info: row.edge_routing_info,
+                edge_routing_info: row.edge_routing_info.map(wacore::types::byte_roles::EdgeRoutingInfo::from_vec),
                 props_hash: row.props_hash,
                 next_pre_key_id: row.next_pre_key_id as u32,
                 first_unupload_pre_key_id: row.first_unupload_pre_key_id as u32,
                 server_has_prekeys: row.server_has_prekeys,
-                nct_salt: row.nct_salt,
+                nct_salt: row.nct_salt.map(wacore::types::byte_roles::NctSalt::from_vec),
                 nct_salt_sync_seen: false,
                 status_privacy: row.status_privacy.as_deref().and_then(|bytes| {
                     match wacore::store::device::status_privacy_serde::from_bytes(bytes) {
@@ -5776,7 +5788,11 @@ impl ProtocolStore for SqliteStore {
         .await
     }
 
-    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &wacore::types::byte_roles::GroupRetirementToken,
+    ) -> Result<()> {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
         let token = *token;
@@ -5792,7 +5808,7 @@ impl ProtocolStore for SqliteStore {
             .into_boxed::<diesel::sqlite::Sqlite>()
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .bind::<diesel::sql_types::Text, _>(&group_jid)
-            .bind::<diesel::sql_types::Binary, _>(&token[..])
+            .bind::<diesel::sql_types::Binary, _>(token.as_bytes() as &[u8])
             .execute(conn)
             .map_err(database_error)?;
             Ok(())
@@ -5800,7 +5816,10 @@ impl ProtocolStore for SqliteStore {
         .await
     }
 
-    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        group_jid: &str,
+    ) -> Result<Option<wacore::types::byte_roles::GroupRetirementToken>> {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
         self.read_query(move |conn| {
@@ -5822,9 +5841,10 @@ impl ProtocolStore for SqliteStore {
             .optional()
             .map_err(database_error)?;
             row.map(|row| {
-                row.token
-                    .try_into()
-                    .map_err(|_| StoreError::Validation("malformed group retirement intent token".into()))
+                wacore::types::byte_roles::GroupRetirementToken::try_from(row.token.as_slice())
+                    .map_err(|_| {
+                        StoreError::Validation("malformed group retirement intent token".into())
+                    })
             })
             .transpose()
         })
@@ -5834,7 +5854,7 @@ impl ProtocolStore for SqliteStore {
     async fn clear_group_retirement_intent(
         &self,
         group_jid: &str,
-        token: &[u8; 16],
+        token: &wacore::types::byte_roles::GroupRetirementToken,
     ) -> Result<bool> {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
@@ -5849,7 +5869,7 @@ impl ProtocolStore for SqliteStore {
             .into_boxed::<diesel::sqlite::Sqlite>()
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .bind::<diesel::sql_types::Text, _>(&group_jid)
-            .bind::<diesel::sql_types::Binary, _>(&token[..])
+            .bind::<diesel::sql_types::Binary, _>(token.as_bytes() as &[u8])
             .execute(conn)
             .map_err(database_error)?;
             Ok(deleted > 0)
@@ -5882,7 +5902,7 @@ impl ProtocolStore for SqliteStore {
                 .map_err(database_error)?;
             Ok(
                 row.map(|(token, token_timestamp, sender_timestamp)| TcTokenEntry {
-                    token,
+                    token: wacore::types::byte_roles::TcToken::from_vec(token),
                     token_timestamp,
                     sender_timestamp,
                 }),
@@ -5923,7 +5943,7 @@ impl ProtocolStore for SqliteStore {
                     found.insert(
                         jid,
                         TcTokenEntry {
-                            token,
+                            token: wacore::types::byte_roles::TcToken::from_vec(token),
                             token_timestamp,
                             sender_timestamp,
                         },
@@ -5944,7 +5964,7 @@ impl ProtocolStore for SqliteStore {
             diesel::insert_into(tc_tokens::table)
                 .values((
                     tc_tokens::jid.eq(&jid),
-                    tc_tokens::token.eq(&entry.token),
+                    tc_tokens::token.eq(entry.token.as_slice()),
                     tc_tokens::token_timestamp.eq(entry.token_timestamp),
                     tc_tokens::sender_timestamp.eq(entry.sender_timestamp),
                     tc_tokens::device_id.eq(device_id),
@@ -5953,7 +5973,7 @@ impl ProtocolStore for SqliteStore {
                 .on_conflict((tc_tokens::jid, tc_tokens::device_id))
                 .do_update()
                 .set((
-                    tc_tokens::token.eq(&entry.token),
+                    tc_tokens::token.eq(entry.token.as_slice()),
                     tc_tokens::token_timestamp.eq(entry.token_timestamp),
                     tc_tokens::sender_timestamp.eq(entry.sender_timestamp),
                     tc_tokens::updated_at.eq(now),
@@ -6030,11 +6050,11 @@ impl ProtocolStore for SqliteStore {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &wacore::types::byte_roles::TcToken,
         token_timestamp: i64,
     ) -> Result<()> {
         let device_id = self.device_id;
-        let input = Arc::new((jid.to_owned(), token.to_vec()));
+        let input = Arc::new((jid.to_owned(), token.as_slice().to_vec()));
         let updated_at = self.wall_time_secs();
         self.with_retry("store_received_tc_token", || {
             let input = Arc::clone(&input);

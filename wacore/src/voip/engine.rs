@@ -11,6 +11,7 @@
 //! This is the portable orchestration the example's `run_media` task did by hand, lifted into pure
 //! logic so the Tokio driver, the WASM bridge, and (for the control plane) embedded consumers all
 //! drive one implementation.
+use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -223,12 +224,12 @@ pub struct CallConfig {
     /// The peer's participant LID (the E2E-SRTP recv keys are derived from this).
     pub peer_lid: String,
     /// The 32-byte callKey.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
     pub ssrc: u32,
     /// Codec, timing, and whether the engine sees PCM or complete encoded payloads.
     pub audio: AudioConfig,
     /// Relay endpoint allocate inputs.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The selected endpoint's `<auth_token>`, which is a different indexed set from
     /// [`Self::relay_token`] and is indexed by `auth_token_id` rather than `token_id`.
     ///
@@ -246,11 +247,11 @@ pub struct CallConfig {
     /// Empty when the offer genuinely carries no matching token, because such a call must still
     /// connect for media (`get_media_relay_endpoint` says so). Best-effort, therefore, and the
     /// transport that cannot do without it is the one that says so.
-    pub auth_token: Vec<u8>,
+    pub auth_token: VoipAuthToken,
     pub relay_ip: String,
     pub relay_port: u16,
     /// The relay `<key>` (ASCII) used as the STUN MESSAGE-INTEGRITY key.
-    pub integrity_key: Vec<u8>,
+    pub integrity_key: VoipIntegrityKey,
     /// The relay `<warp_mi_tag_len>` (default 4); a non-4 length must not desync the WARP MI tag.
     pub warp_mi_tag_len: usize,
     /// Run the media plane (MLow + playout). Off for the esp32 control plane.
@@ -274,7 +275,7 @@ pub struct CallConfig {
 /// default to when the attribute is absent, so skipping it would blank the credential for the most
 /// common shape of offer. An empty or absent slot answers empty, which is the honest "there is no
 /// token here" and is what a transport needing one checks.
-fn select_auth_token(auth_tokens: &[Vec<u8>], auth_token_id: u32) -> Vec<u8> {
+fn select_auth_token(auth_tokens: &[VoipAuthToken], auth_token_id: u32) -> VoipAuthToken {
     auth_tokens
         .get(auth_token_id as usize)
         .filter(|token| !token.is_empty())
@@ -296,7 +297,7 @@ pub struct GroupEngineConfig {
 pub struct DirectPeer {
     pub user_jid: Jid,
     pub device_jid: Jid,
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
 }
 
 // Manual Debug so a stray `{:?}` can't leak the SRTP callKey, the STUN integrity key, or the relay
@@ -372,7 +373,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         use super::{relay_parse, ssrc};
@@ -445,7 +446,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         Self::from_relay(
@@ -464,7 +465,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         Self::from_relay(
@@ -511,7 +512,7 @@ impl CallConfig {
             direction,
             self_lid: self_lid.to_string(),
             peer_lid: call_creator.to_string(),
-            call_key: vec![0; 32],
+            call_key: CallKey::from_vec(vec![0; 32]),
             ssrc: ssrc::derive_wasm_participant_ssrc(
                 call_id,
                 &ssrc::format_e2e_srtp_participant_id(self_lid),
@@ -695,7 +696,7 @@ struct MediaState {
     audio_reception: RtpReceptionStats,
     /// Retained so the caller can re-derive the recv keys once the answering device is known (the
     /// callee's `<accept>` carries its device LID). See [`CallEngine::rekey_recv`].
-    call_key: Vec<u8>,
+    call_key: CallKey,
     /// Retained for a mid-call [`CallEngine::enable_video`]: the video pipeline derives its own
     /// SSRC and send keys from these on demand.
     self_lid: String,
@@ -1138,7 +1139,7 @@ fn fold_video_reassembly(stats: &mut CallMediaStats, r: &VideoReassemblyStats) {
 /// malformed callKey (a setup invariant the audio plane already validated).
 fn make_video_plane(
     call_id: &str,
-    call_key: &[u8],
+    call_key: &CallKey,
     self_lid: &str,
     recv_peer_lid: &str,
     warp_mi_tag_len: usize,
@@ -1151,7 +1152,7 @@ fn make_video_plane(
     );
     let pipe = VideoPipeline::new_with_rtcp_cname(
         &VideoPipelineParams {
-            call_key,
+            key_material: call_key.into(),
             self_lid,
             peer_lid: recv_peer_lid,
             ssrc: video_ssrc,
@@ -1247,10 +1248,10 @@ pub struct CallEngine {
     call_id: String,
     direction: CallDirection,
     // Control plane.
-    relay_token: Vec<u8>,
+    relay_token: RelayToken,
     endpoint_xor: [u8; 6],
     relay_addr: SocketAddr,
-    integrity_key: Vec<u8>,
+    integrity_key: VoipIntegrityKey,
     allocate: Bytes,
     allocate_transaction_id: Option<[u8; 12]>,
     tx_ids: Box<dyn TxIdSource>,
@@ -1356,7 +1357,7 @@ impl CallEngine {
             let audio_rtcp_cname = build_whatsapp_rtcp_cname(&tx_ids.next_tx_id());
             let mut pipe = MediaPipeline::new_with_rtcp_cname(
                 &MediaPipelineParams {
-                    call_key: &config.call_key,
+                    key_material: (&config.call_key).into(),
                     self_lid: &config.self_lid,
                     peer_lid: &config.peer_lid,
                     ssrc: config.ssrc,
@@ -1616,7 +1617,7 @@ impl CallEngine {
             existing
         } else {
             let mut pipe = MediaPipeline::new(&MediaPipelineParams {
-                call_key: &media.call_key,
+                key_material: (&media.call_key).into(),
                 self_lid: &local_sender,
                 peer_lid: &media.recv_peer_lid,
                 ssrc: app_data_ssrc,
@@ -1977,7 +1978,7 @@ impl CallEngine {
                 ssrc::APP_DATA_SSRC_SLOT_WORD,
             );
             let mut app_data = MediaPipeline::new(&MediaPipelineParams {
-                call_key: &m.call_key,
+                key_material: (&m.call_key).into(),
                 self_lid: &m.self_lid,
                 peer_lid: &m.recv_peer_lid,
                 ssrc: app_data_ssrc,
@@ -2115,7 +2116,7 @@ impl CallEngine {
             .group
             .as_ref()
             .and_then(|group| group.registry.installed_epoch())
-            .map(|(transaction, epoch)| (transaction, epoch.to_vec()))
+            .map(|(transaction, epoch)| (transaction, epoch.clone()))
         else {
             return Ok(());
         };
@@ -2162,7 +2163,7 @@ impl CallEngine {
         group.app_data.commit_send_rekey(app_data_rekey);
         media.call_key.zeroize();
         media.call_key.clear();
-        media.call_key.extend_from_slice(&epoch);
+        media.call_key.extend_from_slice(epoch.as_slice());
         group.local_epoch_transaction = Some(transaction_id);
         group.direct_fallback_active = false;
         // The roster arrives before its authenticated epoch during normal startup. Installing that
@@ -3582,7 +3583,7 @@ impl CallEngine {
                 stun::MSG_BINDING_SUCCESS,
                 &tx12,
                 &[],
-                Some(&self.integrity_key),
+                Some(self.integrity_key.as_slice()),
                 true,
             );
             self.outbox.push_back(Output::Transmit(Bytes::from(resp)));
@@ -5020,13 +5021,13 @@ impl CallEngine {
     }
 }
 
-type GroupRelayAllocateMaterial = (Vec<u8>, [u8; 6], Vec<u8>);
+type GroupRelayAllocateMaterial = (RelayToken, [u8; 6], VoipIntegrityKey);
 
 struct GroupRelayRefresh {
     relay_addr: SocketAddr,
-    relay_token: Vec<u8>,
+    relay_token: RelayToken,
     endpoint_xor: [u8; 6],
-    integrity_key: Vec<u8>,
+    integrity_key: VoipIntegrityKey,
     warp_mi_tag_len: usize,
 }
 
@@ -5434,7 +5435,7 @@ mod encoded_tests {
             .expect("install epoch");
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         let peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
+            key_material: (&epoch).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("ENCODED-AUDIO-TEST", &peer_id, 0),
@@ -5590,7 +5591,7 @@ mod encoded_tests {
             .expect("authenticated outbound audio");
         let peer = update.participants[1].devices[0].jid.clone();
         let mut receiver = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
+            key_material: (&epoch).into(),
             self_lid: &peer.to_string(),
             peer_lid: &local_pn.to_string(),
             ssrc: 1,
@@ -6423,7 +6424,7 @@ mod encoded_tests {
         let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_jid.to_string());
         let sender = |epoch: &[u8]| {
             let mut pipe = MediaPipeline::new(&MediaPipelineParams {
-                call_key: epoch,
+                key_material: (epoch).into(),
                 self_lid: &peer_jid.to_string(),
                 peer_lid: &self_jid.to_string(),
                 ssrc: ssrc::derive_wasm_participant_ssrc(
@@ -7212,7 +7213,7 @@ mod encoded_tests {
         let _ = drain(&mut eng);
 
         let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: cfg.ssrc,
@@ -7260,7 +7261,7 @@ mod encoded_tests {
         );
 
         let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: cfg.ssrc,
@@ -7456,7 +7457,7 @@ mod tests {
     fn group_peer_audio(epoch: &[u8]) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         MediaPipeline::new(&MediaPipelineParams {
-            call_key: epoch,
+            key_material: (epoch).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("CID", &peer_id, 0),
@@ -7470,7 +7471,7 @@ mod tests {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         VideoPipeline::new(&VideoPipelineParams {
-            call_key: epoch,
+            key_material: (epoch).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc("CID", &peer_id),
@@ -7485,7 +7486,7 @@ mod tests {
     fn group_peer_audio_for(epoch: &[u8], lid: &str) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(lid);
         MediaPipeline::new(&MediaPipelineParams {
-            call_key: epoch,
+            key_material: (epoch).into(),
             self_lid: lid,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_wasm_participant_ssrc("CID", &peer_id, 0),
@@ -7495,7 +7496,7 @@ mod tests {
         .expect("peer audio pipeline")
     }
 
-    fn direct_peer_audio(call_key: &[u8]) -> MediaPipeline {
+    fn direct_peer_audio(call_key: &CallKey) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         MediaPipeline::new(&MediaPipelineParams {
             call_key,
@@ -7512,7 +7513,7 @@ mod tests {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let peer_id = ssrc::format_e2e_srtp_participant_id(lid);
         VideoPipeline::new(&VideoPipelineParams {
-            call_key: epoch,
+            key_material: (epoch).into(),
             self_lid: lid,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc("CID", &peer_id),
@@ -8208,7 +8209,7 @@ mod tests {
         // the peer's media-liveness timer stays fed (a gap makes the peer re-negotiate the transport).
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8260,7 +8261,7 @@ mod tests {
 
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8303,7 +8304,7 @@ mod tests {
         let call_key: Vec<u8> = (0u8..32).collect();
         let answering = "222222222222222:2@lid"; // a companion, NOT the dialed base device
         let mut answerer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: answering,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8368,7 +8369,7 @@ mod tests {
         let _ = drain(&mut eng);
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -8397,7 +8398,7 @@ mod tests {
     fn peer_pipeline() -> MediaPipeline {
         let call_key: Vec<u8> = (0u8..32).collect();
         MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -9401,7 +9402,7 @@ mod tests {
         let _ = drain(&mut eng);
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -9438,7 +9439,7 @@ mod tests {
         let _ = drain(&mut eng);
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -10937,7 +10938,7 @@ mod tests {
             let other_id = ssrc::format_e2e_srtp_participant_id(OTHER);
             let other_ssrc = ssrc::derive_video_participant_ssrc("CID", &other_id);
             let mut other = VideoPipeline::new(&VideoPipelineParams {
-                call_key: &epoch,
+                key_material: (&epoch).into(),
                 self_lid: OTHER,
                 peer_lid: SELF_LID,
                 ssrc: other_ssrc,
@@ -11106,7 +11107,7 @@ mod tests {
         let _ = drain(&mut eng);
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -11146,7 +11147,7 @@ mod tests {
         let _ = drain(&mut eng);
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -11200,7 +11201,7 @@ mod tests {
 
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -11536,7 +11537,7 @@ mod tests {
         let _ = drain(&mut eng);
 
         let mut peer_audio = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: peer_audio_ssrc,
@@ -11686,7 +11687,7 @@ mod tests {
     /// The one PLI the engine has just queued, decrypted.
     fn last_peer_keyframe_request(
         eng: &mut CallEngine,
-        call_key: &[u8],
+        call_key: &CallKey,
         local_ssrc: u32,
     ) -> Vec<u8> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
@@ -11714,7 +11715,7 @@ mod tests {
     /// stream cannot be counted as a request.
     fn peer_keyframe_requests(
         eng: &mut CallEngine,
-        call_key: &[u8],
+        call_key: &CallKey,
         local_ssrc: u32,
     ) -> Vec<Vec<u8>> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
@@ -13049,7 +13050,7 @@ mod tests {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let call_key: Vec<u8> = (0u8..32).collect();
         VideoPipeline::new(&VideoPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc,
@@ -13544,7 +13545,7 @@ mod tests {
         let plain_payloads: Vec<u32> = {
             use crate::voip::session::{VideoPipeline, VideoPipelineParams};
             let mut rx = VideoPipeline::new(&VideoPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: peer_video_ssrc(),
@@ -13569,7 +13570,7 @@ mod tests {
         let repair_payload: u32 = {
             use crate::voip::session::{MediaPipeline, MediaPipelineParams};
             let mut rx = MediaPipeline::new(&MediaPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: SSRC,
@@ -13883,7 +13884,7 @@ mod tests {
         let plain_payloads: Vec<u32> = {
             use crate::voip::session::{VideoPipeline, VideoPipelineParams};
             let mut rx = VideoPipeline::new(&VideoPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: peer_video_ssrc(),
@@ -13908,7 +13909,7 @@ mod tests {
         let repair_payload: u32 = {
             use crate::voip::session::{MediaPipeline, MediaPipelineParams};
             let mut rx = MediaPipeline::new(&MediaPipelineParams {
-                call_key: &call_key,
+                key_material: (&call_key).into(),
                 self_lid: SELF_LID,
                 peer_lid: PEER_LID,
                 ssrc: SSRC,
@@ -14174,7 +14175,7 @@ mod tests {
         );
     }
 
-    fn without_video_frame_info(packet: &[u8], call_key: &[u8]) -> Vec<u8> {
+    fn without_video_frame_info(packet: &[u8], call_key: &CallKey) -> Vec<u8> {
         use crate::voip::{e2e_srtp, rtp};
         let mut header = parse_rtp_header(packet).unwrap();
         let payload_start = rtp::rtp_header_byte_length(packet).unwrap();
@@ -14495,7 +14496,7 @@ mod tests {
         // Audio still decodes (demux must not eat Opus packets).
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut peer_audio = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: SSRC,
@@ -14525,7 +14526,7 @@ mod tests {
         let call_key: Vec<u8> = (0u8..32).collect();
         let answering = "222222222222222:2@lid";
         let mut answerer = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: answering,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -14572,7 +14573,7 @@ mod tests {
 
         let call_key: Vec<u8> = (0u8..32).collect();
         let mut answerer = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: answering,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc(

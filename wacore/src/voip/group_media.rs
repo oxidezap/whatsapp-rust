@@ -3,6 +3,7 @@
 //! Packets are routed by deterministic SSRC before authentication. A shared
 //! keygen-v2 epoch is then derived with the authenticated sender's device id;
 //! keys are never tried across participants.
+use crate::types::byte_roles::CallKey;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -28,19 +29,27 @@ use crate::voip::ssrc::{
 const MAX_BUFFERED_EPOCHS: usize = 8;
 const RELAY_STREAM_SLOT_COUNT: u32 = 9;
 
-struct EpochKey(Vec<u8>);
+struct EpochKey(crate::types::byte_roles::GroupEpochKey);
 
 impl EpochKey {
     fn new(value: &[u8]) -> Option<Self> {
-        (value.len() == 32).then(|| Self(value.to_vec()))
+        (value.len() == 32).then(|| {
+            Self(crate::types::byte_roles::GroupEpochKey::from_vec(
+                value.to_vec(),
+            ))
+        })
     }
 
     fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn as_group_epoch(&self) -> &crate::types::byte_roles::GroupEpochKey {
         &self.0
     }
 
     fn equals(&self, other: &[u8]) -> bool {
-        other.len() == 32 && bool::from(self.0.ct_eq(other))
+        other.len() == 32 && bool::from(self.0.as_slice().ct_eq(other))
     }
 }
 
@@ -239,12 +248,12 @@ impl GroupMediaRegistry {
     /// its authenticated receiver until a PID-bearing group roster is ready.
     pub fn seed_direct_peer(
         &mut self,
-        call_key: &[u8],
+        call_key: &CallKey,
         user_jid: &Jid,
         device_jid: &Jid,
         video: bool,
     ) -> Result<(), GroupMediaError> {
-        let receiver = self.build_receiver(call_key, user_jid, device_jid, None, video)?;
+        let receiver = self.build_receiver(call_key.into(), user_jid, device_jid, None, video)?;
         self.receivers
             .insert(receiver.participant_id.clone(), receiver);
         self.rebuild_routes()?;
@@ -289,10 +298,12 @@ impl GroupMediaRegistry {
             .map(|(transaction, _)| *transaction)
     }
 
-    pub(crate) fn installed_epoch(&self) -> Option<(u32, &[u8])> {
+    pub(crate) fn installed_epoch(
+        &self,
+    ) -> Option<(u32, &crate::types::byte_roles::GroupEpochKey)> {
         self.installed_epoch
             .as_ref()
-            .map(|(transaction, epoch)| (*transaction, epoch.as_slice()))
+            .map(|(transaction, epoch)| (*transaction, epoch.as_group_epoch()))
     }
 
     pub fn active_participant_ids(&self) -> Vec<String> {
@@ -409,7 +420,7 @@ impl GroupMediaRegistry {
                     // stream's first packets or combine fragments from two different sessions.
                     if let Some((_, epoch)) = self.installed_epoch.as_ref() {
                         self.build_receiver(
-                            epoch.as_slice(),
+                            epoch.as_group_epoch().into(),
                             &participant.jid,
                             &device.jid,
                             device.pid,
@@ -423,7 +434,7 @@ impl GroupMediaRegistry {
                     && let Some((_, epoch)) = self.installed_epoch.as_ref()
                 {
                     let mut rebuilt = self.build_receiver(
-                        epoch.as_slice(),
+                        epoch.as_group_epoch().into(),
                         &participant.jid,
                         &device.jid,
                         device.pid,
@@ -437,7 +448,7 @@ impl GroupMediaRegistry {
                 }
             } else if let Some((_, epoch)) = self.installed_epoch.as_ref() {
                 self.build_receiver(
-                    epoch.as_slice(),
+                    epoch.as_group_epoch().into(),
                     &participant.jid,
                     &device.jid,
                     device.pid,
@@ -713,9 +724,9 @@ impl GroupMediaRegistry {
 
         // Complete every fallible derivation before mutating a working receiver.
         for receiver in self.receivers.values() {
-            derive_e2e_keys_from_raw(epoch.as_slice(), &receiver.participant_id)
+            derive_e2e_keys_from_raw(epoch.as_group_epoch().into(), &receiver.participant_id)
                 .ok_or(GroupMediaError::InvalidEpoch)?;
-            derive_srtcp_keys_from_raw(epoch.as_slice(), &receiver.participant_id)
+            derive_srtcp_keys_from_raw(epoch.as_group_epoch().into(), &receiver.participant_id)
                 .ok_or(GroupMediaError::InvalidEpoch)?;
         }
 
@@ -731,7 +742,7 @@ impl GroupMediaRegistry {
                     .get(&participant_id)
                     .ok_or(GroupMediaError::Pipeline)?;
                 let rebuilt = self.build_receiver(
-                    epoch.as_slice(),
+                    epoch.as_group_epoch().into(),
                     &receiver.user_jid,
                     &receiver.device_jid,
                     receiver.pid,
@@ -745,19 +756,26 @@ impl GroupMediaRegistry {
                 .get_mut(&participant_id)
                 .ok_or(GroupMediaError::Pipeline)?;
             if !receiver.audio.as_mut().is_some_and(|audio| {
-                audio.rekey_recv_from_raw_preserving_roc(epoch.as_slice(), &receiver.participant_id)
+                audio.rekey_recv_from_raw_preserving_roc(
+                    epoch.as_group_epoch().into(),
+                    &receiver.participant_id,
+                )
             }) {
                 return Err(GroupMediaError::Pipeline);
             }
             if !receiver.app_data.as_mut().is_some_and(|app_data| {
-                app_data
-                    .rekey_recv_from_raw_preserving_roc(epoch.as_slice(), &receiver.participant_id)
+                app_data.rekey_recv_from_raw_preserving_roc(
+                    epoch.as_group_epoch().into(),
+                    &receiver.participant_id,
+                )
             }) {
                 return Err(GroupMediaError::Pipeline);
             }
             if let Some(video) = receiver.video.as_mut()
-                && !video
-                    .rekey_recv_from_raw_preserving_roc(epoch.as_slice(), &receiver.participant_id)
+                && !video.rekey_recv_from_raw_preserving_roc(
+                    epoch.as_group_epoch().into(),
+                    &receiver.participant_id,
+                )
             {
                 return Err(GroupMediaError::Pipeline);
             }
@@ -769,7 +787,7 @@ impl GroupMediaRegistry {
 
     fn build_receiver(
         &self,
-        key: &[u8],
+        key: crate::voip::e2e_srtp::SrtpKeyMaterial<'_>,
         user_jid: &Jid,
         device_jid: &Jid,
         pid: Option<u32>,
@@ -781,7 +799,7 @@ impl GroupMediaRegistry {
         let app_data_ssrc =
             derive_wasm_participant_ssrc(&self.call_id, &participant_id, APP_DATA_SSRC_SLOT_WORD);
         let audio = MediaPipeline::new(&MediaPipelineParams {
-            call_key: key,
+            key_material: key,
             self_lid: &self.self_lid,
             peer_lid: &participant_id,
             ssrc: audio_ssrc,
@@ -790,7 +808,7 @@ impl GroupMediaRegistry {
         })
         .ok_or(GroupMediaError::Pipeline)?;
         let mut app_data = MediaPipeline::new(&MediaPipelineParams {
-            call_key: key,
+            key_material: key,
             self_lid: &self.self_lid,
             peer_lid: &participant_id,
             ssrc: app_data_ssrc,
@@ -805,7 +823,7 @@ impl GroupMediaRegistry {
         let video = if video {
             Some(
                 VideoPipeline::new(&VideoPipelineParams {
-                    call_key: key,
+                    key_material: key,
                     self_lid: &self.self_lid,
                     peer_lid: &participant_id,
                     ssrc: video_ssrc,

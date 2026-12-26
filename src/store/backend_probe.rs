@@ -1,4 +1,5 @@
 //! Test-only destructor/parked-I/O backend, retaining the backend's overrides.
+use wacore::types::byte_roles::GroupRetirementToken;
 
 use super::release::tests::ProbeBackend;
 use super::traits::*;
@@ -348,9 +349,9 @@ macro_rules! forward_domains {
                 fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
                 fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
-                fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
+                fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b GroupRetirementToken) -> Result<()>;
                 fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<[u8; 16]>>;
-                fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<bool>;
+                fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b GroupRetirementToken) -> Result<bool>;
                 fn get_tc_token<'s, 'a>(this: &'s Self, jid: &'a str) -> Result<Option<TcTokenEntry>>;
                 fn get_tc_tokens<'s, 'a>(this: &'s Self, jids: &'a [String]) -> Result<Vec<Option<TcTokenEntry>>>;
                 fn put_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, entry: &'b TcTokenEntry) -> Result<()>;
@@ -358,7 +359,7 @@ macro_rules! forward_domains {
                 fn get_all_tc_token_jids<'s>(this: &'s Self) -> Result<Vec<String>>;
                 fn delete_expired_tc_tokens<'s>(this: &'s Self, token_cutoff: i64, sender_cutoff: i64) -> Result<u32>;
                 fn touch_tc_token_sender_timestamp<'s, 'a>(this: &'s Self, jid: &'a str, sender_timestamp: i64) -> Result<()>;
-                fn store_received_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, token: &'b [u8], token_timestamp: i64) -> Result<()>;
+                fn store_received_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, token: &'b wacore::types::byte_roles::TcToken, token_timestamp: i64) -> Result<()>;
                 fn store_sent_message<'s, 'a, 'b, 'c>(this: &'s Self, chat_jid: &'a str, message_id: &'b str, payload: &'c [u8]) -> Result<()>;
                 fn get_sent_message<'s, 'a, 'b>(this: &'s Self, chat_jid: &'a str, message_id: &'b str) -> Result<Option<Vec<u8>>>;
                 fn take_sent_message<'s, 'a, 'b>(this: &'s Self, chat_jid: &'a str, message_id: &'b str) -> Result<Option<Vec<u8>>>;
@@ -606,7 +607,7 @@ macro_rules! forward_domains {
                 self.backend.supports_wasa_active_root()
             }
             forward_methods! {
-                fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecretBytes) -> Result<()>;
+                fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecret) -> Result<()>;
                 fn put_msg_secrets<'s>(this: &'s Self, entries: Vec<MsgSecretEntry>) -> Result<usize>;
                 fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
                 fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;

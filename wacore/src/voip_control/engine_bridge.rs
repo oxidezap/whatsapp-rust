@@ -7,6 +7,8 @@
 //! Consuming on purpose. The split used to clone `call_key`, `relay_token`, `auth_token` and
 //! `integrity_key`; the callKey and relay credentials are the largest secret buffers on the path,
 //! and there is no reason to hold two copies of each just to cross a boundary.
+#[cfg(test)]
+use crate::types::byte_roles::CallKey;
 
 use crate::voip::audio::AudioConfig;
 use crate::voip::engine::CallConfig;
@@ -94,7 +96,7 @@ mod tests {
     use super::*;
     use crate::voip_control::CallDirection;
 
-    fn spec(generation: u64, call_key: Vec<u8>) -> MediaSessionSpec {
+    fn spec(generation: u64, call_key: CallKey) -> MediaSessionSpec {
         use crate::voip_control::{MediaAudioFormat, MediaAudioIo, MediaAudioSpec};
         MediaSessionSpec::builder()
             .key(MediaSessionKey {

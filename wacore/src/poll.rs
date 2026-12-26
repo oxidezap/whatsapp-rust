@@ -2,6 +2,7 @@
 //!
 //! Thin wrapper over [`secret_enc_addon`](crate::secret_enc_addon) specialised for the
 //! `PollVoteMessage` proto and the `"Poll Vote"` use-case.
+use crate::types::byte_roles::PollOptionHash;
 
 use sha2::{Digest, Sha256};
 
@@ -50,10 +51,10 @@ fn poll_vote_addon_ctx<'a>(
 }
 
 /// Votes reference options by SHA-256 hash, not by name.
-pub fn compute_option_hash(option_name: &str) -> [u8; 32] {
+pub fn compute_option_hash(option_name: &str) -> PollOptionHash {
     let mut hasher = Sha256::new();
     hasher.update(option_name.as_bytes());
-    hasher.finalize().into()
+    PollOptionHash::from_bytes(hasher.finalize().into())
 }
 
 /// HKDF-SHA256: info = stanzaId || pollCreator || voter || "Poll Vote", no salt.

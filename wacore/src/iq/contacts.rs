@@ -31,6 +31,7 @@
 //! retaining text, type and optional backoff. Runtime `Client::execute` attaches
 //! the original stanza, as it does for an IQ-envelope rejection. Core parsing
 //! alone does not own or attach a runtime response stanza.
+use crate::types::byte_roles::{ProfilePictureBytes, TcToken};
 
 use crate::iq::spec::IqSpec;
 use crate::iq::tctoken::build_tc_token_node;
@@ -138,7 +139,7 @@ pub struct ProfilePictureSpec {
     pub jid: Jid,
     pub picture_type: ProfilePictureType,
     /// Optional tctoken to include in the IQ for privacy gating.
-    pub tc_token: Option<Vec<u8>>,
+    pub tc_token: Option<TcToken>,
     /// Current known picture ID. When set, the server can skip re-sending
     /// if the picture hasn't changed (cache optimization).
     pub existing_id: Option<String>,
@@ -243,7 +244,7 @@ impl ProfilePictureSpec {
     }
 
     /// Include a tctoken in the profile picture IQ for privacy gating.
-    pub fn with_tc_token(mut self, token: Vec<u8>) -> Self {
+    pub fn with_tc_token(mut self, token: TcToken) -> Self {
         self.tc_token = Some(token);
         self
     }
@@ -464,12 +465,12 @@ pub struct SetProfilePictureSpec {
     /// If Some, set picture for a group. If None, set for self.
     pub target: Option<Jid>,
     /// Image bytes. None means remove the picture.
-    pub image_data: Option<Vec<u8>>,
+    pub image_data: Option<ProfilePictureBytes>,
 }
 
 impl SetProfilePictureSpec {
     /// Set own profile picture. Panics if `image_data` is empty (use `remove_own` instead).
-    pub fn set_own(image_data: Vec<u8>) -> Self {
+    pub fn set_own(image_data: ProfilePictureBytes) -> Self {
         assert!(
             !image_data.is_empty(),
             "image_data cannot be empty; use remove_own() to delete"
@@ -490,7 +491,7 @@ impl SetProfilePictureSpec {
 
     /// Set or remove the own picture from caller-supplied bytes. Empty bytes mean
     /// remove, matching WAWebSendProfilePictureJob (`a ? wap("picture",..) : null`).
-    pub fn for_own(image_data: Vec<u8>) -> Self {
+    pub fn for_own(image_data: ProfilePictureBytes) -> Self {
         if image_data.is_empty() {
             Self::remove_own()
         } else {
@@ -499,7 +500,7 @@ impl SetProfilePictureSpec {
     }
 
     /// Set a group's profile picture. Panics if `image_data` is empty (use `remove_group` instead).
-    pub fn set_group(group_jid: &Jid, image_data: Vec<u8>) -> Self {
+    pub fn set_group(group_jid: &Jid, image_data: ProfilePictureBytes) -> Self {
         assert!(
             !image_data.is_empty(),
             "image_data cannot be empty; use remove_group() to delete"
@@ -520,7 +521,7 @@ impl SetProfilePictureSpec {
 
     /// Set or remove a group's picture from caller-supplied bytes. Empty bytes
     /// mean remove, mirroring [`Self::for_own`].
-    pub fn for_group(group_jid: &Jid, image_data: Vec<u8>) -> Self {
+    pub fn for_group(group_jid: &Jid, image_data: ProfilePictureBytes) -> Self {
         if image_data.is_empty() {
             Self::remove_group(group_jid)
         } else {
@@ -540,7 +541,7 @@ impl IqSpec for SetProfilePictureSpec {
             NodeContent::Nodes(vec![
                 NodeBuilder::new("picture")
                     .attr("type", "image")
-                    .bytes(data.clone())
+                    .bytes(data.clone().into_vec())
                     .build(),
             ])
         });

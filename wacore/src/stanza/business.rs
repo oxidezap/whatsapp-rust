@@ -1,6 +1,7 @@
 //! Business notification stanza types.
 //!
 //! Reference: WhatsApp Web `WAWebHandleBusinessNotification`
+use crate::types::byte_roles::BusinessCertificateBytes;
 
 use serde::{Deserialize, Serialize};
 use wacore_binary::Jid;
@@ -64,7 +65,7 @@ pub struct VerifiedName {
         serialize_with = "crate::serde_helpers::serialize_optional_bytes",
         deserialize_with = "crate::serde_helpers::deserialize_optional_bytes"
     )]
-    pub certificate: Option<Vec<u8>>,
+    pub certificate: Option<BusinessCertificateBytes>,
 }
 
 impl crate::stats::HeapSize for VerifiedName {
@@ -112,14 +113,14 @@ impl VerifiedName {
             .optional_string("verified_level")
             .map(|s| VerifiedLevel::from(s.as_ref()));
         let certificate = match node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) => Some(b.to_vec()),
+            Some(NodeContentRef::Bytes(b)) => Some(BusinessCertificateBytes::from_vec(b.to_vec())),
             _ => None,
         };
 
         // usync's `<verified_name>` carries no `name`/`serial` attrs; the name
         // lives only inside the certificate protobuf (content bytes). Decode it
         // to fill the missing fields, matching WAWebCommonParsersVerifiedName.
-        if let Some(cert_bytes) = certificate.as_deref()
+        if let Some(cert_bytes) = certificate.as_ref().map(|c| c.as_slice())
             && let Ok(cert) = waproto::codec::verified_name_certificate_decode(cert_bytes)
             && let Some(details_bytes) = cert.details.as_deref()
             && let Ok(details) =

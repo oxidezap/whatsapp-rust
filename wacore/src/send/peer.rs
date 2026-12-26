@@ -158,7 +158,7 @@ where
     if let Some(device_identity_bytes) = needs_device_identity_for_role(is_prekey, account, role)? {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }

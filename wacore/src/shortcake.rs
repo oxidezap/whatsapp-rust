@@ -27,6 +27,7 @@
 //!   "shortcake-passkey-handoff-v1", len 32); proof = HMAC-SHA256(key, prologuePayload).
 //!   The handoff only proves ADV-secret continuity for a re-link (suppresses the
 //!   verification-code UX); it does NOT replace the WebAuthn assertion.
+use crate::types::byte_roles::ShortcakeIv;
 
 use crate::libsignal::crypto::aes_256_gcm_encrypt;
 use crate::libsignal::protocol::{CurveError, IdentityKey, KeyPair, PublicKey};
@@ -192,7 +193,7 @@ pub struct EncryptedPairing {
     /// AES-256-GCM ciphertext ‖ 16-byte tag (matches WebCrypto's single buffer).
     pub encrypted_payload: Vec<u8>,
     /// 12-byte random GCM IV.
-    pub iv: [u8; 12],
+    pub iv: ShortcakeIv,
 }
 
 /// Platform-independent SHORTCAKE_PASSKEY crypto + protobuf builders.
@@ -375,7 +376,7 @@ impl ShortcakeUtils {
             .map_err(|_| ShortcakeError::Aead)?;
         Ok(EncryptedPairing {
             encrypted_payload,
-            iv,
+            iv: ShortcakeIv::from_bytes(iv),
         })
     }
 
@@ -384,7 +385,7 @@ impl ShortcakeUtils {
         waproto::codec::encrypted_pairing_request_to_vec(&{
             let mut proto = wa::EncryptedPairingRequest::default();
             proto.encrypted_payload = Some(enc.encrypted_payload.clone());
-            proto.iv = Some(enc.iv.to_vec());
+            proto.iv = Some(enc.iv.as_bytes().to_vec());
             proto
         })
     }

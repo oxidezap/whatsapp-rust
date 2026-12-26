@@ -4,6 +4,7 @@
 //! Arbitrary protocol nodes remain available through the low-level IQ API;
 //! keeping that escape hatch separate prevents custom wire data from weakening
 //! the invariants of the typed path.
+use crate::types::byte_roles::{SignedKeyIndexBytes, TcToken};
 
 use super::{UsyncContext, UsyncMode, UsyncSubprotocolError};
 use crate::WireEnum;
@@ -274,7 +275,7 @@ pub struct UsyncUser {
         serialize_with = "crate::serde_helpers::serialize_optional_bytes",
         deserialize_with = "crate::serde_helpers::deserialize_optional_bytes"
     )]
-    tc_token: Option<Vec<u8>>,
+    tc_token: Option<TcToken>,
 }
 
 impl UsyncUser {
@@ -354,7 +355,7 @@ impl UsyncUser {
         self
     }
 
-    pub fn with_tc_token(mut self, token: impl Into<Vec<u8>>) -> Self {
+    pub fn with_tc_token(mut self, token: TcToken) -> Self {
         self.tc_token = Some(token.into());
         self
     }
@@ -1003,7 +1004,7 @@ pub struct UsyncKeyIndexResult {
         serialize_with = "crate::serde_helpers::serialize_optional_bytes",
         deserialize_with = "crate::serde_helpers::deserialize_optional_bytes"
     )]
-    pub signed_key_index_bytes: Option<Vec<u8>>,
+    pub signed_key_index_bytes: Option<SignedKeyIndexBytes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_timestamp: Option<i64>,
 }
@@ -1522,7 +1523,7 @@ fn parse_key_index(node: &NodeRef<'_>) -> Result<UsyncKeyIndexResult, UsyncParse
     attrs.finish()?;
 
     let signed_key_index_bytes = match node.content.as_ref() {
-        Some(NodeContentRef::Bytes(bytes)) => Some(bytes.to_vec()),
+        Some(NodeContentRef::Bytes(bytes)) => Some(SignedKeyIndexBytes::from_vec(bytes.to_vec())),
         None => None,
         Some(_) => {
             return Err(UsyncParseError::NonBinaryKeyIndex);

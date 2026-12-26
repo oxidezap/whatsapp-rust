@@ -12,6 +12,7 @@ use anyhow::Context as _;
 use wacore::net::{HttpClient, HttpRequest};
 use wacore::store::InMemoryBackend;
 use wacore::store::traits::{AppSyncStore, TcTokenEntry};
+use wacore::types::byte_roles::NctSalt;
 use wacore::types::events::{ChannelEventHandler, Event};
 use wacore_binary::node::Node;
 use whatsapp_rust::Jid;
@@ -398,7 +399,7 @@ impl TestClient {
             .wait_for_sent_node(whatsapp_rust::NodeFilter::tag("message"))
     }
 
-    pub async fn nct_salt(&self) -> Option<Vec<u8>> {
+    pub async fn nct_salt(&self) -> Option<NctSalt> {
         self.client
             .persistence_manager()
             .get_device_snapshot()
@@ -406,7 +407,7 @@ impl TestClient {
             .clone()
     }
 
-    pub async fn wait_for_nct_salt(&self, timeout_secs: u64) -> anyhow::Result<Vec<u8>> {
+    pub async fn wait_for_nct_salt(&self, timeout_secs: u64) -> anyhow::Result<NctSalt> {
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
 
         loop {

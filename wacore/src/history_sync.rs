@@ -1,3 +1,4 @@
+use crate::types::byte_roles::NctSalt;
 use bytes::Bytes;
 use compact_str::CompactString;
 use smallvec::SmallVec;
@@ -41,7 +42,7 @@ pub struct HistorySyncResult {
     /// NCT salt from HistorySync field 19 (nctSalt).
     /// Delivered during initial pairing so cstoken is available immediately.
     /// Source: WAWeb/History/MsgHandlerAction.js:storeNctSaltFromHistorySync
-    pub nct_salt: Option<Vec<u8>>,
+    pub nct_salt: Option<NctSalt>,
     pub conversations_processed: usize,
     /// Pairing-history call records (field 13), in wire order. Records are
     /// decoded individually during the same inflate walk, never by reparsing
@@ -570,7 +571,7 @@ where
                 }
             }
             tags::history_sync::NCT_SALT if !value.is_empty() => {
-                result.nct_salt = Some(value.to_vec());
+                result.nct_salt = Some(NctSalt::from_vec(value.to_vec()));
             }
             tags::history_sync::PHONE_NUMBER_TO_LID_MAPPINGS => {
                 if let Some(mapping) = extract_lid_mapping(value) {

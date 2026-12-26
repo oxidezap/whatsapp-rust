@@ -3,6 +3,7 @@ use serde::Deserialize;
 use wacore::download::{FileEncSha256, FileSha256, MediaKey, MediaType};
 use wacore::net::WHATSAPP_WEB_ORIGIN;
 use wacore::sync_marker::MaybeSend;
+use wacore::types::byte_roles::StreamingSidecar;
 
 use crate::client::Client;
 use crate::http::{HttpRequest, HttpResponse, HttpStatusError};
@@ -148,7 +149,7 @@ struct UploadCrypto {
     media_key: MediaKey,
     file_sha256: FileSha256,
     file_enc_sha256: FileEncSha256,
-    streaming_sidecar: Option<Vec<u8>>,
+    streaming_sidecar: Option<StreamingSidecar>,
 }
 
 impl UploadCrypto {
@@ -410,7 +411,7 @@ pub struct UploadResponse {
     pub media_key_timestamp: i64,
     /// Per-64-KiB HMAC table for progressive playback/seek (audio/video only);
     /// pass to `AudioMessage`/`VideoMessage.streaming_sidecar`.
-    pub streaming_sidecar: Option<Vec<u8>>,
+    pub streaming_sidecar: Option<StreamingSidecar>,
 }
 
 impl std::fmt::Debug for UploadResponse {
@@ -425,7 +426,7 @@ impl std::fmt::Debug for UploadResponse {
             .field("media_key_timestamp", &self.media_key_timestamp)
             .field(
                 "streaming_sidecar_len",
-                &self.streaming_sidecar.as_ref().map(Vec::len),
+                &self.streaming_sidecar.as_ref().map(|sidecar| sidecar.len()),
             )
             .finish()
     }

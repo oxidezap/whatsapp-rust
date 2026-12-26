@@ -3,6 +3,7 @@
 //! Intended for testing and as a reference implementation for FFI bridges.
 //! All data lives in RAM behind a single [`async_lock::Mutex`] and is lost
 //! when the struct is dropped.
+use crate::types::byte_roles::GroupRetirementToken;
 
 use hashbrown::hash_map::{Entry, EntryRef};
 use hashbrown::{Equivalent, HashMap as HbHashMap, HashSet as HbHashSet};
@@ -373,7 +374,7 @@ impl Equivalent<BaseKeyKey> for BaseKeyKeyRef<'_> {
 }
 
 /// Stored msg-secret value: `(secret_bytes, expires_at_secs, message_ts_secs)`.
-type MsgSecretRow = (MessageSecretBytes, i64, i64);
+type MsgSecretRow = (MessageSecret, i64, i64);
 
 #[cfg(target_pointer_width = "64")]
 type MsgIdStorage = wacore_binary::CompactString;
@@ -498,7 +499,7 @@ impl InMemoryMessageSecrets {
                 sender: &active.sender_jid,
                 msg_id: &active.root_id,
             })
-            .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
+            .map(|(secret, _, _)| *secret)
     }
 }
 
@@ -526,7 +527,7 @@ struct StoredDeviceList {
 #[derive(Default)]
 struct GroupMetadataEntry {
     blob: Option<Vec<u8>>,
-    retirement_token: Option<[u8; 16]>,
+    retirement_token: Option<GroupRetirementToken>,
 }
 
 #[derive(Default)]
@@ -2274,7 +2275,11 @@ impl ProtocolStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &GroupRetirementToken,
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         state
             .group_metadata
@@ -2284,7 +2289,10 @@ impl ProtocolStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        group_jid: &str,
+    ) -> Result<Option<GroupRetirementToken>> {
         Ok(self
             .state
             .lock()
@@ -2297,7 +2305,7 @@ impl ProtocolStore for InMemoryBackend {
     async fn clear_group_retirement_intent(
         &self,
         group_jid: &str,
-        token: &[u8; 16],
+        token: &GroupRetirementToken,
     ) -> Result<bool> {
         let mut state = self.state.lock().await;
         let Some(entry) = state.group_metadata.get_mut(group_jid) else {
@@ -2368,7 +2376,7 @@ impl ProtocolStore for InMemoryBackend {
                 s.tc_tokens.insert(
                     jid.to_string(),
                     TcTokenEntry {
-                        token: Vec::new(),
+                        token: crate::types::byte_roles::TcToken::default(),
                         token_timestamp: sender_timestamp,
                         sender_timestamp: Some(sender_timestamp),
                     },
@@ -2381,7 +2389,7 @@ impl ProtocolStore for InMemoryBackend {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &crate::types::byte_roles::TcToken,
         token_timestamp: i64,
     ) -> Result<()> {
         let mut s = self.state.lock().await;
@@ -2390,7 +2398,7 @@ impl ProtocolStore for InMemoryBackend {
                 // Newer-wins (see the trait doc): don't let a stale write
                 // clobber a fresher token.
                 if entry.token.is_empty() || token_timestamp >= entry.token_timestamp {
-                    entry.token = token.to_vec();
+                    entry.token = token.clone();
                     entry.token_timestamp = token_timestamp;
                     // sender_timestamp left untouched
                 }
@@ -2399,7 +2407,7 @@ impl ProtocolStore for InMemoryBackend {
                 s.tc_tokens.insert(
                     jid.to_string(),
                     TcTokenEntry {
-                        token: token.to_vec(),
+                        token: token.clone(),
                         token_timestamp,
                         sender_timestamp: None,
                     },
@@ -2821,9 +2829,7 @@ impl MsgSecretStore for InMemoryBackend {
                 sender,
                 msg_id,
             })
-            .map(|(secret, _, message_ts)| {
-                StoredMessageSecret::new(MessageSecret::from_bytes(*secret), Some(*message_ts))
-            }))
+            .map(|(secret, _, message_ts)| StoredMessageSecret::new(*secret, Some(*message_ts))))
     }
 
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32> {
@@ -2908,7 +2914,7 @@ impl MsgSecretStore for InMemoryBackend {
             let next = secrets.rows.get(&key).map_or(now, |(_, _, existing_ts)| {
                 merge_msg_secret_message_ts(*existing_ts, now)
             });
-            secrets.rows.insert(key, (*secret.as_bytes(), 0, next));
+            secrets.rows.insert(key, (*secret, 0, next));
         }
 
         let new_state = outcome.new_state.unwrap_or_default();

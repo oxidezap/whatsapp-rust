@@ -1520,7 +1520,7 @@ mod tests {
     async fn mobile_persisted_role_cannot_load_through_web_builder() {
         let builder = complete_builder().await;
         let binding = wacore::store::MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             builder
                 .persistence_manager
                 .as_ref()
@@ -1528,7 +1528,7 @@ mod tests {
                 .get_device_snapshot()
                 .mobile_identity_hash(),
             wacore::store::StoredMobilePlatform::Android,
-            vec![],
+            wacore::types::byte_roles::MobileRegistrationContext::default(),
             None,
         )
         .unwrap();

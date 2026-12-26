@@ -127,7 +127,7 @@ impl<'a> Comments<'a> {
         let thread_meta = client.comment_thread_meta(&parent_key).await?;
 
         // Fresh secret so the comment can itself receive encrypted add-ons.
-        let comment_secret = super::creation::generate_message_secret().into_bytes();
+        let comment_secret = super::creation::generate_message_secret();
 
         let message = {
             let mut proto = wa::Message::default();
@@ -140,7 +140,7 @@ impl<'a> Comments<'a> {
             });
             proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
-                proto.message_secret = Some(comment_secret.to_vec());
+                proto.message_secret = Some(comment_secret.as_bytes().to_vec());
                 proto
             });
             proto

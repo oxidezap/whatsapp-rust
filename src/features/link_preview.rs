@@ -1596,9 +1596,9 @@ impl Client {
                 preview.hq_thumbnail = Some(
                     HqThumbnail::builder()
                         .direct_path(upload.direct_path)
-                        .thumb_hash(upload.file_sha256.as_bytes().to_vec())
-                        .enc_thumb_hash(upload.file_enc_sha256.as_bytes().to_vec())
-                        .media_key(upload.media_key.as_bytes().to_vec())
+                        .thumb_hash(upload.file_sha256)
+                        .enc_thumb_hash(upload.file_enc_sha256)
+                        .media_key(upload.media_key)
                         .media_key_timestamp_ms(upload.media_key_timestamp.saturating_mul(1000))
                         .maybe_width(skeleton.as_ref().and_then(|s| s.width))
                         .maybe_height(skeleton.as_ref().and_then(|s| s.height))
@@ -2346,7 +2346,9 @@ mod tests {
             preview: LinkPreview::builder()
                 .url("https://example.com/a")
                 .title("Fetched")
-                .jpeg_thumbnail(vec![0xFF, 0xD8])
+                .jpeg_thumbnail(wacore::types::byte_roles::JpegThumbnail::from_vec(vec![
+                    0xFF, 0xD8,
+                ]))
                 .build(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };

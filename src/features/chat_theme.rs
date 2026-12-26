@@ -1,5 +1,6 @@
 //! Shared chat themes: set or clear the theme everyone in a DM or group
 //! sees (wallpaper + bubble color scheme).
+use wacore::types::byte_roles::ProfilePictureBytes;
 
 use thiserror::Error;
 use wacore::download::MediaType;
@@ -102,7 +103,7 @@ impl<'a> ChatThemes<'a> {
     pub async fn set_custom_image(
         &self,
         chat: impl Into<Jid>,
-        image: Vec<u8>,
+        image: ProfilePictureBytes,
         color_scheme_id: Option<String>,
         dim_level: Option<f32>,
     ) -> Result<SendResult, ChatThemeError> {
@@ -118,24 +119,28 @@ impl<'a> ChatThemes<'a> {
             color_scheme_id.clone(),
             Some(ChatWallpaper::Custom {
                 direct_path: "pending-upload".into(),
-                media_key: vec![0; 32],
-                file_enc_sha256: vec![0; 32],
-                file_sha256: vec![0; 32],
+                media_key: wacore::download::MediaKey::default(),
+                file_enc_sha256: wacore::download::FileEncSha256::default(),
+                file_sha256: wacore::download::FileSha256::default(),
                 dim_level,
             }),
         )
         .validate()?;
         let upload = self
             .client
-            .upload(image, MediaType::ChatWallpaperImage, UploadOptions::new())
+            .upload(
+                image.into_vec(),
+                MediaType::ChatWallpaperImage,
+                UploadOptions::new(),
+            )
             .await?;
         let theme = ChatTheme::new(
             color_scheme_id,
             Some(ChatWallpaper::Custom {
                 direct_path: upload.direct_path,
-                media_key: upload.media_key.as_bytes().to_vec(),
-                file_enc_sha256: upload.file_enc_sha256.as_bytes().to_vec(),
-                file_sha256: upload.file_sha256.as_bytes().to_vec(),
+                media_key: upload.media_key,
+                file_enc_sha256: upload.file_enc_sha256,
+                file_sha256: upload.file_sha256,
                 dim_level,
             }),
         );

@@ -9,7 +9,7 @@ fn encoded_opus_round_trips_without_a_core_codec() {
     let _ = drain(&mut engine);
 
     let mut peer = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &cfg.call_key,
+        key_material: (&cfg.call_key).into(),
         self_lid: PEER_LID,
         peer_lid: SELF_LID,
         ssrc: cfg.ssrc,
@@ -65,7 +65,7 @@ fn an_encoded_escape_source_is_translated_after_a_downgrade_to_native_opus() {
     let _ = drain(&mut engine);
 
     let mut peer = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &cfg.call_key,
+        key_material: (&cfg.call_key).into(),
         self_lid: PEER_LID,
         peer_lid: SELF_LID,
         ssrc: cfg.ssrc,

@@ -3,14 +3,15 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use zeroize::Zeroizing;
 
 use super::{PrimaryLinkError, bounded_text};
+use crate::types::byte_roles::{AdvSecretKey, IdentityKeyBytes, MobileStaticKey};
 
 /// A companion-generated QR carries a one-time ADV secret. It is deliberately
 /// not printable or serializable; hosts must not put it in logs or plain journals.
 pub struct CompanionQr {
     reference: String,
-    noise_public_key: [u8; 32],
-    identity_public_key: [u8; 32],
-    adv_secret_key: Zeroizing<[u8; 32]>,
+    noise_public_key: MobileStaticKey,
+    identity_public_key: IdentityKeyBytes,
+    adv_secret_key: Zeroizing<AdvSecretKey>,
     platform: String,
 }
 
@@ -39,16 +40,16 @@ impl CompanionQr {
         if !bounded_text(reference, 4096) || !bounded_text(platform, 64) {
             return Err(PrimaryLinkError::InvalidQr("reference or platform"));
         }
-        let noise_public_key = decode_key(noise)?;
-        let identity_public_key = decode_key(identity)?;
-        if noise_public_key == [0; 32] || identity_public_key == [0; 32] {
+        let noise_public_key = MobileStaticKey::from_bytes(decode_key(noise)?);
+        let identity_public_key = IdentityKeyBytes::from_bytes(decode_key(identity)?);
+        if noise_public_key.as_bytes() == &[0; 32] || identity_public_key.as_bytes() == &[0; 32] {
             return Err(PrimaryLinkError::InvalidQr("zero public key"));
         }
         Ok(Self {
             reference: reference.to_owned(),
             noise_public_key,
             identity_public_key,
-            adv_secret_key: Zeroizing::new(decode_key(secret)?),
+            adv_secret_key: Zeroizing::new(AdvSecretKey::from_bytes(decode_key(secret)?)),
             platform: platform.to_owned(),
         })
     }
@@ -56,15 +57,15 @@ impl CompanionQr {
     /// Construct from an authenticated code exchange without serializing its secret.
     pub fn from_parts(
         reference: &str,
-        noise_public_key: [u8; 32],
-        identity_public_key: [u8; 32],
-        adv_secret_key: [u8; 32],
+        noise_public_key: MobileStaticKey,
+        identity_public_key: IdentityKeyBytes,
+        adv_secret_key: AdvSecretKey,
         platform: &str,
     ) -> Result<Self, PrimaryLinkError> {
         if !bounded_text(reference, 4096)
             || !bounded_text(platform, 64)
-            || noise_public_key == [0; 32]
-            || identity_public_key == [0; 32]
+            || noise_public_key.as_bytes() == &[0; 32]
+            || identity_public_key.as_bytes() == &[0; 32]
         {
             return Err(PrimaryLinkError::InvalidQr(
                 "reference, platform or public key",
@@ -82,10 +83,10 @@ impl CompanionQr {
     pub fn reference(&self) -> &str {
         &self.reference
     }
-    pub fn noise_public_key(&self) -> &[u8; 32] {
+    pub fn noise_public_key(&self) -> &MobileStaticKey {
         &self.noise_public_key
     }
-    pub fn identity_public_key(&self) -> &[u8; 32] {
+    pub fn identity_public_key(&self) -> &IdentityKeyBytes {
         &self.identity_public_key
     }
     pub fn platform(&self) -> &str {
@@ -93,7 +94,7 @@ impl CompanionQr {
     }
 
     /// One-time secret used only to authenticate the companion's ADV envelope.
-    pub fn adv_secret_key(&self) -> &[u8; 32] {
+    pub fn adv_secret_key(&self) -> &AdvSecretKey {
         &self.adv_secret_key
     }
 }
@@ -148,14 +149,14 @@ mod tests {
             let parsed = CompanionQr::parse(&raw).unwrap();
             assert_eq!(parsed.reference(), "synthetic,reference");
             assert_eq!(
-                parsed.noise_public_key().as_slice(),
+                parsed.noise_public_key().as_bytes().as_slice(),
                 state.noise_key.public_key.public_key_bytes()
             );
             assert_eq!(
-                parsed.identity_public_key().as_slice(),
+                parsed.identity_public_key().as_bytes().as_slice(),
                 state.identity_key.public_key.public_key_bytes()
             );
-            assert_eq!(parsed.adv_secret_key(), &[7; 32]);
+            assert_eq!(parsed.adv_secret_key().as_bytes(), &[7; 32]);
             assert_eq!(parsed.platform(), "1");
         }
     }

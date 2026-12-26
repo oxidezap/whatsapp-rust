@@ -91,7 +91,7 @@ fn media_pipeline_round_trips_composition() {
     let call_key: Vec<u8> = (0u8..32).collect();
     let lid = "222222222222222:0@lid";
     let params = MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: lid,
         peer_lid: lid,
         ssrc: 0x12345678,
@@ -122,7 +122,7 @@ fn protect_uses_self_lid_for_send() {
     let peer_lid = "222222222222222:0@lid";
     let ssrc = 0x12345678u32;
     let mut pipe = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid,
         peer_lid,
         ssrc,
@@ -172,7 +172,7 @@ fn recv_uses_peer_lid_for_recv() {
 
     // Our recv pipe (keys self=self_lid / peer=peer_lid).
     let mut us = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid,
         peer_lid,
         ssrc,
@@ -182,7 +182,7 @@ fn recv_uses_peer_lid_for_recv() {
     .unwrap();
     // The peer's send pipe is OUR mirror: its self LID is our peer LID.
     let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: peer_lid,
         peer_lid: self_lid,
         ssrc,
@@ -201,7 +201,7 @@ fn recv_uses_peer_lid_for_recv() {
     // A packet a mis-keyed peer would send under OUR self LID must NOT recover: that proves the
     // recv side is not silently keyed by the self LID.
     let mut self_keyed_tx = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid,
         peer_lid,
         ssrc,
@@ -211,7 +211,7 @@ fn recv_uses_peer_lid_for_recv() {
     .unwrap();
     let wrong = self_keyed_tx.protect_audio(&opus);
     let mut us2 = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid,
         peer_lid,
         ssrc,
@@ -241,7 +241,7 @@ fn recv_keys_must_match_the_answering_device_lid() {
 
     // The answering companion's send pipe: self = its OWN device LID `:2`.
     let mut answerer_tx = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: callee_answering,
         peer_lid: caller,
         ssrc,
@@ -254,7 +254,7 @@ fn recv_keys_must_match_the_answering_device_lid() {
     // Wrong keying: caller keys recv from the dialed BASE LID `:0`. The frame's
     // MI tag (keyed by the answering device) fails to authenticate, so it's rejected.
     let mut caller_base = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: caller,
         peer_lid: callee_base,
         ssrc,
@@ -269,7 +269,7 @@ fn recv_keys_must_match_the_answering_device_lid() {
 
     // FIX: caller keys recv from the ANSWERING device LID `:2` -> recovers cleanly.
     let mut caller_fixed = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: caller,
         peer_lid: callee_answering,
         ssrc,
@@ -298,7 +298,7 @@ fn rekey_recv_recovers_companion_keyed_frame() {
 
     // The companion that answers keys its send by its OWN device LID.
     let mut answerer_tx = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: callee_answering,
         peer_lid: caller,
         ssrc,
@@ -310,7 +310,7 @@ fn rekey_recv_recovers_companion_keyed_frame() {
     // Caller starts keyed to the dialed BASE LID (the bug state): the companion
     // frame's MI tag doesn't authenticate under the base-LID recv keys -> rejected.
     let mut caller_pipe = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: caller,
         peer_lid: callee_base,
         ssrc,
@@ -335,7 +335,7 @@ fn rekey_recv_recovers_companion_keyed_frame() {
 
     // Send keys were not touched: our outbound still round-trips to a peer keyed on us.
     let mut peer_rx = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: callee_answering,
         peer_lid: caller,
         ssrc,
@@ -360,7 +360,7 @@ fn forged_packet_is_rejected_and_does_not_desync_roc() {
     let opus = vec![0x50u8, 1, 2, 3, 4, 5, 6, 7];
 
     let params = |self_lid, peer_lid| MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid,
         peer_lid,
         ssrc,
@@ -404,7 +404,7 @@ fn rejects_out_of_range_warp_mi_tag_len() {
     let call_key: Vec<u8> = (0u8..32).collect();
     let lid = "222222222222222:0@lid";
     let params = |tag_len| MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: lid,
         peer_lid: lid,
         ssrc: 0x12345678,
@@ -443,7 +443,7 @@ fn a_held_receiver_rebuilds_a_lost_packet_from_the_peers_repair() {
     let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
     tx.configure_fec(0x0bad_f00d, VideoFecConfig::default());
     let mut rx_media = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: peer,
         peer_lid: me,
         ssrc: 0x0102_0304,
@@ -715,7 +715,7 @@ fn video_fec_authenticates_on_its_own_stream_and_rebuilds_a_lost_packet() {
     assert_eq!(tx.fec_ssrc(), Some(fec_ssrc));
     // The peer's side: its audio pipeline reads our auxiliary streams, its video ours.
     let mut rx_media = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: peer,
         peer_lid: me,
         ssrc: 0x0102_0304,
@@ -811,7 +811,7 @@ fn non_default_warp_mi_tag_len_round_trips() {
 
     for tag_len in [WARP_MI_TAG_LEN, 6] {
         let params = MediaPipelineParams {
-            call_key: &call_key,
+            key_material: (&call_key).into(),
             self_lid: lid,
             peer_lid: lid,
             ssrc: 0x12345678,
@@ -830,7 +830,7 @@ fn non_default_warp_mi_tag_len_round_trips() {
     // A mismatched recv tag length strips the wrong byte count and corrupts the payload, which is
     // exactly the failure this config plumbing prevents.
     let base = MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: lid,
         peer_lid: lid,
         ssrc: 0x12345678,
@@ -861,7 +861,7 @@ fn srtcp_recv_rekeys_to_the_answering_device() {
     let callee_base = "222222222222222:0@lid";
     let callee_answering = "222222222222222:2@lid";
     let params = MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: caller,
         peer_lid: callee_base,
         ssrc: 0x0102_0304,
@@ -890,7 +890,7 @@ fn group_epoch_rotates_rtp_and_srtcp_without_resetting_stream_counters() {
     let bob = "200002:2@lid";
     let ssrc = 0x1234_5678;
     let params = |key, self_lid, peer_lid| MediaPipelineParams {
-        call_key: key,
+        key_material: (key).into(),
         self_lid,
         peer_lid,
         ssrc,
@@ -982,7 +982,7 @@ fn srtcp_replay_is_rejected_only_after_authentication() {
     let caller = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let params = MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: caller,
         peer_lid: peer,
         ssrc: 0x0102_0304,
@@ -1335,7 +1335,7 @@ fn audio_report_timestamp_runs_from_the_hand_over() {
     let call_key: Vec<u8> = (0u8..32).collect();
     let lid = "222222222222222:0@lid";
     let mut tx = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: lid,
         peer_lid: lid,
         ssrc: 0x12345678,
@@ -1452,7 +1452,7 @@ fn fec_repair_restores_a_rotated_multi_fragment_picture() {
         let lost_sequence = parse_rtp_header(media[lost]).unwrap().sequence_number;
 
         let mut rx_media = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &key,
+            key_material: (&key).into(),
             self_lid: peer,
             peer_lid: me,
             ssrc: 0x0102_0304,
@@ -2402,7 +2402,7 @@ fn timed_video_input_preserves_a_capture_gap_in_rtp() {
     let lid = "222222222222222:0@lid";
     let stride = 6_000;
     let mut pipe = VideoPipeline::new(&VideoPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: lid,
         peer_lid: lid,
         ssrc: 0x1234_5678,
@@ -2440,7 +2440,7 @@ fn esp32_control_plane_signaling_and_crypto_without_media() {
     // so it is viable on the esp32; building the pipeline does not encode or decode any audio.
     let call_key: Vec<u8> = (0u8..32).collect();
     let pipeline = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: "111@lid",
         peer_lid: "222@lid",
         ssrc: 0x1234,
@@ -2480,7 +2480,7 @@ fn padded_audio_srtp_strips_rtp_padding_and_rejects_malformed_padding() {
     let call_key: Vec<u8> = (0u8..32).collect();
     let lid = "222222222222222:0@lid";
     let params = MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: lid,
         peer_lid: lid,
         ssrc: 0x1234_5678,

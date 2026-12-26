@@ -3247,7 +3247,7 @@ mod tests {
         let cfg = config();
         // Mirror: the peer's self LID is our peer LID, so its protect keys match the engine's unprotect.
         let peer_pipe = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: cfg.ssrc,
@@ -3387,7 +3387,7 @@ mod tests {
         // Mirror the peer's pipeline (its self LID is our peer LID) so the RTP it "sends" decrypts and
         // decodes on our side.
         let mut peer_pipe = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: cfg.ssrc,
@@ -3477,7 +3477,7 @@ mod tests {
 
         // Mirrored peer video pipe (its self LID = our peer LID).
         let mut peer_video = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -3904,7 +3904,7 @@ mod tests {
 
         // Receives what we send: its peer is us.
         let mut receiver = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: ssrc::derive_video_participant_ssrc(

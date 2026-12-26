@@ -1916,13 +1916,15 @@ impl Client {
                     .map(|bytes| {
                         let device = self.persistence_manager.get_device_snapshot();
                         let own = device.pn.as_ref().ok_or("missing primary account")?;
-                        let identity: &[u8; 32] = device.identity_key.public_key.public_key_bytes();
+                        let identity = wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                            *device.identity_key.public_key.public_key_bytes(),
+                        );
                         let profile = self
                             .primary_mobile_session()
                             .ok_or("missing primary session profile")?
                             .self_identity_profile();
                         wacore::mobile::primary::validate_primary_account_identity_with_profile(
-                            bytes, identity, own, profile,
+                            bytes, &identity, own, profile,
                         )
                         .map(Box::new)
                         .map_err(|_| "invalid primary success device identity")

@@ -16,6 +16,7 @@
 //!   <report_id>REPORT_123</report_id>
 //! </iq>
 //! ```
+use crate::types::byte_roles::TcToken;
 
 use crate::iq::spec::IqSpec;
 use crate::iq::tctoken::build_tc_token_node;
@@ -35,7 +36,7 @@ pub struct SpamReportSpec {
     pub request: SpamReportRequest,
     /// Optional trusted-contact token for the reported contact, matching WA
     /// Web's `OutSpamTCTokenMixin` (gated on `enable_spam_report_iq_with_privacy_token`).
-    pub tc_token: Option<Vec<u8>>,
+    pub tc_token: Option<TcToken>,
 }
 
 impl SpamReportSpec {
@@ -47,7 +48,7 @@ impl SpamReportSpec {
     }
 
     /// Include the reported contact's tctoken in the spam report IQ.
-    pub fn with_tc_token(mut self, token: Vec<u8>) -> Self {
+    pub fn with_tc_token(mut self, token: TcToken) -> Self {
         self.tc_token = Some(token);
         self
     }

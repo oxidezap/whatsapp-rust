@@ -13,6 +13,7 @@
 //! let _msg = media::image_message(upload, ImageOptions::default().with_caption("hi"));
 //! # }
 //! ```
+use wacore::types::byte_roles::{AudioWaveform, JpegThumbnail};
 
 use crate::upload::UploadResponse;
 #[cfg(test)]
@@ -26,7 +27,7 @@ pub struct ImageOptions {
     pub caption: Option<String>,
     /// Defaults to `image/jpeg`.
     pub mimetype: Option<String>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 
@@ -37,7 +38,7 @@ pub struct VideoOptions {
     pub caption: Option<String>,
     /// Defaults to `video/mp4`.
     pub mimetype: Option<String>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub duration_seconds: Option<u32>,
     /// Send as a looping GIF-style clip.
     pub gif_playback: Option<bool>,
@@ -55,7 +56,7 @@ pub struct DocumentOptions {
     pub title: Option<String>,
     pub caption: Option<String>,
     pub page_count: Option<u32>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 
@@ -69,7 +70,7 @@ pub struct AudioOptions {
     /// Push-to-talk (voice note) flag.
     pub ptt: Option<bool>,
     /// PCM waveform preview bytes (voice notes).
-    pub waveform: Option<Vec<u8>>,
+    pub waveform: Option<AudioWaveform>,
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 
@@ -87,7 +88,7 @@ impl ImageOptions {
     }
 
     /// Set a JPEG thumbnail.
-    pub fn with_jpeg_thumbnail(mut self, thumbnail: Vec<u8>) -> Self {
+    pub fn with_jpeg_thumbnail(mut self, thumbnail: JpegThumbnail) -> Self {
         self.jpeg_thumbnail = Some(thumbnail);
         self
     }
@@ -113,7 +114,7 @@ impl VideoOptions {
     }
 
     /// Set a JPEG thumbnail.
-    pub fn with_jpeg_thumbnail(mut self, thumbnail: Vec<u8>) -> Self {
+    pub fn with_jpeg_thumbnail(mut self, thumbnail: JpegThumbnail) -> Self {
         self.jpeg_thumbnail = Some(thumbnail);
         self
     }
@@ -169,7 +170,7 @@ impl DocumentOptions {
     }
 
     /// Set a JPEG thumbnail.
-    pub fn with_jpeg_thumbnail(mut self, thumbnail: Vec<u8>) -> Self {
+    pub fn with_jpeg_thumbnail(mut self, thumbnail: JpegThumbnail) -> Self {
         self.jpeg_thumbnail = Some(thumbnail);
         self
     }
@@ -201,7 +202,7 @@ impl AudioOptions {
     }
 
     /// Set waveform preview bytes.
-    pub fn with_waveform(mut self, waveform: Vec<u8>) -> Self {
+    pub fn with_waveform(mut self, waveform: AudioWaveform) -> Self {
         self.waveform = Some(waveform);
         self
     }
@@ -228,7 +229,7 @@ pub fn image_message(upload: UploadResponse, opts: ImageOptions) -> wa::Message 
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
             proto.mimetype = Some(opts.mimetype.unwrap_or_else(|| "image/jpeg".to_string()));
             proto.caption = opts.caption;
-            proto.jpeg_thumbnail = opts.jpeg_thumbnail;
+            proto.jpeg_thumbnail = opts.jpeg_thumbnail.map(|thumb| thumb.into_vec());
             proto.context_info = opts
                 .context_info
                 .map(|ci| waproto::protobuf::MessageField::some(*ci))
@@ -253,10 +254,10 @@ pub fn video_message(upload: UploadResponse, opts: VideoOptions) -> wa::Message 
             proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.streaming_sidecar = upload.streaming_sidecar;
+            proto.streaming_sidecar = upload.streaming_sidecar.map(|sidecar| sidecar.into_vec());
             proto.mimetype = Some(opts.mimetype.unwrap_or_else(|| "video/mp4".to_string()));
             proto.caption = opts.caption;
-            proto.jpeg_thumbnail = opts.jpeg_thumbnail;
+            proto.jpeg_thumbnail = opts.jpeg_thumbnail.map(|thumb| thumb.into_vec());
             proto.seconds = opts.duration_seconds;
             proto.gif_playback = opts.gif_playback;
             proto.context_info = opts
@@ -290,7 +291,7 @@ pub fn document_message(upload: UploadResponse, opts: DocumentOptions) -> wa::Me
             proto.title = opts.title;
             proto.caption = opts.caption;
             proto.page_count = opts.page_count;
-            proto.jpeg_thumbnail = opts.jpeg_thumbnail;
+            proto.jpeg_thumbnail = opts.jpeg_thumbnail.map(|thumb| thumb.into_vec());
             proto.context_info = opts
                 .context_info
                 .map(|ci| waproto::protobuf::MessageField::some(*ci))
@@ -315,14 +316,14 @@ pub fn audio_message(upload: UploadResponse, opts: AudioOptions) -> wa::Message 
             proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.streaming_sidecar = upload.streaming_sidecar;
+            proto.streaming_sidecar = upload.streaming_sidecar.map(|sidecar| sidecar.into_vec());
             proto.mimetype = Some(
                 opts.mimetype
                     .unwrap_or_else(|| "audio/ogg; codecs=opus".to_string()),
             );
             proto.seconds = opts.duration_seconds;
             proto.ptt = opts.ptt;
-            proto.waveform = opts.waveform;
+            proto.waveform = opts.waveform.map(|waveform| waveform.into_vec());
             proto.context_info = opts
                 .context_info
                 .map(|ci| waproto::protobuf::MessageField::some(*ci))

@@ -1401,14 +1401,14 @@ impl Drop for ScheduledWireGuard {
 pub(crate) struct ScheduledWire {
     retry: ScheduledRetry,
     reporting_content: Option<Vec<u8>>,
-    message_secret: [u8; 32],
+    message_secret: wacore::types::message_secret::MessageSecret,
 }
 
 impl ScheduledWire {
     pub(crate) fn new(
         retry: ScheduledRetry,
         reporting_content: Option<Vec<u8>>,
-        message_secret: [u8; 32],
+        message_secret: wacore::types::message_secret::MessageSecret,
     ) -> Self {
         Self {
             retry,
@@ -1445,7 +1445,7 @@ impl ScheduledWire {
         id: &str,
         group: Option<&Jid>,
         own: Option<&Jid>,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<wacore::types::message_secret::MessageSecret> {
         let remote = match group {
             Some(group) => Some(group.clone()),
             None => stanza.attrs().optional_jid("to"),
@@ -1461,7 +1461,7 @@ impl ScheduledWire {
             group.or(own),
             remote.as_ref(),
         ) && let Ok(key) =
-            derive_reporting_token_key_for_jids(&self.message_secret, id, sender, remote)
+            derive_reporting_token_key_for_jids(self.message_secret.as_bytes(), id, sender, remote)
             && let Ok(token) = calculate_reporting_token(&key, content)
         {
             children.push(build_reporting_node(&ReportingTokenResult {

@@ -1,6 +1,7 @@
 //! Profile management for the user's own account.
 //!
 //! Provides APIs for changing push name (display name) and status text (about).
+use wacore::types::byte_roles::ProfilePictureBytes;
 
 use super::chat_actions::AppStateError;
 use crate::client::{Client, ClientError};
@@ -264,7 +265,7 @@ impl<'a> Profile<'a> {
     /// ```
     pub async fn set_profile_picture(
         &self,
-        image_data: Vec<u8>,
+        image_data: ProfilePictureBytes,
     ) -> Result<SetProfilePictureResponse, ProfileError> {
         if image_data.is_empty() {
             return Err(ProfileError::EmptyPicture);

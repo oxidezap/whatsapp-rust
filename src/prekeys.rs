@@ -3,6 +3,7 @@
 //! Pre-key IDs use a persistent monotonic counter (Device::next_pre_key_id)
 //! matching WhatsApp Web's NEXT_PK_ID pattern. IDs only increase to prevent
 //! collisions when prekeys are consumed non-sequentially from the store.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use crate::client::Client;
 use futures::FutureExt as _;
@@ -80,7 +81,7 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
 /// that alias so a mapping change during the lookup cannot pair the answer
 /// with a different owner.
 pub(crate) struct QueriedAccountIdentity {
-    pub key: [u8; 32],
+    pub key: IdentityKeyBytes,
     pub alias: Option<Jid>,
     /// Identity epoch a group-refresh batch fetched this key in, when the
     /// key came from that batch. Persistence must run in this epoch, not a
@@ -325,7 +326,7 @@ struct GroupIdentityMiss {
 }
 
 struct ParkedIdentityKey {
-    key: [u8; 32],
+    key: IdentityKeyBytes,
     epoch: Option<u64>,
     /// Connection generation that fetched the answer; the registry
     /// outlives reconnects, the answer must not.
@@ -414,7 +415,7 @@ impl From<crate::usync::AdvBootstrapPersistenceError> for AdvBootstrapError {
     }
 }
 
-type AdvBootstrapResult = Result<[u8; 32], Arc<AdvBootstrapError>>;
+type AdvBootstrapResult = Result<IdentityKeyBytes, Arc<AdvBootstrapError>>;
 
 struct AdvBootstrapFlight {
     result: std::sync::Mutex<Option<AdvBootstrapResult>>,
@@ -504,7 +505,7 @@ impl AdvBootstrapRegistry {
         epoch: Option<u64>,
         generation: u64,
         now: wacore::time::Instant,
-        keys: impl IntoIterator<Item = (Jid, [u8; 32])>,
+        keys: impl IntoIterator<Item = (Jid, IdentityKeyBytes)>,
     ) {
         let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         // Expired entries nobody consumed must not accumulate across refreshes.
@@ -533,7 +534,7 @@ impl AdvBootstrapRegistry {
         primary: &Jid,
         generation: u64,
         now: wacore::time::Instant,
-    ) -> Option<([u8; 32], Option<u64>)> {
+    ) -> Option<(IdentityKeyBytes, Option<u64>)> {
         let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         // An expired entry is unusable by any generation: drop it
         // even on mismatch so mismatched callers cannot pin it in
@@ -866,7 +867,7 @@ fn authenticate_cold_primary_bundles(
     outcome: &mut wacore::prekeys::PreKeyFetchOutcome,
     companions: &[Jid],
     primaries: &[Jid],
-    recovered: &std::collections::HashMap<Jid, [u8; 32]>,
+    recovered: &std::collections::HashMap<Jid, IdentityKeyBytes>,
     mut authenticate: impl FnMut(&PreKeyBundle) -> Result<IdentityKey, PrimaryIdentityError>,
 ) -> Result<(), PrimaryIdentityError> {
     // Validate every primary before publication. The fetch owns its immutable
@@ -891,7 +892,7 @@ fn authenticate_cold_primary_bundles(
             .and_then(|bundle| bundle.account_identity())
             .is_some_and(|account| {
                 recovered.get(&primary).is_some_and(|key| {
-                    account.public_key().public_key_bytes().as_slice() == key.as_slice()
+                    account.public_key().public_key_bytes().as_slice() == key.as_bytes() as &[u8]
                 })
             });
         if !anchored {
@@ -1214,7 +1215,7 @@ impl Client {
     pub(crate) async fn fetch_adv_account_identity(
         &self,
         jid: &Jid,
-    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+    ) -> Result<IdentityKeyBytes, AdvIdentityQueryError> {
         let primary = wacore::types::jid::adv_account_jid(jid);
         self.query_adv_account_identity(&primary, Some(PreKeyFetchReason::Identity))
             .await
@@ -1226,7 +1227,7 @@ impl Client {
         &self,
         jid: &Jid,
         scope: &crate::client::BoundConnection<'_>,
-    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+    ) -> Result<IdentityKeyBytes, AdvIdentityQueryError> {
         let primary = wacore::types::jid::adv_account_jid(jid);
         self.query_adv_account_identity_scoped(
             &primary,
@@ -1398,7 +1399,7 @@ impl Client {
         target: &Jid,
         also: Option<&Jid>,
         generation: u64,
-    ) -> Option<([u8; 32], Option<u64>)> {
+    ) -> Option<(IdentityKeyBytes, Option<u64>)> {
         let (key, epoch) = self.adv_bootstrap().take_parked_identity_key(
             &target.to_non_ad(),
             generation,
@@ -1694,7 +1695,7 @@ impl Client {
         primary: &Jid,
         also: Option<&Jid>,
         scope: Option<&crate::usync::DeviceRefreshScope>,
-    ) -> Result<([u8; 32], Option<Option<u64>>), AdvIdentityQueryError> {
+    ) -> Result<(IdentityKeyBytes, Option<Option<u64>>), AdvIdentityQueryError> {
         // A retired scope refuses before the parked key is consumed,
         // so the entry stays parked for a live caller. A live scope
         // (or none) keeps the parked fast path below, with no IQ.
@@ -1767,7 +1768,7 @@ impl Client {
         &'a self,
         primary: &'a Jid,
         reason: Option<PreKeyFetchReason>,
-    ) -> wacore::runtime::BoxFuture<'a, Result<[u8; 32], AdvIdentityQueryError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<IdentityKeyBytes, AdvIdentityQueryError>> {
         self.query_adv_account_identity_scoped(primary, reason, None)
     }
 
@@ -1777,7 +1778,7 @@ impl Client {
         primary: &'a Jid,
         reason: Option<PreKeyFetchReason>,
         scope: Option<&'a crate::client::BoundConnection<'b>>,
-    ) -> wacore::runtime::BoxFuture<'a, Result<[u8; 32], AdvIdentityQueryError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<IdentityKeyBytes, AdvIdentityQueryError>> {
         Box::pin(async move {
             let spec = match reason {
                 Some(reason) => PreKeyFetchSpec::with_reason(vec![primary.clone()], reason),
@@ -1807,10 +1808,12 @@ impl Client {
                 }
                 return Err(AdvPrimaryBundleError::Missing.into());
             };
-            Ok(*authenticated_primary_identity(bundle)
-                .map_err(AdvPrimaryBundleError::Invalid)?
-                .public_key()
-                .public_key_bytes())
+            Ok(IdentityKeyBytes::from_bytes(
+                *authenticated_primary_identity(bundle)
+                    .map_err(AdvPrimaryBundleError::Invalid)?
+                    .public_key()
+                    .public_key_bytes(),
+            ))
         })
     }
 
@@ -1904,7 +1907,7 @@ impl Client {
             })
             .cloned()
             .collect();
-        let mut recovered_identities: std::collections::HashMap<Jid, [u8; 32]> =
+        let mut recovered_identities: std::collections::HashMap<Jid, IdentityKeyBytes> =
             std::collections::HashMap::new();
         if !missing_primaries.is_empty() {
             use futures::StreamExt as _;
@@ -1972,7 +1975,7 @@ impl Client {
             let persisted = self
                 .persist_adv_bootstrap_identity_in_epoch(
                     jid,
-                    identity.public_key().public_key_bytes(),
+                    &IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes()),
                     bootstrap_epoch,
                 )
                 .await;
@@ -2040,11 +2043,11 @@ impl Client {
         }
         // Re-fetch only companions still lacking an own-slot anchor: an
         // omitted one must not delay the batch; unreadable drops alone.
-        let mut anchors: Vec<(Jid, [u8; 32])> = Vec::new();
+        let mut anchors: Vec<(Jid, IdentityKeyBytes)> = Vec::new();
         // Anchors rescued from an alias slot, per primary: remembering one
         // fills the LID slot, so sibling companions reuse it instead of
         // reading the now-filled slot as a reason to skip the re-fetch.
-        let mut rescued: Vec<(Jid, [u8; 32])> = Vec::new();
+        let mut rescued: Vec<(Jid, IdentityKeyBytes)> = Vec::new();
         for companion in &cold_companions {
             if outcome.bundles.contains_key(companion) {
                 continue;
@@ -2202,7 +2205,7 @@ impl Client {
         // Keep the public fetch outcome scoped to the caller's requested devices.
         for (jid, previous) in primary_snapshots {
             if let Some(bundle) = outcome.bundles.get_mut(&jid) {
-                bundle.set_identity_snapshot(previous);
+                bundle.set_identity_snapshot(previous.map(|key| key.into_bytes()));
             }
         }
         outcome.bundles.retain(|jid, _| jids.contains(jid));
@@ -2220,19 +2223,17 @@ impl Client {
     pub(crate) async fn cached_adv_account_identity(
         &self,
         jid: &Jid,
-    ) -> Result<Option<[u8; 32]>, CachedAdvIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, CachedAdvIdentityError> {
         use wacore::types::jid::JidExt;
         let primary = wacore::types::jid::adv_account_jid(jid);
         let backend = self.persistence_manager.backend();
-        let cached: Option<[u8; 32]> = match self
+        let cached: Option<IdentityKeyBytes> = match self
             .signal_cache
             .get_identity(&primary.to_protocol_address(), &*backend)
             .await?
         {
             Some(identity) => Some(
-                identity
-                    .as_ref()
-                    .try_into()
+                IdentityKeyBytes::try_from(identity.as_ref())
                     .map_err(|_| CachedAdvIdentityError::InvalidStored)?,
             ),
             None => None,
@@ -2248,7 +2249,9 @@ impl Client {
                 session
                     .validate_device(&snapshot)
                     .map_err(|_| CachedAdvIdentityError::InvalidPaired)?;
-                let trusted = *snapshot.identity_key.public_key.public_key_bytes();
+                let trusted = IdentityKeyBytes::from_bytes(
+                    *snapshot.identity_key.public_key.public_key_bytes(),
+                );
                 if cached.is_some_and(|cached| cached != trusted) {
                     return Err(CachedAdvIdentityError::InvalidStored);
                 }
@@ -2270,7 +2273,7 @@ impl Client {
                 .and_then(|account| account.account_signature_key.as_deref())
         {
             return Ok(Some(
-                key.try_into()
+                IdentityKeyBytes::try_from(key)
                     .map_err(|_| CachedAdvIdentityError::InvalidPaired)?,
             ));
         }
@@ -2283,7 +2286,7 @@ impl Client {
     pub(crate) async fn ensure_adv_account_identity(
         &self,
         jid: &Jid,
-    ) -> Result<[u8; 32], AdvBootstrapError> {
+    ) -> Result<IdentityKeyBytes, AdvBootstrapError> {
         self.ensure_adv_account_identity_for_refresh(jid, false, None)
             .await
     }
@@ -2293,7 +2296,7 @@ impl Client {
         jid: &Jid,
         group_refresh: bool,
         scope: Option<&crate::usync::DeviceRefreshScope>,
-    ) -> Result<[u8; 32], AdvBootstrapError> {
+    ) -> Result<IdentityKeyBytes, AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         // A scoped refresh keeps its originating generation and
         // shutdown instead of recapturing the live connection after
@@ -2397,7 +2400,7 @@ impl Client {
         shutdown: &wacore::runtime::ShutdownSignal,
         group_refresh: bool,
         scope: Option<&crate::usync::DeviceRefreshScope>,
-    ) -> Result<[u8; 32], AdvBootstrapError> {
+    ) -> Result<IdentityKeyBytes, AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let ensure_origin = |client: &Self| -> Result<(), AdvBootstrapError> {
             if let Some(scope) = scope
@@ -2516,7 +2519,7 @@ impl Client {
         &self,
         jids: &[Jid],
         guard: Option<&wacore::client::context::SessionLockGuard>,
-    ) -> std::collections::HashMap<Jid, [u8; 32]> {
+    ) -> std::collections::HashMap<Jid, IdentityKeyBytes> {
         use futures::StreamExt;
         // Companions of one account share its anchor; read each account
         // once, overlapped. Empty LID slot stays cold: the primary joins
@@ -2533,7 +2536,7 @@ impl Client {
                 companions.push(jid.clone());
             }
         }
-        let accounts: Vec<(Jid, [u8; 32])> = futures::stream::iter(companions)
+        let accounts: Vec<(Jid, IdentityKeyBytes)> = futures::stream::iter(companions)
             .map(|jid| async move {
                 let account = wacore::types::jid::adv_account_jid(&jid);
                 if account.is_lid()
@@ -3039,7 +3042,7 @@ impl Client {
             device_snapshot.identity_key.public_key,
             device_snapshot.signed_pre_key_id,
             device_snapshot.signed_pre_key.public_key,
-            device_snapshot.signed_pre_key_signature.to_vec(),
+            device_snapshot.signed_pre_key_signature,
             pre_key_pairs,
         );
 
@@ -3335,7 +3338,9 @@ impl Client {
 
         // Compute local SHA-1 digest over the same material as WA Web's validateLocalKeyBundle:
         // identity_pub_key + signed_prekey_pub + signed_prekey_signature + (for each prekey ID: load 32-byte pubkey)
-        let identity_bytes = device_snapshot.identity_key.public_key.public_key_bytes();
+        let identity_bytes = IdentityKeyBytes::from_bytes(
+            *device_snapshot.identity_key.public_key.public_key_bytes(),
+        );
         let skey_pub_bytes = device_snapshot.signed_pre_key.public_key.public_key_bytes();
         let skey_sig_bytes = &device_snapshot.signed_pre_key_signature;
 
@@ -3357,9 +3362,9 @@ impl Client {
         let local_hash = if response.is_pq_hash() {
             pq_digest_prekey_records(
                 &*self.runtime,
-                identity_bytes,
+                &identity_bytes,
                 skey_pub_bytes,
-                skey_sig_bytes,
+                skey_sig_bytes.as_bytes(),
                 &response,
                 loaded,
                 &*backend,
@@ -3368,9 +3373,9 @@ impl Client {
             .map(|hash| hash.to_vec())
         } else {
             digest_prekey_records(
-                identity_bytes,
+                identity_bytes.as_bytes(),
                 skey_pub_bytes,
-                skey_sig_bytes,
+                skey_sig_bytes.as_bytes(),
                 &response.prekey_ids,
                 loaded,
             )
@@ -3420,7 +3425,7 @@ enum PrekeyDigestError {
 /// result is `UnknownPreKey` (here [`PrekeyDigestError::Missing`]).
 async fn pq_digest_prekey_records(
     runtime: &dyn wacore::runtime::Runtime,
-    identity: &[u8; 32],
+    identity: &IdentityKeyBytes,
     signed: &[u8; 32],
     signature: &[u8],
     response: &wacore::iq::prekeys::DigestKeyBundleResponse,
@@ -3461,7 +3466,7 @@ async fn pq_digest_prekey_records(
     }
     one_time.sort_unstable_by_key(|(id, _)| *id);
 
-    let (identity, signed, signature) = (*identity, *signed, signature.to_vec());
+    let (identity, signed, signature) = ((*identity).into_bytes(), *signed, signature.to_vec());
     wacore::runtime::blocking(runtime, move || {
         let last_resort = last_resort.map(|record| (record.public_key(), *record.signature()));
         wacore::prekeys::try_compute_pq_key_bundle_digest(

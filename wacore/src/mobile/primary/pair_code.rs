@@ -7,17 +7,18 @@ use crate::libsignal::protocol::{KeyPair, PublicKey};
 use crate::pair_code::PairCodeUtils;
 
 use super::PrimaryLinkError;
+use crate::types::byte_roles::{AdvSecretKey, IdentityKeyBytes, WrappedEphemeralKey};
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
 /// Ephemeral exchange secret is kept in memory and cleared when dropped.
 pub struct PrimaryHello {
-    wrapped_ephemeral: [u8; 80],
+    wrapped_ephemeral: WrappedEphemeralKey,
     shared_ephemeral: Zeroizing<[u8; 32]>,
 }
 
 impl PrimaryHello {
-    pub fn wrapped_ephemeral(&self) -> &[u8; 80] {
+    pub fn wrapped_ephemeral(&self) -> &WrappedEphemeralKey {
         &self.wrapped_ephemeral
     }
 
@@ -26,9 +27,9 @@ impl PrimaryHello {
     pub fn complete(
         &self,
         wrapped_bundle: &[u8],
-        companion_identity: &[u8; 32],
+        companion_identity: &IdentityKeyBytes,
         primary_identity: &KeyPair,
-    ) -> Result<Zeroizing<[u8; 32]>, PrimaryLinkError> {
+    ) -> Result<Zeroizing<AdvSecretKey>, PrimaryLinkError> {
         if wrapped_bundle.len() != 156 {
             return Err(PrimaryLinkError::InvalidInput("wrapped key bundle length"));
         }
@@ -46,7 +47,7 @@ impl PrimaryHello {
         let mut plaintext = Zeroizing::new(Vec::with_capacity(96));
         aes_256_gcm_decrypt(&key[..], nonce, b"", &wrapped_bundle[44..], &mut plaintext)?;
         if plaintext.len() != 96
-            || !bool::from(plaintext[..32].ct_eq(companion_identity))
+            || !bool::from(plaintext[..32].ct_eq(companion_identity.as_bytes()))
             || !bool::from(plaintext[32..64].ct_eq(primary_identity.public_key.public_key_bytes()))
         {
             return Err(PrimaryLinkError::Authentication);
@@ -54,7 +55,7 @@ impl PrimaryHello {
         if primary_identity.private_key.public_key()? != primary_identity.public_key {
             return Err(PrimaryLinkError::InvalidInput("identity key-pair mismatch"));
         }
-        let peer = PublicKey::from_djb_public_key_bytes(companion_identity)?;
+        let peer = PublicKey::from_djb_public_key_bytes(companion_identity.as_bytes())?;
         let shared_identity = Zeroizing::new(
             primary_identity
                 .private_key
@@ -68,9 +69,14 @@ impl PrimaryHello {
         material[..32].copy_from_slice(self.shared_ephemeral.as_ref());
         material[32..64].copy_from_slice(shared_identity.as_ref());
         material[64..].copy_from_slice(&plaintext[64..]);
-        let mut secret = Zeroizing::new([0; 32]);
-        crate::crypto::hkdf_sha256_into(material.as_ref(), None, b"adv_secret", secret.as_mut())
-            .map_err(|_| PrimaryLinkError::KeyDerivation)?;
+        let mut secret = Zeroizing::new(AdvSecretKey::from_bytes([0; 32]));
+        crate::crypto::hkdf_sha256_into(
+            material.as_ref(),
+            None,
+            b"adv_secret",
+            secret.as_mut_bytes(),
+        )
+        .map_err(|_| PrimaryLinkError::KeyDerivation)?;
         Ok(secret)
     }
 }
@@ -79,7 +85,7 @@ impl PrimaryHello {
 /// salt and IV. No generator, clock, socket or task is selected by this function.
 pub fn prepare_primary_hello(
     pairing_code: &str,
-    wrapped_companion_ephemeral: &[u8],
+    wrapped_companion_ephemeral: &WrappedEphemeralKey,
     primary_ephemeral: &KeyPair,
     salt: &[u8; 32],
     iv: &[u8; 16],
@@ -116,7 +122,7 @@ impl CompanionPairingCode {
 
     pub fn prepare_primary_hello(
         &self,
-        wrapped_companion_ephemeral: &[u8],
+        wrapped_companion_ephemeral: &WrappedEphemeralKey,
         primary_ephemeral: &KeyPair,
         salt: &[u8; 32],
         iv: &[u8; 16],
@@ -127,9 +133,11 @@ impl CompanionPairingCode {
                 "ephemeral key-pair mismatch",
             ));
         }
-        let companion =
-            PairCodeUtils::decrypt_primary_ephemeral_pub(wrapped_companion_ephemeral, code)
-                .map_err(|_| PrimaryLinkError::Authentication)?;
+        let companion = PairCodeUtils::decrypt_primary_ephemeral_pub(
+            wrapped_companion_ephemeral.as_bytes(),
+            code,
+        )
+        .map_err(|_| PrimaryLinkError::Authentication)?;
         let companion = PublicKey::from_djb_public_key_bytes(&companion)?;
         let shared_ephemeral = Zeroizing::new(
             primary_ephemeral
@@ -149,7 +157,7 @@ impl CompanionPairingCode {
         wrapped_ephemeral[32..48].copy_from_slice(iv);
         wrapped_ephemeral[48..].copy_from_slice(&ciphertext);
         Ok(PrimaryHello {
-            wrapped_ephemeral,
+            wrapped_ephemeral: WrappedEphemeralKey::from_bytes(wrapped_ephemeral),
             shared_ephemeral,
         })
     }
@@ -175,11 +183,21 @@ mod tests {
         wrapped[32..48].fill(4);
         wrapped[48..].copy_from_slice(companion.public_key.public_key_bytes());
         Aes256Ctr::new((&code_key).into(), (&[4; 16]).into()).apply_keystream(&mut wrapped[48..]);
-        let hello = prepare_primary_hello(code, &wrapped, &primary, &[5; 32], &[6; 16]).unwrap();
+        let hello = prepare_primary_hello(
+            code,
+            &WrappedEphemeralKey::from_bytes(wrapped),
+            &primary,
+            &[5; 32],
+            &[6; 16],
+        )
+        .unwrap();
         assert_eq!(
-            PairCodeUtils::decrypt_primary_ephemeral_pub(hello.wrapped_ephemeral(), "12345678")
-                .unwrap()
-                .as_slice(),
+            PairCodeUtils::decrypt_primary_ephemeral_pub(
+                hello.wrapped_ephemeral().as_bytes(),
+                "12345678"
+            )
+            .unwrap()
+            .as_slice(),
             primary.public_key.public_key_bytes()
         );
         let shared = companion
@@ -201,8 +219,8 @@ mod tests {
         let mut bundle = vec![7; 32];
         bundle.extend_from_slice(&[9; 12]);
         aes_256_gcm_encrypt(&key, &[9; 12], b"", &plain, &mut bundle).unwrap();
-        let peer: &[u8; 32] = companion_identity.public_key.public_key_bytes();
-        let actual = hello.complete(&bundle, peer, &primary_identity).unwrap();
+        let peer = IdentityKeyBytes::from_bytes(*companion_identity.public_key.public_key_bytes());
+        let actual = hello.complete(&bundle, &peer, &primary_identity).unwrap();
         let identity_shared = companion_identity
             .private_key
             .calculate_agreement(&primary_identity.public_key)
@@ -212,17 +230,21 @@ mod tests {
         material.extend_from_slice(&[8; 32]);
         let mut expected = [0; 32];
         crate::crypto::hkdf_sha256_into(&material, None, b"adv_secret", &mut expected).unwrap();
-        assert_eq!(*actual, expected);
+        assert_eq!(actual.as_bytes(), &expected);
         assert!(
             hello
-                .complete(&bundle, &[11; 32], &primary_identity)
+                .complete(
+                    &bundle,
+                    &IdentityKeyBytes::from_bytes([11; 32]),
+                    &primary_identity,
+                )
                 .is_err()
         );
         bundle[155] ^= 1;
-        assert!(hello.complete(&bundle, peer, &primary_identity).is_err());
+        assert!(hello.complete(&bundle, &peer, &primary_identity).is_err());
         assert!(
             hello
-                .complete(&bundle[..80], peer, &primary_identity)
+                .complete(&bundle[..80], &peer, &primary_identity)
                 .is_err()
         );
     }
@@ -240,12 +262,18 @@ mod tests {
         wrapped[48..].copy_from_slice(&low_order);
         Aes256Ctr::new((&key).into(), (&[4; 16]).into()).apply_keystream(&mut wrapped[48..]);
         assert!(matches!(
-            prepare_primary_hello("12345678", &wrapped, &primary, &[5; 32], &[6; 16]),
+            prepare_primary_hello(
+                "12345678",
+                &WrappedEphemeralKey::from_bytes(wrapped),
+                &primary,
+                &[5; 32],
+                &[6; 16]
+            ),
             Err(PrimaryLinkError::Authentication)
         ));
 
         let hello = PrimaryHello {
-            wrapped_ephemeral: [0; 80],
+            wrapped_ephemeral: WrappedEphemeralKey::from_bytes([0; 80]),
             shared_ephemeral: Zeroizing::new([7; 32]),
         };
         let mut key = [0; 32];

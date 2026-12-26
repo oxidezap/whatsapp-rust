@@ -919,7 +919,7 @@ async fn run_stage_two(
     client
         .persistence_manager
         .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(
-            new_adv_secret,
+            wacore::types::byte_roles::AdvSecretKey::from_bytes(new_adv_secret),
         ))
         .await;
 
@@ -1169,7 +1169,7 @@ async fn replace_adv_secret_key(client: &Arc<Client>) {
     client
         .persistence_manager
         .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(
-            adv_secret_key,
+            wacore::types::byte_roles::AdvSecretKey::from_bytes(adv_secret_key),
         ))
         .await;
     // The QR payload embeds this key, and a code already on screen would now

@@ -1,5 +1,6 @@
 use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
+use crate::types::byte_roles::{IdentityKeyBytes, PollOptionHash};
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
 use crate::types::message::{MessageEditOrigin, MessageInfo};
@@ -1779,11 +1780,11 @@ pub struct IdentityChange {
     /// Absent when a custom store reports a change without retaining the keys,
     /// or a storage error prevented reading the prior key.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous_identity_key: Option<[u8; 32]>,
+    pub previous_identity_key: Option<IdentityKeyBytes>,
     /// Replacement raw public key. Server identity notifications contain no new
     /// key, so this is absent until a subsequent key fetch or local replacement.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_identity_key: Option<[u8; 32]>,
+    pub current_identity_key: Option<IdentityKeyBytes>,
 }
 
 /// Type of business status update.
@@ -2785,7 +2786,7 @@ pub struct NewsletterLiveUpdateReaction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct NewsletterLiveUpdatePollVote {
-    pub option_hash: [u8; 32],
+    pub option_hash: PollOptionHash,
     pub count: u64,
 }
 

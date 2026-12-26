@@ -6,6 +6,9 @@
 //! audio), but is reproduced faithfully so vectors match.
 //!
 //! wacrg spec: srtp-hop-by-hop (CRY-03).
+use crate::types::byte_roles::{
+    HbhKey, HbhMasterKey, HbhMasterSalt, SrtpAuthKey, SrtpCipherKey, SrtpSalt,
+};
 
 use aes::Aes128;
 use aes::cipher::{Block, BlockCipherEncrypt, KeyInit};
@@ -49,8 +52,8 @@ pub const HBH_SRTCP_MODES: [HbhSrtcpMode; 2] = [HbhSrtcpMode::Directional, HbhSr
 /// 16B master key + 14B master salt.
 #[derive(Clone)]
 pub struct SrtpKeyingMaterial {
-    pub master_key: [u8; 16],
-    pub master_salt: [u8; 14],
+    pub master_key: HbhMasterKey,
+    pub master_salt: HbhMasterSalt,
 }
 
 // Manual Debug so a stray `{:?}` can't leak key material.
@@ -63,9 +66,9 @@ impl core::fmt::Debug for SrtpKeyingMaterial {
 /// Expanded per-session keys (AES_CM_128_HMAC_SHA1_80).
 #[derive(Clone)]
 pub struct LibsrtpSessionKeys {
-    pub session_key: [u8; 16],
-    pub session_salt: [u8; 14],
-    pub auth_key: [u8; 20],
+    pub session_key: SrtpCipherKey,
+    pub session_salt: SrtpSalt,
+    pub auth_key: SrtpAuthKey,
 }
 
 impl core::fmt::Debug for LibsrtpSessionKeys {
@@ -76,26 +79,30 @@ impl core::fmt::Debug for LibsrtpSessionKeys {
 
 fn keying_from_crypto_key(crypto_key: &[u8]) -> SrtpKeyingMaterial {
     let mut m = SrtpKeyingMaterial {
-        master_key: [0u8; 16],
-        master_salt: [0u8; 14],
+        master_key: HbhMasterKey::from_bytes([0u8; 16]),
+        master_salt: HbhMasterSalt::from_bytes([0u8; 14]),
     };
-    m.master_key.copy_from_slice(&crypto_key[0..16]);
-    m.master_salt.copy_from_slice(&crypto_key[16..HBH_KEY_LEN]);
+    m.master_key
+        .as_mut_bytes()
+        .copy_from_slice(&crypto_key[0..16]);
+    m.master_salt
+        .as_mut_bytes()
+        .copy_from_slice(&crypto_key[16..HBH_KEY_LEN]);
     m
 }
 
 /// Android copies the wire seed as 14B salt material followed by 16B key material.
 /// Returns `None` on malformed relay input (the only valid `hbh_key` is exactly 30 bytes).
 fn derive_hbh_key_with_labels(
-    hbh_key: &[u8],
+    hbh_key: &HbhKey,
     salt_label: &str,
     key_label: &str,
 ) -> Option<Vec<u8>> {
     if hbh_key.len() != HBH_KEY_LEN {
         return None;
     }
-    let salt_seed = &hbh_key[..HBH_SALT_SEED_LEN];
-    let key_seed = &hbh_key[HBH_SALT_SEED_LEN..];
+    let salt_seed = &hbh_key.as_slice()[..HBH_SALT_SEED_LEN];
+    let key_seed = &hbh_key.as_slice()[HBH_SALT_SEED_LEN..];
     let derived_salt = hkdf_sha256(&NULL_SALT_32, salt_seed, salt_label.as_bytes(), 32);
     Some(hkdf_sha256(
         &derived_salt,
@@ -105,15 +112,15 @@ fn derive_hbh_key_with_labels(
     ))
 }
 
-pub fn derive_hbh_srtcp_key_uplink(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtcp_key_uplink(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(hbh_key, HBH_UPLINK_SALT_LABEL, HBH_UPLINK_KEY_LABEL)
 }
 
-pub fn derive_hbh_srtcp_key_downlink(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtcp_key_downlink(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(hbh_key, HBH_DOWNLINK_SALT_LABEL, HBH_DOWNLINK_KEY_LABEL)
 }
 
-pub fn derive_hbh_srtp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtp_key_shared(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(
         hbh_key,
         HBH_SHARED_SRTP_SALT_LABEL,
@@ -121,7 +128,7 @@ pub fn derive_hbh_srtp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-pub fn derive_hbh_srtcp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtcp_key_shared(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(
         hbh_key,
         HBH_SHARED_SRTCP_SALT_LABEL,
@@ -129,25 +136,25 @@ pub fn derive_hbh_srtcp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-pub fn keying_from_hbh_srtcp_key_uplink(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtcp_key_uplink(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtcp_key_uplink(
         hbh_key,
     )?))
 }
 
-pub fn keying_from_hbh_srtcp_key_downlink(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtcp_key_downlink(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtcp_key_downlink(
         hbh_key,
     )?))
 }
 
-pub fn keying_from_hbh_srtcp_key_shared(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtcp_key_shared(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtcp_key_shared(
         hbh_key,
     )?))
 }
 
-pub fn keying_from_hbh_srtp_key_shared(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtp_key_shared(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtp_key_shared(
         hbh_key,
     )?))
@@ -199,27 +206,27 @@ fn derive_session_bytes(master_key: &[u8], master_salt: &[u8], label: u8, out: &
 /// libsrtp session-key expansion (labels 0x00 enc, 0x01 auth, 0x02 salt).
 pub fn expand_libsrtp_session_keys(keying: &SrtpKeyingMaterial) -> LibsrtpSessionKeys {
     let mut out = LibsrtpSessionKeys {
-        session_key: [0u8; 16],
-        session_salt: [0u8; 14],
-        auth_key: [0u8; 20],
+        session_key: SrtpCipherKey::from_bytes([0u8; 16]),
+        session_salt: SrtpSalt::from_bytes([0u8; 14]),
+        auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTP_ENCRYPTION,
-        &mut out.session_key,
+        out.session_key.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTP_SALT,
-        &mut out.session_salt,
+        out.session_salt.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTP_AUTH,
-        &mut out.auth_key,
+        out.auth_key.as_mut_bytes(),
     );
     out
 }
@@ -227,27 +234,27 @@ pub fn expand_libsrtp_session_keys(keying: &SrtpKeyingMaterial) -> LibsrtpSessio
 /// Expand a dedicated HBH-SRTCP master key through the RTCP labels used by libsrtp.
 pub fn expand_libsrtcp_session_keys(keying: &SrtpKeyingMaterial) -> LibsrtpSessionKeys {
     let mut out = LibsrtpSessionKeys {
-        session_key: [0u8; 16],
-        session_salt: [0u8; 14],
-        auth_key: [0u8; 20],
+        session_key: SrtpCipherKey::from_bytes([0u8; 16]),
+        session_salt: SrtpSalt::from_bytes([0u8; 14]),
+        auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTCP_ENCRYPTION,
-        &mut out.session_key,
+        out.session_key.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTCP_SALT,
-        &mut out.session_salt,
+        out.session_salt.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTCP_AUTH,
-        &mut out.auth_key,
+        out.auth_key.as_mut_bytes(),
     );
     out
 }
@@ -265,7 +272,7 @@ fn expand_srtcp(keying: &SrtpKeyingMaterial) -> E2eSrtpKeys {
 }
 
 pub fn derive_hbh_srtcp_keys_uplink_for_mode(
-    hbh_key: &[u8],
+    hbh_key: &HbhKey,
     mode: HbhSrtcpMode,
 ) -> Option<E2eSrtpKeys> {
     let keying = match mode {
@@ -276,7 +283,7 @@ pub fn derive_hbh_srtcp_keys_uplink_for_mode(
 }
 
 pub fn derive_hbh_srtcp_keys_downlink_for_mode(
-    hbh_key: &[u8],
+    hbh_key: &HbhKey,
     mode: HbhSrtcpMode,
 ) -> Option<E2eSrtpKeys> {
     let keying = match mode {
@@ -287,12 +294,12 @@ pub fn derive_hbh_srtcp_keys_downlink_for_mode(
 }
 
 /// Session keys for RTCP sent from this client to the relay.
-pub fn derive_hbh_srtcp_keys_uplink(hbh_key: &[u8]) -> Option<E2eSrtpKeys> {
+pub fn derive_hbh_srtcp_keys_uplink(hbh_key: &HbhKey) -> Option<E2eSrtpKeys> {
     derive_hbh_srtcp_keys_uplink_for_mode(hbh_key, HbhSrtcpMode::Directional)
 }
 
 /// Session keys for RTCP received from the relay.
-pub fn derive_hbh_srtcp_keys_downlink(hbh_key: &[u8]) -> Option<E2eSrtpKeys> {
+pub fn derive_hbh_srtcp_keys_downlink(hbh_key: &HbhKey) -> Option<E2eSrtpKeys> {
     derive_hbh_srtcp_keys_downlink_for_mode(hbh_key, HbhSrtcpMode::Directional)
 }
 
@@ -324,7 +331,10 @@ pub fn crypt_rtp_payload_in_place(
     packet_index: u64,
     payload: &mut [u8],
 ) {
-    let icm_key = aes_icm_key30(&session.session_key, &session.session_salt);
+    let icm_key = aes_icm_key30(
+        session.session_key.as_bytes(),
+        session.session_salt.as_bytes(),
+    );
     let nonce = build_rtp_icm_nonce(ssrc, packet_index);
     aes_icm_crypt_in_place(&icm_key, &nonce, payload);
 }

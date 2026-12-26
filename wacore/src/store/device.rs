@@ -1,7 +1,9 @@
 use crate::client_profile::ClientProfile;
 use crate::libsignal::protocol::{IdentityKeyPair, KeyPair};
+use crate::types::byte_roles::{
+    AdvSecretKey, EdgeRoutingInfo, NctSalt, NoiseCertKey, SignedPreKeySignature,
+};
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 use std::sync::{Arc, LazyLock};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
@@ -344,9 +346,8 @@ pub struct Device {
     #[serde(with = "key_pair_serde")]
     pub signed_pre_key: KeyPair,
     pub signed_pre_key_id: u32,
-    #[serde(with = "BigArray")]
-    pub signed_pre_key_signature: [u8; 64],
-    pub adv_secret_key: [u8; 32],
+    pub signed_pre_key_signature: SignedPreKeySignature,
+    pub adv_secret_key: AdvSecretKey,
     // Arc: immutable after pairing, so per-snapshot clones bump a refcount
     // instead of deep-copying its four Vec<u8> fields.
     #[serde(with = "account_serde", default)]
@@ -366,7 +367,7 @@ pub struct Device {
     /// Edge routing info received from server, used for optimized reconnection.
     /// When present, this should be sent as a pre-intro before the Noise handshake.
     #[serde(default)]
-    pub edge_routing_info: Option<Vec<u8>>,
+    pub edge_routing_info: Option<EdgeRoutingInfo>,
     /// Hash from the last props (A/B experiment config) fetch.
     /// Sent on subsequent connects to enable delta updates instead of full fetches.
     #[serde(default)]
@@ -388,7 +389,7 @@ pub struct Device {
     pub server_has_prekeys: bool,
     /// NCT salt provisioned by the server via app state sync or history sync.
     #[serde(default)]
-    pub nct_salt: Option<Vec<u8>>,
+    pub nct_salt: Option<NctSalt>,
     /// Runtime-only marker that an authoritative nct_salt_sync mutation was seen.
     /// This prevents stale history sync data from resurrecting a cleared salt.
     #[serde(skip)]
@@ -446,7 +447,7 @@ pub struct Device {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedNoiseCert {
     /// 32-byte X25519 public key from `NoiseCertificate.Details.key`.
-    pub key: [u8; 32],
+    pub key: NoiseCertKey,
     /// Unix epoch seconds. Validation window from `NoiseCertificate.Details`.
     pub not_before: i64,
     pub not_after: i64,
@@ -567,12 +568,12 @@ impl From<wacore_noise::VerifiedServerCertChain> for CachedServerCertChain {
     fn from(v: wacore_noise::VerifiedServerCertChain) -> Self {
         Self {
             intermediate: CachedNoiseCert {
-                key: v.intermediate_key,
+                key: NoiseCertKey::from_bytes(v.intermediate_key),
                 not_before: v.intermediate_not_before,
                 not_after: v.intermediate_not_after,
             },
             leaf: CachedNoiseCert {
-                key: v.leaf_key,
+                key: NoiseCertKey::from_bytes(v.leaf_key),
                 not_before: v.leaf_not_before,
                 not_after: v.leaf_not_after,
             },
@@ -611,12 +612,14 @@ impl Device {
             .private_key()
             .calculate_signature(&signed_pre_key.public_key.serialize(), &mut rng)
             .expect("signing with valid Ed25519 key should succeed");
-        let signed_pre_key_signature: [u8; 64] = signature_box
-            .as_ref()
-            .try_into()
-            .expect("Ed25519 signature is always 64 bytes");
-        let mut adv_secret_key = [0u8; 32];
-        rng.fill_bytes(&mut adv_secret_key);
+        let signed_pre_key_signature = SignedPreKeySignature::from_bytes(
+            signature_box
+                .as_ref()
+                .try_into()
+                .expect("Ed25519 signature is always 64 bytes"),
+        );
+        let mut adv_secret_key = AdvSecretKey::from_bytes([0u8; 32]);
+        rng.fill_bytes(adv_secret_key.as_mut_bytes());
 
         Self {
             mobile_session: None,
@@ -657,13 +660,13 @@ impl Device {
         }
     }
 
-    pub fn mobile_identity_hash(&self) -> [u8; 32] {
+    pub fn mobile_identity_hash(&self) -> crate::types::byte_roles::MobileIdentityHash {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"whatsapp-rust/mobile-registration-identity/v1");
         hash.update(self.identity_key.public_key.public_key_bytes());
         hash.update(self.noise_key.public_key.public_key_bytes());
-        hash.finalize().into()
+        crate::types::byte_roles::MobileIdentityHash::from_bytes(hash.finalize().into())
     }
 
     /// Validate imported mobile key material and identity binding.
@@ -728,7 +731,7 @@ impl Device {
         identity_key: &KeyPair,
         signed_pre_key: &KeyPair,
         signed_pre_key_id: u32,
-        signed_pre_key_signature: &[u8; 64],
+        signed_pre_key_signature: &SignedPreKeySignature,
     ) -> super::error::Result<()> {
         binding.validate()?;
         use sha2::{Digest, Sha256};
@@ -737,7 +740,7 @@ impl Device {
         hash.update(identity_key.public_key.public_key_bytes());
         hash.update(noise_key.public_key.public_key_bytes());
         let identity_hash: [u8; 32] = hash.finalize().into();
-        if binding.identity_hash != identity_hash {
+        if binding.identity_hash.as_bytes() != &identity_hash {
             return Err(super::error::StoreError::Validation(
                 "mobile identity binding mismatch".into(),
             ));
@@ -760,7 +763,7 @@ impl Device {
         }
         if !identity_key.public_key.verify_signature(
             &signed_pre_key.public_key.serialize(),
-            signed_pre_key_signature,
+            signed_pre_key_signature.as_bytes(),
         ) {
             return Err(super::error::StoreError::Validation(
                 "invalid mobile signed prekey signature".into(),
@@ -778,8 +781,8 @@ impl Device {
         identity_key: KeyPair,
         signed_pre_key: KeyPair,
         signed_pre_key_id: u32,
-        signed_pre_key_signature: [u8; 64],
-        adv_secret_key: [u8; 32],
+        signed_pre_key_signature: SignedPreKeySignature,
+        adv_secret_key: AdvSecretKey,
     ) -> super::error::Result<Self> {
         Self::validate_mobile_keys(
             &binding,
@@ -947,7 +950,7 @@ impl Device {
         data.e_ident = Some(self.identity_key.public_key.public_key_bytes().to_vec());
         data.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
         data.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
-        data.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
+        data.e_skey_sig = Some(self.signed_pre_key_signature.as_bytes().to_vec());
         data.build_hash = Some(build_hash);
         data.device_props = Some(device_props);
         data

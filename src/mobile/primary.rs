@@ -10,6 +10,10 @@ use wacore::download::FileEncSha256;
 use wacore::download::{FileSha256, MediaKey};
 use wacore::mobile::primary::*;
 use wacore::store::MobileSessionBinding;
+use wacore::types::byte_roles::{
+    BootstrapMessageHash, DeviceIdentityBytes, HistoryPayloadHash, IdentityKeyBytes,
+    MediaKeyFingerprint, MobileIdentityHash, MobileStaticKey, SignedKeyIndexBytes,
+};
 use wacore::types::jid::JidExt as _;
 use wacore_binary::{Jid, JidExt as _};
 use waproto::protobuf::{Enumeration as _, Message as _};
@@ -134,7 +138,7 @@ pub enum PrimaryOperationStage {
 pub struct PendingCompanionApproval {
     reference: Vec<u8>,
     device: Option<Jid>,
-    peer_identity: [u8; 32],
+    peer_identity: IdentityKeyBytes,
     key_index: u32,
     stage: PrimaryOperationStage,
     continuation: Option<PairDeviceContinuation>,
@@ -147,7 +151,7 @@ impl PendingCompanionApproval {
     pub fn device_jid(&self) -> Option<&Jid> {
         self.device.as_ref()
     }
-    pub fn peer_identity(&self) -> &[u8; 32] {
+    pub fn peer_identity(&self) -> &IdentityKeyBytes {
         &self.peer_identity
     }
     pub fn key_index(&self) -> u32 {
@@ -164,10 +168,10 @@ impl PendingCompanionApproval {
 #[serde(deny_unknown_fields)]
 struct PendingOperation {
     reference: Vec<u8>,
-    peer_identity: [u8; 32],
-    noise_public: [u8; 32],
-    issued_identity: Vec<u8>,
-    signed_indexes: Vec<u8>,
+    peer_identity: IdentityKeyBytes,
+    noise_public: MobileStaticKey,
+    issued_identity: DeviceIdentityBytes,
+    signed_indexes: SignedKeyIndexBytes,
     key_index: u32,
     timestamp_seconds: u64,
     device_jid: Option<Jid>,
@@ -189,7 +193,7 @@ impl AbandonedApproval {
     pub fn key_index(&self) -> u32 {
         self.pending.key_index
     }
-    pub fn peer_identity(&self) -> &[u8; 32] {
+    pub fn peer_identity(&self) -> &IdentityKeyBytes {
         &self.pending.peer_identity
     }
     pub fn reference(&self) -> &[u8] {
@@ -220,8 +224,8 @@ impl ApprovalSettlement {
 #[serde(deny_unknown_fields)]
 pub struct HostedCompanion {
     device_jid: Jid,
-    peer_identity: [u8; 32],
-    signed_identity: Vec<u8>,
+    peer_identity: IdentityKeyBytes,
+    signed_identity: DeviceIdentityBytes,
     key_index: u32,
     history_sent: bool,
     app_state_sent: bool,
@@ -246,7 +250,7 @@ struct HistoryCursor {
     sync_type: i32,
     chunk_order: u32,
     progress: u32,
-    file_sha256: [u8; 32],
+    file_sha256: FileSha256,
 }
 /// Chunk metadata supplied by the host's actual history export cursor. Progress
 /// is never replaced with an invented full-history completion percentage.
@@ -259,42 +263,42 @@ pub struct PrimaryHistoryChunk {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Maintenance {
     Publish {
-        signed: Vec<u8>,
+        signed: SignedKeyIndexBytes,
         timestamp: u64,
     },
     Revoke {
         device: Jid,
         key_index: u32,
         reason: String,
-        signed: Vec<u8>,
+        signed: SignedKeyIndexBytes,
         timestamp: u64,
         removed: bool,
     },
     RevokeAll {
         reason: String,
-        signed: Vec<u8>,
+        signed: SignedKeyIndexBytes,
         timestamp: u64,
         removed: bool,
     },
     Bootstrap {
         device: Jid,
-        peer_identity: [u8; 32],
+        peer_identity: IdentityKeyBytes,
         key_index: u32,
-        payload_hash: [u8; 32],
-        media_key_fingerprint: Option<[u8; 32]>,
+        payload_hash: HistoryPayloadHash,
+        media_key_fingerprint: Option<MediaKeyFingerprint>,
         history_message_id: String,
         app_state_message_id: String,
-        history_message_hash: Option<[u8; 32]>,
-        app_state_message_hash: Option<[u8; 32]>,
+        history_message_hash: Option<BootstrapMessageHash>,
+        app_state_message_hash: Option<BootstrapMessageHash>,
         app_state_key_id: Option<Vec<u8>>,
     },
     History {
         device: Jid,
-        peer_identity: [u8; 32],
+        peer_identity: IdentityKeyBytes,
         key_index: u32,
         cursor: HistoryCursor,
         message_id: String,
-        message_hash: [u8; 32],
+        message_hash: BootstrapMessageHash,
     },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -440,9 +444,9 @@ impl PrimaryJournal {
 pub struct PrimaryCodeExchange {
     hello: PrimaryHello,
     reference: String,
-    companion_noise: [u8; 32],
+    companion_noise: MobileStaticKey,
     platform: String,
-    identity_hash: [u8; 32],
+    identity_hash: MobileIdentityHash,
 }
 impl PrimaryCodeExchange {
     pub fn reference(&self) -> &str {
@@ -453,7 +457,7 @@ impl PrimaryCodeExchange {
         &self,
         device: &wacore::store::Device,
         reference: &[u8],
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
         wrapped_bundle: &[u8],
     ) -> Result<CompanionQr, PrimaryManagementError> {
         if !bool::from(self.reference.as_bytes().ct_eq(reference))
@@ -500,7 +504,7 @@ struct CompanionConfirmation {
 /// exact descriptor after cancellation. No descriptor is silently re-uploaded.
 pub struct PreparedBootstrapHistory {
     upload: crate::upload::UploadResponse,
-    payload_hash: [u8; 32],
+    payload_hash: HistoryPayloadHash,
 }
 impl PreparedBootstrapHistory {
     pub fn from_uploaded(
@@ -509,7 +513,7 @@ impl PreparedBootstrapHistory {
     ) -> Result<Self, PrimaryManagementError> {
         validate_initial_history(history)?;
         let bytes = bounded_history_bytes(history, 16 * 1024 * 1024)?;
-        let payload_hash = Sha256::digest(&bytes).into();
+        let payload_hash = HistoryPayloadHash::from_bytes(Sha256::digest(&bytes).into());
         let compressed = compress_history(&bytes)?;
         if upload.media_key == MediaKey::from_bytes([0; 32])
             || upload.direct_path.is_empty()
@@ -591,9 +595,11 @@ impl Client {
             .initialize_mobile_app_state_key(
                 input.key_id.to_vec(),
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: input.key_data.to_vec(),
-                    fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                        &fingerprint,
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(
+                        input.key_data.to_vec(),
+                    ),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(
+                        waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                     ),
                     timestamp: input.timestamp_millis,
                 },
@@ -716,7 +722,8 @@ impl MobilePrimaryApi<'_> {
             .ok_or(PrimaryManagementError::Invalid("mobile binding"))?;
         let bytes = binding
             .primary_state
-            .as_deref()
+            .as_ref()
+            .map(|state| state.as_slice())
             .ok_or(PrimaryManagementError::Invalid(
                 "primary host not initialized",
             ))?;
@@ -749,7 +756,10 @@ impl MobilePrimaryApi<'_> {
     ) -> Result<(), PrimaryManagementError> {
         self.client
             .persistence_manager
-            .update_mobile_primary_state(expected, journal.encode()?)
+            .update_mobile_primary_state(
+                expected,
+                wacore::types::byte_roles::MobilePrimaryState::from_vec(journal.encode()?),
+            )
             .await?;
         Ok(())
     }
@@ -767,9 +777,11 @@ impl MobilePrimaryApi<'_> {
         let update = self
             .client
             .persistence_manager
-            .update_mobile_primary_state_if(expected, journal.encode()?, || {
-                scope.ensure_current().is_ok()
-            })
+            .update_mobile_primary_state_if(
+                expected,
+                wacore::types::byte_roles::MobilePrimaryState::from_vec(journal.encode()?),
+                || scope.ensure_current().is_ok(),
+            )
             .fuse();
         let closed = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse();
         futures::pin_mut!(update, closed);
@@ -949,7 +961,7 @@ impl MobilePrimaryApi<'_> {
         &self,
         server: &Jid,
         reference: &str,
-        companion_noise: &[u8; 32],
+        companion_noise: &MobileStaticKey,
         platform: &str,
         hello: PrimaryHello,
     ) -> Result<PrimaryCodeExchange, PrimaryManagementError> {
@@ -962,7 +974,7 @@ impl MobilePrimaryApi<'_> {
         &self,
         server: &Jid,
         reference: &str,
-        companion_noise: &[u8; 32],
+        companion_noise: &MobileStaticKey,
         platform: &str,
         hello: PrimaryHello,
         scope: Option<&crate::client::BoundConnection<'_>>,
@@ -974,12 +986,13 @@ impl MobilePrimaryApi<'_> {
             || platform.len() > 64
             || reference.chars().any(char::is_control)
             || platform.chars().any(char::is_control)
-            || *companion_noise == [0; 32]
+            || companion_noise.as_bytes() == &[0; 32]
         {
             return Err(PrimaryManagementError::Invalid("code invitation"));
         }
         let snapshot = self.client.persistence_manager.get_device_snapshot();
-        let identity = snapshot.identity_key.public_key.public_key_bytes();
+        let identity =
+            IdentityKeyBytes::from_bytes(*snapshot.identity_key.public_key.public_key_bytes());
         let identity_hash = snapshot
             .mobile_session
             .as_ref()
@@ -989,7 +1002,7 @@ impl MobilePrimaryApi<'_> {
             server,
             reference.as_bytes(),
             hello.wrapped_ephemeral(),
-            identity,
+            &identity,
         )?;
         match scope {
             Some(scope) => self.execute_scoped(spec, scope).await?,
@@ -1014,7 +1027,7 @@ impl MobilePrimaryApi<'_> {
         &self,
         exchange: &PrimaryCodeExchange,
         notification_reference: &[u8],
-        companion_identity: &[u8; 32],
+        companion_identity: &IdentityKeyBytes,
         wrapped_bundle: &[u8],
         timestamp_seconds: u64,
         live_indexes: &[u32],
@@ -1229,7 +1242,7 @@ impl MobilePrimaryApi<'_> {
         let spec = CompanionProofSpec::new(
             acknowledged,
             reference,
-            snapshot.identity_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*snapshot.identity_key.public_key.public_key_bytes()),
         )?;
         let verified = self
             .client
@@ -1312,7 +1325,7 @@ impl MobilePrimaryApi<'_> {
         journal.companions.push(HostedCompanion {
             device_jid: verified.device_jid().clone(),
             peer_identity: *verified.peer_identity(),
-            signed_identity: verified.signed_identity().to_vec(),
+            signed_identity: verified.signed_identity().clone(),
             key_index,
             history_sent: false,
             app_state_sent: false,
@@ -1385,7 +1398,8 @@ impl MobilePrimaryApi<'_> {
                 .map_err(PrimaryManagementError::protocol)?,
         };
         let snapshot = self.client.persistence_manager.get_device_snapshot();
-        let primary: &[u8; 32] = snapshot.identity_key.public_key.public_key_bytes();
+        let primary =
+            IdentityKeyBytes::from_bytes(*snapshot.identity_key.public_key.public_key_bytes());
         let mut devices = Vec::new();
         let mut live_indexes = vec![0];
         let mut advertised_indexes = vec![0];
@@ -1399,7 +1413,7 @@ impl MobilePrimaryApi<'_> {
                 ));
             }
             if let Some(bytes) = list.key_index_bytes {
-                let verified = wacore::adv::verify_key_index_list(&bytes, primary)
+                let verified = wacore::adv::verify_key_index_list(bytes.as_slice(), &primary)
                     .ok_or(PrimaryManagementError::Invalid("untrusted device indexes"))?;
                 if verified.raw_id != journal.raw_id {
                     return Err(PrimaryManagementError::Invalid("account epoch changed"));
@@ -1619,7 +1633,7 @@ impl MobilePrimaryApi<'_> {
         journal.companions.push(HostedCompanion {
             device_jid: verified.device_jid().clone(),
             peer_identity: *verified.peer_identity(),
-            signed_identity: verified.signed_identity().to_vec(),
+            signed_identity: verified.signed_identity().clone(),
             key_index,
             history_sent: false,
             app_state_sent: false,
@@ -1753,7 +1767,7 @@ impl MobilePrimaryApi<'_> {
         excluding: Option<u32>,
         timestamp_seconds: u64,
         rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, PrimaryManagementError> {
+    ) -> Result<SignedKeyIndexBytes, PrimaryManagementError> {
         let indexes: Vec<_> = std::iter::once(0)
             .chain(journal.live_indexes.iter().copied())
             .filter(|index| Some(*index) != excluding)
@@ -1977,8 +1991,9 @@ impl MobilePrimaryApi<'_> {
         };
         let fresh = self.query_current_devices().await?;
         let snapshot = self.client.persistence_manager.get_device_snapshot();
-        let primary = snapshot.identity_key.public_key.public_key_bytes();
-        let expected = wacore::adv::verify_key_index_list(&signed, primary).ok_or(
+        let primary =
+            IdentityKeyBytes::from_bytes(*snapshot.identity_key.public_key.public_key_bytes());
+        let expected = wacore::adv::verify_key_index_list(signed.as_slice(), &primary).ok_or(
             PrimaryManagementError::Invalid("maintenance index signature"),
         )?;
         let mut expected_live = expected.valid_indexes;
@@ -2021,7 +2036,7 @@ impl MobilePrimaryApi<'_> {
             return Err(PrimaryManagementError::Invalid("history media key"));
         }
         let bytes = bounded_history_bytes(history, 16 * 1024 * 1024)?;
-        let payload_hash = Sha256::digest(&bytes).into();
+        let payload_hash = HistoryPayloadHash::from_bytes(Sha256::digest(&bytes).into());
         let compressed =
             wacore::runtime::blocking(&*self.client.runtime, move || compress_history(&bytes))
                 .await?;
@@ -2070,15 +2085,19 @@ impl MobilePrimaryApi<'_> {
                 "bootstrap requires a bounded payload and retained external descriptor",
             ));
         }
-        let history_hash: [u8; 32] =
-            Sha256::digest(bounded_history_bytes(history, 16 * 1024 * 1024)?).into();
+        let history_hash = HistoryPayloadHash::from_bytes(
+            Sha256::digest(bounded_history_bytes(history, 16 * 1024 * 1024)?).into(),
+        );
         if prepared.is_some_and(|value| value.payload_hash != history_hash) {
             return Err(PrimaryManagementError::Invalid(
                 "prepared history payload changed",
             ));
         }
-        let media_key_fingerprint =
-            prepared.map(|value| Sha256::digest(value.upload.media_key.as_bytes()).into());
+        let media_key_fingerprint = prepared.map(|value| {
+            MediaKeyFingerprint::from_bytes(
+                Sha256::digest(value.upload.media_key.as_bytes()).into(),
+            )
+        });
         let (_, journal, accounts) = self.confirmed_state(device).await?;
         validate_owned(device, &accounts)?;
         let record = journal
@@ -2168,13 +2187,14 @@ impl MobilePrimaryApi<'_> {
                 .await?
                 .ok_or(PrimaryManagementError::Invalid("app-state key missing"))?;
             validate_app_state_key(&id, &stored)?;
-            let fingerprint =
-                waproto::codec::app_state_sync_key_fingerprint_decode(&stored.fingerprint)
-                    .map_err(|_| PrimaryManagementError::Invalid("app-state fingerprint"))?;
+            let fingerprint = waproto::codec::app_state_sync_key_fingerprint_decode(
+                stored.fingerprint.as_slice(),
+            )
+            .map_err(|_| PrimaryManagementError::Invalid("app-state fingerprint"))?;
             let mut key_id = wa::message::AppStateSyncKeyId::default();
             key_id.key_id = Some(id);
             let mut key_data = wa::message::AppStateSyncKeyData::default();
-            key_data.key_data = Some(stored.key_data);
+            key_data.key_data = Some(stored.key_data.into_vec());
             key_data.fingerprint = waproto::protobuf::MessageField::some(fingerprint);
             key_data.timestamp = Some(stored.timestamp);
             let mut key = wa::message::AppStateSyncKey::default();
@@ -2292,7 +2312,9 @@ impl MobilePrimaryApi<'_> {
         message: &wa::Message,
         history: bool,
     ) -> Result<String, PrimaryManagementError> {
-        let hash: [u8; 32] = Sha256::digest(waproto::codec::message_to_vec(message)).into();
+        let hash = BootstrapMessageHash::from_bytes(
+            Sha256::digest(waproto::codec::message_to_vec(message)).into(),
+        );
         let (binding, mut journal, _) = self.state()?;
         let Some(Maintenance::Bootstrap {
             device: reserved,
@@ -2388,7 +2410,7 @@ impl MobilePrimaryApi<'_> {
             sync_type: metadata.sync_type.to_i32(),
             chunk_order: metadata.chunk_order,
             progress: metadata.progress,
-            file_sha256: upload.file_sha256.into_bytes(),
+            file_sha256: upload.file_sha256,
         };
         if let Some(previous) = record
             .history_cursors
@@ -2412,8 +2434,9 @@ impl MobilePrimaryApi<'_> {
             return Err(PrimaryManagementError::Invalid("initial history cursor"));
         }
         let message = external_history_message(&metadata, upload);
-        let message_hash: [u8; 32] =
-            Sha256::digest(waproto::codec::message_to_vec(&message)).into();
+        let message_hash = BootstrapMessageHash::from_bytes(
+            Sha256::digest(waproto::codec::message_to_vec(&message)).into(),
+        );
         if journal.pending.is_some() || journal.maintenance.as_ref().is_some_and(|v| !matches!(v, Maintenance::History { device: reserved, peer_identity, key_index, cursor: expected, message_hash: expected_message, .. } if reserved == device && peer_identity == &record.peer_identity && *key_index == record.key_index && expected.sync_type == cursor.sync_type && expected.chunk_order == cursor.chunk_order && expected.progress == cursor.progress && expected.file_sha256 == cursor.file_sha256 && expected_message == &message_hash)) { return Err(PrimaryManagementError::Invalid("another operation is active")); }
         let message_id = if let Some(Maintenance::History { message_id, .. }) = &journal.maintenance
         {
@@ -2456,7 +2479,7 @@ impl MobilePrimaryApi<'_> {
     async fn ensure_companion_identity(
         &self,
         device: &Jid,
-        expected: &[u8; 32],
+        expected: &IdentityKeyBytes,
     ) -> Result<(), PrimaryManagementError> {
         self.client
             .ensure_e2e_sessions(std::slice::from_ref(device))
@@ -2474,7 +2497,7 @@ impl MobilePrimaryApi<'_> {
             .ok_or(PrimaryManagementError::Invalid(
                 "missing companion Signal identity",
             ))?;
-        if !bool::from(identity.as_ref().ct_eq(expected)) {
+        if !bool::from(identity.as_ref().ct_eq(expected.as_bytes() as &[u8])) {
             return Err(PrimaryManagementError::Invalid(
                 "companion Signal identity mismatch",
             ));
@@ -2486,7 +2509,7 @@ impl MobilePrimaryApi<'_> {
         device: &Jid,
         message: &wa::Message,
         message_id: &str,
-        expected_identity: [u8; 32],
+        expected_identity: IdentityKeyBytes,
     ) -> Result<(), PrimaryManagementError> {
         self.client
             .send_message_impl(
@@ -2649,8 +2672,9 @@ fn validate_app_state_key(
     id: &[u8],
     key: &wacore::store::traits::AppStateSyncKey,
 ) -> Result<(), PrimaryManagementError> {
-    let fingerprint = waproto::codec::app_state_sync_key_fingerprint_decode(&key.fingerprint)
-        .map_err(|_| PrimaryManagementError::Invalid("app-state fingerprint"))?;
+    let fingerprint =
+        waproto::codec::app_state_sync_key_fingerprint_decode(key.fingerprint.as_slice())
+            .map_err(|_| PrimaryManagementError::Invalid("app-state fingerprint"))?;
     if id.len() != 6
         || id[..2] != [0, 0]
         || id[2..] == [0; 4]
@@ -3284,8 +3308,8 @@ mod tests {
         };
         let invitation = CompanionQr::from_parts(
             "automatic-proof-reference",
-            *peer.noise_key.public_key.public_key_bytes(),
-            *peer.identity_key.public_key.public_key_bytes(),
+            *&MobileStaticKey::from_bytes(*peer.noise_key.public_key.public_key_bytes()),
+            *&IdentityKeyBytes::from_bytes(*peer.identity_key.public_key.public_key_bytes()),
             peer.adv_secret_key,
             "1",
         )
@@ -3509,7 +3533,7 @@ mod tests {
         let snapshot = wire.client.persistence_manager.get_device_snapshot();
         let advanced = build_signed_companion_identity(
             &snapshot.identity_key,
-            peer.identity_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*peer.identity_key.public_key.public_key_bytes()),
             &peer.adv_secret_key,
             &IdentityParameters {
                 raw_id: 7,
@@ -4159,7 +4183,7 @@ mod tests {
                         .bytes(b"synthetic-code-request".to_vec())
                         .build(),
                     NodeBuilder::new("link_code_pairing_wrapped_companion_ephemeral_pub")
-                        .bytes(wrapped)
+                        .bytes(wrapped.into_bytes())
                         .build(),
                     NodeBuilder::new("companion_server_auth_key_pub")
                         .bytes(noise.public_key.public_key_bytes().to_vec())
@@ -4920,7 +4944,8 @@ mod tests {
             noise_key: KeyPair::generate(&mut rng),
             adv_secret_key: [7; 32],
         };
-        let peer_identity: [u8; 32] = *peer.identity_key.public_key.public_key_bytes();
+        let peer_identity: [u8; 32] =
+            *&IdentityKeyBytes::from_bytes(*peer.identity_key.public_key.public_key_bytes());
         let device: Jid = "15550000001:2@s.whatsapp.net".parse().unwrap();
         let api = client.mobile_primary().unwrap();
         let first_companion = api.state().is_err();
@@ -5936,7 +5961,8 @@ mod tests {
             noise_key: KeyPair::generate(&mut rng),
             adv_secret_key: [4; 32],
         };
-        let second_identity: [u8; 32] = *second.identity_key.public_key.public_key_bytes();
+        let second_identity: [u8; 32] =
+            *&IdentityKeyBytes::from_bytes(*second.identity_key.public_key.public_key_bytes());
         let issued = build_signed_companion_identity(
             &snapshot.identity_key,
             &second_identity,

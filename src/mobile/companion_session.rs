@@ -1,6 +1,7 @@
 use super::*;
 use wacore::companion_reg::CompanionQrPlatform;
 use wacore::store::{MobileDeviceKeys, MobileSessionBinding};
+use wacore::types::byte_roles::IdentityKeyBytes;
 use waproto::protobuf::Message as _;
 use waproto::whatsapp as wa;
 
@@ -69,8 +70,8 @@ impl MobileCompanionSession {
 
     pub fn binding(&self) -> Result<MobileSessionBinding, MobileSessionError> {
         MobileSessionBinding::companion(
-            *self.connection.environment.binding().as_bytes(),
-            *self.identity.as_bytes(),
+            self.connection.environment.binding().hash(),
+            self.identity.hash(),
             self.connection.stored_platform()?,
             self.connection.profile.companion_installation_binding(),
         )
@@ -248,7 +249,7 @@ impl MobileCompanionSession {
         let bytes = waproto::codec::adv_signed_device_identity_to_vec(identity);
         if wacore::adv::validate_adv_with_identity_key(
             &bytes,
-            device.identity_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
             None,
             jid,
         ) != wacore::adv::AdvValidation::Valid
@@ -436,7 +437,7 @@ mod tests {
         let primary = KeyPair::generate(&mut rng);
         let signed = build_signed_companion_identity(
             &primary,
-            snapshot.identity_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*snapshot.identity_key.public_key.public_key_bytes()),
             &snapshot.adv_secret_key,
             &IdentityParameters {
                 raw_id: 5,

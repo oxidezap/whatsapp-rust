@@ -2787,7 +2787,8 @@ impl Client {
                 }
             };
 
-            let signed_bytes = key_index_info.and_then(|ki| ki.signed_bytes.as_deref());
+            let signed_bytes = key_index_info
+                .and_then(|ki| ki.signed_bytes.as_ref().map(|bytes| bytes.as_slice()));
 
             let Some(bytes) = signed_bytes else {
                 return true;

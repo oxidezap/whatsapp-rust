@@ -203,7 +203,7 @@ pub struct PreparedDmStanza {
     /// `MessageContextInfo.message_secret` generated for this stanza so the
     /// caller can persist it for later addon (msmsg/poll/edit) decryption.
     /// `None` when the message had no reporting token (no secret was used).
-    pub message_secret: Option<[u8; crate::reporting_token::MESSAGE_SECRET_SIZE]>,
+    pub message_secret: Option<crate::types::message_secret::MessageSecret>,
 }
 
 pub struct DmStanzaRequest<'a> {
@@ -253,7 +253,7 @@ pub fn prepare_dm_stanza_with_recipient_plaintext(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-    recipient_plaintext: Option<Vec<u8>>,
+    recipient_plaintext: Option<crate::types::byte_roles::RecipientPlaintext>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
     prepare_dm_stanza_inner(
         runtime,
@@ -286,7 +286,7 @@ async fn prepare_dm_stanza_inner(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-    recipient_plaintext_override: Option<Vec<u8>>,
+    recipient_plaintext_override: Option<crate::types::byte_roles::RecipientPlaintext>,
     allow_own_only: bool,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
@@ -388,17 +388,23 @@ async fn prepare_dm_stanza_inner(
                     )
                 };
                 crate::messages::DmPlaintexts {
-                    recipient: MessageUtils::pad_message_v2(plaintext),
-                    own_devices,
+                    recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                        MessageUtils::pad_message_v2(plaintext.into_vec()),
+                    ),
+                    own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(
+                        own_devices,
+                    ),
                 }
             }
             (None, Some(content)) if own_other_devices.is_empty() => {
                 crate::messages::DmPlaintexts {
-                    recipient: MessageUtils::pad_with_context_from_encoded(
-                        content,
-                        extra_context.as_ref(),
+                    recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                        MessageUtils::pad_with_context_from_encoded(
+                            content,
+                            extra_context.as_ref(),
+                        ),
                     ),
-                    own_devices: Vec::new(),
+                    own_devices: crate::types::byte_roles::OwnDevicesPlaintext::default(),
                 }
             }
             (None, Some(content)) => {
@@ -434,7 +440,7 @@ async fn prepare_dm_stanza_inner(
             stores,
             resolver,
             recipient_devices,
-            &recipient_plaintext,
+            recipient_plaintext.as_slice(),
             hide_decrypt_fail,
             mediatype,
             &mut participant_nodes,
@@ -474,7 +480,7 @@ async fn prepare_dm_stanza_inner(
             stores,
             resolver,
             own_other_devices,
-            &own_devices_plaintext,
+            own_devices_plaintext.as_slice(),
             hide_decrypt_fail,
             mediatype,
             &mut participant_nodes,
@@ -513,7 +519,7 @@ async fn prepare_dm_stanza_inner(
     {
         message_content_nodes.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }
@@ -859,7 +865,7 @@ where
     if let Some(device_identity_bytes) = needs_device_identity_for_role(is_prekey, account, role)? {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }

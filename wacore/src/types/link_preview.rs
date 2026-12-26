@@ -1,5 +1,6 @@
 //! Link preview metadata: what a URL preview carries, and how the primary
 //! phone's PDO answer becomes it.
+use crate::types::byte_roles::JpegThumbnail;
 
 use crate::stats::HeapSize;
 use base64::Engine;
@@ -61,9 +62,9 @@ impl LinkPreviewType {
 pub struct HqThumbnail {
     #[builder(into)]
     pub direct_path: Option<String>,
-    pub thumb_hash: Option<Vec<u8>>,
-    pub enc_thumb_hash: Option<Vec<u8>>,
-    pub media_key: Option<Vec<u8>>,
+    pub thumb_hash: Option<crate::download::FileSha256>,
+    pub enc_thumb_hash: Option<crate::download::FileEncSha256>,
+    pub media_key: Option<crate::download::MediaKey>,
     /// Message timestamps are milliseconds here, matching the wire field.
     pub media_key_timestamp_ms: Option<i64>,
     pub width: Option<u32>,
@@ -75,24 +76,15 @@ impl HqThumbnail {
         self.direct_path
             .as_deref()
             .is_some_and(|path| !path.is_empty())
-            && self
-                .thumb_hash
-                .as_deref()
-                .is_some_and(|hash| !hash.is_empty())
-            && self
-                .enc_thumb_hash
-                .as_deref()
-                .is_some_and(|hash| !hash.is_empty())
-            && self.media_key.as_deref().is_some_and(|key| !key.is_empty())
+            && self.thumb_hash.is_some()
+            && self.enc_thumb_hash.is_some()
+            && self.media_key.is_some()
     }
 }
 
 impl HeapSize for HqThumbnail {
     fn heap_bytes(&self) -> usize {
         option_heap_bytes(&self.direct_path)
-            + option_heap_bytes(&self.thumb_hash)
-            + option_heap_bytes(&self.enc_thumb_hash)
-            + option_heap_bytes(&self.media_key)
     }
 }
 
@@ -127,7 +119,7 @@ pub struct LinkPreview {
     #[builder(into)]
     pub matched_text: Option<String>,
     /// Small inline JPEG thumbnail, attached verbatim.
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub hq_thumbnail: Option<HqThumbnail>,
     /// Original image bytes a generator fetched for the HQ thumbnail but
     /// has not uploaded yet. `Client::generate_link_preview_with` uploads
@@ -166,9 +158,17 @@ impl LinkPreview {
         }
         let hq_thumbnail = response.hq_thumbnail.as_option().map(|hq| HqThumbnail {
             direct_path: hq.direct_path.clone(),
-            thumb_hash: hq.thumb_hash.as_deref().and_then(decode_hash),
-            enc_thumb_hash: hq.enc_thumb_hash.as_deref().and_then(decode_hash),
-            media_key: hq.media_key.clone(),
+            thumb_hash: hq
+                .thumb_hash
+                .as_deref()
+                .and_then(decode_hash)
+                .and_then(|hash| hash.try_into().ok()),
+            enc_thumb_hash: hq
+                .enc_thumb_hash
+                .as_deref()
+                .and_then(decode_hash)
+                .and_then(|hash| hash.try_into().ok()),
+            media_key: hq.media_key.clone().and_then(|key| key.try_into().ok()),
             media_key_timestamp_ms: hq.media_key_timestamp_ms,
             width: positive_u32(hq.thumb_width),
             height: positive_u32(hq.thumb_height),
@@ -185,7 +185,7 @@ impl LinkPreview {
                 .clone()
                 .filter(|value| !value.is_empty())
                 .or_else(|| Some(requested_url.to_string())),
-            jpeg_thumbnail: response.thumb_data.clone(),
+            jpeg_thumbnail: response.thumb_data.clone().map(JpegThumbnail::from_vec),
             hq_thumbnail,
             hq_thumbnail_bytes: None,
             preview_type,

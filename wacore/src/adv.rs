@@ -12,6 +12,7 @@ use waproto::whatsapp::ADVEncryptionType;
 
 use crate::libsignal::protocol::PublicKey;
 use crate::store::traits::DeviceInfo;
+use crate::types::byte_roles::IdentityKeyBytes;
 
 const ADV_PREFIX_LEN: usize = 2;
 
@@ -108,8 +109,8 @@ pub enum AdvValidation {
 /// Callers must supply the fetched device's JID, preserving its hosting identity.
 pub fn validate_adv_with_identity_key(
     device_identity_bytes: &[u8],
-    fetched_identity_key: &[u8; 32],
-    account_identity_fallback: Option<&[u8; 32]>,
+    fetched_identity_key: &IdentityKeyBytes,
+    account_identity_fallback: Option<&IdentityKeyBytes>,
     device_jid: &Jid,
 ) -> AdvValidation {
     let Ok(signed) =
@@ -139,19 +140,19 @@ pub fn validate_adv_with_identity_key(
     let account_key: &[u8] = match signed.account_signature_key {
         Some(k) if !k.is_empty() => k,
         _ => match account_identity_fallback {
-            Some(f) => f.as_slice(),
+            Some(f) => f.as_bytes() as &[u8],
             None => return AdvValidation::NoAccountKey,
         },
     };
     // A self-consistent certificate must not replace an already trusted primary.
     if let Some(trusted) = account_identity_fallback
-        && account_key != trusted.as_slice()
+        && account_key != trusted.as_bytes() as &[u8]
     {
         return AdvValidation::Invalid;
     }
     let (Ok(account_pub), Ok(device_pub)) = (
         PublicKey::from_djb_public_key_bytes(account_key),
-        PublicKey::from_djb_public_key_bytes(fetched_identity_key),
+        PublicKey::from_djb_public_key_bytes(fetched_identity_key.as_bytes()),
     ) else {
         return AdvValidation::Invalid;
     };
@@ -233,7 +234,7 @@ impl VerifiedKeyIndexList {
 
 fn verify_key_index_list_inner(
     signed_bytes: &[u8],
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<VerifiedKeyIndexList> {
     let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
     verify_key_index_list_from_view(&signed, account_identity)
@@ -241,11 +242,11 @@ fn verify_key_index_list_inner(
 
 fn verify_key_index_list_from_view(
     signed: &waproto::whatsapp::ADVSignedKeyIndexListView<'_>,
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<VerifiedKeyIndexList> {
     let details = signed.details?;
     let signature: &[u8; 64] = signed.account_signature?.try_into().ok()?;
-    let public = PublicKey::from_djb_public_key_bytes(account_identity).ok()?;
+    let public = PublicKey::from_djb_public_key_bytes(account_identity.as_bytes()).ok()?;
     let mut message = AdvSigBuffer::with_capacity(2 + details.len());
     message.extend_from_slice(&[6, 2]);
     message.extend_from_slice(details);
@@ -270,7 +271,7 @@ fn verify_key_index_list_from_view(
 /// authenticate them. Hosted callers explicitly select the envelope key instead.
 pub fn verify_key_index_list(
     signed_bytes: &[u8],
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<DecodedKeyIndex> {
     verify_key_index_list_inner(signed_bytes, account_identity).map(|verified| verified.decoded)
 }
@@ -279,16 +280,16 @@ pub fn verify_key_index_list(
 /// from the same authenticated parse.
 pub fn verify_key_index_list_typed(
     signed_bytes: &[u8],
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<VerifiedKeyIndexList> {
     verify_key_index_list_inner(signed_bytes, account_identity)
 }
 
 fn verify_hosted_key_index_list_inner(
     signed_bytes: &[u8],
-) -> Option<(VerifiedKeyIndexList, [u8; 32])> {
+) -> Option<(VerifiedKeyIndexList, IdentityKeyBytes)> {
     let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
-    let identity: [u8; 32] = signed.account_signature_key?.try_into().ok()?;
+    let identity = IdentityKeyBytes::try_from(signed.account_signature_key?).ok()?;
     let verified = verify_key_index_list_from_view(&signed, &identity)?;
     Some((verified, identity))
 }
@@ -298,7 +299,9 @@ fn verify_hosted_key_index_list_inner(
 /// WA Web `WAWebHandleAdvKeyIndexResultApi` selects this trust policy only
 /// when the returned device list contains `isHosted`. A valid result authorizes
 /// saving this account identity. Never use it as fallback for an ordinary list.
-pub fn verify_hosted_key_index_list(signed_bytes: &[u8]) -> Option<(DecodedKeyIndex, [u8; 32])> {
+pub fn verify_hosted_key_index_list(
+    signed_bytes: &[u8],
+) -> Option<(DecodedKeyIndex, IdentityKeyBytes)> {
     verify_hosted_key_index_list_inner(signed_bytes)
         .map(|(verified, identity)| (verified.decoded, identity))
 }
@@ -307,7 +310,7 @@ pub fn verify_hosted_key_index_list(signed_bytes: &[u8]) -> Option<(DecodedKeyIn
 /// signed account type from the same authenticated parse.
 pub fn verify_hosted_key_index_list_typed(
     signed_bytes: &[u8],
-) -> Option<(VerifiedKeyIndexList, [u8; 32])> {
+) -> Option<(VerifiedKeyIndexList, IdentityKeyBytes)> {
     verify_hosted_key_index_list_inner(signed_bytes)
 }
 
