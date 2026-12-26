@@ -735,6 +735,11 @@ struct MediaState {
     pcm: Option<PcmAudioState>,
     /// `NEVER` for encoded I/O, which has no core-side playout timer.
     playout_deadline: Millis,
+    /// Lazy PT 119 app-data sender/retransmit state for direct 1:1 call reactions.
+    app_data: Option<MediaPipeline>,
+    reaction_transaction: u64,
+    reaction_last_seen: u64,
+    pending_reactions: VecDeque<PendingReaction>,
 }
 
 struct PcmAudioState {
@@ -1224,6 +1229,19 @@ struct PendingReaction {
     next_at: Millis,
 }
 
+/// Pending reactions stay ordered by deadline: a late tick must not strand an earlier retry
+/// behind a later one, for either the direct or the group queue.
+fn insert_pending_reaction(queue: &mut VecDeque<PendingReaction>, pending: PendingReaction) {
+    if queue.len() == MAX_PENDING_REACTIONS {
+        queue.pop_front();
+    }
+    let at = queue
+        .iter()
+        .position(|held| held.next_at > pending.next_at)
+        .unwrap_or(queue.len());
+    queue.insert(at, pending);
+}
+
 /// The sans-IO call engine. See the module docs for the drive contract.
 pub struct CallEngine {
     call_id: String,
@@ -1411,6 +1429,10 @@ impl CallEngine {
                     playout_cap: playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
                 }),
                 playout_deadline: NEVER,
+                app_data: None,
+                reaction_transaction: 0,
+                reaction_last_seen: 0,
+                pending_reactions: VecDeque::new(),
             })
         } else {
             None
@@ -1513,6 +1535,10 @@ impl CallEngine {
             VIDEO_TS_STRIDE_15FPS,
         )?;
         let direct_fallback_active = config.direct_peer.is_some();
+        let direct_peer_device_jid = config
+            .direct_peer
+            .as_ref()
+            .map(|peer| peer.device_jid.clone());
         if let Some(DirectPeer {
             user_jid,
             device_jid,
@@ -1531,7 +1557,6 @@ impl CallEngine {
             call_key.zeroize();
         }
         registry.apply_group_update(&config.initial_update)?;
-
         let live_sender = self.started || self.allocated || self.allocate_pending;
         let local_sender = if live_sender {
             self.media
@@ -1565,20 +1590,67 @@ impl CallEngine {
             ssrc::APP_DATA_SSRC_SLOT_WORD,
         );
         let stream_ssrcs = self.prepare_group_stream_ssrcs(&local_participant_id, app_data_ssrc)?;
-        let media = self.media.as_ref().ok_or(GroupMediaError::Pipeline)?;
-        let mut app_data = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &media.call_key,
-            self_lid: &local_sender,
-            peer_lid: &media.recv_peer_lid,
-            ssrc: app_data_ssrc,
-            samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
-            warp_mi_tag_len: media.warp_mi_tag_len,
-        })
-        .ok_or(GroupMediaError::Pipeline)?;
-        if !app_data.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
-            return Err(GroupMediaError::Pipeline.into());
+        let media = self.media.as_mut().ok_or(GroupMediaError::Pipeline)?;
+        let carried_app_data = if live_sender {
+            media.app_data.take()
+        } else {
+            None
+        };
+        let carried_tx = if live_sender {
+            std::mem::take(&mut media.reaction_transaction)
+        } else {
+            0
+        };
+        let carried_pending = if live_sender && !config.initial_update.rekey_requested {
+            std::mem::take(&mut media.pending_reactions)
+        } else {
+            media.pending_reactions.clear();
+            VecDeque::new()
+        };
+        let carried_last_seen = if live_sender {
+            std::mem::take(&mut media.reaction_last_seen)
+        } else {
+            0
+        };
+        let app_data = if let Some(existing) = carried_app_data {
+            existing
+        } else {
+            let mut pipe = MediaPipeline::new(&MediaPipelineParams {
+                call_key: &media.call_key,
+                self_lid: &local_sender,
+                peer_lid: &media.recv_peer_lid,
+                ssrc: app_data_ssrc,
+                samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
+                warp_mi_tag_len: media.warp_mi_tag_len,
+            })
+            .ok_or(GroupMediaError::Pipeline)?;
+            if !pipe.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
+                return Err(GroupMediaError::Pipeline.into());
+            }
+            pipe.set_audio_mlow_profile(false);
+            pipe
+        };
+        let mut reaction_last_seen = HashMap::new();
+        if carried_last_seen > 0
+            && let Some(direct_device_jid) = &direct_peer_device_jid
+        {
+            let peer_id = ssrc::format_e2e_srtp_participant_id(&direct_device_jid.to_string());
+            let adopted_pid = config
+                .initial_update
+                .participants
+                .iter()
+                .filter(|p| p.state.as_deref() != Some("disconnected"))
+                .flat_map(|p| &p.devices)
+                .find(|d| &d.jid == direct_device_jid)
+                .and_then(|d| d.pid);
+            reaction_last_seen.insert(
+                peer_id,
+                ReactionWatermark {
+                    pid: adopted_pid,
+                    transaction_id: carried_last_seen,
+                },
+            );
         }
-        app_data.set_audio_mlow_profile(false);
         let hbh_fec_ssrcs = [
             ssrc::derive_wasm_participant_ssrc(
                 &self.call_id,
@@ -1616,9 +1688,9 @@ impl CallEngine {
             app_data_ssrc,
             hbh_fec_ssrcs,
             app_data,
-            reaction_transaction: 0,
-            reaction_last_seen: HashMap::new(),
-            pending_reactions: VecDeque::new(),
+            reaction_transaction: carried_tx,
+            reaction_last_seen,
+            pending_reactions: carried_pending,
             mixer: ParticipantAudioMixer::new(),
             video_orientations: HashMap::new(),
             audio_reception: HashMap::new(),
@@ -1631,6 +1703,18 @@ impl CallEngine {
             foreign_participants: HashSet::new(),
         };
         group.mixer.retain(group.registry.active_participant_ids());
+        if let Some(device_jid) = &direct_peer_device_jid
+            && let Some(media) = self.media.as_mut()
+        {
+            let peer_id = ssrc::format_e2e_srtp_participant_id(&device_jid.to_string());
+            let slot = ssrc::APP_DATA_SSRC_SLOT_WORD;
+            let app_ssrc = ssrc::derive_wasm_participant_ssrc(&self.call_id, &peer_id, slot);
+            let state = media.pipe.take_aux_recv_state(app_ssrc);
+            group
+                .registry
+                .install_app_data_recv_state(device_jid, state);
+        }
+
         self.group = Some(group);
         self.commit_group_allocate(now, relay_refresh, true)?;
         self.sync_group_epoch()?;
@@ -1858,23 +1942,70 @@ impl CallEngine {
     /// Queue a reaction on the authenticated RTC app-data stream. The captured sender repeats each
     /// transaction ten times at 50 ms intervals; receivers suppress duplicates per participant.
     pub fn send_group_reaction(&mut self, now: Millis, emoji: &str) -> Result<(), GroupMediaError> {
-        if !self.group_epoch_ready() {
-            return Err(GroupMediaError::Pipeline);
+        if self.group.is_some() {
+            if !self.group_epoch_ready() {
+                return Err(GroupMediaError::Pipeline);
+            }
+            let allocated = self.allocated;
+            let group = self.group.as_mut().ok_or(GroupMediaError::Pipeline)?;
+            let transaction = group.reaction_transaction.wrapping_add(1).max(1);
+            let payload = app_data::encode_reaction(transaction, emoji)
+                .map_err(|_| GroupMediaError::Pipeline)?;
+            group.reaction_transaction = transaction;
+            insert_pending_reaction(
+                &mut group.pending_reactions,
+                PendingReaction {
+                    payload,
+                    remaining: APP_DATA_RETRANSMIT_COUNT,
+                    next_at: now,
+                },
+            );
+            if allocated {
+                self.retransmit_group_reactions(now);
+            }
+            return Ok(());
         }
-        let group = self.group.as_mut().ok_or(GroupMediaError::Pipeline)?;
-        group.reaction_transaction = group.reaction_transaction.wrapping_add(1).max(1);
-        let payload = app_data::encode_reaction(group.reaction_transaction, emoji)
-            .map_err(|_| GroupMediaError::Pipeline)?;
-        let packet = group.app_data.protect_audio(&payload);
-        self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
-        if group.pending_reactions.len() == MAX_PENDING_REACTIONS {
-            group.pending_reactions.pop_front();
+
+        // Direct 1:1 call: reuse the PT 119 app-data protobuf and slot-6 SSRC
+        // derived from the direct E2E call key.
+        let m = self.media.as_mut().ok_or(GroupMediaError::Pipeline)?;
+        if m.app_data.is_none() {
+            let local_participant_id = ssrc::format_e2e_srtp_participant_id(&m.self_lid);
+            let app_data_ssrc = ssrc::derive_wasm_participant_ssrc(
+                &self.call_id,
+                &local_participant_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            );
+            let mut app_data = MediaPipeline::new(&MediaPipelineParams {
+                call_key: &m.call_key,
+                self_lid: &m.self_lid,
+                peer_lid: &m.recv_peer_lid,
+                ssrc: app_data_ssrc,
+                samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
+                warp_mi_tag_len: m.warp_mi_tag_len,
+            })
+            .ok_or(GroupMediaError::Pipeline)?;
+            if !app_data.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
+                return Err(GroupMediaError::Pipeline);
+            }
+            app_data.set_audio_mlow_profile(false);
+            m.app_data = Some(app_data);
         }
-        group.pending_reactions.push_back(PendingReaction {
-            payload,
-            remaining: APP_DATA_RETRANSMIT_COUNT - 1,
-            next_at: now + APP_DATA_RETRANSMIT_MS,
-        });
+        let transaction = m.reaction_transaction.wrapping_add(1).max(1);
+        let payload =
+            app_data::encode_reaction(transaction, emoji).map_err(|_| GroupMediaError::Pipeline)?;
+        m.reaction_transaction = transaction;
+        insert_pending_reaction(
+            &mut m.pending_reactions,
+            PendingReaction {
+                payload,
+                remaining: APP_DATA_RETRANSMIT_COUNT,
+                next_at: now,
+            },
+        );
+        if self.allocated {
+            self.retransmit_group_reactions(now);
+        }
         Ok(())
     }
 
@@ -2084,7 +2215,15 @@ impl CallEngine {
         }
         // The video recv keys derive from the same participant id and go stale together with the
         // audio ones; a video plane enabled after this rekey must also start from the new LID.
+        if m.recv_peer_lid != answering_peer_lid {
+            m.reaction_last_seen = 0;
+        }
         m.recv_peer_lid = answering_peer_lid.to_string();
+        if let Some(app_data) = m.app_data.as_mut()
+            && !app_data.rekey_recv(&m.call_key, answering_peer_lid)
+        {
+            return false;
+        }
         if let Some(v) = m.video.as_mut() {
             let rekeyed = v.pipe.rekey_recv(&m.call_key, answering_peer_lid);
             if rekeyed {
@@ -2723,13 +2862,18 @@ impl CallEngine {
             // is happening, so it cannot ride on a timer that inbound media drives.
             next = next.min(self.health.deadline());
         }
-        if let Some(deadline) = self
-            .group
-            .as_ref()
-            .and_then(|group| group.pending_reactions.front())
-            .map(|reaction| reaction.next_at)
-        {
-            next = next.min(deadline);
+        if self.allocated && self.group_epoch_ready() {
+            let deadline = match &self.group {
+                Some(group) => group.pending_reactions.front(),
+                None => self
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.pending_reactions.front()),
+            }
+            .map(|reaction| reaction.next_at);
+            if let Some(deadline) = deadline {
+                next = next.min(deadline);
+            }
         }
         Some(next)
     }
@@ -3050,6 +3194,42 @@ impl CallEngine {
     }
 
     fn retransmit_group_reactions(&mut self, now: Millis) {
+        if !self.allocated || !self.group_epoch_ready() {
+            return;
+        }
+        if self.group.is_none() {
+            loop {
+                let due = self
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.pending_reactions.front())
+                    .is_some_and(|reaction| now >= reaction.next_at);
+                if !due {
+                    break;
+                }
+                let Some(mut pending) = self
+                    .media
+                    .as_mut()
+                    .and_then(|m| m.pending_reactions.pop_front())
+                else {
+                    break;
+                };
+                let Some(m) = self.media.as_mut() else {
+                    break;
+                };
+                let Some(app_data) = m.app_data.as_mut() else {
+                    break;
+                };
+                let packet = app_data.protect_audio(&pending.payload);
+                self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
+                pending.remaining = pending.remaining.saturating_sub(1);
+                if pending.remaining != 0 {
+                    pending.next_at = now + APP_DATA_RETRANSMIT_MS;
+                    insert_pending_reaction(&mut m.pending_reactions, pending);
+                }
+            }
+            return;
+        }
         loop {
             let due = self
                 .group
@@ -3073,8 +3253,8 @@ impl CallEngine {
             self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
             pending.remaining = pending.remaining.saturating_sub(1);
             if pending.remaining != 0 {
-                pending.next_at = next_tick(pending.next_at, now, APP_DATA_RETRANSMIT_MS);
-                group.pending_reactions.push_back(pending);
+                pending.next_at = now + APP_DATA_RETRANSMIT_MS;
+                insert_pending_reaction(&mut group.pending_reactions, pending);
             }
         }
     }
@@ -3458,6 +3638,7 @@ impl CallEngine {
                 }
                 self.maybe_publish_media_connected();
             }
+            self.retransmit_group_reactions(now);
             return;
         }
         // A complete allocate-error (a parsed ERROR-CODE) terminates the call; STUN-typed garbage
@@ -3614,10 +3795,17 @@ impl CallEngine {
         // and bury the one reason the counters can actually name. Video has already returned above.
         // A caller whose media arrives without a `<accept>` ever reaching the drive loop would
         // otherwise carry a disarmed watchdog for the whole call. Idempotent.
-        if self.group.is_none() {
+        let is_pure_app_data = wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA
+            && !audio_carrier
+            && !m
+                .active_format
+                .accepts_rtp_payload_type(RTP_PAYLOAD_TYPE_APP_DATA);
+        if self.group.is_none() && !is_pure_app_data {
             self.health.media_started(now);
         }
-        self.health.on_rtp(now);
+        if !is_pure_app_data {
+            self.health.on_rtp(now);
+        }
         // Gated on the ACTIVE format, which is what every step below decodes with. Read from the
         // negotiated one, an MLow call switched to standard Opus would keep admitting PT 121 --
         // MLow's redundancy type, which standard Opus does not have -- and hand the RED wrapper to
@@ -3629,11 +3817,14 @@ impl CallEngine {
             // A payload type outside the active profile is indistinguishable from a peer who
             // stopped talking unless it is counted: this discard is how a profile mismatch hides.
             // The type itself is kept as well, so a report names it rather than only counting it.
-            self.media_stats.rtp_payload_type_unexpected = self
-                .media_stats
-                .rtp_payload_type_unexpected
-                .saturating_add(1);
-            self.media_stats.last_unexpected_payload_type = wire_header.payload_type;
+            // Pure PT 119 app-data reactions are expected auxiliary traffic, not a format mismatch.
+            if !is_pure_app_data {
+                self.media_stats.rtp_payload_type_unexpected = self
+                    .media_stats
+                    .rtp_payload_type_unexpected
+                    .saturating_add(1);
+                self.media_stats.last_unexpected_payload_type = wire_header.payload_type;
+            }
             // Not necessarily noise. The peer's video FEC, retransmission and app-data streams land
             // here too, under the same keys, and in a video call they carry its audio piggybacked
             // just as its video does.
@@ -3651,6 +3842,34 @@ impl CallEngine {
                     piggybacked = split_whatsapp_audio_piggyback(pkt, &mut payload);
                     let valid_padding =
                         piggybacked.is_some() || super::rtp::strip_rtp_padding(pkt, &mut payload);
+                    // Direct 1:1 RTC app-data reaction (PT 119).
+                    if valid_padding
+                        && wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA
+                        && wire_header.ssrc
+                            == ssrc::derive_wasm_participant_ssrc(
+                                &self.call_id,
+                                &ssrc::format_e2e_srtp_participant_id(&m.recv_peer_lid),
+                                ssrc::APP_DATA_SSRC_SLOT_WORD,
+                            )
+                        && let Ok(reactions) = app_data::decode_reactions(&payload)
+                        && let Ok(peer_device) = m.recv_peer_lid.parse::<Jid>()
+                    {
+                        let peer_user = peer_device.to_non_ad();
+                        for reaction in reactions {
+                            if reaction.transaction_id <= m.reaction_last_seen {
+                                continue;
+                            }
+                            m.reaction_last_seen = reaction.transaction_id;
+                            let emoji = (!reaction.emoji.is_empty()).then_some(reaction.emoji);
+                            self.outbox.push_back(Output::Event(CallEvent::Reaction {
+                                participant: peer_user.clone(),
+                                device: peer_device.clone(),
+                                pid: None,
+                                removed: emoji.is_none(),
+                                emoji,
+                            }));
+                        }
+                    }
                     // The peer's video FEC: rebuild what its video lost. An accepted repair's own
                     // payload counts as received bytes on the media stream; whatever it rebuilds
                     // does not, so the loss it covers stays settled as lost in the report.
@@ -6882,286 +7101,11 @@ mod encoded_tests {
         );
     }
 
-    #[test]
-    fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
-        let epoch = [0x42; 32];
-        let update = group_update();
-        let self_jid = update.participants[0].devices[0].jid.clone();
-        let peer_jid = update.participants[1].devices[0].jid.clone();
-        let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine
-            .configure_group(GroupEngineConfig {
-                call_creator: update.call_creator.clone(),
-                self_jid: self_jid.clone(),
-                initial_update: update,
-                direct_peer: None,
-            })
-            .unwrap();
-        engine.apply_group_raw_epoch(7, &epoch).unwrap();
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
+    #[path = "reaction_tests.rs"]
+    mod reaction_tests;
 
-        engine.send_group_reaction(10, "👍").unwrap();
-        let first = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::Transmit(packet) => Some(packet),
-                _ => None,
-            })
-            .expect("initial reaction packet");
-        let mut receiver = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
-            self_lid: &peer_jid.to_string(),
-            peer_lid: &self_jid.to_string(),
-            ssrc: 1,
-            samples_per_packet: 50,
-            warp_mi_tag_len: 4,
-        })
-        .unwrap();
-        let (header, payload) = receiver.unprotect_audio(&first).unwrap();
-        assert_eq!(header.payload_type, RTP_PAYLOAD_TYPE_APP_DATA);
-        assert_eq!(app_data::decode_reactions(&payload).unwrap()[0].emoji, "👍");
-        for retransmit in 1..APP_DATA_RETRANSMIT_COUNT {
-            engine.handle_input(
-                10 + u64::from(retransmit) * APP_DATA_RETRANSMIT_MS,
-                Input::Timeout,
-            );
-            assert_eq!(
-                drain(&mut engine)
-                    .iter()
-                    .filter(|output| matches!(output, Output::Transmit(_)))
-                    .count(),
-                1
-            );
-        }
+    mod opus_tests;
 
-        let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_jid.to_string());
-        let mut sender = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &epoch,
-            self_lid: &peer_jid.to_string(),
-            peer_lid: &self_jid.to_string(),
-            ssrc: ssrc::derive_wasm_participant_ssrc(
-                "ENCODED-AUDIO-TEST",
-                &peer_id,
-                ssrc::APP_DATA_SSRC_SLOT_WORD,
-            ),
-            samples_per_packet: 50,
-            warp_mi_tag_len: 4,
-        })
-        .unwrap();
-        assert!(sender.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA));
-        sender.set_audio_mlow_profile(false);
-        let inbound = sender.protect_audio(&app_data::encode_reaction(9, "👏").unwrap());
-        engine.handle_input(500, Input::RelayPacket(&inbound));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                emoji,
-                removed: false,
-                ..
-            }) if *participant == peer_jid.to_non_ad() && emoji.as_deref() == Some("👏")
-        )));
-        engine.handle_input(501, Input::RelayPacket(&inbound));
-        assert!(
-            !drain(&mut engine)
-                .iter()
-                .any(|output| matches!(output, Output::Event(CallEvent::Reaction { .. })))
-        );
-        let removal = sender.protect_audio(&app_data::encode_reaction(10, "").unwrap());
-        engine.handle_input(502, Input::RelayPacket(&removal));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                emoji: None,
-                removed: true,
-                ..
-            }) if *participant == peer_jid.to_non_ad()
-        )));
-
-        let mut migrated = group_update();
-        migrated.transaction_id = 8;
-
-        migrated.participants[1].devices[0].pid = Some(9);
-        engine
-            .apply_group_update(1, &migrated)
-            .expect("replace the participant media session");
-        let restarted = sender.protect_audio(&app_data::encode_reaction(1, "🔄").unwrap());
-        engine.handle_input(503, Input::RelayPacket(&restarted));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                pid: Some(9),
-                emoji,
-                removed: false,
-                ..
-            }) if *participant == peer_jid.to_non_ad() && emoji.as_deref() == Some("🔄")
-        )));
-
-        let mut departed = group_update();
-        departed.transaction_id = 9;
-        departed.participants.truncate(1);
-        engine
-            .apply_group_update(2, &departed)
-            .expect("remove participant");
-        let mut rejoined = group_update();
-        rejoined.transaction_id = 10;
-        engine
-            .apply_group_update(3, &rejoined)
-            .expect("rejoin participant");
-        let restarted = sender.protect_audio(&app_data::encode_reaction(1, "✅").unwrap());
-        engine.handle_input(504, Input::RelayPacket(&restarted));
-        assert!(drain(&mut engine).iter().any(|output| matches!(
-            output,
-            Output::Event(CallEvent::Reaction {
-                participant,
-                emoji,
-                removed: false,
-                ..
-            }) if *participant == peer_jid.to_non_ad() && emoji.as_deref() == Some("✅")
-        )));
-    }
-
-    #[test]
-    fn pending_group_reaction_retransmissions_are_bounded() {
-        let epoch = [0x42; 32];
-        let update = group_update();
-        let self_jid = update.participants[0].devices[0].jid.clone();
-        let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine
-            .configure_group(GroupEngineConfig {
-                call_creator: update.call_creator.clone(),
-                self_jid,
-                initial_update: update,
-                direct_peer: None,
-            })
-            .unwrap();
-        engine.apply_group_raw_epoch(7, &epoch).unwrap();
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-
-        for index in 0..=MAX_PENDING_REACTIONS {
-            engine
-                .send_group_reaction(10, &format!("reaction-{index}"))
-                .unwrap();
-            let _ = drain(&mut engine);
-        }
-
-        let pending = &engine.group.as_ref().unwrap().pending_reactions;
-        assert_eq!(pending.len(), MAX_PENDING_REACTIONS);
-        assert_eq!(
-            app_data::decode_reactions(&pending.front().unwrap().payload).unwrap()[0]
-                .transaction_id,
-            2,
-            "the newest bounded retry window must supersede the oldest pending reaction"
-        );
-    }
-
-    #[test]
-    fn group_rekey_discards_reaction_retries_protected_with_the_old_epoch() {
-        let epoch = [0x42; 32];
-        let update = group_update();
-        let self_jid = update.participants[0].devices[0].jid.clone();
-        let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine
-            .configure_group(GroupEngineConfig {
-                call_creator: update.call_creator.clone(),
-                self_jid,
-                initial_update: update,
-                direct_peer: None,
-            })
-            .unwrap();
-        engine.apply_group_raw_epoch(7, &epoch).unwrap();
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-        engine.send_group_reaction(10, "👍").unwrap();
-        let _ = drain(&mut engine);
-
-        let mut rekey = group_update();
-        rekey.transaction_id = 8;
-        rekey.rekey_requested = true;
-        assert_eq!(
-            engine.apply_group_update(20, &rekey).unwrap(),
-            GroupRosterApply::Applied
-        );
-        assert!(
-            engine
-                .group
-                .as_ref()
-                .is_some_and(|group| group.pending_reactions.is_empty()),
-            "retries protected with the old app-data key must not cross the epoch boundary"
-        );
-        let _ = drain(&mut engine);
-
-        engine.handle_input(10 + APP_DATA_RETRANSMIT_MS, Input::Timeout);
-        assert!(
-            drain(&mut engine)
-                .iter()
-                .all(|output| !matches!(output, Output::Transmit(_))),
-            "the due old-epoch retry must not be transmitted while rekey is pending"
-        );
-    }
-
-    #[test]
-    fn encoded_opus_round_trips_without_a_core_codec() {
-        let cfg = config();
-        let mut engine =
-            CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
-        engine.start(0, 1_700_000_000_000);
-        let _ = drain(&mut engine);
-
-        let mut peer = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
-            self_lid: PEER_LID,
-            peer_lid: SELF_LID,
-            ssrc: cfg.ssrc,
-            samples_per_packet: AudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
-            warp_mi_tag_len: cfg.warp_mi_tag_len,
-        })
-        .expect("peer pipeline");
-        assert!(peer.set_audio_payload_type(AudioFormat::OPUS_16KHZ_60MS.rtp_payload_type));
-
-        let outbound = [0x08, 0x11, 0x22, 0x33];
-        engine.handle_input(1, Input::EncodedAudio(&outbound));
-        let protected = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::Transmit(packet) => Some(packet),
-                _ => None,
-            })
-            .expect("protected audio");
-        let (header, recovered) = peer
-            .unprotect_audio(&protected)
-            .expect("peer decrypts outbound audio");
-        assert_eq!(header.payload_type, 120);
-        assert!(!header.marker);
-        assert_eq!(recovered, outbound);
-
-        let inbound = [0x08, 0x44, 0x55, 0x66];
-        let protected = peer.protect_audio(&inbound);
-        engine.handle_input(2, Input::RelayPacket(&protected));
-        let frame = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::EncodedAudio(frame) => Some(frame),
-                _ => None,
-            })
-            .expect("encoded output");
-        assert_eq!(frame.data.as_ref(), inbound);
-        assert_eq!(frame.payload_type, 120);
-        assert_eq!(frame.codec, AudioCodec::Opus);
-        assert_eq!(frame.format, AudioFormat::OPUS_16KHZ_60MS);
-    }
-
-    // A source fixed to the escape keeps sending escape bytes after the call downgrades off it --
-    // it is immutable by contract. Compared on the codec alone both formats read `Opus`, so the
-    // guard passed and rewritten TOCs went to a peer that registered RFC Opus: the outbound half of
-    // #1105, from a fix meant to cure it. The engine restores the byte the escape rewrote.
     #[test]
     fn an_encoded_escape_source_is_translated_after_a_downgrade_to_native_opus() {
         let mut cfg = config();
