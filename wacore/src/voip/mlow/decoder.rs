@@ -51,7 +51,7 @@ fn silence_samps(declared: usize) -> usize {
 /// subframe count, which the synthesis does not implement, and decoding it under the wrong geometry
 /// would consume the payload with the wrong symbol count and desync the range coder.
 fn internal_frames(frame_ms: i32) -> Option<usize> {
-    (frame_ms > 10).then(|| ((frame_ms + 10) / 20) as usize)
+    (frame_ms > 10).then_some(((frame_ms + 10) / 20) as usize)
 }
 
 /// Does a decode that ended after `consumed` bytes of a `storage`-byte body land where a valid
