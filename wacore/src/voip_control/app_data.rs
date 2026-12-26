@@ -1,4 +1,4 @@
-//! RTC app-data payloads carried on group media PT 119.
+//! RTC app-data payloads carried on media PT 119 (group and direct calls).
 
 const MAX_APP_DATA_BYTES: usize = 4096;
 const MAX_REACTION_BYTES: usize = 256;

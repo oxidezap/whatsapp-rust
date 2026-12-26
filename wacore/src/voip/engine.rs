@@ -735,6 +735,11 @@ struct MediaState {
     pcm: Option<PcmAudioState>,
     /// `NEVER` for encoded I/O, which has no core-side playout timer.
     playout_deadline: Millis,
+    /// Lazy PT 119 app-data sender/retransmit state for direct 1:1 call reactions.
+    app_data: Option<MediaPipeline>,
+    reaction_transaction: u64,
+    reaction_last_seen: u64,
+    pending_reactions: VecDeque<PendingReaction>,
 }
 
 struct PcmAudioState {
@@ -1411,6 +1416,10 @@ impl CallEngine {
                     playout_cap: playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
                 }),
                 playout_deadline: NEVER,
+                app_data: None,
+                reaction_transaction: 0,
+                reaction_last_seen: 0,
+                pending_reactions: VecDeque::new(),
             })
         } else {
             None
@@ -1858,19 +1867,65 @@ impl CallEngine {
     /// Queue a reaction on the authenticated RTC app-data stream. The captured sender repeats each
     /// transaction ten times at 50 ms intervals; receivers suppress duplicates per participant.
     pub fn send_group_reaction(&mut self, now: Millis, emoji: &str) -> Result<(), GroupMediaError> {
-        if !self.group_epoch_ready() {
-            return Err(GroupMediaError::Pipeline);
+        if self.group.is_some() {
+            if !self.group_epoch_ready() {
+                return Err(GroupMediaError::Pipeline);
+            }
+            let group = self.group.as_mut().ok_or(GroupMediaError::Pipeline)?;
+            group.reaction_transaction = group.reaction_transaction.wrapping_add(1).max(1);
+            let payload = app_data::encode_reaction(group.reaction_transaction, emoji)
+                .map_err(|_| GroupMediaError::Pipeline)?;
+            let packet = group.app_data.protect_audio(&payload);
+            self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
+            if group.pending_reactions.len() == MAX_PENDING_REACTIONS {
+                group.pending_reactions.pop_front();
+            }
+            group.pending_reactions.push_back(PendingReaction {
+                payload,
+                remaining: APP_DATA_RETRANSMIT_COUNT - 1,
+                next_at: now + APP_DATA_RETRANSMIT_MS,
+            });
+            return Ok(());
         }
-        let group = self.group.as_mut().ok_or(GroupMediaError::Pipeline)?;
-        group.reaction_transaction = group.reaction_transaction.wrapping_add(1).max(1);
-        let payload = app_data::encode_reaction(group.reaction_transaction, emoji)
+
+        // Direct 1:1 call: reuse the PT 119 app-data protobuf and slot-6 SSRC
+        // derived from the direct E2E call key.
+        let m = self.media.as_mut().ok_or(GroupMediaError::Pipeline)?;
+        if m.app_data.is_none() {
+            let local_participant_id = ssrc::format_e2e_srtp_participant_id(&m.self_lid);
+            let app_data_ssrc = ssrc::derive_wasm_participant_ssrc(
+                &self.call_id,
+                &local_participant_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            );
+            let mut app_data = MediaPipeline::new(&MediaPipelineParams {
+                call_key: &m.call_key,
+                self_lid: &m.self_lid,
+                peer_lid: &m.recv_peer_lid,
+                ssrc: app_data_ssrc,
+                samples_per_packet: app_data::APP_DATA_RTP_TIMESTAMP_STRIDE,
+                warp_mi_tag_len: m.warp_mi_tag_len,
+            })
+            .ok_or(GroupMediaError::Pipeline)?;
+            if !app_data.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA) {
+                return Err(GroupMediaError::Pipeline);
+            }
+            app_data.set_audio_mlow_profile(false);
+            m.app_data = Some(app_data);
+        }
+        m.reaction_transaction = m.reaction_transaction.wrapping_add(1).max(1);
+        let payload = app_data::encode_reaction(m.reaction_transaction, emoji)
             .map_err(|_| GroupMediaError::Pipeline)?;
-        let packet = group.app_data.protect_audio(&payload);
+        let packet = m
+            .app_data
+            .as_mut()
+            .ok_or(GroupMediaError::Pipeline)?
+            .protect_audio(&payload);
         self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
-        if group.pending_reactions.len() == MAX_PENDING_REACTIONS {
-            group.pending_reactions.pop_front();
+        if m.pending_reactions.len() == MAX_PENDING_REACTIONS {
+            m.pending_reactions.pop_front();
         }
-        group.pending_reactions.push_back(PendingReaction {
+        m.pending_reactions.push_back(PendingReaction {
             payload,
             remaining: APP_DATA_RETRANSMIT_COUNT - 1,
             next_at: now + APP_DATA_RETRANSMIT_MS,
@@ -2085,6 +2140,11 @@ impl CallEngine {
         // The video recv keys derive from the same participant id and go stale together with the
         // audio ones; a video plane enabled after this rekey must also start from the new LID.
         m.recv_peer_lid = answering_peer_lid.to_string();
+        if let Some(app_data) = m.app_data.as_mut()
+            && !app_data.rekey_recv(&m.call_key, answering_peer_lid)
+        {
+            return false;
+        }
         if let Some(v) = m.video.as_mut() {
             let rekeyed = v.pipe.rekey_recv(&m.call_key, answering_peer_lid);
             if rekeyed {
@@ -2731,6 +2791,15 @@ impl CallEngine {
         {
             next = next.min(deadline);
         }
+        if self.group.is_none()
+            && let Some(deadline) = self
+                .media
+                .as_ref()
+                .and_then(|m| m.pending_reactions.front())
+                .map(|reaction| reaction.next_at)
+        {
+            next = next.min(deadline);
+        }
         Some(next)
     }
 
@@ -3050,6 +3119,39 @@ impl CallEngine {
     }
 
     fn retransmit_group_reactions(&mut self, now: Millis) {
+        if self.group.is_none() {
+            loop {
+                let due = self
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.pending_reactions.front())
+                    .is_some_and(|reaction| now >= reaction.next_at);
+                if !due {
+                    break;
+                }
+                let Some(mut pending) = self
+                    .media
+                    .as_mut()
+                    .and_then(|m| m.pending_reactions.pop_front())
+                else {
+                    break;
+                };
+                let Some(m) = self.media.as_mut() else {
+                    break;
+                };
+                let Some(app_data) = m.app_data.as_mut() else {
+                    break;
+                };
+                let packet = app_data.protect_audio(&pending.payload);
+                self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
+                pending.remaining = pending.remaining.saturating_sub(1);
+                if pending.remaining != 0 {
+                    pending.next_at = next_tick(pending.next_at, now, APP_DATA_RETRANSMIT_MS);
+                    m.pending_reactions.push_back(pending);
+                }
+            }
+            return;
+        }
         loop {
             let due = self
                 .group
@@ -3651,6 +3753,28 @@ impl CallEngine {
                     piggybacked = split_whatsapp_audio_piggyback(pkt, &mut payload);
                     let valid_padding =
                         piggybacked.is_some() || super::rtp::strip_rtp_padding(pkt, &mut payload);
+                    // Direct 1:1 RTC app-data reaction (PT 119).
+                    if valid_padding
+                        && wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA
+                        && let Ok(reactions) = app_data::decode_reactions(&payload)
+                        && let Ok(peer_device) = m.recv_peer_lid.parse::<Jid>()
+                    {
+                        let peer_user = peer_device.to_non_ad();
+                        for reaction in reactions {
+                            if reaction.transaction_id <= m.reaction_last_seen {
+                                continue;
+                            }
+                            m.reaction_last_seen = reaction.transaction_id;
+                            let emoji = (!reaction.emoji.is_empty()).then_some(reaction.emoji);
+                            self.outbox.push_back(Output::Event(CallEvent::Reaction {
+                                participant: peer_user.clone(),
+                                device: peer_device.clone(),
+                                pid: None,
+                                removed: emoji.is_none(),
+                                emoji,
+                            }));
+                        }
+                    }
                     // The peer's video FEC: rebuild what its video lost. An accepted repair's own
                     // payload counts as received bytes on the media stream; whatever it rebuilds
                     // does not, so the loss it covers stays settled as lost in the report.
@@ -6880,6 +7004,113 @@ mod encoded_tests {
                 .any(|output| matches!(output, Output::Event(CallEvent::RelayAllocated))),
             "only the current allocation transaction may complete the refresh"
         );
+    }
+
+    #[test]
+    fn direct_reaction_uses_pt119_retransmits_receives_and_deduplicates() {
+        let cfg = config();
+        let self_lid = cfg.self_lid.clone();
+        let peer_lid = cfg.peer_lid.clone();
+        let peer_jid: Jid = peer_lid.parse().expect("peer jid");
+        let call_key = cfg.call_key.clone();
+        let call_id = cfg.call_id.clone();
+        let mut engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        engine.start(0, 1_700_000_000_000);
+        let _ = drain(&mut engine);
+
+        // Outgoing direct reaction sends PT 119 on slot-6 SSRC and retransmits 9 more times.
+        engine.send_group_reaction(10, "👍").unwrap();
+        let first = drain(&mut engine)
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Transmit(packet) => Some(packet),
+                _ => None,
+            })
+            .expect("initial direct reaction packet");
+        let mut receiver = MediaPipeline::new(&MediaPipelineParams {
+            call_key: &call_key,
+            self_lid: &peer_lid,
+            peer_lid: &self_lid,
+            ssrc: 1,
+            samples_per_packet: 50,
+            warp_mi_tag_len: 4,
+        })
+        .unwrap();
+        let (header, payload) = receiver.unprotect_audio(&first).unwrap();
+        assert_eq!(header.payload_type, RTP_PAYLOAD_TYPE_APP_DATA);
+        assert_eq!(app_data::decode_reactions(&payload).unwrap()[0].emoji, "👍");
+        for retransmit in 1..APP_DATA_RETRANSMIT_COUNT {
+            engine.handle_input(
+                10 + u64::from(retransmit) * APP_DATA_RETRANSMIT_MS,
+                Input::Timeout,
+            );
+            assert_eq!(
+                drain(&mut engine)
+                    .iter()
+                    .filter(|output| matches!(output, Output::Transmit(_)))
+                    .count(),
+                1
+            );
+        }
+
+        // Incoming direct reaction decodes, deduplicates retransmits, and supports removal.
+        let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_lid);
+        let mut sender = MediaPipeline::new(&MediaPipelineParams {
+            call_key: &call_key,
+            self_lid: &peer_lid,
+            peer_lid: &self_lid,
+            ssrc: ssrc::derive_wasm_participant_ssrc(
+                &call_id,
+                &peer_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            ),
+            samples_per_packet: 50,
+            warp_mi_tag_len: 4,
+        })
+        .unwrap();
+        assert!(sender.set_audio_payload_type(RTP_PAYLOAD_TYPE_APP_DATA));
+        sender.set_audio_mlow_profile(false);
+
+        let inbound = sender.protect_audio(&app_data::encode_reaction(3, "😂").unwrap());
+        engine.handle_input(600, Input::RelayPacket(&inbound));
+        assert!(drain(&mut engine).iter().any(|output| matches!(
+            output,
+            Output::Event(CallEvent::Reaction {
+                participant,
+                device,
+                pid: None,
+                emoji,
+                removed: false,
+            }) if *participant == peer_jid.to_non_ad()
+                && *device == peer_jid
+                && emoji.as_deref() == Some("😂")
+        )));
+
+        // Duplicate retransmit with same transaction id is suppressed.
+        let duplicate = sender.protect_audio(&app_data::encode_reaction(3, "😂").unwrap());
+        engine.handle_input(650, Input::RelayPacket(&duplicate));
+        assert!(
+            drain(&mut engine)
+                .iter()
+                .all(|output| !matches!(output, Output::Event(CallEvent::Reaction { .. })))
+        );
+
+        // Empty emoji removes the reaction.
+        let removal = sender.protect_audio(&app_data::encode_reaction(4, "").unwrap());
+        engine.handle_input(700, Input::RelayPacket(&removal));
+        assert!(drain(&mut engine).iter().any(|output| matches!(
+            output,
+            Output::Event(CallEvent::Reaction {
+                participant,
+                emoji: None,
+                removed: true,
+                ..
+            }) if *participant == peer_jid.to_non_ad()
+        )));
+
+        // Companion-device rekey keeps direct send pipeline valid.
+        let companion_lid = "222222222222222:7@lid";
+        assert!(engine.rekey_recv(companion_lid));
     }
 
     #[test]

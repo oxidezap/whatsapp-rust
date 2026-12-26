@@ -4665,14 +4665,14 @@ impl CallHandle {
     /// Send an RTC reaction; an empty string removes the local participant's previous reaction.
     pub fn send_reaction(&self, emoji: impl Into<String>) -> Result<(), CallError> {
         self.ensure_current()?;
-        if self.client_registry.send_group_reaction_if_current(
+        if self.client_registry.send_reaction_if_current(
             &self.call_id,
             self.generation,
             emoji.into(),
         ) {
             Ok(())
         } else {
-            Err(CallError::Media("group app-data stream is unavailable"))
+            Err(CallError::Media("app-data stream is unavailable"))
         }
     }
 
