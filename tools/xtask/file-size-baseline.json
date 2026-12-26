@@ -14,7 +14,7 @@
     "src/bot.rs": 3466,
     "src/client.rs": 3227,
     "src/client/accessors.rs": 1657,
-    "src/client/app_state.rs": 27235,
+    "src/client/app_state.rs": 27188,
     "src/client/app_state/download_memory_tests.rs": 1013,
     "src/client/app_state/guarded_labels_tests.rs": 916,
     "src/client/builder.rs": 2506,
