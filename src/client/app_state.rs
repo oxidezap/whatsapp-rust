@@ -6,6 +6,8 @@ pub(crate) mod prefetch_bench;
 #[cfg(test)]
 mod guarded_labels_tests;
 
+mod key_wait;
+
 use super::*;
 pub(crate) use wacore::sync_engine::app_state::{
     BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
@@ -7272,16 +7274,9 @@ impl Client {
             }
 
             let schedule = {
-                let mut request =
-                    std::pin::pin!(self.request_missing_keys_with_dedup(&missing, retry_after));
+                let request = self.request_missing_keys_with_dedup(&missing, retry_after);
                 match self
-                    .await_app_state_key_request(
-                        &*backend,
-                        &missing,
-                        deadline,
-                        listener,
-                        request.as_mut(),
-                    )
+                    .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
                     .await
                 {
                     AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
@@ -7311,48 +7306,6 @@ impl Client {
             let wait = remaining.min(retry_wait);
             if !wait.is_zero() {
                 let _ = rt_timeout(&*self.runtime, wait, listener).await;
-            }
-        }
-    }
-
-    async fn await_app_state_key_request<F>(
-        &self,
-        backend: &dyn crate::store::traits::Backend,
-        missing: &[Vec<u8>],
-        deadline: wacore::time::Instant,
-        mut listener: event_listener::EventListener,
-        request: F,
-    ) -> AppStateKeyRequestProgress
-    where
-        F: Future<Output = AppStateKeyRequestSchedule>,
-    {
-        futures::pin_mut!(request);
-        loop {
-            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
-            if remaining.is_zero() {
-                return if app_state_keys_available(backend, missing).await {
-                    AppStateKeyRequestProgress::KeysReady
-                } else {
-                    AppStateKeyRequestProgress::TimedOut
-                };
-            }
-
-            let notified = rt_timeout(&*self.runtime, remaining, listener);
-            futures::pin_mut!(notified);
-            match futures::future::select(request.as_mut(), notified.as_mut()).await {
-                futures::future::Either::Left((schedule, _)) => {
-                    return AppStateKeyRequestProgress::Scheduled(schedule);
-                }
-                futures::future::Either::Right((notification, _)) => {
-                    let next_listener = self.initial_keys_synced_notifier.listen();
-                    if app_state_keys_available(backend, missing).await {
-                        return AppStateKeyRequestProgress::KeysReady;
-                    }
-                    if notification.is_err() {
-                        return AppStateKeyRequestProgress::TimedOut;
-                    }
-                    listener = next_listener;
-                }
             }
         }
     }
