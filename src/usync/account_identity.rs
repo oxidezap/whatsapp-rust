@@ -102,7 +102,7 @@ impl Client {
             slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             let guards = self.session_guards_for(&slots).await;
             let mapping = self.lid_pn_cache.lock_mutation().await;
-            if self.lid_pn_cache.mutation_generation() == generation {
+            if generation % 2 == 0 && self.lid_pn_cache.mutation_generation() == generation {
                 return (guards, Some(mapping), alias);
             }
         }

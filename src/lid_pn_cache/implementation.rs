@@ -249,18 +249,22 @@ impl wacore::stats::HeapSize for CachedMapping {
 }
 
 async fn yield_once() {
+    let mut yielded = false;
     std::future::poll_fn(|cx| {
-        cx.waker().wake_by_ref();
-        std::task::Poll::<()>::Pending
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
     })
     .await;
 }
 
 /// Bidirectional LID/phone-number cache, like WA Web's `LidPnCache`.
-/// Thread-safe; shareable across async tasks.
 pub struct LidPnCache {
-    /// LID -> Entry; `Arc` values and `Arc<str>` keys share the entry's
-    /// allocations so each identifier is stored once per mapping.
+    /// LID -> Entry; shared allocations store each identifier once.
     lid_to_entry: TypedCache<Arc<str>, Arc<CachedMapping>>,
     /// Phone number -> Entry mapping (stores the most recent LID for that PN)
     pn_to_entry: TypedCache<Arc<str>, Arc<CachedMapping>>,
@@ -273,8 +277,7 @@ pub struct LidPnCache {
     startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
     startup_finished: AtomicBool,
     pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
-    /// Device-topology tracker; adds record both identifiers here, at the
-    /// write chokepoint, so callers cannot forget it.
+    /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     /// Contact hash -> LID for `<devices>` hash updates, in-process.
     contact_hash_to_lid: TypedCache<u32, Arc<str>>,
