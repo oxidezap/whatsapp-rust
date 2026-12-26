@@ -2858,16 +2858,28 @@ impl CallRegistry {
             .and_then(|media| media.pending_group_epoch())
     }
 
+    fn queue_reaction(
+        &self,
+        call_id: &str,
+        generation: Option<u64>,
+        group_only: bool,
+        emoji: String,
+    ) -> bool {
+        crate::voip_control::app_data::encode_reaction(1, &emoji).is_ok()
+            && self
+                .active_calls()
+                .get(call_id)
+                .filter(|entry| {
+                    generation.is_none_or(|generation| entry.generation == generation)
+                        && (!group_only || entry.group.is_some())
+                })
+                .and_then(|entry| entry.media.clone())
+                .is_some_and(|media| media.submit(MediaCommand::SendGroupReaction(emoji)))
+    }
+
     /// Queue one RTC reaction on the active group media stream.
     pub fn send_group_reaction(&self, call_id: &str, emoji: String) -> bool {
-        if crate::voip_control::app_data::encode_reaction(1, &emoji).is_err() {
-            return false;
-        }
-        self.active_calls()
-            .get(call_id)
-            .filter(|entry| entry.group.is_some())
-            .and_then(|entry| entry.media.clone())
-            .is_some_and(|media| media.submit(MediaCommand::SendGroupReaction(emoji)))
+        self.queue_reaction(call_id, None, true, emoji)
     }
 
     /// Queue one validated reaction only while `generation` owns an active group call.
@@ -2877,26 +2889,12 @@ impl CallRegistry {
         generation: u64,
         emoji: String,
     ) -> bool {
-        if crate::voip_control::app_data::encode_reaction(1, &emoji).is_err() {
-            return false;
-        }
-        self.active_calls()
-            .get(call_id)
-            .filter(|entry| entry.generation == generation && entry.group.is_some())
-            .and_then(|entry| entry.media.clone())
-            .is_some_and(|media| media.submit(MediaCommand::SendGroupReaction(emoji)))
+        self.queue_reaction(call_id, Some(generation), true, emoji)
     }
 
     /// Queue one validated RTC app-data reaction for an active direct or group call.
     pub fn send_reaction_if_current(&self, call_id: &str, generation: u64, emoji: String) -> bool {
-        if crate::voip_control::app_data::encode_reaction(1, &emoji).is_err() {
-            return false;
-        }
-        self.active_calls()
-            .get(call_id)
-            .filter(|entry| entry.generation == generation)
-            .and_then(|entry| entry.media.clone())
-            .is_some_and(|media| media.submit(MediaCommand::SendGroupReaction(emoji)))
+        self.queue_reaction(call_id, Some(generation), false, emoji)
     }
 
     /// Replace the one-shot endpoint teardown for the current call generation.
@@ -6621,41 +6619,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn reaction_enqueue_rejects_direct_calls_and_oversized_payloads() {
-        let reg = CallRegistry::new();
-        let generation = reg.insert(session("GROUP-CALL"));
-        let (tx, rx) = async_channel::bounded(2);
-        reg.set_group_control_sender("GROUP-CALL", generation, Some(4), tx);
-        assert!(!reg.send_group_reaction_if_current("GROUP-CALL", generation, "👍".to_string(),));
-
-        assert_eq!(
-            reg.apply_group_update(group_update(1)),
-            GroupStateApply::Applied
-        );
-        assert!(reg.send_group_reaction_if_current("GROUP-CALL", generation, "👍".to_string(),));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(GroupControl::Reaction(emoji)) if emoji == "👍"
-        ));
-        assert!(!reg.send_group_reaction_if_current("GROUP-CALL", generation, "x".repeat(257),));
-    }
-
-    #[test]
-    fn direct_reaction_enqueue_allows_direct_calls_and_rejects_oversized_or_stale() {
-        let reg = CallRegistry::new();
-        let generation = reg.insert(session("DIRECT-CALL"));
-        let (tx, rx) = async_channel::bounded(2);
-        reg.set_group_control_sender("DIRECT-CALL", generation, Some(4), tx);
-
-        assert!(!reg.send_reaction_if_current("DIRECT-CALL", generation + 1, "👍".to_string()));
-        assert!(!reg.send_reaction_if_current("DIRECT-CALL", generation, "x".repeat(257)));
-        assert!(reg.send_reaction_if_current("DIRECT-CALL", generation, "❤️".to_string()));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(GroupControl::Reaction(emoji)) if emoji == "❤️"
-        ));
-    }
+    mod reaction_tests;
 
     #[test]
     fn newest_group_state_survives_control_queue_backpressure() {

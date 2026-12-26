@@ -1602,9 +1602,10 @@ impl CallEngine {
         } else {
             0
         };
-        let carried_pending = if live_sender {
+        let carried_pending = if live_sender && !config.initial_update.rekey_requested {
             std::mem::take(&mut media.pending_reactions)
         } else {
+            media.pending_reactions.clear();
             VecDeque::new()
         };
         let carried_last_seen = if live_sender {
@@ -2849,22 +2850,18 @@ impl CallEngine {
             // is happening, so it cannot ride on a timer that inbound media drives.
             next = next.min(self.health.deadline());
         }
-        if let Some(deadline) = self
-            .group
-            .as_ref()
-            .and_then(|group| group.pending_reactions.front())
-            .map(|reaction| reaction.next_at)
-        {
-            next = next.min(deadline);
-        }
-        if self.group.is_none()
-            && let Some(deadline) = self
-                .media
-                .as_ref()
-                .and_then(|m| m.pending_reactions.front())
-                .map(|reaction| reaction.next_at)
-        {
-            next = next.min(deadline);
+        if self.allocated && self.group_epoch_ready() {
+            let deadline = match &self.group {
+                Some(group) => group.pending_reactions.front(),
+                None => self
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.pending_reactions.front()),
+            }
+            .map(|reaction| reaction.next_at);
+            if let Some(deadline) = deadline {
+                next = next.min(deadline);
+            }
         }
         Some(next)
     }
@@ -3215,7 +3212,7 @@ impl CallEngine {
                 self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
                 pending.remaining = pending.remaining.saturating_sub(1);
                 if pending.remaining != 0 {
-                    pending.next_at = next_tick(pending.next_at, now, APP_DATA_RETRANSMIT_MS);
+                    pending.next_at = now + APP_DATA_RETRANSMIT_MS;
                     insert_pending_reaction(&mut m.pending_reactions, pending);
                 }
             }
@@ -3244,7 +3241,7 @@ impl CallEngine {
             self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
             pending.remaining = pending.remaining.saturating_sub(1);
             if pending.remaining != 0 {
-                pending.next_at = next_tick(pending.next_at, now, APP_DATA_RETRANSMIT_MS);
+                pending.next_at = now + APP_DATA_RETRANSMIT_MS;
                 insert_pending_reaction(&mut group.pending_reactions, pending);
             }
         }
@@ -3786,8 +3783,11 @@ impl CallEngine {
         // and bury the one reason the counters can actually name. Video has already returned above.
         // A caller whose media arrives without a `<accept>` ever reaching the drive loop would
         // otherwise carry a disarmed watchdog for the whole call. Idempotent.
-        let is_pure_app_data =
-            wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA && !audio_carrier;
+        let is_pure_app_data = wire_header.payload_type == RTP_PAYLOAD_TYPE_APP_DATA
+            && !audio_carrier
+            && !m
+                .active_format
+                .accepts_rtp_payload_type(RTP_PAYLOAD_TYPE_APP_DATA);
         if self.group.is_none() && !is_pure_app_data {
             self.health.media_started(now);
         }

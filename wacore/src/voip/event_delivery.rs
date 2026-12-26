@@ -75,9 +75,6 @@ pub(crate) fn publish_reaction_event(
     pending: &mut VecDeque<CallEvent>,
     event: CallEvent,
 ) {
-    if events.try_send(event.clone()).is_ok() {
-        return;
-    }
     if let CallEvent::Reaction {
         participant,
         device,
@@ -88,10 +85,12 @@ pub(crate) fn publish_reaction_event(
             !matches!(held, CallEvent::Reaction { participant: p, device: d, .. } if p == participant && d == device)
         });
     }
-    if pending.len() == 64 {
-        pending.pop_front();
+    if events.try_send(event.clone()).is_err() {
+        if pending.len() == 64 {
+            pending.pop_front();
+        }
+        pending.push_back(event);
     }
-    pending.push_back(event);
 }
 
 pub(crate) fn retry_reaction_events(
