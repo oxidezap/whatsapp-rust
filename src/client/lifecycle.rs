@@ -4206,7 +4206,7 @@ mod tests {
         // The stale finisher passed its announcement check here.
         assert!(client.still_announceable(stale_generation));
 
-        let mut survivor = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
+        let mut survivor = std::pin::pin!(client.wait_for_session_ready(Duration::from_secs(5)));
         let mut cancelled = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
         assert!(futures::poll!(survivor.as_mut()).is_pending());
         assert!(futures::poll!(cancelled.as_mut()).is_pending());
@@ -6347,7 +6347,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_policy_wait_ignores_unrelated_session_notifications() {
         let client = crate::test_utils::create_test_client().await;
-        let mut disabled = Box::pin(client.wait_for_auto_reconnect_disabled());
+        let mut disabled = std::pin::pin!(client.wait_for_auto_reconnect_disabled());
         assert!(futures::poll!(disabled.as_mut()).is_pending());
         client.notify_session_state();
         assert!(futures::poll!(disabled.as_mut()).is_pending());
