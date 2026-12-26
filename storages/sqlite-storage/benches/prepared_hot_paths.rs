@@ -76,7 +76,7 @@ fn token_lookup(bencher: divan::Bencher, storage: &str, hit: bool) {
         .block_on(store.put_tc_token(
             "15550000001",
             &TcTokenEntry {
-                token: vec![0, 255, 42],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0, 255, 42]),
                 token_timestamp: 1_700_000_000,
                 sender_timestamp: None,
             },
@@ -109,7 +109,7 @@ fn secrets(count: usize, generation: u64) -> Vec<MsgSecretEntry> {
             chat: "15550000001@s.whatsapp.net".into(),
             sender: "15550000002@lid".into(),
             msg_id: format!("SYNTHETIC-{generation}-{i}").into(),
-            secret: [42; 32],
+            secret: wacore::store::traits::MessageSecret::from_bytes([42; 32]),
             expires_at: 0,
             message_ts: 1_700_000_000,
         })
@@ -133,7 +133,7 @@ fn secret_write(bencher: divan::Bencher, storage: &str, count: usize, update: bo
             };
             let mut entries = secrets(count, id);
             for entry in &mut entries {
-                entry.secret = [43; 32];
+                entry.secret = wacore::store::traits::MessageSecret::from_bytes([43; 32]);
             }
             entries
         })

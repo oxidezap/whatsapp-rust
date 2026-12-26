@@ -651,12 +651,12 @@ mod tests {
     fn encrypt_pairing_request_shape() {
         let key = PairingEncryptionKey::from_bytes([4u8; 32]);
         let enc = ShortcakeUtils::encrypt_pairing_request(b"hello pairing", &key).unwrap();
-        assert_eq!(enc.iv.len(), 12);
+        assert_eq!(enc.iv.as_bytes().len(), 12);
         // ciphertext + 16-byte GCM tag
         assert_eq!(enc.encrypted_payload.len(), b"hello pairing".len() + 16);
         let wire = ShortcakeUtils::build_encrypted_pairing_request(&enc);
         let d = wa::EncryptedPairingRequest::decode_from_slice(wire.as_slice()).unwrap();
-        assert_eq!(d.iv.as_deref(), Some(&enc.iv[..]));
+        assert_eq!(d.iv.as_deref(), Some(&enc.iv.as_bytes()[..]));
         assert_eq!(d.encrypted_payload, Some(enc.encrypted_payload));
     }
 

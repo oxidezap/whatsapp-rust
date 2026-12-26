@@ -469,24 +469,14 @@ fn build_hkdf_info_for_jids(
     })
 }
 
-fn validate_message_secret(message_secret: &[u8]) -> Result<(), ReportingTokenError> {
-    if message_secret.len() == MESSAGE_SECRET_SIZE {
-        return Ok(());
-    }
-
-    Err(ReportingTokenError::InvalidSecretLength {
-        actual: message_secret.len(),
-    })
-}
-
 fn derive_reporting_token_key_from_info(
-    message_secret: &[u8],
+    message_secret: &MessageSecret,
     info: &[u8],
 ) -> Result<ReportingTokenKey, ReportingTokenError> {
     // No-salt extract via the cached zero-keyed HMAC; output is byte-identical to
     // `Hkdf::new(None, message_secret)` but skips the constant ipad/opad schedule.
     let mut extract = REPORTING_TOKEN_EXTRACT_HMAC.clone();
-    extract.update(message_secret);
+    extract.update(message_secret.as_bytes());
     let prk = extract.finalize().into_bytes();
     let mut key = [0u8; REPORTING_TOKEN_KEY_SIZE];
     Hkdf::<Sha256>::from_prk(&prk)
@@ -508,24 +498,22 @@ fn derive_reporting_token_key_from_info(
 /// # Returns
 /// A 32-byte reporting token key
 pub fn derive_reporting_token_key(
-    message_secret: &[u8],
+    message_secret: &MessageSecret,
     stanza_id: &str,
     sender_jid: &str,
     remote_jid: &str,
 ) -> Result<ReportingTokenKey, ReportingTokenError> {
-    validate_message_secret(message_secret)?;
     let info = build_hkdf_info(stanza_id, sender_jid, remote_jid)?;
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
 }
 
 #[doc(hidden)]
 pub fn derive_reporting_token_key_for_jids(
-    message_secret: &[u8],
+    message_secret: &MessageSecret,
     stanza_id: &str,
     sender_jid: &Jid,
     remote_jid: &Jid,
 ) -> Result<ReportingTokenKey, ReportingTokenError> {
-    validate_message_secret(message_secret)?;
     let info = build_hkdf_info_for_jids(stanza_id, sender_jid, remote_jid)?;
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
 }
@@ -908,7 +896,7 @@ pub fn generate_reporting_token(
     stanza_id: &str,
     sender_jid: &Jid,
     remote_jid: &Jid,
-    existing_secret: Option<&[u8]>,
+    existing_secret: Option<&MessageSecret>,
 ) -> Option<ReportingTokenResult> {
     // Message types that carry no reporting token (reactions, poll votes, keep-in-chat)
     // bail before encoding the message / minting a secret / deriving the key: the field
@@ -942,31 +930,20 @@ pub fn generate_reporting_token_from_encoded(
     stanza_id: &str,
     sender_jid: &Jid,
     remote_jid: &Jid,
-    existing_secret: Option<&[u8]>,
+    existing_secret: Option<&MessageSecret>,
 ) -> Option<ReportingTokenResult> {
     if !should_include_reporting_token(message) {
         return None;
     }
     let pieces = collect_reporting_token_pieces(encoded_message, REPORTING_FIELDS)?;
 
-    let message_secret: MessageSecret = if let Some(secret) = existing_secret {
-        if secret.len() != MESSAGE_SECRET_SIZE {
-            log::warn!("Invalid existing secret size, generating new one");
-            generate_message_secret()
-        } else {
-            MessageSecret::try_from(secret).ok()?
-        }
-    } else {
-        generate_message_secret()
-    };
+    let message_secret: MessageSecret = existing_secret
+        .copied()
+        .unwrap_or_else(generate_message_secret);
 
-    let key = derive_reporting_token_key_for_jids(
-        message_secret.as_bytes(),
-        stanza_id,
-        sender_jid,
-        remote_jid,
-    )
-    .ok()?;
+    let key =
+        derive_reporting_token_key_for_jids(&message_secret, stanza_id, sender_jid, remote_jid)
+            .ok()?;
 
     let token = calculate_reporting_token_over_pieces(&key, encoded_message, &pieces)?;
 
@@ -1027,11 +1004,12 @@ pub fn reporting_context_info(result: &ReportingTokenResult) -> wa::MessageConte
 }
 
 /// Extract message secret from a message's MessageContextInfo
-pub fn extract_message_secret(message: &wa::Message) -> Option<&[u8]> {
+pub fn extract_message_secret(message: &wa::Message) -> Option<MessageSecret> {
     message
         .message_context_info
         .as_option()
         .and_then(|ctx| ctx.message_secret.as_deref())
+        .and_then(|secret| MessageSecret::try_from(secret).ok())
 }
 
 #[cfg(test)]
@@ -1170,8 +1148,8 @@ mod tests {
         let secret1 = generate_message_secret();
         let secret2 = generate_message_secret();
 
-        assert_eq!(secret1.len(), MESSAGE_SECRET_SIZE);
-        assert_eq!(secret2.len(), MESSAGE_SECRET_SIZE);
+        assert_eq!(secret1.as_bytes().len(), MESSAGE_SECRET_SIZE);
+        assert_eq!(secret2.as_bytes().len(), MESSAGE_SECRET_SIZE);
         // Secrets should be different (extremely unlikely to be the same)
         assert_ne!(secret1, secret2);
     }
@@ -1182,20 +1160,21 @@ mod tests {
         // reporting token derives from it rather than minting a fresh one that would
         // overwrite messageContextInfo.message_secret. Matches WA Web (`p ?? e.messageSecret`),
         // and is what lets a poll creator decrypt later votes with the returned secret.
-        let secret = [0x42u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x42u8; 32]);
         let msg = {
             let mut proto = wa::Message::default();
             proto.conversation = Some("hi".into());
             proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
-                proto.message_secret = Some(secret.to_vec());
+                proto.message_secret = Some(secret.as_bytes().to_vec());
                 proto
             });
             proto
         };
         let to: Jid = "5511999999999@s.whatsapp.net".parse().unwrap();
-        let result = generate_reporting_token(&msg, "MID", &to, &to, extract_message_secret(&msg))
-            .expect("a text message produces a reporting token");
+        let result =
+            generate_reporting_token(&msg, "MID", &to, &to, extract_message_secret(&msg).as_ref())
+                .expect("a text message produces a reporting token");
         assert_eq!(
             result.message_secret, secret,
             "existing secret must be reused"
@@ -1203,12 +1182,12 @@ mod tests {
 
         // The prepared (wire) message keeps that same secret.
         let prepared = prepare_message_with_context(&msg, &result.message_secret);
-        assert_eq!(extract_message_secret(&prepared), Some(secret.as_slice()));
+        assert_eq!(extract_message_secret(&prepared), Some(secret));
     }
 
     #[test]
     fn test_derive_reporting_token_key() {
-        let secret = [0x42u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x42u8; 32]);
         let stanza_id = "3EB0E0E5F2D4F618589C0B";
         let sender_jid = "5511999887766@s.whatsapp.net";
         let remote_jid = "5511888776655@s.whatsapp.net";
@@ -1230,21 +1209,8 @@ mod tests {
     }
 
     #[test]
-    fn derive_key_reports_invalid_secret_length() {
-        let error = derive_reporting_token_key(&[0; 16], "id", "sender", "remote").unwrap_err();
-        assert!(matches!(
-            error,
-            ReportingTokenError::InvalidSecretLength { actual: 16 }
-        ));
-        assert_eq!(
-            error.to_string(),
-            "Invalid message secret size: expected 32, got 16"
-        );
-    }
-
-    #[test]
     fn jid_key_derivation_matches_string_api_for_inline_and_heap_info() {
-        let secret = [0x42; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x42; 32]);
         let stanza_id = "3EB0E0E5F2D4F618589C0B";
         let cases = [
             (
@@ -1307,10 +1273,10 @@ mod tests {
             .expect("test inputs should build HKDF info");
 
         for seed in 0u8..32 {
-            let secret = [seed.wrapping_mul(37).wrapping_add(11); MESSAGE_SECRET_SIZE];
+            let secret = MessageSecret::from_bytes([seed.wrapping_mul(37).wrapping_add(11); 32]);
 
             let mut expected = [0u8; REPORTING_TOKEN_KEY_SIZE];
-            Hkdf::<Sha256>::new(None, &secret)
+            Hkdf::<Sha256>::new(None, secret.as_bytes())
                 .expand(info.as_bytes(), &mut expected)
                 .expect("valid output length");
 
@@ -1676,7 +1642,7 @@ mod tests {
 
         let result = generate_reporting_token(&message, "test_stanza_id", &sender, &remote, None)
             .expect("valid message should generate reporting token");
-        assert_eq!(result.message_secret.len(), MESSAGE_SECRET_SIZE);
+        assert_eq!(result.message_secret.as_bytes().len(), MESSAGE_SECRET_SIZE);
         assert_eq!(
             result.reporting_token.as_bytes().len(),
             REPORTING_TOKEN_SIZE
@@ -1695,7 +1661,7 @@ mod tests {
         let sender = Jid::pn("5511999887766");
         let remote = Jid::pn("5511888776655");
 
-        let existing_secret = [0xAAu8; MESSAGE_SECRET_SIZE];
+        let existing_secret = MessageSecret::from_bytes([0xAAu8; 32]);
         let result = generate_reporting_token(
             &message,
             "test_stanza_id",
@@ -1711,7 +1677,7 @@ mod tests {
     fn from_encoded_matches_generate_and_skips_excluded_types() {
         let sender = Jid::pn("5511999887766");
         let remote = Jid::pn("5511888776655");
-        let secret = [0x5Au8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x5Au8; 32]);
 
         // Token-bearing message: feeding the message's own encoding to the _from_encoded
         // variant yields the same token the all-in-one path derives — the contract the DM
@@ -1774,7 +1740,7 @@ mod tests {
         ];
 
         let result = ReportingTokenResult {
-            message_secret: [0u8; MESSAGE_SECRET_SIZE],
+            message_secret: MessageSecret::from_bytes([0u8; MESSAGE_SECRET_SIZE]),
             reporting_token: ReportingToken::from_bytes(expected_token),
             version: 2,
         };
@@ -1832,7 +1798,7 @@ mod tests {
             proto
         };
 
-        let secret = [0x42u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x42u8; 32]);
         let prepared = prepare_message_with_context(&message, &secret);
 
         assert!(
@@ -1841,7 +1807,7 @@ mod tests {
         );
         assert_eq!(
             prepared.message_context_info.message_secret,
-            Some(secret.to_vec())
+            Some(secret.as_bytes().to_vec())
         );
         assert_eq!(
             prepared.message_context_info.reporting_token_version,
@@ -1851,12 +1817,12 @@ mod tests {
 
     #[test]
     fn test_extract_message_secret() {
-        let secret = vec![0x55u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x55u8; MESSAGE_SECRET_SIZE]);
         let message = {
             let mut proto = wa::Message::default();
             proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
-                proto.message_secret = Some(secret.clone());
+                proto.message_secret = Some(secret.as_bytes().to_vec());
                 proto
             });
             proto
@@ -1866,7 +1832,7 @@ mod tests {
         assert!(extracted.is_some());
         assert_eq!(
             extracted.expect("message should have extractable secret"),
-            secret.as_slice()
+            secret
         );
     }
 
@@ -1890,7 +1856,7 @@ mod tests {
     #[test]
     fn test_golden_hkdf_key_derivation() {
         // Golden test: fixed inputs must always produce the same HKDF key
-        let secret = [0x42u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x42u8; 32]);
         let stanza_id = "3EB0E0E5F2D4F618589C0B";
         let sender_jid = "5511999887766@s.whatsapp.net";
         let remote_jid = "5511888776655@s.whatsapp.net";
@@ -1993,7 +1959,7 @@ mod tests {
             proto
         };
 
-        let secret = [0xAA; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0xAA; 32]);
         let sender = test_jid("sender");
         let remote = test_jid("remote");
 
@@ -2459,7 +2425,7 @@ mod tests {
             proto
         };
 
-        let secret = [0x12u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x12u8; 32]);
         let prepared = prepare_message_with_context(&original, &secret);
 
         // Original message content preserved
@@ -2474,7 +2440,7 @@ mod tests {
             ctx.message_secret
                 .as_ref()
                 .expect("context info should have message secret"),
-            &secret.to_vec()
+            secret.as_bytes().as_slice()
         );
         assert_eq!(ctx.reporting_token_version, Some(REPORTING_TOKEN_VERSION));
     }
@@ -2493,7 +2459,7 @@ mod tests {
             proto
         };
 
-        let secret = [0x12u8; MESSAGE_SECRET_SIZE];
+        let secret = MessageSecret::from_bytes([0x12u8; 32]);
         let prepared = prepare_message_with_context(&original, &secret);
 
         let ctx = prepared
@@ -2504,32 +2470,9 @@ mod tests {
             ctx.message_secret
                 .as_ref()
                 .expect("context info should have message secret"),
-            &secret.to_vec()
+            secret.as_bytes().as_slice()
         );
         assert_eq!(ctx.reporting_token_version, Some(REPORTING_TOKEN_VERSION));
         assert_eq!(ctx.device_list_metadata_version, Some(42));
-    }
-
-    #[test]
-    fn test_invalid_secret_size_generates_new() {
-        let message = {
-            let mut proto = wa::Message::default();
-            proto.conversation = Some("Test".to_string());
-            proto
-        };
-
-        let invalid_secret = [0u8; 16]; // Wrong size (16 instead of 32)
-        let sender = test_jid("sender");
-        let remote = test_jid("remote");
-
-        let result =
-            generate_reporting_token(&message, "STANZA", &sender, &remote, Some(&invalid_secret));
-
-        // Should still succeed (generates new secret)
-        let result = result.expect("message should generate token even with invalid secret");
-        // Secret should be 32 bytes (new one generated)
-        assert_eq!(result.message_secret.len(), MESSAGE_SECRET_SIZE);
-        // Should NOT be all zeros (the invalid one truncated)
-        assert_ne!(result.message_secret, [0u8; MESSAGE_SECRET_SIZE]);
     }
 }

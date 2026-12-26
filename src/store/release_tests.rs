@@ -600,7 +600,7 @@ async fn message_secret_worker_keeps_its_lease_after_client_drop() {
             chat: Arc::from("15550000001@s.whatsapp.net"),
             sender: Arc::from("15550000002@s.whatsapp.net"),
             msg_id: Arc::from("synthetic-secret"),
-            secret: [7; 32],
+            secret: MessageSecret::from_bytes([7; 32]),
             expires_at: 0,
             message_ts: 1,
         })

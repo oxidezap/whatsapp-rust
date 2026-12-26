@@ -337,9 +337,15 @@ async fn prepare_group_stanza_inner(
             request_id,
             to_jid,
             to_jid,
-            existing_secret,
+            existing_secret.as_ref(),
         ),
-        None => generate_reporting_token(message, request_id, to_jid, to_jid, existing_secret),
+        None => generate_reporting_token(
+            message,
+            request_id,
+            to_jid,
+            to_jid,
+            existing_secret.as_ref(),
+        ),
     };
 
     let own_base_jid = own_sending_jid.to_non_ad();

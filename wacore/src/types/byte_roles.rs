@@ -168,6 +168,10 @@ macro_rules! vec_role {
                 self.0.capacity()
             }
 
+            pub fn reserve(&mut self, additional: usize) {
+                self.0.reserve(additional);
+            }
+
             pub fn as_mut_slice(&mut self) -> &mut [u8] {
                 &mut self.0
             }

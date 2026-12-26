@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(addons[0].reaction, None);
         let vote = addons[0].poll_vote.as_ref().expect("a vote");
         assert_eq!(vote.timestamp, 1790340039);
-        assert_eq!(vote.option_hashes, hashes);
+        assert_eq!(vote.option_hashes, hashes.map(PollOptionHash::from_bytes));
     }
 
     /// A removed vote stays on the server as a dated empty `<votes t/>`,
@@ -361,7 +361,7 @@ mod tests {
                 .poll_vote
                 .as_ref()
                 .map(|v| v.option_hashes.clone()),
-            Some(vec![hash(MONDAYS_HASH)])
+            Some(vec![PollOptionHash::from_bytes(hash(MONDAYS_HASH))])
         );
     }
 

@@ -565,10 +565,10 @@ mod mobile_boundary_tests {
     fn web_runners_reject_mobile_bound_devices_before_io_with_mobile_feature_off_too() {
         let keys = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             keys.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![]),
             None,
         )
         .unwrap();

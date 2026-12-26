@@ -333,9 +333,15 @@ async fn prepare_dm_stanza_inner(
             request_id,
             own_jid,
             to_jid,
-            existing_secret,
+            existing_secret.as_ref(),
         ),
-        None => generate_reporting_token(message, request_id, own_jid, to_jid, existing_secret),
+        None => generate_reporting_token(
+            message,
+            request_id,
+            own_jid,
+            to_jid,
+            existing_secret.as_ref(),
+        ),
     };
 
     // The set arrives partitioned (sender excluded) so phash reflects the actual

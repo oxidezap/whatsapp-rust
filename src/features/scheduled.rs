@@ -1461,7 +1461,7 @@ impl ScheduledWire {
             group.or(own),
             remote.as_ref(),
         ) && let Ok(key) =
-            derive_reporting_token_key_for_jids(self.message_secret.as_bytes(), id, sender, remote)
+            derive_reporting_token_key_for_jids(&self.message_secret, id, sender, remote)
             && let Ok(token) = calculate_reporting_token(&key, content)
         {
             children.push(build_reporting_node(&ReportingTokenResult {
@@ -1789,7 +1789,7 @@ mod tests {
                 scheduled_at: 1,
             },
             None,
-            [7u8; 32],
+            crate::MessageSecret::from_bytes([7u8; 32]),
         ))));
         let wire = cell
             .lock()
@@ -2334,7 +2334,7 @@ mod tests {
                 scheduled_at: 1,
             },
             None,
-            [7u8; 32],
+            crate::MessageSecret::from_bytes([7u8; 32]),
         ))));
         let wire = cell
             .lock()

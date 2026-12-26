@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn decrypt_normalises_device_suffix() {
-        let secret = [0x55u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x55u8; 32]);
         // Encrypt with the non-AD form, the only form WA actually feeds to HKDF.
         let ctx = MessageEditContext {
             original_msg_id: "AC1",
@@ -1079,7 +1079,7 @@ mod tests {
         // bare primary error when no fallback is run, or a combined
         // "edit decrypt failed: primary=...; fallback=..." when both attempts
         // run. We use that to assert the dedup path.
-        let secret = [0xAAu8; 32];
+        let secret = crate::MessageSecret::from_bytes([0xAAu8; 32]);
         let real_ctx = MessageEditContext {
             original_msg_id: "ID",
             original_sender_jid: "5511777@s.whatsapp.net",
@@ -1212,7 +1212,7 @@ mod tests {
         use wacore::secret_enc_addon::{AddonContext, encrypt_addon};
         use waproto::protobuf::Message as _;
 
-        let secret = [0x63u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x63u8; 32]);
         let parent_id = "PARENT1";
         let creator: Jid = "5510000@s.whatsapp.net".parse().unwrap();
         let actor: Jid = "5511111@s.whatsapp.net".parse().unwrap();
@@ -1342,7 +1342,7 @@ mod enc_addon_tests {
 
     #[test]
     fn enc_reaction_decrypts_via_kind_dispatch_with_fallback() {
-        let secret = [0x21u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x21u8; 32]);
         let author: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let author_lid: Jid = "111111111111111@lid".parse().unwrap();
         let reactor: Jid = "5511000000002@s.whatsapp.net".parse().unwrap();
@@ -1424,7 +1424,7 @@ mod enc_addon_tests {
 
     #[test]
     fn enc_comment_decrypts_to_inner_body() {
-        let secret = [0x22u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x22u8; 32]);
         let author: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let commenter: Jid = "5511000000002@s.whatsapp.net".parse().unwrap();
         let body = {

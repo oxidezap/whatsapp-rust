@@ -398,8 +398,8 @@ async fn retirement_intent_survives_reopen_and_purge_clears_it() {
     let fixture = Fixture::new();
     let jid = "120363000000000001@g.us";
     let other = "120363000000000099@g.us";
-    let token_a = [0xABu8; 16];
-    let token_b = [0xCDu8; 16];
+    let token_a = wacore::types::byte_roles::GroupRetirementToken::from_bytes([0xABu8; 16]);
+    let token_b = wacore::types::byte_roles::GroupRetirementToken::from_bytes([0xCDu8; 16]);
     {
         let store_a = SqliteStore::open(&fixture.url()).await.unwrap();
         store_a.create().await.unwrap();

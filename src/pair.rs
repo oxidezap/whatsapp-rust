@@ -863,7 +863,8 @@ mod tests {
             proto_value.account_signature = Some(signature.to_vec());
             proto_value
         });
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&device.adv_secret_key).unwrap();
+        let mut mac =
+            hmac::Hmac::<sha2::Sha256>::new_from_slice(device.adv_secret_key.as_bytes()).unwrap();
         mac.update(&identity);
         let payload = {
             let mut proto_value = wa::ADVSignedDeviceIdentityHMAC::default();
@@ -1704,7 +1705,7 @@ mod tests {
         assert!(handle_iq(&client, &iq.as_node_ref()).await);
         poll_until("the first QR code", || qr_codes_seen(&collector) >= 1).await;
 
-        let rotated = [7u8; 32];
+        let rotated = crate::AdvSecretKey::from_bytes([7u8; 32]);
         client
             .persistence_manager
             .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(
@@ -1751,7 +1752,7 @@ mod tests {
         assert!(handle_iq(&client, &iq.as_node_ref()).await);
         poll_until("the first QR code", || qr_codes_seen(&collector) >= 1).await;
 
-        let rotated = [7u8; 32];
+        let rotated = crate::AdvSecretKey::from_bytes([7u8; 32]);
         client
             .persistence_manager
             .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(

@@ -204,7 +204,12 @@ mod tests {
         let themes = client.chat_themes();
         let chat: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
         let error = themes
-            .set_custom_image(chat.clone(), vec![1, 2, 3], None, Some(2.0))
+            .set_custom_image(
+                chat.clone(),
+                ProfilePictureBytes::from_vec(vec![1, 2, 3]),
+                None,
+                Some(2.0),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -212,7 +217,7 @@ mod tests {
             ChatThemeError::Validation(ChatThemeValidationError::InvalidDimLevel(2.0))
         ));
         let error = themes
-            .set_custom_image(chat, Vec::new(), None, None)
+            .set_custom_image(chat, ProfilePictureBytes::from_vec(Vec::new()), None, None)
             .await
             .unwrap_err();
         assert!(matches!(error, ChatThemeError::InvalidRequest(_)));

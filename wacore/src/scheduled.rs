@@ -3,9 +3,7 @@
 use crate::libsignal::crypto::{
     CryptoProviderError, RustCryptoProvider, SymmetricCryptoProvider, aes_256_gcm_decrypt,
 };
-use crate::reporting_token::{
-    MESSAGE_SECRET_SIZE, REPORTING_FIELDS, extract_reporting_token_content,
-};
+use crate::reporting_token::{REPORTING_FIELDS, extract_reporting_token_content};
 use serde::Serialize;
 
 use crate::types::message_secret::MessageSecret;
@@ -136,7 +134,7 @@ pub struct ScheduledMessage<'a> {
     id: &'a str,
     iv: &'a [u8; IV_LEN],
     ciphertext: &'a [u8],
-    outer_secret: Option<&'a [u8]>,
+    outer_secret: Option<MessageSecret>,
 }
 
 impl<'a> ScheduledMessage<'a> {
@@ -179,15 +177,13 @@ impl<'a> ScheduledMessage<'a> {
             &mut plaintext,
         )?;
         let mut message = waproto::codec::message_decode(&plaintext)?;
-        if let Some(secret) = self
-            .outer_secret
-            .filter(|secret| secret.len() == MESSAGE_SECRET_SIZE)
+        if let Some(secret) = self.outer_secret
             && crate::reporting_token::extract_message_secret(&message).is_none()
         {
             message
                 .message_context_info
                 .get_or_insert_default()
-                .message_secret = Some(secret.to_vec());
+                .message_secret = Some(secret.as_bytes().to_vec());
         }
         Ok(message)
     }
@@ -326,7 +322,7 @@ mod tests {
         message
             .message_context_info
             .get_or_insert_default()
-            .message_secret = Some(vec![7; MESSAGE_SECRET_SIZE]);
+            .message_secret = Some(vec![7; 32]);
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
         let sealed = seal(message.clone(), "test-id".into(), &mut rng).unwrap();
         let envelope = ScheduledMessage::from_message(&sealed.message).unwrap();
@@ -334,7 +330,7 @@ mod tests {
         assert_eq!(envelope.open(&sealed.reveal_key).unwrap(), message);
         assert_eq!(
             crate::reporting_token::extract_message_secret(&sealed.message),
-            Some([7u8; MESSAGE_SECRET_SIZE].as_slice())
+            Some(MessageSecret::from_bytes([7u8; 32]))
         );
         assert_eq!(
             sealed.reporting_content,

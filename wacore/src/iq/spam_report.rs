@@ -129,7 +129,7 @@ mod tests {
         };
 
         let iq = SpamReportSpec::new(request)
-            .with_tc_token(vec![0xCA, 0xFE])
+            .with_tc_token(TcToken::from_vec(vec![0xCA, 0xFE]))
             .build_iq();
 
         let Some(NodeContent::Nodes(nodes)) = &iq.content else {

@@ -225,7 +225,7 @@ fn direct_reaction_state_carries_across_group_promotion() {
 
 #[test]
 fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
-    let epoch = [0x42; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let update = group_update();
     let self_jid = update.participants[0].devices[0].jid.clone();
     let peer_jid = update.participants[1].devices[0].jid.clone();
@@ -238,7 +238,7 @@ fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
             direct_peer: None,
         })
         .unwrap();
-    engine.apply_group_raw_epoch(7, &epoch).unwrap();
+    engine.apply_group_raw_epoch(7, epoch.as_slice()).unwrap();
     engine.start(0, 1_700_000_000_000);
     engine.allocated = true;
     let _ = drain(&mut engine);
@@ -368,7 +368,7 @@ fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
 
 #[test]
 fn pending_group_reaction_retransmissions_are_bounded() {
-    let epoch = [0x42; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let update = group_update();
     let self_jid = update.participants[0].devices[0].jid.clone();
     let mut engine = CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
@@ -380,7 +380,7 @@ fn pending_group_reaction_retransmissions_are_bounded() {
             direct_peer: None,
         })
         .unwrap();
-    engine.apply_group_raw_epoch(7, &epoch).unwrap();
+    engine.apply_group_raw_epoch(7, epoch.as_slice()).unwrap();
     engine.start(0, 1_700_000_000_000);
     let _ = drain(&mut engine);
 
@@ -402,7 +402,7 @@ fn pending_group_reaction_retransmissions_are_bounded() {
 
 #[test]
 fn group_rekey_discards_reaction_retries_protected_with_the_old_epoch() {
-    let epoch = [0x42; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let update = group_update();
     let self_jid = update.participants[0].devices[0].jid.clone();
     let mut engine = CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
@@ -414,7 +414,7 @@ fn group_rekey_discards_reaction_retries_protected_with_the_old_epoch() {
             direct_peer: None,
         })
         .unwrap();
-    engine.apply_group_raw_epoch(7, &epoch).unwrap();
+    engine.apply_group_raw_epoch(7, epoch.as_slice()).unwrap();
     engine.start(0, 1_700_000_000_000);
     let _ = drain(&mut engine);
     engine.send_group_reaction(10, "👍").unwrap();

@@ -554,6 +554,9 @@ fn allows(stage: RegistrationStage, operation: RegistrationOperation) -> bool {
 mod tests {
     use super::*;
     use crate::mobile::{MobileEnvironment, MobileTrust, RegistrationEndpoint, TcpEndpoint};
+    use crate::types::byte_roles::{
+        IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
+    };
 
     fn workflow(max: u32) -> RegistrationWorkflow {
         let env = MobileEnvironment::new(

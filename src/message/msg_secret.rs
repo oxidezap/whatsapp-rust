@@ -1638,7 +1638,7 @@ mod wasa_live_root_tests {
             .encrypt_wasa_message(&bot, "M-RECOVERED", &prompt, None)
             .await
             .unwrap();
-        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        let wrapped = waproto::codec::message_decode(wrapped.as_slice()).unwrap();
         assert_eq!(
             wrapped
                 .secret_encrypted_message
@@ -1665,7 +1665,7 @@ mod wasa_live_root_tests {
             .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-PN-LID", &out_msg, None)
             .await
             .expect("stored sender_jid must hydrate even after LID is set");
-        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        let wrapped = waproto::codec::message_decode(wrapped.as_slice()).unwrap();
         assert_eq!(
             wrapped
                 .secret_encrypted_message
@@ -1887,7 +1887,7 @@ mod wasa_live_root_tests {
                 "12020700001@g.us",
                 "10000000001@lid",
                 "RECOVERED-ALTERNATE",
-                &[7u8; 32],
+                &crate::MessageSecret::from_bytes([7u8; 32]),
             )
             .await
             .unwrap();
@@ -1958,7 +1958,7 @@ mod wasa_live_root_tests {
                 "12020700001@g.us",
                 "10000000002@lid",
                 "IDENTITY-CHANGE",
-                &[9u8; 32],
+                &crate::MessageSecret::from_bytes([9u8; 32]),
             )
             .await
             .unwrap();

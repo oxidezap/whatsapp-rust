@@ -83,7 +83,8 @@ impl HttpClient for MockHttp {
                 .unwrap()
                 .registration_checkpoint
                 .as_ref()
-                .unwrap(),
+                .unwrap()
+                .as_slice(),
         )
         .unwrap();
         let restored = RegistrationWorkflow::restore(
@@ -286,12 +287,12 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
     let ephemeral = |seed| EphemeralRegistrationKey::from_bytes([seed; 32]);
     let requirement = RegistrationConsentRequirement::AppStoreAge;
     let assert_input_not_persisted = |binding: &MobileSessionBinding| {
-        let checkpoint = binding.registration_checkpoint.as_deref().unwrap();
+        let checkpoint = binding.registration_checkpoint.as_ref().unwrap().as_slice();
         let material = decode_material(&DriverContext::decode(binding).unwrap()).unwrap();
         let material = material.encode().unwrap();
         for bytes in [
             checkpoint,
-            &binding.registration_context,
+            binding.registration_context.as_slice(),
             material.as_slice(),
         ] {
             let text = std::str::from_utf8(bytes).unwrap();
@@ -1111,7 +1112,8 @@ async fn flash_delivery_metadata_survives_restart_without_storing_entered_codes(
             .as_ref()
             .unwrap()
             .registration_context
-            .clone(),
+            .clone()
+            .into_vec(),
     )
     .unwrap();
     assert!(!context.contains("9799312"));

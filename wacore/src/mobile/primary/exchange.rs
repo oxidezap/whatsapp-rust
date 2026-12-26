@@ -279,11 +279,11 @@ mod tests {
             let peer = DeviceState {
                 identity_key: KeyPair::generate(&mut rng),
                 noise_key: KeyPair::generate(&mut rng),
-                adv_secret_key: [7; 32],
+                adv_secret_key: crate::types::byte_roles::AdvSecretKey::from_bytes([7; 32]),
             };
             let signed = build_signed_companion_identity(
                 &primary,
-                peer.identity_key.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*peer.identity_key.public_key.public_key_bytes()),
                 &peer.adv_secret_key,
                 &IdentityParameters {
                     raw_id: 3,
@@ -295,7 +295,8 @@ mod tests {
                 &mut rng,
             )
             .unwrap();
-            let (proof, _) = PairUtils::do_pair_crypto(&peer, &signed.device_identity).unwrap();
+            let (proof, _) =
+                PairUtils::do_pair_crypto(&peer, signed.device_identity.as_slice()).unwrap();
             let skey = KeyPair::generate(&mut rng);
             let skey_signature = peer
                 .identity_key
@@ -321,7 +322,9 @@ mod tests {
             PendingCompanion::new(
                 b"synthetic-reference",
                 &self.accounts,
-                self.peer.identity_key.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(
+                    *self.peer.identity_key.public_key.public_key_bytes(),
+                ),
                 self.signed.clone(),
             )
             .unwrap()
@@ -385,7 +388,7 @@ mod tests {
                 .unwrap();
             assert_eq!(verified.device_jid(), &fixture.device);
             assert_eq!(
-                verified.peer_identity(),
+                verified.peer_identity().as_bytes(),
                 fixture.peer.identity_key.public_key.public_key_bytes()
             );
         }

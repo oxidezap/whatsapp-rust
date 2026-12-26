@@ -1607,7 +1607,9 @@ mod tests {
                 .get_pending_inbound("0@s.whatsapp.net", "0@s.whatsapp.net", "existing")
                 .await
                 .expect("read unrelated row"),
-            Some(b"keep".to_vec())
+            Some(wacore::types::byte_roles::TcToken::from_vec(
+                b"keep".to_vec()
+            ))
         );
         assert_eq!(
             backend

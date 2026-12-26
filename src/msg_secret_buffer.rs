@@ -546,7 +546,9 @@ mod tests {
             chat: Arc::from(chat),
             sender: Arc::from(sender),
             msg_id: Arc::from(id),
-            secret: [secret; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            secret: crate::MessageSecret::from_bytes(
+                [secret; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            ),
             expires_at: 0,
             message_ts: 7,
         }
@@ -722,13 +724,27 @@ mod tests {
         // A DM: chat and sender are the same user, so the row holds two
         // allocations (the shared identifier and the message id).
         let dm = crate::test_alloc::min_allocs(2, || {
-            MsgSecretEntry::new(&chat, &peer_device, "3EB0AABBCCDDEEFF0011", secret, 0, 0)
+            MsgSecretEntry::new(
+                &chat,
+                &peer_device,
+                "3EB0AABBCCDDEEFF0011",
+                crate::MessageSecret::from_bytes(secret),
+                0,
+                0,
+            )
         });
         assert_eq!(dm, 2, "a direct-message row: shared identifier + msg id");
 
         // Outbound: the sender is us, a different user, so it needs its own.
         let outbound = crate::test_alloc::min_allocs(3, || {
-            MsgSecretEntry::new(&chat, &me, "3EB0AABBCCDDEEFF0011", secret, 0, 0)
+            MsgSecretEntry::new(
+                &chat,
+                &me,
+                "3EB0AABBCCDDEEFF0011",
+                crate::MessageSecret::from_bytes(secret),
+                0,
+                0,
+            )
         });
         assert_eq!(outbound, 3, "distinct users cost one identifier each");
     }

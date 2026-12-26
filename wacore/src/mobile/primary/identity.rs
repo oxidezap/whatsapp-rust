@@ -303,9 +303,10 @@ mod tests {
         let companion = DeviceState {
             identity_key: KeyPair::generate(&mut rng),
             noise_key: KeyPair::generate(&mut rng),
-            adv_secret_key: [4; 32],
+            adv_secret_key: AdvSecretKey::from_bytes([4; 32]),
         };
-        let peer: &[u8; 32] = companion.identity_key.public_key.public_key_bytes();
+        let peer =
+            IdentityKeyBytes::from_bytes(*companion.identity_key.public_key.public_key_bytes());
         let account = wacore_binary::Jid::from_str("123@s.whatsapp.net").unwrap();
         let device = wacore_binary::Jid::from_str("123:2@s.whatsapp.net").unwrap();
         for encoding in [AdvDefaultEncoding::Omit, AdvDefaultEncoding::Explicit] {
@@ -318,27 +319,27 @@ mod tests {
             };
             let issued = build_signed_companion_identity(
                 &primary,
-                peer,
+                &peer,
                 &companion.adv_secret_key,
                 &params,
                 &mut rng,
             )
             .unwrap();
             let (proof, index) =
-                PairUtils::do_pair_crypto(&companion, &issued.device_identity).unwrap();
+                PairUtils::do_pair_crypto(&companion, issued.device_identity.as_slice()).unwrap();
             assert_eq!(index, 2);
             verify_companion_proof(
                 &issued,
                 &proof,
-                peer,
+                &peer,
                 std::slice::from_ref(&account),
                 &device,
             )
             .unwrap();
             assert!(
                 crate::adv::verify_key_index_list(
-                    &issued.key_index_list,
-                    primary.public_key.public_key_bytes()
+                    issued.key_index_list.as_slice(),
+                    &IdentityKeyBytes::from_bytes(*primary.public_key.public_key_bytes(),),
                 )
                 .is_some()
             );
@@ -375,7 +376,7 @@ mod tests {
                     verify_companion_proof(
                         &issued,
                         &proof,
-                        peer,
+                        &peer,
                         std::slice::from_ref(&account),
                         &wacore_binary::Jid::from_str(bad).unwrap()
                     )
@@ -385,7 +386,7 @@ mod tests {
             let pending = crate::mobile::primary::PendingCompanion::new(
                 b"active-ref",
                 std::slice::from_ref(&account),
-                peer,
+                &peer,
                 SignedCompanionIdentity {
                     device_identity: issued.device_identity.clone(),
                     key_index_list: issued.key_index_list.clone(),
@@ -402,15 +403,15 @@ mod tests {
             );
             let verified = acknowledged.verify(b"active-ref", &device, &proof).unwrap();
             assert_eq!(verified.device_jid(), &device);
-            assert_eq!(verified.peer_identity(), peer);
-            assert_eq!(verified.signed_identity(), proof);
+            assert_eq!(verified.peer_identity(), &peer);
+            assert_eq!(verified.signed_identity().as_slice(), proof.as_slice());
             let mut tampered = proof;
             tampered[0] ^= 1;
             assert!(
                 verify_companion_proof(
                     &issued,
                     &tampered,
-                    peer,
+                    &peer,
                     std::slice::from_ref(&account),
                     &device
                 )
@@ -437,10 +438,13 @@ mod tests {
         };
         let signed = build_signed_key_index_list(&primary, &params, &mut rng).unwrap();
         assert!(
-            crate::adv::verify_key_index_list(&signed, primary.public_key.public_key_bytes())
-                .is_some()
+            crate::adv::verify_key_index_list(
+                signed.as_slice(),
+                &IdentityKeyBytes::from_bytes(*primary.public_key.public_key_bytes())
+            )
+            .is_some()
         );
-        let wrapped = waproto::codec::adv_signed_key_index_list_decode(&signed).unwrap();
+        let wrapped = waproto::codec::adv_signed_key_index_list_decode(signed.as_slice()).unwrap();
         let details =
             waproto::codec::adv_key_index_list_decode(wrapped.details.as_deref().unwrap()).unwrap();
         assert_eq!(details.current_index, Some(4));
@@ -452,7 +456,7 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(111);
         let primary = KeyPair::generate(&mut rng);
         let other = KeyPair::generate(&mut rng);
-        let own = primary.public_key.public_key_bytes();
+        let own = IdentityKeyBytes::from_bytes(*primary.public_key.public_key_bytes());
         let jid = wacore_binary::Jid::from_str("123@s.whatsapp.net").unwrap();
         for (key_index, encryption_type) in [
             (Some(0), None),
@@ -475,7 +479,7 @@ mod tests {
             );
             let mut signed = wa::ADVSignedDeviceIdentity::default();
             signed.details = Some(encoded);
-            signed.account_signature_key = Some(own.to_vec());
+            signed.account_signature_key = Some(own.as_bytes().to_vec());
             signed.account_signature = Some(
                 primary
                     .private_key
@@ -492,13 +496,13 @@ mod tests {
             );
             let proof = waproto::codec::adv_signed_device_identity_to_vec(&signed);
             assert_eq!(
-                validate_primary_account_identity(&proof, own, &jid).is_ok(),
+                validate_primary_account_identity(&proof, &own, &jid).is_ok(),
                 key_index == Some(0) && encryption_type.is_none()
             );
             assert!(
                 validate_primary_account_identity(
                     &proof,
-                    other.public_key.public_key_bytes(),
+                    &IdentityKeyBytes::from_bytes(*other.public_key.public_key_bytes()),
                     &jid
                 )
                 .is_err()
@@ -509,7 +513,7 @@ mod tests {
     fn account_only_primary_profile_verifies_exact_bytes_and_rejects_forged_variants() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(181);
         let primary = KeyPair::generate(&mut rng);
-        let own: &[u8; 32] = primary.public_key.public_key_bytes();
+        let own = IdentityKeyBytes::from_bytes(*primary.public_key.public_key_bytes());
         let jid = wacore_binary::Jid::from_str("15550000001@s.whatsapp.net").unwrap();
         let mut details = wa::ADVDeviceIdentity::default();
         details.raw_id = Some(7);
@@ -525,17 +529,17 @@ mod tests {
             .unwrap();
         let mut signed = wa::ADVSignedDeviceIdentity::default();
         signed.details = Some(encoded);
-        signed.account_signature_key = Some(own.to_vec());
+        signed.account_signature_key = Some(own.as_bytes().to_vec());
         signed.account_signature = Some(signature.to_vec());
         let profile = PrimarySelfIdentityProfile::AccountSignatureOnly;
         for absent in [None, Some(vec![])] {
             signed.device_signature = absent;
             let bytes = waproto::codec::adv_signed_device_identity_to_vec(&signed);
-            validate_primary_account_identity_with_profile(&bytes, own, &jid, profile).unwrap();
+            validate_primary_account_identity_with_profile(&bytes, &own, &jid, profile).unwrap();
             assert!(
                 validate_primary_account_identity_with_profile(
                     &bytes,
-                    own,
+                    &own,
                     &jid,
                     PrimarySelfIdentityProfile::RequireDeviceSignature
                 )
@@ -544,7 +548,7 @@ mod tests {
             assert!(
                 validate_primary_account_identity_with_profile(
                     &bytes,
-                    own,
+                    &own,
                     &wacore_binary::Jid::from_str("15550000001@g.us").unwrap(),
                     profile
                 )
@@ -555,7 +559,7 @@ mod tests {
         assert!(
             validate_primary_account_identity_with_profile(
                 &waproto::codec::adv_signed_device_identity_to_vec(&signed),
-                own,
+                &own,
                 &jid,
                 profile
             )
@@ -566,7 +570,7 @@ mod tests {
         assert!(
             validate_primary_account_identity_with_profile(
                 &waproto::codec::adv_signed_device_identity_to_vec(&signed),
-                own,
+                &own,
                 &jid,
                 profile
             )
@@ -577,7 +581,7 @@ mod tests {
         assert!(
             validate_primary_account_identity_with_profile(
                 &waproto::codec::adv_signed_device_identity_to_vec(&signed),
-                other.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*other.public_key.public_key_bytes()),
                 &jid,
                 profile
             )
@@ -604,7 +608,7 @@ mod tests {
             assert!(
                 validate_primary_account_identity_with_profile(
                     &waproto::codec::adv_signed_device_identity_to_vec(&signed),
-                    own,
+                    &own,
                     &jid,
                     profile
                 )
@@ -632,7 +636,7 @@ mod tests {
         assert!(
             validate_primary_account_identity_with_profile(
                 &waproto::codec::adv_signed_device_identity_to_vec(&signed),
-                own,
+                &own,
                 &jid,
                 profile
             )

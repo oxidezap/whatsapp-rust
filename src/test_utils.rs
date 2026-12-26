@@ -113,7 +113,9 @@ pub(crate) async fn seed_adv_primary(client: &Client, user: &Jid) {
 }
 
 #[cfg(test)]
-pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
+pub(crate) fn sign_adv_key_index(
+    details: Vec<u8>,
+) -> wacore::types::byte_roles::SignedKeyIndexBytes {
     let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
     signed.account_signature = Some(
         adv_test_account()
@@ -126,7 +128,9 @@ pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
             .to_vec(),
     );
     signed.details = Some(details);
-    waproto::codec::adv_signed_key_index_list_to_vec(&signed)
+    wacore::types::byte_roles::SignedKeyIndexBytes::from_vec(
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+    )
 }
 
 #[cfg(test)]
@@ -1595,8 +1599,7 @@ async fn primary_client_with_factory_and_identity_policy(
     };
     use wacore::store::{DeviceCommand, MobileSessionBinding, StoredMobilePlatform};
     use wacore::types::byte_roles::{
-        IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationContext, MobileRegistrationKey,
-        MobileStaticKey,
+        IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
     };
 
     struct NoHandshakeKeys;

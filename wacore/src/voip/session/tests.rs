@@ -88,7 +88,7 @@ fn media_pipeline_round_trips_composition() {
     // Same LID both directions so the loopback exercises header+crypt+tag stitching. This
     // cannot catch a send/recv direction inversion (the scheme is symmetric between two
     // equally-configured peers); `protect_uses_self_lid_for_send` guards that.
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let params = MediaPipelineParams {
         key_material: (&call_key).into(),
@@ -117,7 +117,7 @@ fn protect_uses_self_lid_for_send() {
     // WhatsApp peer, which derives its recv keys from our LID, can decrypt us. An inversion
     // back to the peer LID would re-key this body and break interop (was the garbled-audio /
     // reconnect bug). Round-trip tests can't see this; pinning the ciphertext can.
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let self_lid = "111111111111111:0@lid";
     let peer_lid = "222222222222222:0@lid";
     let ssrc = 0x12345678u32;
@@ -165,7 +165,7 @@ fn recv_uses_peer_lid_for_recv() {
     // The recv keystream must be keyed by the PEER's LID: a real peer encrypts under its own
     // (self) LID, which is our peer LID. A round-trip test can't catch a recv-direction key
     // inversion because the scheme is symmetric; this pins the direction.
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let self_lid = "111111111111111:0@lid";
     let peer_lid = "222222222222222:0@lid";
     let ssrc = 0x12345678u32;
@@ -232,7 +232,7 @@ fn recv_uses_peer_lid_for_recv() {
 // rust↔rust "choppy audio" root cause (an Android phone answers from `:0`, so it never tripped).
 #[test]
 fn recv_keys_must_match_the_answering_device_lid() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let caller = "111111111111111:0@lid";
     let callee_base = "222222222222222:0@lid";
     let callee_answering = "222222222222222:2@lid"; // the companion that actually answered
@@ -289,7 +289,7 @@ fn recv_keys_must_match_the_answering_device_lid() {
 // are untouched (the round-trip the OTHER way still works after a rekey).
 #[test]
 fn rekey_recv_recovers_companion_keyed_frame() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let caller = "111111111111111:0@lid";
     let callee_base = "222222222222222:0@lid";
     let callee_answering = "222222222222222:2@lid";
@@ -353,7 +353,7 @@ fn rekey_recv_recovers_companion_keyed_frame() {
 // counter, so a following legit frame still decrypts (RFC 3711 §3.3.1).
 #[test]
 fn forged_packet_is_rejected_and_does_not_desync_roc() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let ssrc = 0x0BADF00D;
@@ -401,7 +401,7 @@ fn forged_packet_is_rejected_and_does_not_desync_roc() {
 // configurable length through both pipelines and proves a payload survives at 6 and at the default 4.
 #[test]
 fn rejects_out_of_range_warp_mi_tag_len() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let params = |tag_len| MediaPipelineParams {
         key_material: (&call_key).into(),
@@ -437,7 +437,7 @@ fn rejects_out_of_range_warp_mi_tag_len() {
 // follow it, and the picture comes out exactly as a lossless receiver assembles it.
 #[test]
 fn a_held_receiver_rebuilds_a_lost_packet_from_the_peers_repair() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
@@ -487,7 +487,7 @@ fn recovered_video_metadata_is_available_before_ordered_release() {
     use crate::voip::fec::encode_fec_payload;
     use crate::voip::rtp::received_payload_len;
 
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
@@ -546,7 +546,7 @@ fn recovered_video_metadata_is_taken_when_a_late_original_enables_a_pending_repa
     use crate::voip::fec::encode_fec_payload;
     use crate::voip::rtp::received_payload_len;
 
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
@@ -608,7 +608,7 @@ fn recovered_video_metadata_is_taken_when_a_late_original_enables_a_pending_repa
 // discarded as belonging to a picture already completed.
 #[test]
 fn a_held_receiver_keeps_reordered_slices_of_a_multislice_picture() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
@@ -662,7 +662,7 @@ fn a_held_receiver_keeps_reordered_slices_of_a_multislice_picture() {
 // handed over from reassembly instead.
 #[test]
 fn audio_on_a_rebuilt_carrier_is_handed_over() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let mut rx = VideoPipeline::new(&video_params(
         &call_key,
         "222222222222222:0@lid",
@@ -706,7 +706,7 @@ fn audio_on_a_rebuilt_carrier_is_handed_over() {
 fn video_fec_authenticates_on_its_own_stream_and_rebuilds_a_lost_packet() {
     use crate::voip::fec::{FecHeader, recover_packet};
 
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let fec_ssrc = 0x0bad_f00d;
@@ -805,7 +805,7 @@ fn video_fec_authenticates_on_its_own_stream_and_rebuilds_a_lost_packet() {
 
 #[test]
 fn non_default_warp_mi_tag_len_round_trips() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let opus = vec![0x48u8, 0x11, 0x22, 0x33, 0x44, 0x55];
 
@@ -856,7 +856,7 @@ fn non_default_warp_mi_tag_len_round_trips() {
 fn srtcp_recv_rekeys_to_the_answering_device() {
     use crate::voip::rtcp::build_compact_rtcp_208;
 
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let caller = "111111111111111:0@lid";
     let callee_base = "222222222222222:0@lid";
     let callee_answering = "222222222222222:2@lid";
@@ -884,22 +884,29 @@ fn srtcp_recv_rekeys_to_the_answering_device() {
 
 #[test]
 fn group_epoch_rotates_rtp_and_srtcp_without_resetting_stream_counters() {
-    let old_epoch = [0x11; 32];
-    let new_epoch = [0x22; 32];
+    let old_epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x11; 32]);
+    let new_epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x22; 32]);
     let alice = "100001:1@lid";
     let bob = "200002:2@lid";
     let ssrc = 0x1234_5678;
-    let params = |key, self_lid, peer_lid| MediaPipelineParams {
-        key_material: (key).into(),
-        self_lid,
-        peer_lid,
-        ssrc,
-        samples_per_packet: 960,
-        warp_mi_tag_len: WARP_MI_TAG_LEN,
-    };
-    let mut tx = MediaPipeline::new(&params(&old_epoch, alice, bob)).unwrap();
-    let mut rx = MediaPipeline::new(&params(&old_epoch, bob, alice)).unwrap();
-    let mut old_rx = MediaPipeline::new(&params(&old_epoch, bob, alice)).unwrap();
+    fn params<'a>(
+        key: &'a crate::types::byte_roles::GroupEpochKey,
+        self_lid: &'a str,
+        peer_lid: &'a str,
+        ssrc: u32,
+    ) -> MediaPipelineParams<'a> {
+        MediaPipelineParams {
+            key_material: key.into(),
+            self_lid,
+            peer_lid,
+            ssrc,
+            samples_per_packet: 960,
+            warp_mi_tag_len: WARP_MI_TAG_LEN,
+        }
+    }
+    let mut tx = MediaPipeline::new(&params(&old_epoch, alice, bob, ssrc)).unwrap();
+    let mut rx = MediaPipeline::new(&params(&old_epoch, bob, alice, ssrc)).unwrap();
+    let mut old_rx = MediaPipeline::new(&params(&old_epoch, bob, alice, ssrc)).unwrap();
     let payload = [0x50, 1, 2, 3, 4, 5, 6, 7];
 
     let before = tx.protect_audio(&payload);
@@ -920,7 +927,7 @@ fn group_epoch_rotates_rtp_and_srtcp_without_resetting_stream_counters() {
 
     assert!(tx.rekey_send_from_raw(&new_epoch, alice));
     assert!(rx.rekey_recv_from_raw_preserving_roc(&new_epoch, alice));
-    let mut reset_sender = MediaPipeline::new(&params(&new_epoch, alice, bob)).unwrap();
+    let mut reset_sender = MediaPipeline::new(&params(&new_epoch, alice, bob, ssrc)).unwrap();
     assert!(
         rx.unprotect_audio(&reset_sender.protect_audio(&[0x51; 8]))
             .is_none(),
@@ -978,7 +985,7 @@ fn srtcp_replay_window_handles_reorder_and_index_wrap() {
 fn srtcp_replay_is_rejected_only_after_authentication() {
     use crate::voip::rtcp::build_compact_rtcp_208;
 
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let caller = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let params = MediaPipelineParams {
@@ -1036,12 +1043,12 @@ fn srtcp_replay_is_rejected_only_after_authentication() {
 }
 
 fn video_params<'a>(
-    call_key: &'a [u8],
+    call_key: &'a CallKey,
     self_lid: &'a str,
     peer_lid: &'a str,
 ) -> VideoPipelineParams<'a> {
     VideoPipelineParams {
-        call_key,
+        key_material: call_key.into(),
         self_lid,
         peer_lid,
         ssrc: 0x0055_AA33,
@@ -1065,7 +1072,7 @@ fn report_form_follows_transmission_in_the_interval() {
     use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
     use crate::voip::rtcp::{RTCP_PT_RR, RTCP_PT_SR};
 
-    let key: Vec<u8> = (0..32).collect();
+    let key = CallKey::from_vec((0..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1129,7 +1136,7 @@ fn multi_report_form_follows_transmission_in_the_interval() {
     use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
     use crate::voip::rtcp::{RTCP_PT_RR, RTCP_PT_SR, summarize_rtcp};
 
-    let key: Vec<u8> = (0..32).collect();
+    let key = CallKey::from_vec((0..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1226,7 +1233,7 @@ fn short_offsets(packets: &[Vec<u8>]) -> Vec<i16> {
 
 #[test]
 fn captured_video_offsets_measure_to_packetization_then_departure() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1259,11 +1266,12 @@ fn captured_video_offsets_measure_to_packetization_then_departure() {
 
 #[test]
 fn uncaptured_or_foreign_video_is_not_restamped() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
-    let mut other = VideoPipeline::new(&video_params(&[7u8; 32], a, b)).unwrap();
+    let mut other =
+        VideoPipeline::new(&video_params(&CallKey::from_vec(vec![7u8; 32]), a, b)).unwrap();
 
     let plain = tx.protect_video(&video_au(100));
     assert_eq!(short_offsets(&plain), [0]);
@@ -1285,7 +1293,7 @@ fn uncaptured_or_foreign_video_is_not_restamped() {
 // its packetization offset: a departure stamp would rebuild a lost packet with a wrong one.
 #[test]
 fn video_under_fec_keeps_its_packetization_offset() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1310,7 +1318,7 @@ fn video_under_fec_keeps_its_packetization_offset() {
 // timestamp, however late the picture was packetized.
 #[test]
 fn video_report_timestamp_runs_from_capture() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1332,7 +1340,7 @@ fn video_report_timestamp_runs_from_capture() {
 // packet's timestamp stands for the hand-over and the report's clock runs on from it.
 #[test]
 fn audio_report_timestamp_runs_from_the_hand_over() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let mut tx = MediaPipeline::new(&MediaPipelineParams {
         key_material: (&call_key).into(),
@@ -1360,7 +1368,7 @@ fn audio_report_timestamp_runs_from_the_hand_over() {
 
 #[test]
 fn outbound_rotation_round_trips_on_every_idr_and_delta_fragment() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1400,7 +1408,7 @@ fn fec_repair_restores_a_rotated_multi_fragment_picture() {
     use crate::voip::rtp::RTP_PAYLOAD_TYPE_H264;
     use crate::voip_control::VideoOrientation;
 
-    let key: Vec<u8> = (0u8..32).collect();
+    let key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     // Signaling 1 stamps rotation 3 on its pictures. Signaling 3 stamps 1.
@@ -1524,7 +1532,7 @@ fn fec_repair_restores_a_rotated_multi_fragment_picture() {
 
 #[test]
 fn frame_orientation_survives_camera_changes_and_timestamp_boundaries() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1566,7 +1574,7 @@ fn frame_orientation_survives_camera_changes_and_timestamp_boundaries() {
 // value, which made the remote picture swap between 90 and 270 degrees twice a second.
 #[test]
 fn pictures_without_the_extension_hold_the_last_rotation() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1600,7 +1608,7 @@ fn pictures_without_the_extension_hold_the_last_rotation() {
 // offset one frame interval later: reassembled as its own access unit, with its own rotation.
 #[test]
 fn picture_on_a_shared_timestamp_keeps_its_own_timestamp_and_rotation() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1626,7 +1634,7 @@ fn picture_on_a_shared_timestamp_keeps_its_own_timestamp_and_rotation() {
 
 #[test]
 fn frame_orientation_preserves_presence_across_fragments_and_rejects_forgery() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1677,7 +1685,7 @@ fn frame_orientation_preserves_presence_across_fragments_and_rejects_forgery() {
 
 #[test]
 fn frame_info_only_packets_preserve_authenticated_rotation() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1717,7 +1725,7 @@ fn frame_info_only_packets_preserve_authenticated_rotation() {
 
 #[test]
 fn frame_orientation_follows_wrap_reorder_and_stream_resets() {
-    let key = [42u8; 32];
+    let key = CallKey::from_vec(vec![42u8; 32]);
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
@@ -1764,7 +1772,7 @@ fn frame_orientation_follows_wrap_reorder_and_stream_resets() {
 
 #[test]
 fn video_pipeline_round_trips_multi_packet_au() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -1802,7 +1810,7 @@ fn video_pipeline_round_trips_multi_packet_au() {
 // new numbering -- which is forever.
 #[test]
 fn video_renumbering_peer_is_reassembled_on_its_own_timeline() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -1835,7 +1843,7 @@ fn video_renumbering_peer_is_reassembled_on_its_own_timeline() {
 // frames spanning the overlap were lost, on a stream whose packets all authenticated.
 #[test]
 fn a_straggler_from_the_retired_stream_does_not_discard_the_new_one() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut old = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -1883,7 +1891,7 @@ fn a_straggler_from_the_retired_stream_does_not_discard_the_new_one() {
 // discards, and the stragglers from the stream it left.
 #[test]
 fn reassembly_counts_stream_switches_and_ignored_stragglers() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut old = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -1948,7 +1956,7 @@ fn reassembly_counts_stream_switches_and_ignored_stragglers() {
 // would be frozen for the rest of the call -- the permanent failure the bound exists to avoid.
 #[test]
 fn a_stream_that_resumes_past_the_grace_reclaims_reassembly() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut original = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -1989,7 +1997,7 @@ fn a_stream_that_resumes_past_the_grace_reclaims_reassembly() {
 // arrived at from a third side.
 #[test]
 fn a_lone_straggler_past_the_grace_does_not_take_reassembly_from_the_live_stream() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut original = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -2041,7 +2049,7 @@ fn a_lone_straggler_past_the_grace_does_not_take_reassembly_from_the_live_stream
 // is the one thing this feature exists to get right.
 #[test]
 fn a_resumed_plane_does_not_complete_a_reclaim_begun_before_it() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut original = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -2101,7 +2109,7 @@ fn a_resumed_plane_does_not_complete_a_reclaim_begun_before_it() {
 // outright, and the live stream then froze for a whole fresh grace window.
 #[test]
 fn a_straggler_from_an_older_stream_does_not_take_reassembly_either() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut first = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -2154,7 +2162,7 @@ fn a_straggler_from_an_older_stream_does_not_take_reassembly_either() {
 
 #[test]
 fn video_pipeline_rejects_oversized_au_before_packetization() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let mut pipe = VideoPipeline::new(&video_params(
         &call_key,
         "111111111111111:0@lid",
@@ -2170,7 +2178,7 @@ fn video_pipeline_rejects_oversized_au_before_packetization() {
 
 #[test]
 fn video_pipeline_keeps_parameter_sets_first_on_the_wire() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -2204,7 +2212,7 @@ fn video_pipeline_keeps_parameter_sets_first_on_the_wire() {
 
 #[test]
 fn video_protect_uses_self_lid_and_video_headers() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let self_lid = "111111111111111:0@lid";
     let peer_lid = "222222222222222:0@lid";
     let mut pipe = VideoPipeline::new(&video_params(&call_key, self_lid, peer_lid)).unwrap();
@@ -2244,7 +2252,7 @@ fn video_protect_uses_self_lid_and_video_headers() {
 /// storm, after never rendering the old single-NAL parameter sets.
 #[test]
 fn protected_idr_opens_with_stap_a_parameter_sets() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let self_lid = "111111111111111:0@lid";
     let peer_lid = "222222222222222:0@lid";
     let mut pipe = VideoPipeline::new(&video_params(&call_key, self_lid, peer_lid)).unwrap();
@@ -2291,7 +2299,7 @@ fn protected_idr_opens_with_stap_a_parameter_sets() {
 
 #[test]
 fn upright_video_frame_info_is_constant_across_every_au_fragment() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let mut pipe = VideoPipeline::new(&video_params(
         &call_key,
         "111111111111111:0@lid",
@@ -2321,7 +2329,7 @@ fn upright_video_frame_info_is_constant_across_every_au_fragment() {
 
 #[test]
 fn video_forged_tag_rejected_and_stream_survives() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let a = "111111111111111:0@lid";
     let b = "222222222222222:0@lid";
     let mut tx = VideoPipeline::new(&video_params(&call_key, a, b)).unwrap();
@@ -2348,7 +2356,7 @@ fn video_forged_tag_rejected_and_stream_survives() {
 
 #[test]
 fn video_rekey_recv_switches_to_answering_device() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let caller = "111111111111111:0@lid";
     let callee_base = "222222222222222:0@lid";
     let callee_answering = "222222222222222:2@lid";
@@ -2367,12 +2375,12 @@ fn video_rekey_recv_switches_to_answering_device() {
     let f2 = answerer_tx.protect_video(&au);
     assert_eq!(caller_rx.unprotect_video(&f2[0]), Some(vec![au]));
     // Malformed key refuses without clobbering state.
-    assert!(!caller_rx.rekey_recv(&[0u8; 4], callee_answering));
+    assert!(!caller_rx.rekey_recv(&CallKey::from_vec(vec![0u8; 4]), callee_answering));
 }
 
 #[test]
 fn video_pipeline_rejects_bad_setup() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let mut p = video_params(&call_key, lid, lid);
     p.warp_mi_tag_len = 0;
@@ -2385,7 +2393,8 @@ fn video_pipeline_rejects_bad_setup() {
         VideoPipeline::new(&zero_stride).is_none(),
         "a zero timestamp stride must be rejected"
     );
-    let mut short = video_params(&[0u8; 8], lid, lid);
+    let short_key = CallKey::from_vec(vec![0u8; 8]);
+    let mut short = video_params(&short_key, lid, lid);
     short.warp_mi_tag_len = WARP_MI_TAG_LEN;
     assert!(
         VideoPipeline::new(&short).is_none(),
@@ -2398,7 +2407,7 @@ fn video_pipeline_rejects_bad_setup() {
 
 #[test]
 fn timed_video_input_preserves_a_capture_gap_in_rtp() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let stride = 6_000;
     let mut pipe = VideoPipeline::new(&VideoPipelineParams {
@@ -2438,7 +2447,7 @@ fn esp32_control_plane_signaling_and_crypto_without_media() {
 
     // Crypto: derive the E2E-SRTP keys from the callKey. This is HKDF only (no codec, no FFI),
     // so it is viable on the esp32; building the pipeline does not encode or decode any audio.
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let pipeline = MediaPipeline::new(&MediaPipelineParams {
         key_material: (&call_key).into(),
         self_lid: "111@lid",
@@ -2471,13 +2480,18 @@ fn protect_padded_srtp(
         roc,
         &mut packet[payload_start..],
     );
-    append_warp_mi_tag_in_place(&send_keys.auth_key, &mut packet, roc, WARP_MI_TAG_LEN);
+    append_warp_mi_tag_in_place(
+        send_keys.auth_key.as_bytes(),
+        &mut packet,
+        roc,
+        WARP_MI_TAG_LEN,
+    );
     packet
 }
 
 #[test]
 fn padded_audio_srtp_strips_rtp_padding_and_rejects_malformed_padding() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let lid = "222222222222222:0@lid";
     let params = MediaPipelineParams {
         key_material: (&call_key).into(),
@@ -2528,7 +2542,7 @@ fn padded_audio_srtp_strips_rtp_padding_and_rejects_malformed_padding() {
 
 #[test]
 fn padded_non_piggybacked_video_strips_rtp_padding_in_both_direct_and_held_paths() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
@@ -2572,7 +2586,7 @@ fn padded_non_piggybacked_video_strips_rtp_padding_in_both_direct_and_held_paths
 fn padded_plaintext_repair_rebuilds_the_lost_packet_byte_for_byte() {
     use crate::voip::fec::encode_fec_payload;
 
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
@@ -2639,7 +2653,7 @@ fn padded_plaintext_repair_rebuilds_the_lost_packet_byte_for_byte() {
 // and a later valid marker still completes it from the valid packets alone.
 #[test]
 fn reassemble_skips_invalid_padding_without_completing_the_access_unit() {
-    let call_key: Vec<u8> = (0u8..32).collect();
+    let call_key = CallKey::from_vec((0u8..32).collect());
     let me = "111111111111111:0@lid";
     let peer = "222222222222222:0@lid";
     let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();

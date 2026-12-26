@@ -1878,7 +1878,7 @@ mod tests {
                     .with_timestamp(100)
                     .with_expected_timestamp(101),
             )
-            .with_tc_token(vec![1, 2, 3]);
+            .with_tc_token(TcToken::from_vec(vec![1, 2, 3]));
         let query = UsyncQuery::new(
             UsyncMode::Delta,
             UsyncContext::Voip,
@@ -1973,7 +1973,7 @@ mod tests {
                             .with_device_hash("2:hash")
                             .with_timestamp(100),
                     )
-                    .with_tc_token(vec![1, 2, 3]),
+                    .with_tc_token(TcToken::from_vec(vec![1, 2, 3])),
             ],
         )
         .unwrap();
@@ -2121,7 +2121,7 @@ mod tests {
                 UsyncValidationError::DeviceSyncWithoutProtocol { index: 0 },
             ),
             (
-                UsyncUser::from_jid(Jid::pn(TEST_PHONE)).with_tc_token(vec![1]),
+                UsyncUser::from_jid(Jid::pn(TEST_PHONE)).with_tc_token(TcToken::from_vec(vec![1])),
                 vec![UsyncProtocol::DevicesV2],
                 UsyncValidationError::TcTokenWithoutProtocol { index: 0 },
             ),
@@ -2354,7 +2354,10 @@ mod tests {
         assert_eq!(key_index.timestamp, 1000);
         assert_eq!(key_index.expected_timestamp, Some(1001));
         assert_eq!(
-            key_index.signed_key_index_bytes.as_deref(),
+            key_index
+                .signed_key_index_bytes
+                .as_ref()
+                .map(|bytes| bytes.as_slice()),
             Some(&[1, 2, 3][..])
         );
     }
@@ -2586,7 +2589,9 @@ mod tests {
                         }),
                         key_index: Some(UsyncKeyIndexResult {
                             timestamp: 100,
-                            signed_key_index_bytes: Some(vec![1, 2, 3, 4]),
+                            signed_key_index_bytes: Some(SignedKeyIndexBytes::from_vec(vec![
+                                1, 2, 3, 4,
+                            ])),
                             expected_timestamp: None,
                         }),
                     })),
@@ -2601,7 +2606,11 @@ mod tests {
                                 serial: None,
                                 issuer: None,
                                 verified_level: None,
-                                certificate: Some(Vec::new()),
+                                certificate: Some(
+                                    crate::types::byte_roles::BusinessCertificateBytes::from_vec(
+                                        Vec::new(),
+                                    ),
+                                ),
                             }),
                             pn_jid: None,
                         },

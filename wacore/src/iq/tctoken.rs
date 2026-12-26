@@ -729,7 +729,10 @@ mod tests {
         let result = spec.parse_response(&response.as_node_ref()).unwrap();
         assert_eq!(result.tokens.len(), 1);
         assert_eq!(result.tokens[0].jid.to_string(), "100000000000001@lid");
-        assert_eq!(result.tokens[0].token, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            result.tokens[0].token,
+            TcToken::from_vec(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
         assert_eq!(result.tokens[0].timestamp, 1707000000);
     }
 
@@ -771,7 +774,7 @@ mod tests {
 
         let tokens = parse_privacy_token_notification(&notification.as_node_ref()).unwrap();
         assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, vec![0xCA, 0xFE]);
+        assert_eq!(tokens[0].token, TcToken::from_vec(vec![0xCA, 0xFE]));
         assert_eq!(tokens[0].timestamp, 1707000000);
     }
 
@@ -838,9 +841,7 @@ mod tests {
 
     #[test]
     fn test_build_tc_token_node() {
-        let node = build_tc_token_node(&crate::types::byte_roles::TcToken::from_vec(vec![
-            0x01, 0x02, 0x03,
-        ]));
+        let node = build_tc_token_node(&TcToken::from_vec(vec![0x01, 0x02, 0x03]));
         assert_eq!(node.tag, "tctoken");
         match &node.content {
             Some(NodeContent::Bytes(data)) => assert_eq!(data, &[0x01, 0x02, 0x03]),

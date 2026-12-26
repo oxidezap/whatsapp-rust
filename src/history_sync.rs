@@ -1978,7 +1978,10 @@ mod tests {
                 // moving call dispatch ahead of harvest must fail this fixture.
                 let client = self.client.upgrade().unwrap();
                 let snapshot = client.persistence_manager.get_device_snapshot();
-                assert_eq!(snapshot.nct_salt.as_deref(), Some(&[17; 32][..]));
+                assert_eq!(
+                    snapshot.nct_salt.as_ref().map(|salt| salt.as_slice()),
+                    Some(&[17; 32][..])
+                );
             }
             wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
         }
@@ -2128,7 +2131,8 @@ mod tests {
                 .persistence_manager
                 .get_device_snapshot()
                 .nct_salt
-                .as_deref(),
+                .as_ref()
+                .map(|salt| salt.as_slice()),
             Some(&[17; 32][..])
         );
         assert_eq!(
@@ -2539,7 +2543,8 @@ mod tests {
                 .persistence_manager
                 .get_device_snapshot()
                 .nct_salt
-                .as_deref(),
+                .as_ref()
+                .map(|salt| salt.as_slice()),
             Some(&[17; 32][..])
         );
     }
@@ -3008,7 +3013,8 @@ mod tests {
                 .persistence_manager
                 .get_device_snapshot()
                 .nct_salt
-                .as_deref(),
+                .as_ref()
+                .map(|salt| salt.as_slice()),
             Some(salt.as_slice())
         );
         assert_eq!(history_receipts(&transport, "HIST_BLOCKING").await, 1);
@@ -4232,7 +4238,7 @@ mod tests {
         let stored = backend.get_tc_token("555000999").await.unwrap().unwrap();
         assert_eq!(
             stored.token,
-            vec![0xAB, 0xCD],
+            wacore::types::byte_roles::TcToken::from_vec(vec![0xAB, 0xCD]),
             "history-sync token must replace the placeholder despite its older timestamp"
         );
         assert_eq!(stored.token_timestamp, 1000);
@@ -4259,7 +4265,10 @@ mod tests {
             .await;
 
         let stored = backend.get_tc_token("555000998").await.unwrap().unwrap();
-        assert_eq!(stored.token, vec![0x01]);
+        assert_eq!(
+            stored.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![0x01])
+        );
         assert_eq!(stored.sender_timestamp, Some(1500));
     }
 
@@ -4283,7 +4292,7 @@ mod tests {
             chat: "5511777776666@s.whatsapp.net".into(),
             sender: "5511777776666@s.whatsapp.net".into(),
             msg_id: "M".into(),
-            secret: [0x44; 32],
+            secret: crate::MessageSecret::from_bytes([0x44; 32]),
             expires_at: 0,
             message_ts: 0,
         };

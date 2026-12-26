@@ -15,7 +15,8 @@ use wacore::voip::{
 // Internal crypto/framing primitives the bench drives directly. They are intentionally off the
 // `voip` facade and `#[doc(hidden)]` (not part of the consumer API); the bench reaches them via
 // their source-module paths.
-use wacore::voip::e2e_srtp::{crypt_payload, derive_e2e_keys};
+use wacore::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
+use wacore::voip::e2e_srtp::{SrtpKeyMaterial, crypt_payload, derive_e2e_keys};
 use wacore::voip::engine::SequentialTxIds;
 use wacore::voip::h264::{H264Depacketizer, PacketizedAu, packetize_au};
 use wacore::voip::sframe::SframeSession;
@@ -45,8 +46,8 @@ const SAMPLES: usize = 960;
 /// the codec benches stream several frames instead.
 const STREAM: usize = 8;
 
-fn call_key() -> Vec<u8> {
-    (0u8..32).collect()
+fn call_key() -> CallKey {
+    CallKey::from_vec((0u8..32).collect())
 }
 
 /// A 60ms voiced tone (the encoder's LTP path, the realistic steady-state case). `phase` shifts it so
@@ -81,7 +82,7 @@ fn encoded_frame() -> Vec<u8> {
 /// The local send/recv pipeline (self=ours, peer=theirs).
 fn pipeline() -> MediaPipeline {
     MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key(),
+        key_material: SrtpKeyMaterial::Call(&call_key()),
         self_lid: SELF_LID,
         peer_lid: PEER_LID,
         ssrc: SSRC,
@@ -95,7 +96,7 @@ fn pipeline() -> MediaPipeline {
 /// `unprotect_audio` recovers (it encrypts under the key our recv side reads).
 fn peer_pipeline() -> MediaPipeline {
     MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key(),
+        key_material: SrtpKeyMaterial::Call(&call_key()),
         self_lid: PEER_LID,
         peer_lid: SELF_LID,
         ssrc: SSRC,
@@ -114,11 +115,11 @@ fn config_for(self_lid: &str, peer_lid: &str, ssrc: u32, direction: CallDirectio
         call_key: call_key(),
         ssrc,
         audio: wacore::voip::AudioConfig::MLOW_PCM,
-        relay_token: vec![0xAB; 16],
-        auth_token: vec![0xCD; 8],
+        relay_token: RelayToken::from_vec(vec![0xAB; 16]),
+        auth_token: VoipAuthToken::from_vec(vec![0xCD; 8]),
         relay_ip: "203.0.113.7".into(),
         relay_port: 3478,
-        integrity_key: b"relay-key".to_vec(),
+        integrity_key: VoipIntegrityKey::from_vec(b"relay-key".to_vec()),
         warp_mi_tag_len: 4,
         enable_media: true,
         enable_video: false,
@@ -418,7 +419,7 @@ fn video_au_single_nal() -> Vec<u8> {
 
 fn video_pipeline_for(self_lid: &str, peer_lid: &str) -> VideoPipeline {
     VideoPipeline::new(&VideoPipelineParams {
-        call_key: &call_key(),
+        key_material: SrtpKeyMaterial::Call(&call_key()),
         self_lid,
         peer_lid,
         ssrc: VIDEO_SSRC,

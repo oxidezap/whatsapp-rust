@@ -842,7 +842,7 @@ mod tests {
                     .trust()
                     .verify_certificate(
                         &certificate(&root, &server_public, expiry),
-                        &server_public,
+                        &MobileStaticKey::from_bytes(server_public),
                         100
                     )
                     .is_err()

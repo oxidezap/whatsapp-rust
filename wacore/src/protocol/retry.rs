@@ -480,8 +480,10 @@ mod tests {
         let key = KeyPair::generate(&mut rng).public_key;
         let kyber = crate::iq::prekeys::KyberPreKeyNode {
             id: 201,
-            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
-            signature: [9; 64],
+            public: crate::types::byte_roles::KyberPublicKey::from_vec(
+                vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
+            ),
+            signature: crate::types::byte_roles::KyberPreKeySignature::from_bytes([9; 64]),
         };
         let tags = |node: Node| -> Vec<String> {
             node.children()
@@ -496,9 +498,9 @@ mod tests {
             &key,
             2,
             &key,
-            vec![0; 64],
+            SignedPreKeySignature::from_bytes([0; 64]),
             Some(&kyber),
-            Some(vec![1, 2, 3]),
+            Some(DeviceIdentityBytes::from_vec(vec![1, 2, 3])),
         );
         assert_eq!(
             tags(with.clone()),
@@ -515,8 +517,15 @@ mod tests {
             crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(&with.as_node_ref()),
             Some(kyber)
         );
-        let without =
-            build_retry_keys_node_with_device_identity(&key, 1, &key, 2, &key, vec![0; 64], None);
+        let without = build_retry_keys_node_with_device_identity(
+            &key,
+            1,
+            &key,
+            2,
+            &key,
+            SignedPreKeySignature::from_bytes([0; 64]),
+            None,
+        );
         assert_eq!(tags(without), ["type", "identity", "key", "skey"]);
     }
 
@@ -840,15 +849,15 @@ mod tests {
             &prekey.public_key,
             100,
             &signed_prekey.public_key,
-            vec![7u8; 64],
-            vec![9u8; 16],
+            SignedPreKeySignature::from_bytes([7u8; 64]),
+            DeviceIdentityBytes::from_vec(vec![9u8; 16]),
         );
 
         let key_node = keys.get_optional_child("key").expect("<key> child present");
         let parsed_prekey =
             OneTimePreKeyNode::try_from_node(key_node).expect("one-time prekey should parse");
         assert_eq!(
-            parsed_prekey.public_bytes.as_slice(),
+            parsed_prekey.public_bytes.as_bytes(),
             prekey.public_key.public_key_bytes()
         );
 
@@ -858,7 +867,7 @@ mod tests {
         let parsed_skey =
             SignedPreKeyNode::try_from_node(skey_node).expect("signed prekey should parse");
         assert_eq!(
-            parsed_skey.public_bytes.as_slice(),
+            parsed_skey.public_bytes.as_bytes(),
             signed_prekey.public_key.public_key_bytes()
         );
     }
@@ -877,7 +886,7 @@ mod tests {
             &prekey.public_key,
             100,
             &signed_prekey.public_key,
-            vec![7; 64],
+            SignedPreKeySignature::from_bytes([7; 64]),
             None,
         );
         assert!(keys.get_optional_child("device-identity").is_none());

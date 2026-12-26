@@ -586,25 +586,32 @@ mod tests {
     fn for_own_routes_empty_to_remove() {
         // WA Web treats empty bytes as a removal.
         assert!(
-            SetProfilePictureSpec::for_own(Vec::new())
+            SetProfilePictureSpec::for_own(ProfilePictureBytes::from_vec(Vec::new()))
                 .image_data
                 .is_none()
         );
         assert_eq!(
-            SetProfilePictureSpec::for_own(vec![1, 2, 3]).image_data,
-            Some(vec![1, 2, 3])
+            SetProfilePictureSpec::for_own(ProfilePictureBytes::from_vec(vec![1, 2, 3])).image_data,
+            Some(ProfilePictureBytes::from_vec(vec![1, 2, 3]))
         );
     }
 
     #[test]
     fn for_group_routes_empty_to_remove() {
         let group_jid: Jid = "123456789@g.us".parse().unwrap();
-        let removed = SetProfilePictureSpec::for_group(&group_jid, Vec::new());
+        let removed =
+            SetProfilePictureSpec::for_group(&group_jid, ProfilePictureBytes::from_vec(Vec::new()));
         assert!(removed.image_data.is_none());
         assert_eq!(removed.target.as_ref(), Some(&group_jid));
 
-        let set = SetProfilePictureSpec::for_group(&group_jid, vec![1, 2, 3]);
-        assert_eq!(set.image_data, Some(vec![1, 2, 3]));
+        let set = SetProfilePictureSpec::for_group(
+            &group_jid,
+            ProfilePictureBytes::from_vec(vec![1, 2, 3]),
+        );
+        assert_eq!(
+            set.image_data,
+            Some(ProfilePictureBytes::from_vec(vec![1, 2, 3]))
+        );
         assert_eq!(set.target.as_ref(), Some(&group_jid));
     }
 
@@ -891,7 +898,8 @@ mod tests {
     #[test]
     fn test_profile_picture_spec_with_tc_token() {
         let jid: Jid = "1234567890@s.whatsapp.net".parse().unwrap();
-        let spec = ProfilePictureSpec::preview(&jid).with_tc_token(vec![0xCA, 0xFE, 0xBA, 0xBE]);
+        let spec = ProfilePictureSpec::preview(&jid)
+            .with_tc_token(TcToken::from_vec(vec![0xCA, 0xFE, 0xBA, 0xBE]));
 
         let iq = spec.build_iq();
         if let Some(NodeContent::Nodes(nodes)) = &iq.content {
@@ -932,7 +940,8 @@ mod tests {
 
     #[test]
     fn test_set_profile_picture_spec_own() {
-        let spec = SetProfilePictureSpec::set_own(vec![0xFF, 0xD8, 0xFF]);
+        let spec =
+            SetProfilePictureSpec::set_own(ProfilePictureBytes::from_vec(vec![0xFF, 0xD8, 0xFF]));
         let iq = spec.build_iq();
 
         assert_eq!(iq.namespace, "w:profile:picture");
@@ -957,7 +966,10 @@ mod tests {
     #[test]
     fn test_set_profile_picture_spec_group() {
         let group_jid: Jid = "123456789@g.us".parse().unwrap();
-        let spec = SetProfilePictureSpec::set_group(&group_jid, vec![0x89, 0x50, 0x4E]);
+        let spec = SetProfilePictureSpec::set_group(
+            &group_jid,
+            ProfilePictureBytes::from_vec(vec![0x89, 0x50, 0x4E]),
+        );
         let iq = spec.build_iq();
 
         assert_eq!(iq.namespace, "w:profile:picture");
@@ -987,7 +999,7 @@ mod tests {
 
     #[test]
     fn test_set_profile_picture_spec_parse_response() {
-        let spec = SetProfilePictureSpec::set_own(vec![0xFF, 0xD8]);
+        let spec = SetProfilePictureSpec::set_own(ProfilePictureBytes::from_vec(vec![0xFF, 0xD8]));
         let response = NodeBuilder::new("iq")
             .attr("type", "result")
             .children([NodeBuilder::new("picture").attr("id", "987654321").build()])

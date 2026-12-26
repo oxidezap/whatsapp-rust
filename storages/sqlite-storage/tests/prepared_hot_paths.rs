@@ -62,7 +62,7 @@ fn secret(id: &str, expires_at: i64, message_ts: i64, byte: u8) -> MsgSecretEntr
         chat: "15550000001@s.whatsapp.net".into(),
         sender: "15550000002@lid".into(),
         msg_id: id.into(),
-        secret: [byte; 32],
+        secret: wacore::store::traits::MessageSecret::from_bytes([byte; 32]),
         expires_at,
         message_ts,
     }
@@ -116,7 +116,12 @@ async fn token_unique_lookup_round_trips_bound_values_and_device_scope_after_reo
             let store = db.store(device_id);
             for (i, key) in keys.iter().enumerate() {
                 let entry = TcTokenEntry {
-                    token: vec![0, 255, device_id as u8, i as u8],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![
+                        0,
+                        255,
+                        device_id as u8,
+                        i as u8,
+                    ]),
                     token_timestamp: i as i64,
                     sender_timestamp: (i % 2 == 0).then_some(42),
                 };
@@ -129,7 +134,7 @@ async fn token_unique_lookup_round_trips_bound_values_and_device_scope_after_reo
         let store = db.store(device_id);
         for (i, key) in keys.iter().enumerate() {
             let entry = store.get_tc_token(key).await.unwrap().unwrap();
-            assert_eq!(entry.token, [0, 255, device_id as u8, i as u8]);
+            assert_eq!(entry.token.as_slice(), [0, 255, device_id as u8, i as u8]);
             assert_eq!(entry.token_timestamp, i as i64);
             assert_eq!(entry.sender_timestamp, (i % 2 == 0).then_some(42));
         }

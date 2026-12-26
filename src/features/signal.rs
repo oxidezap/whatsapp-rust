@@ -1099,7 +1099,7 @@ mod tests {
             None,
             device.signed_pre_key_id.into(),
             device.signed_pre_key.public_key,
-            device.signed_pre_key_signature.to_vec(),
+            device.signed_pre_key_signature.as_bytes().to_vec(),
             IdentityKey::new(device.identity_key.public_key),
         )
         .unwrap();

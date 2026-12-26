@@ -8280,7 +8280,9 @@ mod inflate_gzip_tests {
     fn gzip_limit_accepts_the_boundary_and_rejects_one_byte_more() {
         assert_eq!(
             super::inflate_gzip_bounded(&gzip(b"12345678"), 8),
-            Some(b"12345678".to_vec())
+            Some(wacore::types::byte_roles::TcToken::from_vec(
+                b"12345678".to_vec()
+            ))
         );
         assert_eq!(super::inflate_gzip_bounded(&gzip(b"123456789"), 8), None);
     }

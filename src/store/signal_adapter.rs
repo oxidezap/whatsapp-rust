@@ -911,7 +911,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetSignedPreKey {
             key_pair,
             id: promoted_id,
-            signature: [0u8; 64],
+            signature: crate::SignedPreKeySignature::from_bytes([0u8; 64]),
             rotation_ms: 0,
         })
         .await;
@@ -1019,7 +1019,7 @@ mod tests {
         pm.process_command(DeviceCommand::SetSignedPreKey {
             key_pair,
             id: promoted_id,
-            signature: [0u8; 64],
+            signature: crate::SignedPreKeySignature::from_bytes([0u8; 64]),
             rotation_ms: 0,
         })
         .await;

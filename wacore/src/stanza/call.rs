@@ -1778,7 +1778,10 @@ mod tests {
         assert_eq!(peer_device.capability, CAPABILITY_OFFER);
         let rd = media.relay.as_ref().expect("the <relay> must be parsed");
         assert_eq!(rd.warp_mi_tag_len, Some(4));
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb]);
+        assert_eq!(
+            rd.relay_tokens[0],
+            crate::types::byte_roles::RelayToken::from_vec(vec![0xaa, 0xbb])
+        );
         assert_eq!(rd.endpoints[0].relay_name, "gru1c02");
     }
 

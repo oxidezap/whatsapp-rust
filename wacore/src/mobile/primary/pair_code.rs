@@ -291,7 +291,7 @@ mod tests {
         bundle.extend_from_slice(&[10; 12]);
         aes_256_gcm_encrypt(&key, &[10; 12], b"", &plaintext, &mut bundle).unwrap();
         assert!(matches!(
-            hello.complete(&bundle, &low_order, &identity),
+            hello.complete(&bundle, &IdentityKeyBytes::from_bytes(low_order), &identity),
             Err(PrimaryLinkError::Authentication)
         ));
     }

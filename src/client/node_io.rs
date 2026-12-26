@@ -4465,9 +4465,9 @@ mod tests {
                 .set_sync_key(
                     &[0, 0, 0, 0, 0, 1],
                     crate::store::traits::AppStateSyncKey {
-                        key_data: vec![7; 32],
-                        fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                            &fingerprint,
+                        key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
+                        fingerprint: crate::AppStateKeyFingerprint::from_vec(
+                            waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                         ),
                         timestamp: 1000,
                     },
@@ -4562,9 +4562,9 @@ mod tests {
             .set_sync_key(
                 &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![7; 32],
-                    fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                        &fingerprint,
+                    key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
+                    fingerprint: crate::AppStateKeyFingerprint::from_vec(
+                        waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                     ),
                     timestamp: 1000,
                 },

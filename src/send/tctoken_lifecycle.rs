@@ -549,7 +549,7 @@ mod tests {
             .put_tc_token(
                 "770000002",
                 &TcTokenEntry {
-                    token: vec![1, 2, 3],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
                     token_timestamp: 1_700_000_000,
                     sender_timestamp: None,
                 },
@@ -561,7 +561,11 @@ mod tests {
         client.record_tc_token_sender_timestamp(&jid).await;
 
         let entry = backend.get_tc_token("770000002").await.unwrap().unwrap();
-        assert_eq!(entry.token, vec![1, 2, 3], "received token is preserved");
+        assert_eq!(
+            entry.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
+            "received token is preserved"
+        );
         assert_eq!(entry.token_timestamp, 1_700_000_000);
         assert!(
             entry.sender_timestamp.is_some(),
@@ -590,7 +594,7 @@ mod tests {
             .put_tc_token(
                 "770000004",
                 &TcTokenEntry {
-                    token: Vec::new(),
+                    token: wacore::types::byte_roles::TcToken::from_vec(Vec::new()),
                     token_timestamp: 0,
                     sender_timestamp: Some(wacore::time::now_secs()),
                 },
@@ -640,7 +644,11 @@ mod tests {
         let sender = wacore::time::now_secs() + 1000;
         // A notification and another successful issuance landed while this IQ was pending.
         backend
-            .store_received_tc_token(&jid.user, b"notification", 6000)
+            .store_received_tc_token(
+                &jid.user,
+                &wacore::types::byte_roles::TcToken::from_vec(b"notification".to_vec()),
+                6000,
+            )
             .await
             .unwrap();
         backend
@@ -653,7 +661,7 @@ mod tests {
         ] {
             let tokens = [ReceivedTcToken {
                 jid: jid.clone(),
-                token: token.to_vec(),
+                token: wacore::types::byte_roles::TcToken::from_vec(token.to_vec()),
                 timestamp,
             }];
             if reissue {
@@ -664,7 +672,7 @@ mod tests {
                 client.store_issued_tc_tokens(&tokens).await;
             }
             let held = backend.get_tc_token(&jid.user).await.unwrap().unwrap();
-            assert_eq!(held.token, expected);
+            assert_eq!(held.token.as_slice(), expected);
             assert_eq!(held.token_timestamp, timestamp.max(6000));
             assert_eq!(held.sender_timestamp, Some(sender));
         }

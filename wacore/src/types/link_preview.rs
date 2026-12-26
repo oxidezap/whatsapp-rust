@@ -382,8 +382,14 @@ mod tests {
         assert_eq!(preview.preview_type, LinkPreviewType::Video);
         let hq = preview.hq_thumbnail.expect("hq present");
         assert!(hq.is_complete());
-        assert_eq!(hq.thumb_hash.as_deref(), Some([0xAB; 32].as_slice()));
-        assert_eq!(hq.enc_thumb_hash.as_deref(), Some([0xCD; 32].as_slice()));
+        assert_eq!(
+            hq.thumb_hash.as_ref().map(|h| h.as_bytes()),
+            Some(&[0xAB; 32])
+        );
+        assert_eq!(
+            hq.enc_thumb_hash.as_ref().map(|h| h.as_bytes()),
+            Some(&[0xCD; 32])
+        );
         assert_eq!(hq.width, Some(800));
         assert_eq!(hq.media_key_timestamp_ms, Some(1_700_000_000_000));
     }

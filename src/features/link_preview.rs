@@ -2362,7 +2362,10 @@ mod tests {
             .expect("fetcher preview");
         assert_eq!(preview.title.as_deref(), Some("Fetched"));
         assert_eq!(
-            preview.jpeg_thumbnail.as_deref(),
+            preview
+                .jpeg_thumbnail
+                .as_ref()
+                .map(|thumb| thumb.as_slice()),
             Some([0xFF, 0xD8].as_slice())
         );
         assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 1);

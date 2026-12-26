@@ -5974,7 +5974,7 @@ mod tests {
         client.patch_device_add(user, &device, None).await;
         let invalid = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(vec![0xff]),
+            signed_bytes: Some(crate::SignedKeyIndexBytes::from_vec(vec![0xff])),
         };
         client.patch_device_add(user, &device, Some(&invalid)).await;
         assert_eq!(
@@ -6917,7 +6917,7 @@ mod tests {
         current_index: u32,
         valid_indexes: Vec<u32>,
         account_type: Option<waproto::whatsapp::ADVEncryptionType>,
-    ) -> Vec<u8> {
+    ) -> wacore::types::byte_roles::SignedKeyIndexBytes {
         crate::test_utils::seed_adv_primary(client, &Jid::pn(user)).await;
         crate::test_utils::seed_adv_primary(client, &Jid::new(user, Server::Hosted)).await;
         let mut details = waproto::whatsapp::ADVKeyIndexList::default();

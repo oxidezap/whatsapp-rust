@@ -776,8 +776,10 @@ mod tests {
         // A re-link: pass a handoff key so the prologue carries the proof.
         let handoff_key = HandoffKey::from_bytes([0x55u8; 32]);
         let assertion = Assertion {
-            assertion_json: br#"{"type":"public-key"}"#.to_vec(),
-            credential_id: b"cred-id".to_vec(),
+            assertion_json: crate::PasskeyAssertionJson::from_vec(
+                br#"{"type":"public-key"}"#.to_vec(),
+            ),
+            credential_id: CredentialId::from_vec(b"cred-id".to_vec()),
         };
 
         let mut session = ShortcakeSession::open(&io, assertion, Some(handoff_key))
@@ -1077,8 +1079,8 @@ mod tests {
     #[test]
     fn prologue_node_wire_shape() {
         let node = build_prologue_node(
-            b"cred-id".to_vec(),
-            b"{\"type\":\"public-key\"}".to_vec(),
+            CredentialId::from_vec(b"cred-id".to_vec()),
+            crate::PasskeyAssertionJson::from_vec(b"{\"type\":\"public-key\"}".to_vec()),
             b"prologue-proto".to_vec(),
             Some(PairingHandoffProof::from_bytes([0x42; 32])),
         );
@@ -1095,7 +1097,12 @@ mod tests {
             Some(&[0x42u8; 32][..])
         );
 
-        let fresh = build_prologue_node(b"c".to_vec(), b"a".to_vec(), b"p".to_vec(), None);
+        let fresh = build_prologue_node(
+            CredentialId::from_vec(b"c".to_vec()),
+            crate::PasskeyAssertionJson::from_vec(b"a".to_vec()),
+            b"p".to_vec(),
+            None,
+        );
         assert!(
             fresh
                 .as_node_ref()

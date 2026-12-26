@@ -1449,7 +1449,10 @@ mod tests {
                 .map(|entry| entry.identity.clone())
         };
         assert_eq!(identity(&short), Some(Err(IdentityKeyUserError::Malformed)));
-        assert_eq!(identity(&ok), Some(Ok([9; 32])));
+        assert_eq!(
+            identity(&ok),
+            Some(Ok(IdentityKeyBytes::from_bytes([9; 32])))
+        );
     }
 
     #[test]
@@ -1602,12 +1605,18 @@ mod tests {
 
         let result = spec.parse_response(&response.as_node_ref()).unwrap();
         assert_eq!(result.reg_id, 12345);
-        assert_eq!(result.identity, vec![0x01; 32]);
+        assert_eq!(result.identity, IdentityKeyBytes::from_bytes([0x01; 32]));
         assert_eq!(result.skey_id, 1);
-        assert_eq!(result.skey_pubkey, vec![0x02; 32]);
-        assert_eq!(result.skey_signature, vec![0x03; 64]);
+        assert_eq!(
+            result.skey_pubkey,
+            Some(SignedPreKeyPublicKey::from_bytes([0x02; 32]))
+        );
+        assert_eq!(
+            result.skey_signature,
+            Some(SignedPreKeySignature::from_bytes([0x03; 64]))
+        );
         assert_eq!(result.prekey_ids, vec![10, 11]);
-        assert_eq!(result.hash, hash_bytes);
+        assert_eq!(result.hash, PreKeyBundleHash::from_vec(hash_bytes));
     }
 
     #[test]
@@ -1625,12 +1634,12 @@ mod tests {
         let pk = |b| PublicKey::from_djb_public_key_bytes(&[b; 32]).unwrap();
 
         let spec = PreKeyUploadSpec::new(
-            12345,                            // registration_id
-            pk(1),                            // identity_key
-            1,                                // signed_pre_key_id
-            pk(2),                            // signed_pre_key_public
-            vec![3u8; 64],                    // signed_pre_key_signature
-            vec![(100, pk(4)), (101, pk(5))], // pre_keys
+            12345,                                        // registration_id
+            pk(1),                                        // identity_key
+            1,                                            // signed_pre_key_id
+            pk(2),                                        // signed_pre_key_public
+            SignedPreKeySignature::from_bytes([3u8; 64]), // signed_pre_key_signature
+            vec![(100, pk(4)), (101, pk(5))],             // pre_keys
         );
         let iq = spec.build_iq();
 
@@ -1663,7 +1672,14 @@ mod tests {
     fn test_prekey_upload_spec_parse_response() {
         let pk = |b| PublicKey::from_djb_public_key_bytes(&[b; 32]).unwrap();
 
-        let spec = PreKeyUploadSpec::new(12345, pk(1), 1, pk(2), vec![3u8; 64], vec![(100, pk(4))]);
+        let spec = PreKeyUploadSpec::new(
+            12345,
+            pk(1),
+            1,
+            pk(2),
+            SignedPreKeySignature::from_bytes([3u8; 64]),
+            vec![(100, pk(4))],
+        );
 
         let response = NodeBuilder::new("iq").attr("type", "result").build();
 
@@ -1692,7 +1708,11 @@ mod tests {
     #[test]
     fn test_signed_prekey_node_round_trip() {
         // Use an ID that fits in 3 bytes (0x00XXXXXX)
-        let original = SignedPreKeyNode::new(0x00345678, vec![1; 32], vec![2; 64]);
+        let original = SignedPreKeyNode::new(
+            0x00345678,
+            SignedPreKeyPublicKey::from_bytes([1; 32]),
+            SignedPreKeySignature::from_bytes([2; 64]),
+        );
         let node = original.clone().into_node();
 
         assert_eq!(node.tag, "skey");
@@ -1705,7 +1725,8 @@ mod tests {
 
     #[test]
     fn test_onetime_prekey_node_round_trip() {
-        let original = OneTimePreKeyNode::new(0xABCDEF, vec![3; 32]);
+        let original =
+            OneTimePreKeyNode::new(0xABCDEF, OneTimePreKeyPublicKey::from_bytes([3; 32]));
         let node = original.clone().into_node();
 
         assert_eq!(node.tag, "key");
@@ -1721,11 +1742,18 @@ mod tests {
         let user_node = PreKeyBundleUserNode {
             jid: jid.clone(),
             registration_id: 12345,
-            identity_key: vec![1; 32],
-            signed_pre_key: SignedPreKeyNode::new(100, vec![2; 32], vec![3; 64]),
-            one_time_pre_key: Some(OneTimePreKeyNode::new(200, vec![4; 32])),
+            identity_key: IdentityKeyBytes::from_bytes([1; 32]),
+            signed_pre_key: SignedPreKeyNode::new(
+                100,
+                SignedPreKeyPublicKey::from_bytes([2; 32]),
+                SignedPreKeySignature::from_bytes([3; 64]),
+            ),
+            one_time_pre_key: Some(OneTimePreKeyNode::new(
+                200,
+                OneTimePreKeyPublicKey::from_bytes([4; 32]),
+            )),
             kyber_pre_key: None,
-            device_identity: Some(vec![5; 128]),
+            device_identity: Some(DeviceIdentityBytes::from_vec(vec![5; 128])),
         };
 
         let node = user_node.into_node();
@@ -1757,11 +1785,18 @@ mod tests {
         let original = PreKeyBundleUserNode {
             jid: jid.clone(),
             registration_id: 12345,
-            identity_key: vec![1; 32],
-            signed_pre_key: SignedPreKeyNode::new(100, vec![2; 32], vec![3; 64]),
-            one_time_pre_key: Some(OneTimePreKeyNode::new(200, vec![4; 32])),
+            identity_key: IdentityKeyBytes::from_bytes([1; 32]),
+            signed_pre_key: SignedPreKeyNode::new(
+                100,
+                SignedPreKeyPublicKey::from_bytes([2; 32]),
+                SignedPreKeySignature::from_bytes([3; 64]),
+            ),
+            one_time_pre_key: Some(OneTimePreKeyNode::new(
+                200,
+                OneTimePreKeyPublicKey::from_bytes([4; 32]),
+            )),
             kyber_pre_key: None,
-            device_identity: Some(vec![5; 128]),
+            device_identity: Some(DeviceIdentityBytes::from_vec(vec![5; 128])),
         };
 
         let node = original.clone().into_node();
@@ -1793,8 +1828,12 @@ mod tests {
         let original = PreKeyBundleUserNode {
             jid: jid.clone(),
             registration_id: 54321,
-            identity_key: vec![9; 32],
-            signed_pre_key: SignedPreKeyNode::new(500, vec![8; 32], vec![7; 64]),
+            identity_key: IdentityKeyBytes::from_bytes([9; 32]),
+            signed_pre_key: SignedPreKeyNode::new(
+                500,
+                SignedPreKeyPublicKey::from_bytes([8; 32]),
+                SignedPreKeySignature::from_bytes([7; 64]),
+            ),
             one_time_pre_key: None,
             kyber_pre_key: None,
             device_identity: None,
@@ -1847,7 +1886,7 @@ mod tests {
             identity.public_key,
             1,
             signed_prekey.public_key,
-            sig.to_vec(),
+            SignedPreKeySignature::from_bytes(sig),
             pre_keys,
         );
 
@@ -1879,7 +1918,11 @@ mod tests {
     #[test]
     fn test_rotate_signed_pre_key_spec_node_shape() {
         let public = PublicKey::from_djb_public_key_bytes(&[0x42; 32]).unwrap();
-        let spec = RotateSignedPreKeySpec::new(0x00AB_CDEF, public, vec![0x11; 64]);
+        let spec = RotateSignedPreKeySpec::new(
+            0x00AB_CDEF,
+            public,
+            SignedPreKeySignature::from_bytes([0x11; 64]),
+        );
         let iq = spec.build_iq();
 
         assert_eq!(iq.namespace, "encrypt");
@@ -1927,8 +1970,11 @@ mod tests {
     fn kyber_entry(id: u32) -> KyberPreKeyNode {
         KyberPreKeyNode {
             id,
-            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
-            signature: [9; 64],
+            public: KyberPublicKey::from_vec(vec![
+                7;
+                crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE
+            ]),
+            signature: KyberPreKeySignature::from_bytes([9; 64]),
         }
     }
 
@@ -1958,7 +2004,11 @@ mod tests {
     #[test]
     fn malformed_kyber_prekey_entries_read_as_absent() {
         let short_key = KyberPreKeyNode {
-            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE - 1],
+            public: KyberPublicKey::from_vec(vec![
+                7;
+                crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE
+                    - 1
+            ]),
             ..kyber_entry(1)
         };
         let reserved_id = kyber_entry(crate::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT);
@@ -2011,7 +2061,7 @@ mod tests {
         let malformed = user(vec![
             kyber_entry(5).to_node("pq"),
             KyberPreKeyNode {
-                public: vec![1; 10],
+                public: KyberPublicKey::from_vec(vec![1; 10]),
                 ..kyber_entry(6)
             }
             .to_node("pqkey"),

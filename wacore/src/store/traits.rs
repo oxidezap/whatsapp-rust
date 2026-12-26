@@ -598,7 +598,7 @@ mod msg_secret_entry_tests {
             &jid("5511987650001@s.whatsapp.net"),
             &jid("5511987650001:33@s.whatsapp.net"),
             "3EB0AABBCCDDEEFF0011",
-            [7u8; 32],
+            crate::types::message_secret::MessageSecret::from_bytes([7u8; 32]),
             0,
             0,
         );
@@ -620,7 +620,7 @@ mod msg_secret_entry_tests {
             &jid("120363021033254949@g.us"),
             &jid("5511987650001:2@s.whatsapp.net"),
             "M1",
-            [0u8; 32],
+            crate::types::message_secret::MessageSecret::from_bytes([0u8; 32]),
             123,
             456,
         );
@@ -640,7 +640,7 @@ mod msg_secret_entry_tests {
             &chat,
             &jid("100000012345678@s.whatsapp.net"),
             "",
-            [0u8; 32],
+            crate::types::message_secret::MessageSecret::from_bytes([0u8; 32]),
             0,
             0,
         );

@@ -171,12 +171,12 @@ mod tests {
         for signature_verified in [true, false] {
             let chain = CachedServerCertChain {
                 intermediate: CachedNoiseCert {
-                    key: [0xAB; 32],
+                    key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAB; 32]),
                     not_before: 1_700_000_000,
                     not_after: 1_900_000_000,
                 },
                 leaf: CachedNoiseCert {
-                    key: [0xCD; 32],
+                    key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCD; 32]),
                     not_before: 1_700_000_500,
                     not_after: 1_899_999_500,
                 },
@@ -210,8 +210,8 @@ mod tests {
     #[test]
     fn app_state_sync_key_roundtrips() {
         let key = AppStateSyncKey {
-            key_data: vec![7u8; 32],
-            fingerprint: vec![9, 8, 7],
+            key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7u8; 32]),
+            fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![9, 8, 7]),
             timestamp: 1_700_000_123,
         };
         let decoded = decode_app_state_sync_key(&encode_app_state_sync_key(&key)).unwrap();

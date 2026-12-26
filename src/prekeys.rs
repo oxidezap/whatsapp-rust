@@ -3341,7 +3341,9 @@ impl Client {
         let identity_bytes = IdentityKeyBytes::from_bytes(
             *device_snapshot.identity_key.public_key.public_key_bytes(),
         );
-        let skey_pub_bytes = device_snapshot.signed_pre_key.public_key.public_key_bytes();
+        let skey_pub_bytes = crate::SignedPreKeyPublicKey::from_bytes(
+            *device_snapshot.signed_pre_key.public_key.public_key_bytes(),
+        );
         let skey_sig_bytes = &device_snapshot.signed_pre_key_signature;
 
         let backend = self
@@ -3363,23 +3365,21 @@ impl Client {
             pq_digest_prekey_records(
                 &*self.runtime,
                 &identity_bytes,
-                skey_pub_bytes,
-                skey_sig_bytes.as_bytes(),
+                &skey_pub_bytes,
+                skey_sig_bytes,
                 &response,
                 loaded,
                 &*backend,
             )
             .await
-            .map(|hash| hash.to_vec())
         } else {
             digest_prekey_records(
-                identity_bytes.as_bytes(),
-                skey_pub_bytes,
-                skey_sig_bytes.as_bytes(),
+                &identity_bytes,
+                &skey_pub_bytes,
+                skey_sig_bytes,
                 &response.prekey_ids,
                 loaded,
             )
-            .map(|hash| hash.to_vec())
         };
         let local_hash = match local_hash {
             Ok(hash) => hash,
@@ -3397,11 +3397,11 @@ impl Client {
             }
         };
 
-        if local_hash.as_slice() != response.hash.as_slice() {
+        if local_hash != response.hash {
             log::warn!(
                 "digestKey: hash mismatch (server={}, local={}), skipping",
                 hex::encode(&response.hash),
-                hex::encode(local_hash)
+                hex::encode(local_hash.as_slice())
             );
             return Ok(());
         }
@@ -3426,12 +3426,12 @@ enum PrekeyDigestError {
 async fn pq_digest_prekey_records(
     runtime: &dyn wacore::runtime::Runtime,
     identity: &IdentityKeyBytes,
-    signed: &[u8; 32],
-    signature: &[u8],
+    signed: &crate::SignedPreKeyPublicKey,
+    signature: &crate::SignedPreKeySignature,
     response: &wacore::iq::prekeys::DigestKeyBundleResponse,
     loaded: Vec<(u32, bytes::Bytes)>,
     backend: &dyn wacore::store::traits::Backend,
-) -> Result<[u8; 32], PrekeyDigestError> {
+) -> Result<crate::PreKeyBundleHash, PrekeyDigestError> {
     use wacore::libsignal::protocol::KyberPreKeyRecord;
 
     async fn kyber(
@@ -3466,9 +3466,18 @@ async fn pq_digest_prekey_records(
     }
     one_time.sort_unstable_by_key(|(id, _)| *id);
 
-    let (identity, signed, signature) = ((*identity).into_bytes(), *signed, signature.to_vec());
+    let (identity, signed, signature) = (*identity, *signed, *signature);
     wacore::runtime::blocking(runtime, move || {
-        let last_resort = last_resort.map(|record| (record.public_key(), *record.signature()));
+        let last_resort = last_resort.map(|record| {
+            (
+                crate::KyberPublicKey::from_vec(record.public_key()),
+                crate::KyberPreKeySignature::from_bytes(*record.signature()),
+            )
+        });
+        let one_time: Vec<crate::KyberPublicKey> = one_time
+            .into_iter()
+            .map(|(_, record)| crate::KyberPublicKey::from_vec(record.public_key()))
+            .collect();
         wacore::prekeys::try_compute_pq_key_bundle_digest(
             &identity,
             &signed,
@@ -3478,20 +3487,20 @@ async fn pq_digest_prekey_records(
                 .map(|public| Ok::<_, PrekeyDigestError>(public.as_ref())),
             last_resort
                 .as_ref()
-                .map(|(public, signature)| (public.as_slice(), signature.as_slice())),
-            one_time.into_iter().map(|(_, record)| record.public_key()),
+                .map(|(public, signature)| (public, signature)),
+            one_time.iter(),
         )
     })
     .await
 }
 
 fn digest_prekey_records(
-    identity: &[u8],
-    signed: &[u8],
-    signature: &[u8],
+    identity: &IdentityKeyBytes,
+    signed: &crate::SignedPreKeyPublicKey,
+    signature: &crate::SignedPreKeySignature,
     requested: &[u32],
     loaded: Vec<(u32, bytes::Bytes)>,
-) -> Result<[u8; 20], PrekeyDigestError> {
+) -> Result<crate::PreKeyBundleHash, PrekeyDigestError> {
     use wacore::prekeys::{extract_prekey_public_key, try_compute_key_bundle_digest};
 
     if requested.len() == loaded.len()
@@ -3567,14 +3576,14 @@ mod digest_record_tests {
 
         let mut response = wacore::iq::prekeys::DigestKeyBundleResponse {
             reg_id: 1,
-            identity: vec![1; 32],
+            identity: IdentityKeyBytes::from_bytes([1; 32]),
             skey_id: 1,
-            skey_pubkey: vec![2; 32],
-            skey_signature: vec![3; 64],
+            skey_pubkey: Some(crate::SignedPreKeyPublicKey::from_bytes([2; 32])),
+            skey_signature: Some(crate::SignedPreKeySignature::from_bytes([3; 64])),
             prekey_ids: vec![2, 1],
             pq_prekey_ids: vec![8, 7],
             pq_last_resort_id: Some(201),
-            hash: vec![0; 32],
+            hash: crate::PreKeyBundleHash::from_vec(vec![0; 32]),
         };
         let loaded = vec![(1, record(1)), (2, record(2))];
         let hash = pq_digest_prekey_records(
@@ -3600,16 +3609,19 @@ mod digest_record_tests {
         expected.update(last_resort.signature());
         expected.update(keys[0].public_key());
         expected.update(keys[1].public_key());
-        assert_eq!(hash, <[u8; 32]>::from(expected.finalize()));
+        assert_eq!(
+            hash,
+            crate::PreKeyBundleHash::from_vec(expected.finalize().to_vec())
+        );
 
         // A one-time id that is our last-resort key does not count as found.
         response.pq_prekey_ids = vec![201];
         assert_eq!(
             pq_digest_prekey_records(
                 &crate::runtime_impl::TokioRuntime,
-                &[1; 32],
-                &[2; 32],
-                &[3; 64],
+                &IdentityKeyBytes::from_bytes([1; 32]),
+                &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+                &crate::SignedPreKeySignature::from_bytes([3; 64]),
                 &response,
                 loaded.clone(),
                 &backend
@@ -3622,9 +3634,9 @@ mod digest_record_tests {
         assert_eq!(
             pq_digest_prekey_records(
                 &crate::runtime_impl::TokioRuntime,
-                &[1; 32],
-                &[2; 32],
-                &[3; 64],
+                &IdentityKeyBytes::from_bytes([1; 32]),
+                &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+                &crate::SignedPreKeySignature::from_bytes([3; 64]),
                 &response,
                 loaded,
                 &backend
@@ -3648,22 +3660,22 @@ mod digest_record_tests {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(probe);
         let response = wacore::iq::prekeys::DigestKeyBundleResponse {
             reg_id: 1,
-            identity: vec![1; 32],
+            identity: IdentityKeyBytes::from_bytes([1; 32]),
             skey_id: 1,
-            skey_pubkey: vec![2; 32],
-            skey_signature: vec![3; 64],
+            skey_pubkey: Some(crate::SignedPreKeyPublicKey::from_bytes([2; 32])),
+            skey_signature: Some(crate::SignedPreKeySignature::from_bytes([3; 64])),
             prekey_ids: vec![2, 1],
             pq_prekey_ids: vec![7],
             pq_last_resort_id: None,
-            hash: vec![0; 32],
+            hash: crate::PreKeyBundleHash::from_vec(vec![0; 32]),
         };
         let loaded = vec![(1, record(1)), (2, record(2))];
         assert_eq!(
             pq_digest_prekey_records(
                 &crate::runtime_impl::TokioRuntime,
-                &[1; 32],
-                &[2; 32],
-                &[3; 64],
+                &IdentityKeyBytes::from_bytes([1; 32]),
+                &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+                &crate::SignedPreKeySignature::from_bytes([3; 64]),
                 &response,
                 loaded.clone(),
                 &*backend,
@@ -3676,9 +3688,9 @@ mod digest_record_tests {
         assert_eq!(
             pq_digest_prekey_records(
                 &crate::runtime_impl::TokioRuntime,
-                &[1; 32],
-                &[2; 32],
-                &[3; 64],
+                &IdentityKeyBytes::from_bytes([1; 32]),
+                &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+                &crate::SignedPreKeySignature::from_bytes([3; 64]),
                 &response,
                 loaded,
                 &*backend,
@@ -3702,10 +3714,20 @@ mod digest_record_tests {
             let public_keys: Vec<_> = expected.into_iter().map(|value| [0x05, value]).collect();
             let keys: Vec<_> = public_keys.iter().map(|key| key.as_slice()).collect();
             assert_eq!(
-                digest_prekey_records(b"identity", b"signed", b"sig", &requested, loaded)
-                    .unwrap()
-                    .as_slice(),
-                wacore::prekeys::compute_key_bundle_digest(b"identity", b"signed", b"sig", &keys)
+                digest_prekey_records(
+                    &IdentityKeyBytes::from_bytes([1; 32]),
+                    &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+                    &crate::SignedPreKeySignature::from_bytes([3; 64]),
+                    &requested,
+                    loaded,
+                )
+                .unwrap(),
+                wacore::prekeys::compute_key_bundle_digest(
+                    &IdentityKeyBytes::from_bytes([1; 32]),
+                    &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+                    &crate::SignedPreKeySignature::from_bytes([3; 64]),
+                    &keys,
+                )
             );
         }
     }
@@ -3713,14 +3735,20 @@ mod digest_record_tests {
     #[test]
     fn rejects_missing_and_malformed_records() {
         assert_eq!(
-            digest_prekey_records(b"", b"", b"", &[1, 2], vec![(1, record(1))]),
+            digest_prekey_records(
+                &IdentityKeyBytes::from_bytes([0; 32]),
+                &crate::SignedPreKeyPublicKey::from_bytes([0; 32]),
+                &crate::SignedPreKeySignature::from_bytes([0; 64]),
+                &[1, 2],
+                vec![(1, record(1))],
+            ),
             Err(PrekeyDigestError::Missing(2))
         );
         assert_eq!(
             digest_prekey_records(
-                b"",
-                b"",
-                b"",
+                &IdentityKeyBytes::from_bytes([0; 32]),
+                &crate::SignedPreKeyPublicKey::from_bytes([0; 32]),
+                &crate::SignedPreKeySignature::from_bytes([0; 64]),
                 &[1],
                 vec![(1, Bytes::from_static(&[0x12, 8]))]
             ),
@@ -3928,9 +3956,10 @@ mod tests {
                 .await
                 .unwrap();
             if valid {
-                let key: [u8; 32] = *account.public_key.public_key_bytes();
+                let key =
+                    crate::IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes());
                 assert_eq!(result.unwrap(), key);
-                assert_eq!(persisted, Some(key));
+                assert_eq!(persisted, Some(key.into_bytes()));
                 let sent_before_warm_lookup = transport.sent_count();
                 assert_eq!(
                     client
@@ -3978,7 +4007,7 @@ mod tests {
             .persistence_manager
             .process_command(DeviceCommand::SetAccount(Some(certificate)))
             .await;
-        let key: [u8; 32] = *account.public_key.public_key_bytes();
+        let key = crate::IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes());
         assert_eq!(
             client
                 .ensure_adv_account_identity(&own.with_device(7))
@@ -4001,7 +4030,7 @@ mod tests {
                 .ensure_adv_account_identity(&own.with_device(7))
                 .await
                 .unwrap()
-                .as_slice(),
+                .as_bytes(),
             replacement.public_key.public_key_bytes()
         );
         client.signal_shutdown_sync();

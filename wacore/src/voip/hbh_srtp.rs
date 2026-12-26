@@ -347,10 +347,10 @@ mod tests {
     #[test]
     fn hbh_sfu_derivation_matches_native_kat() {
         let k = kats();
-        let hbh = hexd(&k, &["inputs", "hbhKey"]);
+        let hbh = HbhKey::from_vec(hexd(&k, &["inputs", "hbhKey"]));
         let uplink_salt = hkdf_sha256(
             &NULL_SALT_32,
-            &hbh[..HBH_SALT_SEED_LEN],
+            &hbh.as_slice()[..HBH_SALT_SEED_LEN],
             HBH_UPLINK_SALT_LABEL.as_bytes(),
             32,
         );
@@ -421,7 +421,7 @@ mod tests {
         use crate::voip::rtcp::{RtcpSenderStats, build_sender_report};
 
         let k = kats();
-        let hbh = hexd(&k, &["inputs", "hbhKey"]);
+        let hbh = HbhKey::from_vec(hexd(&k, &["inputs", "hbhKey"]));
         let uplink = derive_hbh_srtcp_keys_uplink(&hbh).unwrap();
         let downlink = derive_hbh_srtcp_keys_downlink(&hbh).unwrap();
         let rtp = expand_libsrtp_session_keys(&keying_from_hbh_srtcp_key_uplink(&hbh).unwrap());
@@ -461,7 +461,7 @@ mod tests {
         use crate::voip::e2e_srtp::protect_srtcp;
 
         let k = kats();
-        let hbh = hexd(&k, &["inputs", "hbhKey"]);
+        let hbh = HbhKey::from_vec(hexd(&k, &["inputs", "hbhKey"]));
         let plain = hexd(&k, &["rtcp", "senderReport"]);
         let keys = derive_hbh_srtcp_keys_uplink(&hbh).unwrap();
         let protected = protect_srtcp(&keys, 0x1234_5678, 1, &plain);
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn hbh_icm_nonce_and_cipher_match_kat() {
         let k = kats();
-        let hbh = hexd(&k, &["inputs", "hbhKey"]);
+        let hbh = HbhKey::from_vec(hexd(&k, &["inputs", "hbhKey"]));
         let session = expand_libsrtp_session_keys(&keying_from_hbh_srtcp_key_uplink(&hbh).unwrap());
         let ssrc = k["inputs"]["ssrc"].as_u64().unwrap() as u32;
         let seq = k["inputs"]["seq"].as_u64().unwrap();

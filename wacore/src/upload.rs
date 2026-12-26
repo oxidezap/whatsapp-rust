@@ -1219,7 +1219,8 @@ mod tests {
             let sidecar = enc.streaming_sidecar.expect("audio sidecar");
             let expected = naive_sidecar(&enc.data_to_upload, &keys);
             assert_eq!(
-                sidecar, expected,
+                sidecar,
+                StreamingSidecar::from_vec(expected),
                 "sidecar mismatch for plaintext len {len}"
             );
             assert_eq!(
@@ -1245,7 +1246,7 @@ mod tests {
             &[&iv.as_bytes()[..], &enc.data_to_upload[..SIDECAR_CHUNK]].concat(),
         )
         .unwrap();
-        assert_eq!(&sidecar[..SIDECAR_MAC_LEN], &first[..]);
+        assert_eq!(&sidecar.as_slice()[..SIDECAR_MAC_LEN], &first[..]);
     }
 
     /// A video sent by the WhatsApp Android app (a generated test pattern, two

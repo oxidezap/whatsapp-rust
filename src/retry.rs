@@ -6090,7 +6090,7 @@ pub(crate) mod tests {
             Some((prekey_id.into(), prekey)),
             snapshot.signed_pre_key_id.into(),
             snapshot.signed_pre_key.public_key,
-            snapshot.signed_pre_key_signature.to_vec(),
+            snapshot.signed_pre_key_signature.as_bytes().to_vec(),
             wacore::libsignal::protocol::IdentityKey::new(snapshot.identity_key.public_key),
         )
         .unwrap();
@@ -6451,7 +6451,7 @@ pub(crate) mod tests {
                 Some((prekey_id.into(), prekey)),
                 snapshot.signed_pre_key_id.into(),
                 snapshot.signed_pre_key.public_key,
-                snapshot.signed_pre_key_signature.to_vec(),
+                snapshot.signed_pre_key_signature.as_bytes().to_vec(),
                 wacore::libsignal::protocol::IdentityKey::new(snapshot.identity_key.public_key),
             )
             .unwrap();
@@ -9676,9 +9676,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         if blocked_write {
-            raw.put_group_retirement_intent(&key, &[5; 16])
-                .await
-                .unwrap();
+            raw.put_group_retirement_intent(
+                &key,
+                &crate::GroupRetirementToken::from_bytes([5; 16]),
+            )
+            .await
+            .unwrap();
         }
         let _held: Vec<_> = (1..RETRY_TASK_CAPACITY)
             .map(|_| client.try_acquire_retry_task_permit().unwrap())
@@ -9773,9 +9776,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         if recorded {
-            raw.put_group_retirement_intent(&key, &[5; 16])
-                .await
-                .unwrap();
+            raw.put_group_retirement_intent(
+                &key,
+                &crate::GroupRetirementToken::from_bytes([5; 16]),
+            )
+            .await
+            .unwrap();
         }
         tokio::time::pause();
         tokio::time::timeout(
@@ -9819,7 +9825,7 @@ pub(crate) mod tests {
         raw.set_sender_key_status(&key, &[(participant, true)])
             .await
             .unwrap();
-        raw.put_group_retirement_intent(&key, &[5; 16])
+        raw.put_group_retirement_intent(&key, &crate::GroupRetirementToken::from_bytes([5; 16]))
             .await
             .unwrap();
         tokio::time::pause();
@@ -9853,7 +9859,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         backend
-            .put_group_retirement_intent(&key, &[5; 16])
+            .put_group_retirement_intent(&key, &crate::GroupRetirementToken::from_bytes([5; 16]))
             .await
             .unwrap();
         let id = "LAST-SLOT";
@@ -9907,7 +9913,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         backend
-            .put_group_retirement_intent(&key, &[5; 16])
+            .put_group_retirement_intent(&key, &crate::GroupRetirementToken::from_bytes([5; 16]))
             .await
             .unwrap();
         let mut held: Vec<_> = (0..RETRY_TASK_CAPACITY)
@@ -9955,7 +9961,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             backend
-                .put_group_retirement_intent(&key, &[5; 16])
+                .put_group_retirement_intent(
+                    &key,
+                    &crate::GroupRetirementToken::from_bytes([5; 16]),
+                )
                 .await
                 .unwrap();
             drive_group_retry(&client, &group, participant, "RETIRE-PENDING", false).await;
@@ -14167,8 +14176,8 @@ pub(crate) mod tests {
                 &prekey.public_key,
                 100,
                 &signed_prekey.public_key,
-                signature,
-                Vec::new(),
+                crate::SignedPreKeySignature::try_from(signature).unwrap(),
+                crate::DeviceIdentityBytes::from_vec(Vec::new()),
             ),
         ]
     }
@@ -14223,7 +14232,7 @@ pub(crate) mod tests {
                 &prekey.public_key,
                 100,
                 &signed.public_key,
-                signature.to_vec(),
+                crate::SignedPreKeySignature::from_bytes(signature),
                 Some(kyber_node),
                 None,
             );
@@ -14261,7 +14270,7 @@ pub(crate) mod tests {
         );
 
         let mut invalid = kyber;
-        invalid.signature[0] ^= 1;
+        invalid.signature.as_mut_bytes()[0] ^= 1;
         let receipt = receipt_for(&invalid);
         let policy = client
             .process_retry_key_bundle(&receipt.as_node_ref(), &peer, false, false)
@@ -14344,7 +14353,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             client.cached_adv_account_identity(&user).await.unwrap(),
-            Some(*replacement.public_key.public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *replacement.public_key.public_key_bytes()
+            ))
         );
         client.signal_shutdown_sync();
     }
@@ -15016,12 +15027,19 @@ pub(crate) mod tests {
                 NodeBuilder::new("identity")
                     .bytes(identity.to_vec())
                     .build(),
-                OneTimePreKeyNode::new(1, one_time_prekey.public_key.public_key_bytes().to_vec())
-                    .into_node(),
+                OneTimePreKeyNode::new(
+                    1,
+                    crate::OneTimePreKeyPublicKey::from_bytes(
+                        *one_time_prekey.public_key.public_key_bytes(),
+                    ),
+                )
+                .into_node(),
                 SignedPreKeyNode::new(
                     2,
-                    signed_prekey.public_key.public_key_bytes().to_vec(),
-                    prekey_signature.to_vec(),
+                    crate::SignedPreKeyPublicKey::from_bytes(
+                        *signed_prekey.public_key.public_key_bytes(),
+                    ),
+                    crate::SignedPreKeySignature::from_bytes(prekey_signature),
                 )
                 .into_node(),
                 NodeBuilder::new("device-identity")
@@ -15389,13 +15407,17 @@ pub(crate) mod tests {
                                     .build(),
                                 OneTimePreKeyNode::new(
                                     1,
-                                    one_time_prekey.public_key.public_key_bytes().to_vec(),
+                                    crate::OneTimePreKeyPublicKey::from_bytes(
+                                        *one_time_prekey.public_key.public_key_bytes(),
+                                    ),
                                 )
                                 .into_node(),
                                 SignedPreKeyNode::new(
                                     2,
-                                    signed_prekey.public_key.public_key_bytes().to_vec(),
-                                    prekey_signature.to_vec(),
+                                    crate::SignedPreKeyPublicKey::from_bytes(
+                                        *signed_prekey.public_key.public_key_bytes(),
+                                    ),
+                                    crate::SignedPreKeySignature::from_bytes(prekey_signature),
                                 )
                                 .into_node(),
                                 NodeBuilder::new("device-identity")
@@ -15498,8 +15520,10 @@ pub(crate) mod tests {
                     .build(),
                 SignedPreKeyNode::new(
                     100,
-                    signed_prekey.public_key.public_key_bytes().to_vec(),
-                    signed_prekey_signature.to_vec(),
+                    crate::SignedPreKeyPublicKey::from_bytes(
+                        *signed_prekey.public_key.public_key_bytes(),
+                    ),
+                    crate::SignedPreKeySignature::from_bytes(signed_prekey_signature),
                 )
                 .into_node(),
             ])

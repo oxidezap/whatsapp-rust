@@ -686,14 +686,17 @@ mod tests {
 
         let hbh30: Vec<u8> = (0x40u8..0x5e).collect();
         let key16: Vec<u8> = (0x10u8..0x20).collect();
-        assert_eq!(rd.hbh_key.as_deref(), Some(hbh30.as_slice()));
-        assert_eq!(rd.relay_key.as_deref(), Some(key16.as_slice()));
+        assert_eq!(rd.hbh_key, Some(HbhKey::from_vec(hbh30)));
+        assert_eq!(rd.relay_key, Some(RelayKey::from_vec(key16)));
         assert_eq!(rd.warp_mi_tag_len, Some(4));
         assert_eq!(rd.uuid.as_deref(), Some("relay-uuid"));
         assert_eq!(rd.self_pid, Some(11));
         assert_eq!(rd.peer_pid, Some(22));
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb, 0xcc]);
-        assert_eq!(rd.auth_tokens[1], vec![0x11, 0x22]);
+        assert_eq!(
+            rd.relay_tokens[0],
+            RelayToken::from_vec(vec![0xaa, 0xbb, 0xcc])
+        );
+        assert_eq!(rd.auth_tokens[1], VoipAuthToken::from_vec(vec![0x11, 0x22]));
 
         assert_eq!(rd.endpoints.len(), 2);
         let edge = &rd.endpoints[0];
@@ -767,7 +770,7 @@ mod tests {
         // Only token index 0 exists; the preferred (first) endpoint references a missing token, so it
         // is unusable -- selection must skip it for the usable fallback rather than dropping the call.
         let rd = RelayData {
-            relay_tokens: vec![vec![0xAA]],
+            relay_tokens: vec![RelayToken::from_vec(vec![0xAA])],
             endpoints: vec![ep("unusable", 5, "1.2.3.4"), ep("usable", 0, "5.6.7.8")],
             ..RelayData::default()
         };
@@ -793,7 +796,7 @@ mod tests {
         // Only `token id="1"` was provided; parse_indexed_tokens pads index 0 with an empty Vec. The
         // preferred endpoint references that padded slot, so it must be skipped for the real token at 1.
         let rd = RelayData {
-            relay_tokens: vec![Vec::new(), vec![0xAA]],
+            relay_tokens: vec![RelayToken::default(), RelayToken::from_vec(vec![0xAA])],
             endpoints: vec![ep("padded", 0, "1.2.3.4"), ep("real", 1, "5.6.7.8")],
             ..RelayData::default()
         };
@@ -830,8 +833,15 @@ mod tests {
             }
         };
         RelayData {
-            relay_tokens: vec![vec![0xA0], vec![0xA1], vec![0xA2]],
-            auth_tokens: vec![vec![0xB0], vec![0xB1]],
+            relay_tokens: vec![
+                RelayToken::from_vec(vec![0xA0]),
+                RelayToken::from_vec(vec![0xA1]),
+                RelayToken::from_vec(vec![0xA2]),
+            ],
+            auth_tokens: vec![
+                VoipAuthToken::from_vec(vec![0xB0]),
+                VoipAuthToken::from_vec(vec![0xB1]),
+            ],
             endpoints: vec![
                 ep(
                     "fimp3c01",
@@ -986,7 +996,10 @@ mod tests {
         let picked = get_media_relay_endpoint(&rd).unwrap();
         assert_eq!(picked.relay_name, "bom5c01");
         assert_eq!(picked.token_id, 2);
-        assert_eq!(rd.relay_tokens[picked.token_id as usize], vec![0x02; 4]);
+        assert_eq!(
+            rd.relay_tokens[picked.token_id as usize],
+            RelayToken::from_vec(vec![0x02; 4])
+        );
     }
 
     #[test]
@@ -1095,7 +1108,10 @@ mod tests {
             let data = parse_relay_data(&as_ref(&node)).unwrap();
             let selected = get_media_relay_endpoint(&data).unwrap();
             assert_eq!(selected.token_id, 2, "normal={normal}");
-            assert_eq!(data.relay_tokens[selected.token_id as usize], vec![0x22; 4]);
+            assert_eq!(
+                data.relay_tokens[selected.token_id as usize],
+                RelayToken::from_vec(vec![0x22; 4])
+            );
             assert_eq!(
                 get_primary_ipv4_address(selected),
                 Some(("192.0.2.1".into(), 3478))
@@ -1248,7 +1264,7 @@ mod tests {
             .build();
         let rd = parse_relay_data(&as_ref(&node)).unwrap();
         assert!(rd.relay_tokens.len() <= MAX_RELAY_TOKENS);
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb]);
+        assert_eq!(rd.relay_tokens[0], RelayToken::from_vec(vec![0xaa, 0xbb]));
     }
 
     #[test]
@@ -1256,11 +1272,11 @@ mod tests {
         let node = sample_relay();
         let base = parse_relay_data(&as_ref(&node)).unwrap();
         let patch = RelayData {
-            hbh_key: Some(vec![9u8; 30]),
+            hbh_key: Some(HbhKey::from_vec(vec![9u8; 30])),
             ..Default::default()
         };
         let merged = merge_relay_data(base.clone(), patch);
-        assert_eq!(merged.hbh_key, Some(vec![9u8; 30]));
+        assert_eq!(merged.hbh_key, Some(HbhKey::from_vec(vec![9u8; 30])));
         // Untouched fields fall back to base.
         assert_eq!(merged.relay_key, base.relay_key);
         assert_eq!(merged.endpoints.len(), base.endpoints.len());

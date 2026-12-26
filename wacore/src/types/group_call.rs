@@ -520,10 +520,16 @@ mod tests {
             .uuid("relay".to_string())
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
-            .key(vec![1, 2, 3])
-            .hbh_key(vec![4, 5, 6])
-            .tokens(vec![vec![7, 8, 9]])
-            .auth_tokens(vec![vec![10, 11, 12]])
+            .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![
+                1, 2, 3,
+            ]))
+            .hbh_key(crate::types::byte_roles::HbhKey::from_vec(vec![4, 5, 6]))
+            .tokens(vec![crate::types::byte_roles::RelayToken::from_vec(vec![
+                7, 8, 9,
+            ])])
+            .auth_tokens(vec![crate::types::byte_roles::VoipAuthToken::from_vec(
+                vec![10, 11, 12],
+            )])
             .endpoints(Vec::new())
             .build();
         assert!(!relay.key.is_empty());

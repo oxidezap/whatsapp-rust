@@ -674,7 +674,7 @@ mod tests {
             file_sha256: FileSha256::from_bytes([2; 32]),
             file_length: 12345,
             media_key_timestamp: 6789,
-            streaming_sidecar: Some(vec![17; 10]),
+            streaming_sidecar: Some(StreamingSidecar::from_vec(vec![17; 10])),
         };
         for rendered in [format!("{response:?}"), format!("{response:#?}")] {
             assert!(!rendered.contains("synthetic-"), "{rendered}");
@@ -1144,7 +1144,7 @@ mod tests {
             media_key: MediaKey::from_bytes([0u8; 32]),
             file_sha256: FileSha256::from_bytes([0u8; 32]),
             file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
-            streaming_sidecar: Some(vec![1, 2, 3]),
+            streaming_sidecar: Some(StreamingSidecar::from_vec(vec![1, 2, 3])),
         };
 
         let result = upload_media_with_retry(
@@ -1184,7 +1184,13 @@ mod tests {
         assert_eq!(remaining, total - offset);
         assert!(url.contains(&format!("file_offset={offset}")), "url: {url}");
         // Sidecar must survive into the response.
-        assert_eq!(result.streaming_sidecar.as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(
+            result
+                .streaming_sidecar
+                .as_ref()
+                .map(|sidecar| sidecar.as_slice()),
+            Some(&[1u8, 2, 3][..])
+        );
     }
 
     /// `UploadSource` over `Arc<[u8]>` must report the length and re-read the

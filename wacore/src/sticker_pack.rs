@@ -402,12 +402,15 @@ pub struct StickerPack {
 ///
 /// WA Web treats an empty array as an error; so do we.
 pub fn parse_sticker_pack_response(body: &[u8]) -> Result<StickerPack, StickerPackError> {
-    let packs: Vec<StickerPack> =
+    // Only the first pack is used; a malformed entry in a later pack must
+    // not block it, so decode the array shape first and the pack second.
+    let packs: Vec<serde_json::Value> =
         serde_json::from_slice(body).map_err(StickerPackError::InvalidResponse)?;
-    packs
+    let first = packs
         .into_iter()
         .next()
-        .ok_or(StickerPackError::MissingPack)
+        .ok_or(StickerPackError::MissingPack)?;
+    serde_json::from_value(first).map_err(StickerPackError::InvalidResponse)
 }
 
 #[cfg(test)]
@@ -631,9 +634,18 @@ mod tests {
         assert_eq!(pack.stickers.len(), 1);
 
         let item = &pack.stickers[0];
-        assert_eq!(item.media_key.as_deref(), Some(&[1u8; 32][..]));
-        assert_eq!(item.file_hash.as_deref(), Some(&[2u8; 32][..]));
-        assert_eq!(item.enc_file_hash.as_deref(), Some(&[3u8; 32][..]));
+        assert_eq!(
+            item.media_key.as_ref().map(|k| k.as_bytes()),
+            Some(&[1u8; 32])
+        );
+        assert_eq!(
+            item.file_hash.as_ref().map(|k| k.as_bytes()),
+            Some(&[2u8; 32])
+        );
+        assert_eq!(
+            item.enc_file_hash.as_ref().map(|k| k.as_bytes()),
+            Some(&[3u8; 32])
+        );
         assert_eq!(item.file_size, Some(555));
         assert_eq!(item.emojis, vec!["🐱"]);
 
@@ -645,6 +657,20 @@ mod tests {
         assert_eq!(item.file_length(), Some(555));
         assert_eq!(item.app_info(), MediaType::Sticker);
         assert!(item.is_encrypted());
+    }
+
+    #[test]
+    fn parse_sticker_pack_response_rejects_wrong_length_media_key() {
+        // Valid base64, wrong decoded length: strict in the used pack.
+        let body = br#"[{"stickers":[{"media-key":"AQID"}]}]"#;
+        assert!(parse_sticker_pack_response(body).is_err());
+    }
+
+    #[test]
+    fn parse_sticker_pack_response_ignores_malformed_later_pack() {
+        let body = br#"[{"name":"Cats","stickers":[]},{"stickers":[{"media-key":"AQID"}]}]"#;
+        let pack = parse_sticker_pack_response(body).unwrap();
+        assert_eq!(pack.name.as_deref(), Some("Cats"));
     }
 
     #[test]

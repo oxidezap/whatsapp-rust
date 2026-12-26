@@ -4189,7 +4189,7 @@ mod tests {
                 .direction(crate::voip_control::CallDirection::Outgoing)
                 .self_lid("1:0@lid".into())
                 .peer_lid("2:0@lid".into())
-                .call_key(vec![0u8; 32])
+                .call_key(crate::types::byte_roles::CallKey::from_vec(vec![0u8; 32]))
                 .ssrc(1)
                 .audio(
                     crate::voip_control::MediaAudioSpec::builder()
@@ -4197,11 +4197,11 @@ mod tests {
                         .io(crate::voip_control::MediaAudioIo::Pcm)
                         .build(),
                 )
-                .relay_token(vec![])
-                .auth_token(vec![])
+                .relay_token(crate::types::byte_roles::RelayToken::from_vec(vec![]))
+                .auth_token(crate::types::byte_roles::VoipAuthToken::from_vec(vec![]))
                 .relay_ip("127.0.0.1".into())
                 .relay_port(3478)
-                .integrity_key(vec![])
+                .integrity_key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![]))
                 .warp_mi_tag_len(4)
                 .enable_media(false)
                 .enable_video(false)
@@ -4755,8 +4755,14 @@ mod tests {
             .participant_uuid("TEST-PARTICIPANT".to_string())
             .attribute_padding(false)
             .warp_mi_tag_len(4)
-            .key(vec![7; 32])
-            .tokens(vec![vec![9; 16]])
+            .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![
+                7;
+                32
+            ]))
+            .tokens(vec![crate::types::byte_roles::RelayToken::from_vec(vec![
+                9;
+                16
+            ])])
             .endpoints(vec![GroupCallRelayEndpoint {
                 relay_id: 1,
                 token_id: 0,
@@ -5057,7 +5063,9 @@ mod tests {
         let oversized = CallRegistry::new();
         let mut session = incoming("GROUP-CALL-OVERSIZED");
         let mut relay = group_relay(1);
-        relay.tokens = vec![vec![9; MAX_RINGING_GROUP_CALL_BYTES]];
+        relay.tokens = vec![crate::types::byte_roles::RelayToken::from_vec(
+            vec![9; MAX_RINGING_GROUP_CALL_BYTES],
+        )];
         session.group.as_mut().expect("group snapshot").relay = Some(relay);
         assert_eq!(
             oversized.insert_ringing_group_if_inactive(session),
@@ -5078,7 +5086,9 @@ mod tests {
             .expect("group snapshot")
             .transaction_id = 2;
         let mut relay = group_relay(2);
-        relay.tokens = vec![vec![9; MAX_RINGING_GROUP_CALL_BYTES]];
+        relay.tokens = vec![crate::types::byte_roles::RelayToken::from_vec(
+            vec![9; MAX_RINGING_GROUP_CALL_BYTES],
+        )];
         redelivery.group.as_mut().expect("group snapshot").relay = Some(relay);
         assert_eq!(
             growing.insert_ringing_group_if_inactive(redelivery),
@@ -5110,7 +5120,9 @@ mod tests {
             .expect("offer registers");
         let mut unmarked = incoming("GROUP-CALL-UNMARKED");
         let mut relay = group_relay(1);
-        relay.tokens = vec![vec![9; MAX_RINGING_GROUP_CALL_BYTES]];
+        relay.tokens = vec![crate::types::byte_roles::RelayToken::from_vec(
+            vec![9; MAX_RINGING_GROUP_CALL_BYTES],
+        )];
         unmarked.group.as_mut().expect("group snapshot").relay = Some(relay);
         generic.insert_ringing_group(unmarked);
         let mut oversized_update = incoming("GROUP-CALL-GENERIC")
@@ -5118,7 +5130,9 @@ mod tests {
             .expect("group snapshot");
         oversized_update.transaction_id = 2;
         let mut relay = group_relay(2);
-        relay.tokens = vec![vec![9; MAX_RINGING_GROUP_CALL_BYTES]];
+        relay.tokens = vec![crate::types::byte_roles::RelayToken::from_vec(
+            vec![9; MAX_RINGING_GROUP_CALL_BYTES],
+        )];
         oversized_update.relay = Some(relay);
         assert_eq!(
             generic.apply_group_update_if_current(oversized_update, generic_generation),
@@ -5164,7 +5178,9 @@ mod tests {
 
         let mut oversized = group_update(2);
         let mut relay = group_relay(2);
-        relay.tokens = vec![vec![9; MAX_RINGING_GROUP_CALL_BYTES]];
+        relay.tokens = vec![crate::types::byte_roles::RelayToken::from_vec(
+            vec![9; MAX_RINGING_GROUP_CALL_BYTES],
+        )];
         oversized.relay = Some(relay);
         assert_eq!(
             reg.apply_group_update_if_current(oversized, generation),

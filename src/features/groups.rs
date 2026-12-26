@@ -10080,7 +10080,9 @@ mod tests {
         let backend = client.persistence_manager.backend();
         let blob = match *seed {
             VoluntaryAddSeed::Absent => None,
-            VoluntaryAddSeed::Corrupt => Some(b"not-json".to_vec()),
+            VoluntaryAddSeed::Corrupt => Some(wacore::types::byte_roles::TcToken::from_vec(
+                b"not-json".to_vec(),
+            )),
             _ => Some(serde_json::to_vec(&GroupRoutingInfo::new(initial.clone(), *mode)).unwrap()),
         };
         if let Some(blob) = blob {
@@ -15904,7 +15906,7 @@ mod tests {
             .await
             .unwrap();
         backend
-            .put_group_retirement_intent(&key, &[5; 16])
+            .put_group_retirement_intent(&key, &GroupRetirementToken::from_bytes([5; 16]))
             .await
             .unwrap();
         drop(recovery_state::UnconfirmedChange(Some((&client, &group))));

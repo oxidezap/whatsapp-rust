@@ -49,10 +49,10 @@ fn registry() -> GroupMediaRegistry {
     .unwrap()
 }
 
-fn peer_sender(key: &[u8], peer: &Jid) -> MediaPipeline {
+fn peer_sender(key: &crate::types::byte_roles::GroupEpochKey, peer: &Jid) -> MediaPipeline {
     let participant = format_e2e_srtp_participant_id(&peer.to_string());
     MediaPipeline::new(&MediaPipelineParams {
-        key_material: (key).into(),
+        key_material: key.into(),
         self_lid: &participant,
         peer_lid: "100001:1@lid",
         ssrc: derive_wasm_participant_ssrc("CALL", &participant, 0),
@@ -62,10 +62,10 @@ fn peer_sender(key: &[u8], peer: &Jid) -> MediaPipeline {
     .unwrap()
 }
 
-fn peer_video_sender(key: &[u8], peer: &Jid) -> VideoPipeline {
+fn peer_video_sender(key: &crate::types::byte_roles::GroupEpochKey, peer: &Jid) -> VideoPipeline {
     let participant = format_e2e_srtp_participant_id(&peer.to_string());
     VideoPipeline::new(&VideoPipelineParams {
-        key_material: (key).into(),
+        key_material: key.into(),
         self_lid: &peer.to_string(),
         peer_lid: "100001:1@lid",
         ssrc: derive_video_participant_ssrc("CALL", &participant),
@@ -79,7 +79,7 @@ fn peer_video_sender(key: &[u8], peer: &Jid) -> VideoPipeline {
 fn creator_receiver_pid_zero_survives_a_pidless_roster_and_decrypts_media() {
     use crate::voip_control::group::{GroupCallState, GroupStateApply};
 
-    let epoch = [0x42; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let local = Jid::new("100001", Server::Lid).with_device(1);
     let creator = Jid::new("200002", Server::Lid).with_device(2);
     let mut first = update(7, vec![device("100001", 1, 1), device("200002", 2, 0)]);
@@ -96,7 +96,7 @@ fn creator_receiver_pid_zero_survives_a_pidless_roster_and_decrypts_media() {
     )
     .unwrap();
     assert_eq!(
-        media.apply_raw_epoch(7, &epoch).unwrap(),
+        media.apply_raw_epoch(7, epoch.as_slice()).unwrap(),
         GroupEpochApply::Buffered
     );
     assert_eq!(
@@ -144,12 +144,12 @@ fn creator_receiver_pid_zero_survives_a_pidless_roster_and_decrypts_media() {
 
 #[test]
 fn future_epoch_activates_when_roster_arrives_and_routes_by_ssrc() {
-    let epoch = [0x42; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let alice = Jid::new("200002", Server::Lid).with_device(2);
     let bob = Jid::new("300003", Server::Lid).with_device(3);
     let mut registry = registry();
     assert_eq!(
-        registry.apply_raw_epoch(7, &epoch).unwrap(),
+        registry.apply_raw_epoch(7, epoch.as_slice()).unwrap(),
         GroupEpochApply::Buffered
     );
     assert_eq!(
@@ -221,12 +221,17 @@ fn group_audio_reject_dispatches_only_padding_internally() {
 
 #[test]
 fn first_empty_group_roster_removes_the_seeded_direct_peer() {
-    let epoch = [0x42; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let peer = Jid::new("200002", Server::Lid).with_device(2);
     let mut sender = peer_sender(&epoch, &peer);
     let mut registry = registry();
     registry
-        .seed_direct_peer(&epoch, &peer.to_non_ad(), &peer, true)
+        .seed_direct_peer(
+            &CallKey::from_vec(epoch.as_slice().to_vec()),
+            &peer.to_non_ad(),
+            &peer,
+            true,
+        )
         .expect("direct peer");
     assert!(
         registry
@@ -249,12 +254,17 @@ fn first_empty_group_roster_removes_the_seeded_direct_peer() {
 
 #[test]
 fn seeded_direct_peer_keeps_keys_when_adopting_its_first_pid() {
-    let epoch = [0x43; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x43; 32]);
     let peer = Jid::new("200002", Server::Lid).with_device(2);
     let mut sender = peer_sender(&epoch, &peer);
     let mut registry = registry();
     registry
-        .seed_direct_peer(&epoch, &peer.to_non_ad(), &peer, true)
+        .seed_direct_peer(
+            &CallKey::from_vec(epoch.as_slice().to_vec()),
+            &peer.to_non_ad(),
+            &peer,
+            true,
+        )
         .expect("direct peer");
     assert!(
         registry
@@ -370,7 +380,7 @@ fn a_transaction_zero_roster_is_admitted_only_as_the_first() {
 
 #[test]
 fn same_device_receiver_survives_roster_update_and_departure_removes_route() {
-    let epoch = [0x24; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x24; 32]);
     let alice = Jid::new("200002", Server::Lid).with_device(2);
     let mut sender = peer_sender(&epoch, &alice);
     let mut registry = registry();
@@ -380,7 +390,7 @@ fn same_device_receiver_survives_roster_update_and_departure_removes_route() {
             vec![device("100001", 1, 1), device("200002", 2, 2)],
         ))
         .unwrap();
-    registry.apply_raw_epoch(2, &epoch).unwrap();
+    registry.apply_raw_epoch(2, epoch.as_slice()).unwrap();
     let first = sender.protect_audio(&[0x50; 20]);
     assert!(registry.unprotect_audio(&first).is_ok());
 
@@ -472,14 +482,16 @@ fn a_same_transaction_roster_that_only_completes_pids_is_applied() {
 
 #[test]
 fn device_pid_change_rebuilds_its_receive_session() {
-    let epoch = [0x25; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x25; 32]);
     let alice = Jid::new("200002", Server::Lid).with_device(2);
     let participants = vec![device("100001", 1, 1), device("200002", 2, 2)];
     let mut registry = registry();
     registry
         .apply_group_update(&update(1, participants.clone()))
         .expect("initial roster");
-    registry.apply_raw_epoch(1, &epoch).expect("initial epoch");
+    registry
+        .apply_raw_epoch(1, epoch.as_slice())
+        .expect("initial epoch");
 
     let mut first_session = peer_sender(&epoch, &alice);
     assert!(
@@ -505,14 +517,14 @@ fn device_pid_change_rebuilds_its_receive_session() {
 
 #[test]
 fn audio_only_roster_update_disables_retained_video_receiver() {
-    let epoch = [0x35; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x35; 32]);
     let alice = Jid::new("200002", Server::Lid).with_device(2);
     let participants = vec![device("100001", 1, 1), device("200002", 2, 2)];
     let mut registry = registry();
     registry
         .apply_group_update(&update(1, participants.clone()))
         .unwrap();
-    registry.apply_raw_epoch(1, &epoch).unwrap();
+    registry.apply_raw_epoch(1, epoch.as_slice()).unwrap();
     let mut sender = peer_video_sender(&epoch, &alice);
     let access_unit = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
     let initial = sender.protect_video(&access_unit);
@@ -547,14 +559,14 @@ fn audio_only_roster_update_disables_retained_video_receiver() {
 
 #[test]
 fn audio_downgrade_discards_partial_video_access_units() {
-    let epoch = [0x35; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x35; 32]);
     let alice = Jid::new("200002", Server::Lid).with_device(2);
     let participants = vec![device("100001", 1, 1), device("200002", 2, 2)];
     let mut registry = registry();
     registry
         .apply_group_update(&update(1, participants.clone()))
         .unwrap();
-    registry.apply_raw_epoch(1, &epoch).unwrap();
+    registry.apply_raw_epoch(1, epoch.as_slice()).unwrap();
     let mut sender = peer_video_sender(&epoch, &alice);
     let mut fragmented = vec![0, 0, 0, 1, 0x65];
     fragmented.resize(3_005, 0x88);
@@ -651,7 +663,7 @@ fn future_epoch_buffer_preserves_the_nearest_usable_transaction() {
 
 #[test]
 fn video_routes_are_participant_specific_for_multiple_devices() {
-    let epoch = [0x57; 32];
+    let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x57; 32]);
     let alice = Jid::new("200002", Server::Lid).with_device(2);
     let bob = Jid::new("300003", Server::Lid).with_device(3);
     let mut registry = registry();
@@ -665,7 +677,7 @@ fn video_routes_are_participant_specific_for_multiple_devices() {
             ],
         ))
         .unwrap();
-    registry.apply_raw_epoch(1, &epoch).unwrap();
+    registry.apply_raw_epoch(1, epoch.as_slice()).unwrap();
 
     let access_unit = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
     for peer in [&alice, &bob] {

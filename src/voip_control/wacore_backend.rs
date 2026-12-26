@@ -616,7 +616,7 @@ mod tests {
             .direction(CallDirection::Incoming)
             .self_lid("1:0@lid".into())
             .peer_lid("2:0@lid".into())
-            .call_key(vec![0u8; 32])
+            .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
             .ssrc(7)
             .audio(
                 MediaAudioSpec::builder()
@@ -624,11 +624,11 @@ mod tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![1, 2, 3])
-            .auth_token(vec![])
+            .relay_token(crate::RelayToken::from_vec(vec![1, 2, 3]))
+            .auth_token(crate::VoipAuthToken::from_vec(vec![]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(b"key".into())
+            .integrity_key(crate::VoipIntegrityKey::from_vec(b"key".to_vec()))
             .warp_mi_tag_len(4)
             .enable_media(false)
             .enable_video(false)
@@ -830,11 +830,14 @@ mod tests {
     }
 
     /// The media pipeline a remote participant on `device` sends with, under the group epoch.
-    fn participant_audio(device: &str, epoch: &[u8]) -> wacore::voip::session::MediaPipeline {
+    fn participant_audio(
+        device: &str,
+        epoch: &crate::GroupEpochKey,
+    ) -> wacore::voip::session::MediaPipeline {
         use wacore::voip::ssrc;
         let id = ssrc::format_e2e_srtp_participant_id(device);
         wacore::voip::session::MediaPipeline::new(&wacore::voip::session::MediaPipelineParams {
-            call_key: epoch,
+            key_material: wacore::voip::e2e_srtp::SrtpKeyMaterial::GroupEpoch(epoch),
             self_lid: device,
             peer_lid: "1:0@lid",
             ssrc: ssrc::derive_wasm_participant_ssrc("SEAM-1", &id, 0),
@@ -873,9 +876,9 @@ mod tests {
         );
         let mut engine =
             build_engine(spec, tx_ids(), Some(&shared)).expect("a group spec builds an engine");
-        let epoch = [0x42u8; 32];
+        let epoch = crate::GroupEpochKey::from_vec(vec![0x42u8; 32]);
         engine
-            .apply_group_raw_epoch(1, &epoch)
+            .apply_group_raw_epoch(1, epoch.as_slice())
             .expect("install the epoch");
         assert_eq!(codecs.created(), 1, "only the direct path's codec at build");
 
@@ -1275,9 +1278,9 @@ mod tests {
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
             .warp_mi_tag_len(4)
-            .key(b"relay-key".to_vec())
-            .tokens(vec![vec![0x47]])
-            .auth_tokens(vec![vec![0x57]])
+            .key(crate::VoipIntegrityKey::from_vec(b"relay-key".to_vec()))
+            .tokens(vec![crate::RelayToken::from_vec(vec![0x47])])
+            .auth_tokens(vec![crate::VoipAuthToken::from_vec(vec![0x57])])
             .endpoints(vec![
                 GroupCallRelayEndpoint::builder()
                     .relay_id(1)
@@ -1307,7 +1310,7 @@ mod tests {
     #[test]
     fn a_short_call_key_is_refused_without_building() {
         let mut bad = spec();
-        bad.call_key = vec![0u8; 8];
+        bad.call_key = crate::CallKey::from_vec(vec![0u8; 8]);
         assert_eq!(
             build_engine(bad, tx_ids(), None).err(),
             Some(MediaSetupError::BadCallKey)

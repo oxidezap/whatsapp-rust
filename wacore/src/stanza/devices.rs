@@ -509,7 +509,9 @@ mod tests {
         assert_eq!(op.devices[0].key_index, Some(5));
         assert_eq!(
             op.key_index.as_ref().unwrap().signed_bytes,
-            Some(vec![0x01, 0x02, 0x03])
+            Some(crate::types::byte_roles::SignedKeyIndexBytes::from_vec(
+                vec![0x01, 0x02, 0x03]
+            ))
         );
     }
 

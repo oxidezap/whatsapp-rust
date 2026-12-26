@@ -455,7 +455,7 @@ mod tests {
                 noise_key: snapshot.noise_key.clone(),
                 adv_secret_key: snapshot.adv_secret_key,
             },
-            &signed.device_identity,
+            signed.device_identity.as_slice(),
         )
         .unwrap();
         let account = waproto::codec::adv_signed_device_identity_decode(&proof).unwrap();

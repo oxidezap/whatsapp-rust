@@ -130,7 +130,7 @@ mod tests {
         let state = DeviceState {
             identity_key: KeyPair::generate(&mut rng),
             noise_key: KeyPair::generate(&mut rng),
-            adv_secret_key: [7; 32],
+            adv_secret_key: AdvSecretKey::from_bytes([7; 32]),
         };
         let raw = PairUtils::make_qr_data(
             &state.noise_key.public_key,

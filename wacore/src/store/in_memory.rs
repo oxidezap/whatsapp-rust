@@ -3622,11 +3622,11 @@ mod tests {
         use crate::store::{MobileSessionBinding, StoredMobilePlatform};
         let mut device = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![1],
-            Some(vec![2]),
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
+            Some(crate::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![2])),
         )
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
@@ -3643,10 +3643,10 @@ mod tests {
         assert!(fresh.initialize_mobile_device(&device).await.is_err());
         let invalid = InMemoryBackend::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
-            [0; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
+            crate::types::byte_roles::MobileIdentityHash::from_bytes([0; 32]),
             StoredMobilePlatform::Android,
-            vec![1],
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
             None,
         )
         .unwrap();
@@ -4430,12 +4430,12 @@ mod tests {
 
         assert_eq!(backend.group_retirement_intent(jid).await.unwrap(), None);
         backend
-            .put_group_retirement_intent(jid, &[7u8; 16])
+            .put_group_retirement_intent(jid, &GroupRetirementToken::from_bytes([7u8; 16]))
             .await
             .unwrap();
         assert_eq!(
             backend.group_retirement_intent(jid).await.unwrap(),
-            Some([7u8; 16])
+            Some(GroupRetirementToken::from_bytes([7u8; 16]))
         );
         assert_eq!(backend.group_retirement_intent(other).await.unwrap(), None);
 
@@ -4443,24 +4443,24 @@ mod tests {
         backend.delete_group_metadata(jid).await.unwrap();
         assert_eq!(
             backend.group_retirement_intent(jid).await.unwrap(),
-            Some([7u8; 16]),
+            Some(GroupRetirementToken::from_bytes([7u8; 16])),
             "deleting the blob must not clear the intent"
         );
 
         assert!(
             !backend
-                .clear_group_retirement_intent(jid, &[9u8; 16])
+                .clear_group_retirement_intent(jid, &GroupRetirementToken::from_bytes([9u8; 16]))
                 .await
                 .unwrap(),
             "a stale token must not clear a newer intent"
         );
         assert_eq!(
             backend.group_retirement_intent(jid).await.unwrap(),
-            Some([7u8; 16])
+            Some(GroupRetirementToken::from_bytes([7u8; 16]))
         );
         assert!(
             backend
-                .clear_group_retirement_intent(jid, &[7u8; 16])
+                .clear_group_retirement_intent(jid, &GroupRetirementToken::from_bytes([7u8; 16]))
                 .await
                 .unwrap()
         );
@@ -4884,7 +4884,7 @@ mod tests {
     #[tokio::test]
     async fn msg_secret_round_trip() {
         let backend = InMemoryBackend::new();
-        let secret = [7u8; 32];
+        let secret = MessageSecret::from_bytes([7u8; 32]);
         backend
             .put_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1", &secret)
             .await
@@ -4893,7 +4893,7 @@ mod tests {
             .get_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1")
             .await
             .unwrap();
-        assert_eq!(got.as_deref(), Some(&secret[..]));
+        assert_eq!(got, Some(secret.as_bytes().to_vec()));
     }
 
     #[tokio::test]
@@ -4916,19 +4916,39 @@ mod tests {
         // Same sender+msg_id, different chat → independent entries.
         let backend = InMemoryBackend::new();
         backend
-            .put_msg_secret("chatA", "senderX", "M1", &[1u8; 32])
+            .put_msg_secret(
+                "chatA",
+                "senderX",
+                "M1",
+                &MessageSecret::from_bytes([1u8; 32]),
+            )
             .await
             .unwrap();
         backend
-            .put_msg_secret("chatA", "senderX", "M2", &[2u8; 32])
+            .put_msg_secret(
+                "chatA",
+                "senderX",
+                "M2",
+                &MessageSecret::from_bytes([2u8; 32]),
+            )
             .await
             .unwrap();
         backend
-            .put_msg_secret("chatA", "senderY", "M1", &[3u8; 32])
+            .put_msg_secret(
+                "chatA",
+                "senderY",
+                "M1",
+                &MessageSecret::from_bytes([3u8; 32]),
+            )
             .await
             .unwrap();
         backend
-            .put_msg_secret("chatB", "senderX", "M1", &[4u8; 32])
+            .put_msg_secret(
+                "chatB",
+                "senderX",
+                "M1",
+                &MessageSecret::from_bytes([4u8; 32]),
+            )
             .await
             .unwrap();
 
@@ -4975,7 +4995,9 @@ mod tests {
                     chat: "chat".into(),
                     sender: "sender".into(),
                     msg_id: "M1".into(),
-                    secret: [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -4983,7 +5005,9 @@ mod tests {
                     chat: "chat".into(),
                     sender: "sender".into(),
                     msg_id: "M2".into(),
-                    secret: [2u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [2u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -4991,7 +5015,9 @@ mod tests {
                     chat: "chat".into(),
                     sender: "sender".into(),
                     msg_id: "M1".into(),
-                    secret: [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -5044,7 +5070,7 @@ mod tests {
     async fn delete_expired_msg_secrets_removes_only_old_rows() {
         let backend = InMemoryBackend::new();
         backend
-            .put_msg_secret("c", "s", "OLD", &[1u8; 32])
+            .put_msg_secret("c", "s", "OLD", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         // Set a deadline already in the past to simulate an expired row.
@@ -5065,7 +5091,7 @@ mod tests {
         }
         // NEW keeps the default `expires_at = 0` (never), so it survives.
         backend
-            .put_msg_secret("c", "s", "NEW", &[2u8; 32])
+            .put_msg_secret("c", "s", "NEW", &MessageSecret::from_bytes([2u8; 32]))
             .await
             .unwrap();
 
@@ -5106,7 +5132,7 @@ mod tests {
                     &chat,
                     &chat,
                     &format!("m{i:07}"),
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     now + i as i64,
                     now,
                 )])
@@ -5159,7 +5185,7 @@ mod tests {
                 &chat,
                 &chat,
                 &format!("m{i:07}"),
-                [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                 now + i as i64,
                 now,
             )
@@ -5242,7 +5268,9 @@ mod tests {
                                 &chat,
                                 sender,
                                 &id,
-                                [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                                MessageSecret::from_bytes(
+                                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                                ),
                                 deadline,
                                 now,
                             )
@@ -5325,7 +5353,7 @@ mod tests {
                     &chat,
                     sender,
                     &id,
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     // Deadlines fall as the batch goes on, so the row sitting on
                     // a chunk boundary is always among the soonest to expire and
                     // is evicted by the very next trim -- deterministically,
@@ -5381,7 +5409,7 @@ mod tests {
                 &chat,
                 sender,
                 &format!("m{i:07}"),
-                [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                 deadline - i as i64,
                 now,
             )
@@ -5426,7 +5454,7 @@ mod tests {
                     &chat,
                     &chat,
                     &id,
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     expires_at,
                     now,
                 )])
@@ -5469,7 +5497,7 @@ mod tests {
                     &chat,
                     &chat,
                     &format!("m{i:07}"),
-                    [1u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    MessageSecret::from_bytes([1u8; crate::reporting_token::MESSAGE_SECRET_SIZE]),
                     0,
                     0,
                 )])
@@ -5492,11 +5520,11 @@ mod tests {
     async fn msg_secret_overwrite_on_same_key() {
         let backend = InMemoryBackend::new();
         backend
-            .put_msg_secret("chat", "sender", "M", &[1u8; 32])
+            .put_msg_secret("chat", "sender", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         backend
-            .put_msg_secret("chat", "sender", "M", &[9u8; 32])
+            .put_msg_secret("chat", "sender", "M", &MessageSecret::from_bytes([9u8; 32]))
             .await
             .unwrap();
         assert_eq!(
@@ -5527,7 +5555,7 @@ mod tests {
             .put_tc_token(
                 "u1",
                 &TcTokenEntry {
-                    token: vec![7, 8, 9],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![7, 8, 9]),
                     token_timestamp: 2000,
                     sender_timestamp: None,
                 },
@@ -5542,7 +5570,7 @@ mod tests {
         let merged = backend.get_tc_token("u1").await.unwrap().unwrap();
         assert_eq!(
             merged.token,
-            vec![7, 8, 9],
+            crate::types::byte_roles::TcToken::from_vec(vec![7, 8, 9]),
             "touch must not clobber the real token"
         );
         assert_eq!(merged.token_timestamp, 2000);
@@ -5583,12 +5611,19 @@ mod tests {
 
         // Notification stores the real token; the sender bucket must survive.
         backend
-            .store_received_tc_token("u2", &[1, 2, 3], 4000)
+            .store_received_tc_token(
+                "u2",
+                &crate::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
+                4000,
+            )
             .await
             .unwrap();
 
         let entry = backend.get_tc_token("u2").await.unwrap().unwrap();
-        assert_eq!(entry.token, vec![1, 2, 3]);
+        assert_eq!(
+            entry.token,
+            crate::types::byte_roles::TcToken::from_vec(vec![1, 2, 3])
+        );
         assert_eq!(entry.token_timestamp, 4000);
         assert_eq!(
             entry.sender_timestamp,
@@ -5598,7 +5633,11 @@ mod tests {
 
         // No prior entry: sender_timestamp starts unset.
         backend
-            .store_received_tc_token("u3", &[9], 4000)
+            .store_received_tc_token(
+                "u3",
+                &crate::types::byte_roles::TcToken::from_vec(vec![9]),
+                4000,
+            )
             .await
             .unwrap();
         let fresh = backend.get_tc_token("u3").await.unwrap().unwrap();
@@ -5611,27 +5650,46 @@ mod tests {
 
         // First real token at t=5000.
         backend
-            .store_received_tc_token("c", &[1, 1, 1], 5000)
+            .store_received_tc_token(
+                "c",
+                &crate::types::byte_roles::TcToken::from_vec(vec![1, 1, 1]),
+                5000,
+            )
             .await
             .unwrap();
 
         // A stale write (older timestamp) must not clobber the fresher token —
         // this is what lets concurrent history-sync chunks converge lock-free.
         backend
-            .store_received_tc_token("c", &[2, 2, 2], 3000)
+            .store_received_tc_token(
+                "c",
+                &crate::types::byte_roles::TcToken::from_vec(vec![2, 2, 2]),
+                3000,
+            )
             .await
             .unwrap();
         let e = backend.get_tc_token("c").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![1, 1, 1], "older write must not overwrite");
+        assert_eq!(
+            e.token,
+            crate::types::byte_roles::TcToken::from_vec(vec![1, 1, 1]),
+            "older write must not overwrite"
+        );
         assert_eq!(e.token_timestamp, 5000);
 
         // A newer write wins.
         backend
-            .store_received_tc_token("c", &[3, 3, 3], 7000)
+            .store_received_tc_token(
+                "c",
+                &crate::types::byte_roles::TcToken::from_vec(vec![3, 3, 3]),
+                7000,
+            )
             .await
             .unwrap();
         let e = backend.get_tc_token("c").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![3, 3, 3]);
+        assert_eq!(
+            e.token,
+            crate::types::byte_roles::TcToken::from_vec(vec![3, 3, 3])
+        );
         assert_eq!(e.token_timestamp, 7000);
 
         // A byte-less placeholder (sender epoch t=9000) never blocks a real token,
@@ -5641,13 +5699,17 @@ mod tests {
             .await
             .unwrap();
         backend
-            .store_received_tc_token("p", &[4, 4, 4], 6000)
+            .store_received_tc_token(
+                "p",
+                &crate::types::byte_roles::TcToken::from_vec(vec![4, 4, 4]),
+                6000,
+            )
             .await
             .unwrap();
         let e = backend.get_tc_token("p").await.unwrap().unwrap();
         assert_eq!(
             e.token,
-            vec![4, 4, 4],
+            crate::types::byte_roles::TcToken::from_vec(vec![4, 4, 4]),
             "placeholder must accept first real token"
         );
         assert_eq!(e.token_timestamp, 6000);
@@ -5674,7 +5736,7 @@ mod tests {
             .put_tc_token(
                 "expired_tok_live_sender",
                 &TcTokenEntry {
-                    token: vec![1],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![1]),
                     token_timestamp: 1,
                     sender_timestamp: Some(2500),
                 },
@@ -5686,7 +5748,7 @@ mod tests {
             .put_tc_token(
                 "orphan_expired",
                 &TcTokenEntry {
-                    token: vec![2],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![2]),
                     token_timestamp: 1,
                     sender_timestamp: None,
                 },
@@ -5698,7 +5760,7 @@ mod tests {
             .put_tc_token(
                 "fresh_tok",
                 &TcTokenEntry {
-                    token: vec![3],
+                    token: crate::types::byte_roles::TcToken::from_vec(vec![3]),
                     token_timestamp: 5000,
                     sender_timestamp: None,
                 },
@@ -5794,7 +5856,9 @@ mod tests {
                     chat: chat_for(i),
                     sender: chat_for(i),
                     msg_id: format!("m{i:04}").into(),
-                    secret: [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [9u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 })
@@ -6147,7 +6211,7 @@ mod tests {
                 &bot.parse().unwrap(),
                 &sender.parse().unwrap(),
                 "PROMPT-MSG-1",
-                [0x99; 32],
+                MessageSecret::from_bytes([0x99; 32]),
                 1_900_000_000,
                 100,
             )])
@@ -6372,11 +6436,11 @@ mod tests {
         use crate::store::{MobileSessionBinding, StoredMobilePlatform};
         let mut device = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![1],
-            Some(vec![2]),
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
+            Some(crate::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![2])),
         )
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
@@ -6399,11 +6463,11 @@ mod tests {
 
         let mut device = Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            crate::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![1],
-            Some(vec![2]),
+            crate::types::byte_roles::MobileRegistrationContext::from_vec(vec![1]),
+            Some(crate::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![2])),
         )
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));

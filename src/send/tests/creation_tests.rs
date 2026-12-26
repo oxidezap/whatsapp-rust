@@ -64,7 +64,7 @@ async fn check_poll(client: &Arc<Client>, created: &CreatedPoll, group: bool) ->
         .decrypt_vote(cipher, &reference, created.creator())
         .await
         .unwrap();
-    assert_eq!(hashes, vec![compute_option_hash("Yes").to_vec()]);
+    assert_eq!(hashes, vec![compute_option_hash("Yes").as_bytes().to_vec()]);
     assert!(
         client
             .polls()
@@ -429,7 +429,7 @@ async fn poll_vote_reference_sender_is_not_the_crypto_creator() {
         .decrypt_vote(ciphertext, &target, created.creator())
         .await
         .unwrap();
-    assert_eq!(hashes, vec![compute_option_hash("Yes").to_vec()]);
+    assert_eq!(hashes, vec![compute_option_hash("Yes").as_bytes().to_vec()]);
     assert!(
         wacore::poll::decrypt_poll_vote_with_secret(
             ciphertext,
@@ -483,7 +483,7 @@ async fn bot_creation_requires_known_crypto_namespace_not_a_pn_fallback() {
         "ordinary send does not claim creation metadata"
     );
     let pn = client.pn().unwrap().to_non_ad_string();
-    let hashes = [compute_option_hash("Yes").to_vec()];
+    let hashes = [compute_option_hash("Yes").as_bytes().to_vec()];
     let (payload, iv) = wacore::poll::encrypt_poll_vote_with_secret(
         &hashes,
         created.secret().as_bytes(),

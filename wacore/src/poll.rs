@@ -357,7 +357,7 @@ mod tests {
         let h3 = compute_option_hash("Option B");
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
-        assert_eq!(h1.len(), 32);
+        assert_eq!(h1.as_bytes().len(), 32);
     }
 
     #[test]
@@ -370,8 +370,8 @@ mod tests {
         let voter = "voter@s.whatsapp.net";
 
         let hashes = vec![
-            compute_option_hash("Yes").to_vec(),
-            compute_option_hash("No").to_vec(),
+            compute_option_hash("Yes").as_bytes().to_vec(),
+            compute_option_hash("No").as_bytes().to_vec(),
         ];
 
         let (enc, iv) =
@@ -434,8 +434,8 @@ mod tests {
         use waproto::protobuf::Message;
 
         let hashes = vec![
-            compute_option_hash("Yes").to_vec(),
-            compute_option_hash("No").to_vec(),
+            compute_option_hash("Yes").as_bytes().to_vec(),
+            compute_option_hash("No").as_bytes().to_vec(),
         ];
         let vote_msg = {
             let mut proto_ = waproto::whatsapp::message::PollVoteMessage::default();
@@ -453,7 +453,7 @@ mod tests {
         let creator = "creator@s.whatsapp.net";
         let voter = "voter@s.whatsapp.net";
 
-        let hashes = vec![compute_option_hash("Yes").to_vec()];
+        let hashes = vec![compute_option_hash("Yes").as_bytes().to_vec()];
         let (enc, iv) =
             encrypt_poll_vote_with_secret(&hashes, &secret, stanza_id, creator, voter).unwrap();
 
@@ -466,7 +466,7 @@ mod tests {
     fn wrong_voter_fails() {
         let secret = [0xEFu8; 32];
         let (enc, iv) = encrypt_poll_vote_with_secret(
-            &[compute_option_hash("Yes").to_vec()],
+            &[compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             "id",
             "c@s.whatsapp.net",
@@ -497,7 +497,7 @@ mod tests {
         let creator_pn = "5511999999999@s.whatsapp.net";
         let voter_pn = "5511888888888@s.whatsapp.net";
         let (enc, iv) = encrypt_poll_vote_with_secret(
-            &[compute_option_hash("Yes").to_vec()],
+            &[compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             stanza_id,
             creator_pn,
@@ -526,7 +526,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(out, vec![compute_option_hash("Yes").to_vec()]);
+        assert_eq!(out, vec![compute_option_hash("Yes").as_bytes().to_vec()]);
     }
 
     #[test]
@@ -537,7 +537,7 @@ mod tests {
         let voter_pn = "5511888888888@s.whatsapp.net";
         let expected = compute_option_hash("Yes");
         let (enc, iv) = encrypt_poll_vote_with_secret(
-            &[expected.to_vec()],
+            &[expected.as_bytes().to_vec()],
             &secret,
             stanza_id,
             creator_pn,
@@ -559,7 +559,7 @@ mod tests {
                 poll_creator_jid: creator_pn,
                 voter_jid: voter_pn,
             }),
-            |hash| visited.push(<[u8; 32]>::try_from(hash).unwrap()),
+            |hash| visited.push(PollOptionHash::try_from(hash).unwrap()),
         )
         .unwrap();
 
@@ -573,7 +573,7 @@ mod tests {
         let creator = "c@s.whatsapp.net";
         let voter = "v@s.whatsapp.net";
         let (enc, iv) = encrypt_poll_vote_with_secret(
-            &[compute_option_hash("A").to_vec()],
+            &[compute_option_hash("A").as_bytes().to_vec()],
             &secret,
             stanza_id,
             creator,
@@ -599,7 +599,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(out, vec![compute_option_hash("A").to_vec()]);
+        assert_eq!(out, vec![compute_option_hash("A").as_bytes().to_vec()]);
     }
 
     #[test]
@@ -607,7 +607,7 @@ mod tests {
         let secret = [0x55u8; 32];
         let stanza_id = "id";
         let (enc, iv) = encrypt_poll_vote_with_secret(
-            &[compute_option_hash("A").to_vec()],
+            &[compute_option_hash("A").as_bytes().to_vec()],
             &secret,
             stanza_id,
             "c@s.whatsapp.net",
@@ -641,7 +641,7 @@ mod tests {
     fn fallback_none_propagates_primary_error() {
         let secret = [0x66u8; 32];
         let (enc, iv) = encrypt_poll_vote_with_secret(
-            &[compute_option_hash("A").to_vec()],
+            &[compute_option_hash("A").as_bytes().to_vec()],
             &secret,
             "id",
             "c@s.whatsapp.net",

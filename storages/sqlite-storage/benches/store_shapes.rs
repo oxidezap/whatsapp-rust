@@ -500,7 +500,9 @@ fn secret_entry(id: u64) -> MsgSecretEntry {
         chat: Arc::from(format!("1904555{:04}@s.whatsapp.net", id % 10_000).as_str()),
         sender: Arc::from("100000000000002@lid"),
         msg_id: Arc::from(format!("MSG{id:016X}").as_str()),
-        secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+        secret: wacore::store::traits::MessageSecret::from_bytes(
+            [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+        ),
         expires_at: 0,
         message_ts: 1_700_000_000,
     }

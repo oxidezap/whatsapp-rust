@@ -5571,7 +5571,9 @@ mod tests {
         let p1 = GroupParticipantOptions {
             jid: "1234567890@s.whatsapp.net".parse().unwrap(),
             phone_number: None,
-            privacy: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            privacy: Some(crate::types::byte_roles::TcToken::from_vec(vec![
+                0xDE, 0xAD, 0xBE, 0xEF,
+            ])),
         };
         let spec = AddParticipantsIq::with_options(&group, vec![p1]);
         let iq = spec.build_iq();

@@ -271,7 +271,9 @@ impl DirectCallHost for Host {
             direct::disconnect(self);
             self.connected.store(true, Ordering::Release);
         }
-        Ok(Some(vec![0x31, 0x32]))
+        Ok(Some(wacore::types::byte_roles::TcToken::from_vec(vec![
+            0x31, 0x32,
+        ])))
     }
     async fn issue_token(&self, _peer: &Jid) {}
     async fn send_node(&self, node: Node) -> Result<(), CallError> {
@@ -638,7 +640,7 @@ async fn incoming_decrypts_through_host_and_opens_the_same_neutral_backend() {
     {
         let opened = host.backend.opened.lock().unwrap();
         assert_eq!(opened.len(), 1);
-        assert_eq!(opened[0].call_key, [0x55; 32]);
+        assert_eq!(opened[0].call_key, crate::CallKey::from_vec(vec![0x55; 32]));
         assert_eq!(opened[0].direction, CallDirection::Incoming);
     }
     assert!(handle.media_connected());

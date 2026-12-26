@@ -3563,12 +3563,17 @@ mod tests {
     /// them, each in the history IQ's shape.
     #[tokio::test]
     async fn a_live_update_carries_poll_tallies_and_forwards() {
-        let hashes = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let hashes = [
+            crate::PollOptionHash::from_bytes([1u8; 32]),
+            crate::PollOptionHash::from_bytes([2u8; 32]),
+            crate::PollOptionHash::from_bytes([3u8; 32]),
+            crate::PollOptionHash::from_bytes([4u8; 32]),
+        ];
         let counts = [183_189u64, 179_386, 392_787, 225_555];
         let votes = hashes.iter().zip(counts).map(|(hash, count)| {
             NodeBuilder::new("vote")
                 .attr("count", count)
-                .bytes(hash.as_slice())
+                .bytes(hash.as_bytes().as_slice())
                 .build()
         });
         let reactions = || {

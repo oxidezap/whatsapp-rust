@@ -2431,14 +2431,16 @@ mod tests {
             direction: CallDirection::Incoming,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "222222222222222:0@lid".into(),
-            call_key: (0u8..32).collect(),
+            call_key: crate::types::byte_roles::CallKey::from_vec((0u8..32).collect()),
             ssrc: 0x5741_0001,
             audio: crate::voip::AudioConfig::MLOW_PCM,
-            relay_token: vec![0xAB; 16],
-            auth_token: vec![0xCD; 8],
+            relay_token: crate::types::byte_roles::RelayToken::from_vec(vec![0xAB; 16]),
+            auth_token: crate::types::byte_roles::VoipAuthToken::from_vec(vec![0xCD; 8]),
             relay_ip: "203.0.113.7".into(),
             relay_port: 3478,
-            integrity_key: b"relay-key".to_vec(),
+            integrity_key: crate::types::byte_roles::VoipIntegrityKey::from_vec(
+                b"relay-key".to_vec(),
+            ),
             warp_mi_tag_len: 4,
             enable_media: true,
             enable_video: false,
@@ -2454,9 +2456,15 @@ mod tests {
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
             .warp_mi_tag_len(4)
-            .key(b"relay-key".to_vec())
-            .tokens(vec![vec![0x47]])
-            .auth_tokens(vec![vec![0x57]])
+            .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(
+                b"relay-key".to_vec(),
+            ))
+            .tokens(vec![crate::types::byte_roles::RelayToken::from_vec(vec![
+                0x47,
+            ])])
+            .auth_tokens(vec![crate::types::byte_roles::VoipAuthToken::from_vec(
+                vec![0x57],
+            )])
             .endpoints(vec![GroupCallRelayEndpoint {
                 relay_id: 1,
                 token_id: 0,

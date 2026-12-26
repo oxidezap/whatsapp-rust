@@ -9,7 +9,7 @@ fn fixture(
     account: &KeyPair,
     hosted: bool,
     correct_prefix: bool,
-) -> (Vec<EncPayload>, Vec<u8>, [u8; 32]) {
+) -> (Vec<EncPayload>, Vec<u8>, IdentityKeyBytes) {
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let identity = IdentityKey::new(device.public_key);
     let inner = SignalMessage::new(
@@ -59,7 +59,7 @@ fn fixture(
             diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }],
         certificate,
-        *device.public_key.public_key_bytes(),
+        IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes()),
     )
 }
 
@@ -143,7 +143,10 @@ async fn hosted_own_adv_uses_paired_anchor_without_iq_or_signal_namespace_change
                     .is_none()
             );
             // A known device remains keyed by its original Signal namespace.
-            client.signal_cache.put_identity(&original, &identity).await;
+            client
+                .signal_cache
+                .put_identity(&original, identity.as_bytes())
+                .await;
             assert!(
                 client
                     .validate_incoming_companion_identity(&sender, None, &identity)
@@ -362,7 +365,9 @@ async fn hosted_receive_rechecks_the_ordinary_anchor_after_rotation() {
         );
         assert_eq!(
             client.cached_adv_account_identity(&sender).await.unwrap(),
-            Some(*replacement.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *replacement.public_key.public_key_bytes()
+            ))
         );
         assert!(
             client

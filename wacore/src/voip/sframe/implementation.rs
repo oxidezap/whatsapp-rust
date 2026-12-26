@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn participant_key_and_label_match_kat() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let peer_id = format_sframe_participant_id(k["inputs"]["peerLid"].as_str().unwrap());
         assert_eq!(peer_id, k["sframe"]["participantPeerId"].as_str().unwrap());
         assert_eq!(
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn encrypt_matches_kat() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         // The KAT captures encrypt with encryptKey = peerKey[0:16] at a fixed counter of 5,
         // so seed tx_counter to 5 and encrypt once.
         let mut s = SframeSession::new(
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn encrypt_decrypt_round_trip() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         // Sender encrypts for the peer; the peer (self/peer swapped) decrypts.
         let self_lid = k["inputs"]["selfLid"].as_str().unwrap();
         let peer_lid = k["inputs"]["peerLid"].as_str().unwrap();
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn wrong_key_does_not_forge_plaintext() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let self_lid = k["inputs"]["selfLid"].as_str().unwrap();
         let peer_lid = k["inputs"]["peerLid"].as_str().unwrap();
         let mut sender = SframeSession::new(&call_key, self_lid, peer_lid).unwrap();
@@ -377,7 +377,7 @@ mod tests {
         let frame = sender.encrypt(&payload);
         // Receiver with a DIFFERENT callKey → wrong decrypt key.
         let mut other = call_key.clone();
-        other[0] ^= 0xff;
+        other.as_mut_slice()[0] ^= 0xff;
         let receiver = SframeSession::new(&other, peer_lid, self_lid).unwrap();
         // GCM auth rejects → fail-closed (never a forged Decrypted plaintext), and reported as the
         // authentication failure it is rather than as a peer that simply does not wrap.
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn plain_opus_passes_through_unchanged() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let self_lid = k["inputs"]["selfLid"].as_str().unwrap();
         let peer_lid = k["inputs"]["peerLid"].as_str().unwrap();
         let receiver = SframeSession::new(&call_key, self_lid, peer_lid).unwrap();
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn plaintext_frame_with_stray_trailing_bytes_is_not_auth_failed() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let self_lid = k["inputs"]["selfLid"].as_str().unwrap();
         let peer_lid = k["inputs"]["peerLid"].as_str().unwrap();
         let receiver = SframeSession::new(&call_key, peer_lid, self_lid).unwrap();
@@ -495,7 +495,7 @@ mod tests {
         // The untrusted recv entry points (decrypt + the trailing-header parse) must never panic --
         // on any prefix of a real frame or on arbitrary garbage -- and fail closed (Plaintext/None).
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let self_lid = k["inputs"]["selfLid"].as_str().unwrap();
         let peer_lid = k["inputs"]["peerLid"].as_str().unwrap();
         let mut sender = SframeSession::new(&call_key, self_lid, peer_lid).unwrap();

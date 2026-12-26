@@ -144,7 +144,9 @@ fn rust_offer() -> Node {
             ciphertext: vec![0x42; 32],
             enc_type: "pkmsg".to_string(),
         }],
-        privacy_token: Some(&TC_TOKEN),
+        privacy_token: Some(&wacore::types::byte_roles::TcToken::from_vec(
+            TC_TOKEN.to_vec(),
+        )),
         capability: Some(&[0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x5b]),
         device_identity: None,
         id: Some("1"),

@@ -347,7 +347,7 @@ mod tests {
             file_sha256: FileSha256::from_bytes([3u8; 32]),
             file_length: 4096,
             media_key_timestamp: 1_700_000_000,
-            streaming_sidecar: Some(vec![9, 9, 9]),
+            streaming_sidecar: Some(crate::StreamingSidecar::from_vec(vec![9, 9, 9])),
         }
     }
 

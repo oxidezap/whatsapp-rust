@@ -216,7 +216,7 @@ macro_rules! forward_domains {
                 ..existing
             },
             None => TcTokenEntry {
-                token: Vec::new(),
+                token: wacore::types::byte_roles::TcToken::from_vec(Vec::new()),
                 token_timestamp: sender_timestamp,
                 sender_timestamp: Some(sender_timestamp),
             },
@@ -225,7 +225,7 @@ macro_rules! forward_domains {
                 })
             }
             fn store_received_tc_token<'s, 'a, 'b, 'async_trait>(
-                &'s self, jid: &'a str, token: &'b [u8], token_timestamp: i64,
+                &'s self, jid: &'a str, token: &'b wacore::types::byte_roles::TcToken, token_timestamp: i64,
             ) -> BoxFuture<'async_trait, Result<()>>
             where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, Self: 'async_trait {
                 Box::pin(async move {
@@ -246,7 +246,7 @@ macro_rules! forward_domains {
         self.put_tc_token(
             jid,
             &TcTokenEntry {
-                token: token.to_vec(),
+                token: token.clone(),
                 token_timestamp,
                 sender_timestamp,
             },
@@ -308,7 +308,7 @@ macro_rules! forward_domains {
         }
         impl MsgSecretStore for $owner {
             forward_methods! {
-                fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecretBytes) -> Result<()>;
+                fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecret) -> Result<()>;
                 fn put_msg_secrets<'s>(this: &'s Self, entries: Vec<MsgSecretEntry>) -> Result<usize>;
                 fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
                 fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;
@@ -342,7 +342,11 @@ async fn legacy_sender_write_loses_concurrent_real_token() {
     let mut sender = Box::pin(p.touch_tc_token_sender_timestamp("100001@lid", 5000));
     assert!(futures::poll!(sender.as_mut()).is_pending());
     p.backend
-        .store_received_tc_token("100001@lid", b"real", 4000)
+        .store_received_tc_token(
+            "100001@lid",
+            &wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec()),
+            4000,
+        )
         .await
         .unwrap();
     p.resume_tx.send(()).await.unwrap();
@@ -359,7 +363,8 @@ async fn legacy_sender_write_loses_concurrent_real_token() {
 async fn legacy_received_write_loses_concurrent_sender_timestamp() {
     let p = Probe::new();
     p.park_read.store(true, Ordering::SeqCst);
-    let mut received = Box::pin(p.store_received_tc_token("100001@lid", b"real", 4000));
+    let token = wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec());
+    let mut received = Box::pin(p.store_received_tc_token("100001@lid", &token, 4000));
     assert!(futures::poll!(received.as_mut()).is_pending());
     p.backend
         .touch_tc_token_sender_timestamp("100001@lid", 5000)
@@ -368,7 +373,7 @@ async fn legacy_received_write_loses_concurrent_sender_timestamp() {
     p.resume_tx.send(()).await.unwrap();
     received.await.unwrap();
     let row = p.backend.get_tc_token("100001@lid").await.unwrap().unwrap();
-    assert_eq!(row.token, b"real");
+    assert_eq!(row.token.as_slice(), b"real");
     assert_eq!(
         row.sender_timestamp, None,
         "reproduces loss of confirmed issuance"
@@ -379,16 +384,25 @@ async fn legacy_received_write_loses_concurrent_sender_timestamp() {
 async fn legacy_received_write_regresses_newer_token() {
     let p = Probe::new();
     p.park_read.store(true, Ordering::SeqCst);
-    let mut stale = Box::pin(p.store_received_tc_token("100001@lid", b"old", 3000));
+    let token = wacore::types::byte_roles::TcToken::from_vec(b"old".to_vec());
+    let mut stale = Box::pin(p.store_received_tc_token("100001@lid", &token, 3000));
     assert!(futures::poll!(stale.as_mut()).is_pending());
     p.backend
-        .store_received_tc_token("100001@lid", b"new", 6000)
+        .store_received_tc_token(
+            "100001@lid",
+            &wacore::types::byte_roles::TcToken::from_vec(b"new".to_vec()),
+            6000,
+        )
         .await
         .unwrap();
     p.resume_tx.send(()).await.unwrap();
     stale.await.unwrap();
     let row = p.backend.get_tc_token("100001@lid").await.unwrap().unwrap();
-    assert_eq!(row.token, b"old", "reproduces violation of newer-wins");
+    assert_eq!(
+        row.token.as_slice(),
+        b"old",
+        "reproduces violation of newer-wins"
+    );
     assert_eq!(row.token_timestamp, 3000);
 }
 
@@ -476,7 +490,7 @@ async fn seed(p: Arc<Probe>) -> Arc<Probe> {
         .set_sync_key(
             b"synthetic-key",
             AppStateSyncKey {
-                key_data: vec![7; 32],
+                key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7; 32]),
                 ..Default::default()
             },
         )
@@ -624,16 +638,22 @@ async fn atomic_token_merges_preserve_interleaved_updates() {
     for operation in 0..3 {
         let p = Probe::atomic();
         p.park_read.store(true, Ordering::SeqCst);
+        let real = wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec());
+        let old = wacore::types::byte_roles::TcToken::from_vec(b"old".to_vec());
         let mut pending = match operation {
             0 => p.touch_tc_token_sender_timestamp("100001@lid", 5000),
-            1 => p.store_received_tc_token("100001@lid", b"real", 4000),
-            _ => p.store_received_tc_token("100001@lid", b"old", 3000),
+            1 => p.store_received_tc_token("100001@lid", &real, 4000),
+            _ => p.store_received_tc_token("100001@lid", &old, 3000),
         };
         assert!(futures::poll!(pending.as_mut()).is_pending());
         match operation {
             0 => p
                 .backend
-                .store_received_tc_token("100001@lid", b"real", 4000)
+                .store_received_tc_token(
+                    "100001@lid",
+                    &wacore::types::byte_roles::TcToken::from_vec(b"real".to_vec()),
+                    4000,
+                )
                 .await
                 .unwrap(),
             1 => p
@@ -643,7 +663,11 @@ async fn atomic_token_merges_preserve_interleaved_updates() {
                 .unwrap(),
             _ => p
                 .backend
-                .store_received_tc_token("100001@lid", b"new", 6000)
+                .store_received_tc_token(
+                    "100001@lid",
+                    &wacore::types::byte_roles::TcToken::from_vec(b"new".to_vec()),
+                    6000,
+                )
                 .await
                 .unwrap(),
         }
@@ -651,11 +675,11 @@ async fn atomic_token_merges_preserve_interleaved_updates() {
         pending.await.unwrap();
         let row = p.get_tc_token("100001@lid").await.unwrap().unwrap();
         if operation == 2 {
-            assert_eq!(row.token, b"new");
+            assert_eq!(row.token.as_slice(), b"new");
             assert_eq!(row.token_timestamp, 6000);
             assert_eq!(row.sender_timestamp, None);
         } else {
-            assert_eq!(row.token, b"real");
+            assert_eq!(row.token.as_slice(), b"real");
             assert_eq!(row.token_timestamp, 4000);
             assert_eq!(row.sender_timestamp, Some(5000));
         }

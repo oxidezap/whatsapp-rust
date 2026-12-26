@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wacore::noise::NoiseCipher;
 use wacore::runtime::Runtime;
 use wacore::store::DeviceCommand;
-#[cfg(test)]
+#[cfg(all(test, feature = "mobile-core"))]
 use wacore::types::byte_roles::{
     IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
 };
@@ -1113,7 +1113,8 @@ mod mobile_transport_tests {
             };
             let peer = async {
                 let (payload, keys) =
-                    complete_native_peer(&f.outbound, &f.incoming, 44, &expected_static).await;
+                    complete_native_peer(&f.outbound, &f.incoming, 44, expected_static.as_bytes())
+                        .await;
                 assert!(payload.device_pairing_data.is_set());
                 assert_eq!(payload.username, None);
                 *phase.lock().unwrap() = "pair-device acknowledgement";
@@ -1232,9 +1233,13 @@ mod mobile_transport_tests {
                     .unwrap()
                     .push_back((Arc::new(Capture(send)), events));
                 let peer = async {
-                    let (payload, keys) =
-                        complete_native_peer(&outbound, &incoming, ephemeral, &expected_static)
-                            .await;
+                    let (payload, keys) = complete_native_peer(
+                        &outbound,
+                        &incoming,
+                        ephemeral,
+                        expected_static.as_bytes(),
+                    )
+                    .await;
                     assert_eq!(payload.username, Some(15_550_001_111));
                     assert_eq!(payload.device, Some(1));
                     assert!(payload.device_pairing_data.is_unset());

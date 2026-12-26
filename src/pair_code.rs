@@ -1719,7 +1719,7 @@ mod tests {
         };
     }
 
-    fn adv(client: &Arc<Client>) -> [u8; 32] {
+    fn adv(client: &Arc<Client>) -> crate::AdvSecretKey {
         client
             .persistence_manager
             .get_device_snapshot()

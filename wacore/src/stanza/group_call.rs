@@ -2090,8 +2090,13 @@ mod tests {
         assert_eq!(update.participants[0].devices[0].pid, Some(22));
         let relay = update.relay.expect("relay");
         assert_eq!(relay.self_pid, Some(11));
-        assert_eq!(relay.key, b"relay-key");
-        assert_eq!(relay.tokens, [b"token".to_vec()]);
+        assert_eq!(relay.key.as_slice(), b"relay-key");
+        assert_eq!(
+            relay.tokens,
+            [crate::types::byte_roles::RelayToken::from_vec(
+                b"token".to_vec()
+            )]
+        );
         assert_eq!(relay.endpoints[0].ipv4.as_deref(), Some("1.2.3.4"));
         assert_eq!(relay.endpoints[0].port, Some(8080));
     }
@@ -2839,8 +2844,12 @@ mod tests {
         ];
         let refs = children.iter().map(Node::as_node_ref).collect::<Vec<_>>();
         assert_eq!(
-            parse_indexed_tokens(&refs, "token"),
-            [b"zero".to_vec(), Vec::new(), b"two".to_vec()]
+            parse_indexed_tokens::<crate::types::byte_roles::RelayToken>(&refs, "token"),
+            [
+                crate::types::byte_roles::RelayToken::from_vec(b"zero".to_vec()),
+                crate::types::byte_roles::RelayToken::default(),
+                crate::types::byte_roles::RelayToken::from_vec(b"two".to_vec())
+            ]
         );
     }
 

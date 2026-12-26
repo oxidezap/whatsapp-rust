@@ -243,12 +243,12 @@ mod tests {
     fn dummy_chain() -> CachedServerCertChain {
         CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0x11; 32],
+                key: crate::types::byte_roles::NoiseCertKey::from_bytes([0x11; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0x22; 32],
+                key: crate::types::byte_roles::NoiseCertKey::from_bytes([0x22; 32]),
                 not_before: 1_700_000_100,
                 not_after: 1_899_999_900,
             },
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn test_history_sync_salt_backfills_when_no_syncd_mutation_was_seen() {
         let mut device = Device::new();
-        let salt = vec![1, 2, 3, 4];
+        let salt = crate::types::byte_roles::NctSalt::from_vec(vec![1, 2, 3, 4]);
 
         apply_command_to_device(
             &mut device,
@@ -319,7 +319,9 @@ mod tests {
         apply_command_to_device(&mut device, DeviceCommand::SetNctSalt(None));
         apply_command_to_device(
             &mut device,
-            DeviceCommand::SetNctSaltFromHistorySync(vec![9, 9, 9]),
+            DeviceCommand::SetNctSaltFromHistorySync(crate::types::byte_roles::NctSalt::from_vec(
+                vec![9, 9, 9],
+            )),
         );
 
         assert_eq!(device.nct_salt, None);
@@ -329,7 +331,7 @@ mod tests {
     #[test]
     fn test_history_sync_salt_does_not_overwrite_syncd_value() {
         let mut device = Device::new();
-        let syncd_salt = vec![7, 8, 9];
+        let syncd_salt = crate::types::byte_roles::NctSalt::from_vec(vec![7, 8, 9]);
 
         apply_command_to_device(
             &mut device,
@@ -337,7 +339,9 @@ mod tests {
         );
         apply_command_to_device(
             &mut device,
-            DeviceCommand::SetNctSaltFromHistorySync(vec![1, 2, 3]),
+            DeviceCommand::SetNctSaltFromHistorySync(crate::types::byte_roles::NctSalt::from_vec(
+                vec![1, 2, 3],
+            )),
         );
 
         assert_eq!(device.nct_salt, Some(syncd_salt));
@@ -382,7 +386,7 @@ mod tests {
 
         let new_kp = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         let new_pub = new_kp.public_key.public_key_bytes().to_vec();
-        let sig = [7u8; 64];
+        let sig = crate::types::byte_roles::SignedPreKeySignature::from_bytes([7u8; 64]);
 
         apply_command_to_device(
             &mut device,
@@ -508,7 +512,9 @@ mod tests {
 
         apply_command_to_device(
             &mut device,
-            DeviceCommand::SetNctSaltFromHistorySync(vec![]),
+            DeviceCommand::SetNctSaltFromHistorySync(crate::types::byte_roles::NctSalt::from_vec(
+                vec![],
+            )),
         );
 
         assert_eq!(device.nct_salt, None);

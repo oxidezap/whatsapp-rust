@@ -2421,7 +2421,7 @@ mod tests {
         let result =
             process_history_sync(encode_and_compress(&hs), Some("15550000001"), true).unwrap();
         assert_eq!(result.call_log_records, hs.call_log_records);
-        assert_eq!(result.nct_salt, hs.nct_salt);
+        assert_eq!(result.nct_salt, hs.nct_salt.clone().map(NctSalt::from_vec));
         assert_eq!(result.own_pushname.as_deref(), Some("Synthetic"));
         assert_eq!(result.conversations_processed, 1);
         let blob = result.compressed_bytes.unwrap();
@@ -2459,7 +2459,7 @@ mod tests {
                 result.call_log_records.len(),
                 if count == MAX_CALL_RECORDS { count } else { 0 }
             );
-            assert_eq!(result.nct_salt, hs.nct_salt);
+            assert_eq!(result.nct_salt, hs.nct_salt.clone().map(NctSalt::from_vec));
             assert_eq!(result.conversations_processed, 1);
             let blob = result.compressed_bytes.unwrap();
             let mut stream = HistorySyncStream::new(&blob, MAX_DECOMPRESSED);
@@ -2501,7 +2501,7 @@ mod tests {
             };
             let result = process_history_sync(encode_and_compress(&hs), None, true).unwrap();
             assert_eq!(result.call_log_records.len(), expected);
-            assert_eq!(result.nct_salt, Some(vec![42]));
+            assert_eq!(result.nct_salt, Some(NctSalt::from_vec(vec![42])));
             let blob = result.compressed_bytes.unwrap();
             let mut stream = HistorySyncStream::new(&blob, MAX_DECOMPRESSED);
             assert!(stream.next_conversation().unwrap().is_none());
@@ -2525,7 +2525,7 @@ mod tests {
         raw.extend_from_slice(&[0x9a, 1, 1, 42]);
         let result = process_history_sync(compress_call_wire(&raw), None, true).unwrap();
         assert!(result.call_log_records.is_empty());
-        assert_eq!(result.nct_salt, Some(vec![42]));
+        assert_eq!(result.nct_salt, Some(NctSalt::from_vec(vec![42])));
         assert!(result.compressed_bytes.is_some());
     }
 
@@ -2571,7 +2571,7 @@ mod tests {
         raw.extend_from_slice(&[0x9a, 1, 1, 42]);
         let result = process_history_sync(compress_call_wire(&raw), None, true).unwrap();
         assert!(result.call_log_records.is_empty());
-        assert_eq!(result.nct_salt, Some(vec![42]));
+        assert_eq!(result.nct_salt, Some(NctSalt::from_vec(vec![42])));
         let messages = CAPTURE.0.lock().unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(
@@ -2587,7 +2587,7 @@ mod tests {
         let raw = [0x6a, 3, 0x62, 2, b'x', 0x6a, 0, 0x9a, 1, 1, 42];
         let result = process_history_sync(compress_call_wire(&raw), None, false).unwrap();
         assert_eq!(result.call_log_records, vec![wa::CallLogRecord::default()]);
-        assert_eq!(result.nct_salt, Some(vec![42]));
+        assert_eq!(result.nct_salt, Some(NctSalt::from_vec(vec![42])));
         assert!(result.compressed_bytes.is_none());
         // A known field with an unrelated wire type is safely skipped.
         let result =
@@ -4005,7 +4005,7 @@ mod tests {
         let compressed = encode_and_compress(&hs);
         let result = process_history_sync(compressed, None, false).unwrap();
 
-        assert_eq!(result.nct_salt, Some(salt));
+        assert_eq!(result.nct_salt, Some(NctSalt::from_vec(salt)));
     }
 
     #[test]
@@ -4041,7 +4041,7 @@ mod tests {
         let compressed = encode_and_compress(&hs);
         let result = process_history_sync(compressed, Some("15550000000"), false).unwrap();
 
-        assert_eq!(result.nct_salt, Some(salt));
+        assert_eq!(result.nct_salt, Some(NctSalt::from_vec(salt)));
         assert_eq!(result.own_pushname.as_deref(), Some("TestUser"));
     }
 
@@ -4897,7 +4897,7 @@ mod tests {
                     let end = checked_end(pos, len, decompressed.len()).unwrap();
                     let salt = decompressed[pos..end].to_vec();
                     if !salt.is_empty() {
-                        result.nct_salt = Some(salt);
+                        result.nct_salt = Some(NctSalt::from_vec(salt));
                     }
                     pos = end;
                 }

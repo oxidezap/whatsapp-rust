@@ -12,7 +12,7 @@
 //! spec across this boundary. Events need no translation: the public event type is the engine's own
 //! event type under its seam name. `wacore/tests/voip_control_boundary.rs` guards
 //! this facade with `voip` disabled.
-use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
+pub use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use std::sync::Arc;
 
@@ -1033,7 +1033,7 @@ mod tests {
             .direction(CallDirection::Incoming)
             .self_lid("1:0@lid".into())
             .peer_lid("2:0@lid".into())
-            .call_key(vec![0xAB; 32])
+            .call_key(CallKey::from_vec(vec![0xAB; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -1041,11 +1041,11 @@ mod tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![0xCD; 8])
-            .auth_token(vec![0xEF; 8])
+            .relay_token(RelayToken::from_vec(vec![0xCD; 8]))
+            .auth_token(VoipAuthToken::from_vec(vec![0xEF; 8]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(vec![b'k'; 20])
+            .integrity_key(VoipIntegrityKey::from_vec(vec![b'k'; 20]))
             .warp_mi_tag_len(4)
             .enable_media(true)
             .enable_video(false)
@@ -1081,7 +1081,7 @@ mod tests {
         let peer = MediaDirectPeer::builder()
             .user_jid(Jid::new("1", wacore_binary::Server::Lid))
             .device_jid(Jid::new("1", wacore_binary::Server::Lid))
-            .call_key(vec![0x11; 32])
+            .call_key(CallKey::from_vec(vec![0x11; 32]))
             .build();
         let rendered = format!("{peer:?}");
         assert!(rendered.contains("[redacted]"));
@@ -1102,9 +1102,9 @@ mod tests {
             .uuid("uuid".to_string())
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
-            .key(vec![0xAB; 8])
-            .tokens(vec![vec![0xCD; 8]])
-            .auth_tokens(vec![vec![0xEF; 8]])
+            .key(VoipIntegrityKey::from_vec(vec![0xAB; 8]))
+            .tokens(vec![RelayToken::from_vec(vec![0xCD; 8])])
+            .auth_tokens(vec![VoipAuthToken::from_vec(vec![0xEF; 8])])
             .endpoints(vec![
                 GroupCallRelayEndpoint::builder()
                     .relay_id(1)

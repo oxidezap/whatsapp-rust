@@ -5631,8 +5631,8 @@ mod tests {
             .user(Jid::pn("15550001000"))
             .lid_user(Jid::lid("100000000000001"))
             .implicit(true)
-            .previous_identity_key([11; 32])
-            .current_identity_key([22; 32])
+            .previous_identity_key(IdentityKeyBytes::from_bytes([11; 32]))
+            .current_identity_key(IdentityKeyBytes::from_bytes([22; 32]))
             .build();
         let ciborium::Value::Map(fields) = ciborium::Value::serialized(&event).unwrap() else {
             panic!("event must serialize as a struct");

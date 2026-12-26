@@ -218,8 +218,14 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
         assert_eq!(keypair_bytes(&device.noise_key), seed.noise);
         assert_eq!(keypair_bytes(&device.signed_pre_key), seed.signed_pre_key);
         assert_eq!(device.signed_pre_key_id, 8);
-        assert_eq!(device.signed_pre_key_signature, [seed.marker; 64]);
-        assert_eq!(device.adv_secret_key, [seed.marker + 10; 32]);
+        assert_eq!(
+            device.signed_pre_key_signature,
+            wacore::types::byte_roles::SignedPreKeySignature::from_bytes([seed.marker; 64])
+        );
+        assert_eq!(
+            device.adv_secret_key,
+            wacore::types::byte_roles::AdvSecretKey::from_bytes([seed.marker + 10; 32])
+        );
         assert_eq!(device.pn.unwrap().to_string(), JID);
         assert_eq!(
             store
@@ -255,8 +261,14 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
         );
         assert_eq!(state.get_sender_chain_key().unwrap().index(), 4);
         let key = store.get_sync_key(&[1]).await.unwrap().unwrap();
-        assert_eq!(key.key_data, [0x11; 32]);
-        assert_eq!(key.fingerprint, b"fp");
+        assert_eq!(
+            key.key_data,
+            wacore::types::byte_roles::AppStateKeyData::from_vec(vec![0x11; 32])
+        );
+        assert_eq!(
+            key.fingerprint,
+            wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(b"fp".to_vec())
+        );
         assert_eq!(key.timestamp, 7);
         let hash = store.get_version("regular").await.unwrap().unwrap();
         assert_eq!(hash.version, 7);

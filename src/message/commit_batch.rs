@@ -3321,9 +3321,12 @@ mod tests {
             children.push(
                 NodeBuilder::new("key-index-list")
                     .attr("ts", "100")
-                    .bytes(crate::test_utils::sign_adv_key_index(
-                        waproto::codec::adv_key_index_list_to_vec(&details),
-                    ))
+                    .bytes(
+                        crate::test_utils::sign_adv_key_index(
+                            waproto::codec::adv_key_index_list_to_vec(&details),
+                        )
+                        .into_vec(),
+                    )
                     .build(),
             );
         }
@@ -3534,9 +3537,14 @@ mod tests {
                                             .build(),
                                         NodeBuilder::new("key-index-list")
                                             .attr("ts", "100")
-                                            .bytes(crate::test_utils::sign_adv_key_index(
-                                                waproto::codec::adv_key_index_list_to_vec(&details),
-                                            ))
+                                            .bytes(
+                                                crate::test_utils::sign_adv_key_index(
+                                                    waproto::codec::adv_key_index_list_to_vec(
+                                                        &details,
+                                                    ),
+                                                )
+                                                .into_vec(),
+                                            )
                                             .build(),
                                     ])
                                     .build()])
@@ -3699,7 +3707,7 @@ mod tests {
                             .build(),
                         NodeBuilder::new("key-index-list")
                             .attr("ts", "100")
-                            .bytes(signed)
+                            .bytes(signed.into_vec())
                             .build(),
                     ])
                     .build()])

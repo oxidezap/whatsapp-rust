@@ -2438,7 +2438,7 @@ mod tests {
         let manager = PersistenceManager::new(backend.clone()).await.unwrap();
         let before = manager.get_device_snapshot();
         let mut changed = before.mobile_session.as_deref().unwrap().clone();
-        changed.companion_installation = Some([9; 32]);
+        changed.companion_installation = Some(crate::CompanionInstallationId::from_bytes([9; 32]));
         assert!(
             manager
                 .try_process_command(DeviceCommand::SetMobileSessionBinding(changed))
@@ -2541,14 +2541,18 @@ mod tests {
         let mut held =
             Box::pin(manager.modify_device_async(|_| Box::pin(std::future::pending::<()>())));
         assert!(futures::poll!(held.as_mut()).is_pending());
-        let mut update = Box::pin(manager.update_mobile_primary_state_if(binding, vec![1], {
-            let current = current.clone();
-            let checks = checks.clone();
-            move || {
-                checks.fetch_add(1, Ordering::SeqCst);
-                current.load(Ordering::SeqCst)
-            }
-        }));
+        let mut update = Box::pin(manager.update_mobile_primary_state_if(
+            binding,
+            crate::MobilePrimaryState::from_vec(vec![1]),
+            {
+                let current = current.clone();
+                let checks = checks.clone();
+                move || {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    current.load(Ordering::SeqCst)
+                }
+            },
+        ));
         assert!(futures::poll!(update.as_mut()).is_pending());
         assert_eq!(checks.load(Ordering::SeqCst), 0);
         current.store(false, Ordering::SeqCst);
@@ -3153,14 +3157,14 @@ mod tests {
             .unwrap();
         let before = pm.get_device_snapshot();
         let mut mismatch = binding.clone();
-        mismatch.identity_hash[0] ^= 1;
+        mismatch.identity_hash.as_mut_bytes()[0] ^= 1;
         assert!(
             pm.try_process_command(DeviceCommand::SetMobileSessionBinding(mismatch.clone()))
                 .await
                 .is_err()
         );
         let mut foreign_environment = binding.clone();
-        foreign_environment.environment_hash[0] ^= 1;
+        foreign_environment.environment_hash.as_mut_bytes()[0] ^= 1;
         assert!(
             pm.try_process_command(DeviceCommand::SetMobileSessionBinding(foreign_environment))
                 .await
@@ -3198,7 +3202,7 @@ mod tests {
         );
 
         let mut next = binding;
-        next.registration_checkpoint = Some(vec![4]);
+        next.registration_checkpoint = Some(crate::MobileRegistrationCheckpoint::from_vec(vec![4]));
         pm.try_process_command_at(DeviceCommand::SetMobileSessionBinding(next.clone()), 42)
             .await
             .unwrap();
@@ -3291,7 +3295,7 @@ mod tests {
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
             wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![9]),
-            Some(vec![1]),
+            Some(wacore::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![1])),
         )
         .unwrap();
         wacore::store::commands::apply_command_to_device(
@@ -3307,12 +3311,15 @@ mod tests {
                 .is_err()
         );
         assert!(
-            pm.update_mobile_primary_state(binding.clone(), vec![1])
-                .await
-                .is_err()
+            pm.update_mobile_primary_state(
+                binding.clone(),
+                crate::MobilePrimaryState::from_vec(vec![1])
+            )
+            .await
+            .is_err()
         );
         let mut next = binding.clone();
-        next.registration_checkpoint = Some(vec![2]);
+        next.registration_checkpoint = Some(crate::MobileRegistrationCheckpoint::from_vec(vec![2]));
         pm.update_mobile_registration(binding.clone(), next.clone(), None)
             .await
             .unwrap();
@@ -3340,13 +3347,19 @@ mod tests {
         let stored = backend.load().await.unwrap().unwrap();
         assert!(stored.pn.is_some());
         assert_eq!(stored.mobile_session, Some(Arc::new(finished.clone())));
-        pm.update_mobile_primary_state(finished.clone(), vec![7])
-            .await
-            .unwrap();
+        pm.update_mobile_primary_state(
+            finished.clone(),
+            crate::MobilePrimaryState::from_vec(vec![7]),
+        )
+        .await
+        .unwrap();
         assert!(
-            pm.update_mobile_primary_state(finished.clone(), vec![8])
-                .await
-                .is_err()
+            pm.update_mobile_primary_state(
+                finished.clone(),
+                crate::MobilePrimaryState::from_vec(vec![8])
+            )
+            .await
+            .is_err()
         );
         let updated = backend
             .load()
@@ -3355,7 +3368,10 @@ mod tests {
             .unwrap()
             .mobile_session
             .unwrap();
-        assert_eq!(updated.primary_state, Some(vec![7]));
+        assert_eq!(
+            updated.primary_state,
+            Some(crate::MobilePrimaryState::from_vec(vec![7]))
+        );
         assert_eq!(updated.registration_context, finished.registration_context);
         #[cfg(feature = "mobile-core")]
         {
@@ -3374,13 +3390,13 @@ mod tests {
         fingerprint.device_indexes = vec![0];
         let fingerprint = waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint);
         let first = AppStateSyncKey {
-            key_data: vec![1; 32],
-            fingerprint: fingerprint.clone(),
+            key_data: crate::AppStateKeyData::from_vec(vec![1; 32]),
+            fingerprint: crate::AppStateKeyFingerprint::from_vec(fingerprint.clone()),
             timestamp: 1,
         };
         let second = AppStateSyncKey {
-            key_data: vec![2; 32],
-            fingerprint,
+            key_data: crate::AppStateKeyData::from_vec(vec![2; 32]),
+            fingerprint: crate::AppStateKeyFingerprint::from_vec(fingerprint),
             timestamp: 2,
         };
         let (left, right) = futures::join!(

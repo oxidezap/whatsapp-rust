@@ -471,16 +471,24 @@ mod tests {
         };
         let identity = build_signed_companion_identity(
             &primary,
-            peer.public_key.public_key_bytes(),
-            &[7; 32],
+            &IdentityKeyBytes::from_bytes(*peer.public_key.public_key_bytes()),
+            &AdvSecretKey::from_bytes([7; 32]),
             &params,
             &mut rng,
         )
         .unwrap();
         let server = Jid::from_str("s.whatsapp.net").unwrap();
         let account = Jid::from_str("123@s.whatsapp.net").unwrap();
-        let spec = PairDeviceSpec::new(&server, &[account], b"ref", &[8; 32], identity, 456, None)
-            .unwrap();
+        let spec = PairDeviceSpec::new(
+            &server,
+            &[account],
+            b"ref",
+            &MobileStaticKey::from_bytes([8; 32]),
+            identity,
+            456,
+            None,
+        )
+        .unwrap();
         let query = spec.build_iq();
         assert_eq!(query.namespace, "md");
         let Some(NodeContent::Nodes(nodes)) = query.content else {
@@ -530,15 +538,37 @@ mod tests {
     #[test]
     fn optional_pem_hkdf_matches_independent_node_crypto_vector() {
         // Node crypto.hkdfSync SHA256, synthetic 0x07 IKM / 0x08 salt.
-        let key = derive_companion_pem_key(&[7; 32], &[8; 32]).unwrap();
+        let key = derive_companion_pem_key(
+            &AdvSecretKey::from_bytes([7; 32]),
+            &MobileStaticKey::from_bytes([8; 32]),
+        )
+        .unwrap();
         assert_eq!(
-            *key,
+            *key.as_bytes(),
             [
                 45, 230, 238, 48, 67, 125, 249, 56, 238, 139, 246, 39, 49, 8, 124, 49, 45, 218, 98,
                 214, 128, 33, 91, 17, 7, 161, 187, 146, 115, 214, 184, 103
             ]
         );
-        assert!(PairDevicePem::new([0; 32], 9, b"key", "rsa2048", "1").is_err());
-        assert!(PairDevicePem::new([7; 32], 0, b"key", "rsa2048", "1").is_err());
+        assert!(
+            PairDevicePem::new(
+                PairDevicePemKey::from_bytes([0; 32]),
+                9,
+                b"key",
+                "rsa2048",
+                "1"
+            )
+            .is_err()
+        );
+        assert!(
+            PairDevicePem::new(
+                PairDevicePemKey::from_bytes([7; 32]),
+                0,
+                b"key",
+                "rsa2048",
+                "1"
+            )
+            .is_err()
+        );
     }
 }

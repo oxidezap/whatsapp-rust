@@ -3225,11 +3225,11 @@ mod tests {
                         .children([
                             NodeBuilder::new("vote")
                                 .attr("count", "7")
-                                .bytes(hash_a.to_vec())
+                                .bytes(hash_a.as_bytes().to_vec())
                                 .build(),
                             NodeBuilder::new("vote")
                                 .attr("count", "3")
-                                .bytes(hash_b.to_vec())
+                                .bytes(hash_b.as_bytes().to_vec())
                                 .build(),
                         ])
                         .build(),
@@ -3263,7 +3263,7 @@ mod tests {
         );
         assert!(msg.is_wamo_sub);
         assert_eq!(msg.media_type, Some(NewsletterMediaType::Image));
-        assert_eq!(msg.rcat.as_ref().map(Vec::len), Some(155));
+        assert_eq!(msg.rcat.as_ref().map(|rcat| rcat.len()), Some(155));
         assert_eq!(
             msg.votes,
             vec![
@@ -3524,14 +3524,16 @@ mod tests {
                             .attr("count", "2")
                             .bytes(vec![0x01, 0x02, 0x03])
                             .build(),
-                        NodeBuilder::new("vote").bytes(good.to_vec()).build(),
+                        NodeBuilder::new("vote")
+                            .bytes(good.as_bytes().to_vec())
+                            .build(),
                         NodeBuilder::new("vote")
                             .attr("count", "many")
-                            .bytes(good.to_vec())
+                            .bytes(good.as_bytes().to_vec())
                             .build(),
                         NodeBuilder::new("vote")
                             .attr("count", "9")
-                            .bytes(good.to_vec())
+                            .bytes(good.as_bytes().to_vec())
                             .build(),
                     ])
                     .build()])
@@ -3595,7 +3597,7 @@ mod tests {
                     NodeBuilder::new("votes")
                         .children([NodeBuilder::new("vote")
                             .attr("count", "2")
-                            .bytes(hash.to_vec())
+                            .bytes(hash.as_bytes().to_vec())
                             .build()])
                         .build(),
                     NodeBuilder::new("plaintext").bytes(Vec::new()).build(),
@@ -3750,7 +3752,7 @@ mod tests {
             NodeBuilder::new("votes")
                 .children([NodeBuilder::new("vote")
                     .attr("count", "3")
-                    .bytes(hash.to_vec())
+                    .bytes(hash.as_bytes().to_vec())
                     .build()])
                 .build(),
             NodeBuilder::new("reactions")
@@ -3893,11 +3895,13 @@ mod tests {
     const MONDAYS: &str = "😶‍🌫️ Mondays should be illegal.";
     const MONDAYS_HASH: &str = "ea53ff01672231aa49905b2a74164330b2a006d6f731d1227171fd92d3779322";
 
-    fn option_hash(hex_digest: &str) -> [u8; 32] {
-        hex::decode(hex_digest)
-            .expect("hex")
-            .try_into()
-            .expect("32 bytes")
+    fn option_hash(hex_digest: &str) -> PollOptionHash {
+        PollOptionHash::from_bytes(
+            hex::decode(hex_digest)
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes"),
+        )
     }
 
     fn vote_bytes(node: &wacore_binary::Node) -> Vec<Vec<u8>> {
@@ -3979,7 +3983,10 @@ mod tests {
         assert_eq!(meta.attrs.len(), 1, "a vote's meta carries no contenttype");
         assert!(meta.content.is_none());
 
-        assert_eq!(vote_bytes(&node), [option_hash(JUST_THIS_HASH).to_vec()]);
+        assert_eq!(
+            vote_bytes(&node),
+            [option_hash(JUST_THIS_HASH).as_bytes().to_vec()]
+        );
     }
 
     /// A multi-select vote is one stanza with a `<vote>` per option, in the
@@ -3994,7 +4001,10 @@ mod tests {
             let node = build_poll_vote_node(&newsletter_jid(), "3EB0", 777, &hashes);
             assert_eq!(
                 vote_bytes(&node),
-                hashes.iter().map(|hash| hash.to_vec()).collect::<Vec<_>>()
+                hashes
+                    .iter()
+                    .map(|hash| hash.as_bytes().to_vec())
+                    .collect::<Vec<_>>()
             );
         }
     }
@@ -4015,7 +4025,7 @@ mod tests {
 
     #[test]
     fn a_poll_vote_is_refused_past_the_option_cap_or_with_a_repeat() {
-        let distinct: Vec<[u8; 32]> = (0..=MAX_POLL_VOTE_OPTIONS)
+        let distinct: Vec<PollOptionHash> = (0..=MAX_POLL_VOTE_OPTIONS)
             .map(|i| wacore::poll::compute_option_hash(&i.to_string()))
             .collect();
 

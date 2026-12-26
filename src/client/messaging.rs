@@ -1061,7 +1061,7 @@ mod secret_message_edit_tests {
         let to = Jid::pn("15550000001");
         let creator = "100000000000001@lid";
         let editor = "15550000002@s.whatsapp.net";
-        let secret = [0x33; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33; 32]);
         for variant in 0..8 {
             let mut content = wa::Message::default();
             match variant {
@@ -1163,7 +1163,7 @@ mod secret_message_edit_tests {
 
     #[test]
     fn secret_message_edit_roundtrip() {
-        let secret = [0x33u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33u8; 32]);
         let to: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
         let self_str = "5511999999999@s.whatsapp.net";
         let new_content = {
@@ -1220,7 +1220,7 @@ mod secret_message_edit_tests {
 
     #[test]
     fn secret_message_edit_wrong_secret_fails_to_decrypt() {
-        let secret = [0x33u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33u8; 32]);
         let to: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
         let self_str = "5511999999999@s.whatsapp.net";
         let envelope =

@@ -4525,7 +4525,7 @@ mod adv_tests {
 
     /// Real parsable Signal envelopes and a valid ADV certificate; crypto
     /// failure is sufficient for the lock-lifetime test and changes no trust.
-    fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, [u8; 32]) {
+    fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, IdentityKeyBytes) {
         use wacore::libsignal::protocol::{IdentityKey, KeyPair};
         let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         let identity = IdentityKey::new(device.public_key);
@@ -4565,7 +4565,7 @@ mod adv_tests {
                 diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             }],
             certificate,
-            *device.public_key.public_key_bytes(),
+            IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes()),
         )
     }
 
@@ -4580,7 +4580,7 @@ mod adv_tests {
         let (warm_payloads, warm_certificate, warm_identity) = companion_payload_fixture();
         client
             .signal_cache
-            .put_identity(&warm.to_protocol_address(), &warm_identity)
+            .put_identity(&warm.to_protocol_address(), warm_identity.as_bytes())
             .await;
         let generation = client.connection_generation.load(Ordering::Acquire);
         let incoming = {
@@ -4767,7 +4767,9 @@ mod adv_tests {
         );
         assert_eq!(
             client.cached_adv_account_identity(&sender).await.unwrap(),
-            Some(*replacement.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *replacement.public_key.public_key_bytes()
+            ))
         );
         client.signal_shutdown_sync();
     }
@@ -4856,14 +4858,17 @@ mod adv_tests {
         let sender = Jid::pn_device("15550000002", 7);
         let ordinary = sender.to_protocol_address();
         let status = wacore::types::jid::status_session_address(&ordinary).unwrap();
-        let identity = [7; 32];
+        let identity = IdentityKeyBytes::from_bytes([7; 32]);
         assert!(
             client
                 .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
                 .await
                 .is_err()
         );
-        client.signal_cache.put_identity(&ordinary, &identity).await;
+        client
+            .signal_cache
+            .put_identity(&ordinary, identity.as_bytes())
+            .await;
         assert!(
             client
                 .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
@@ -4878,7 +4883,10 @@ mod adv_tests {
                 .is_err(),
             "a conflicting scoped key must not fall back to a stale ordinary key"
         );
-        client.signal_cache.put_identity(&status, &identity).await;
+        client
+            .signal_cache
+            .put_identity(&status, identity.as_bytes())
+            .await;
         client.signal_cache.delete_identity(&ordinary).await;
         assert!(
             client
@@ -4903,7 +4911,7 @@ mod adv_tests {
         let device = wacore::libsignal::protocol::KeyPair::generate(&mut rand::make_rng::<
             rand::rngs::StdRng,
         >());
-        let identity: [u8; 32] = *device.public_key.public_key_bytes();
+        let identity = IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes());
         assert!(
             client
                 .validate_incoming_companion_identity(&sender, None, &identity)
@@ -4928,13 +4936,17 @@ mod adv_tests {
         );
         assert!(
             client
-                .validate_incoming_companion_identity(&sender, Some(&certificate), &[0; 32])
+                .validate_incoming_companion_identity(
+                    &sender,
+                    Some(&certificate),
+                    &IdentityKeyBytes::from_bytes([0; 32])
+                )
                 .await
                 .is_err()
         );
         client
             .signal_cache
-            .put_identity(&sender.to_protocol_address(), &identity)
+            .put_identity(&sender.to_protocol_address(), identity.as_bytes())
             .await;
         assert!(
             client

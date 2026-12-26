@@ -882,7 +882,7 @@ mod tests {
         );
         assert_eq!(
             data.e_skey_sig.as_deref(),
-            Some(device.signed_pre_key_signature.as_slice())
+            Some(device.signed_pre_key_signature.as_bytes().as_slice())
         );
         assert_eq!(
             hex::encode(data.build_hash.as_deref().unwrap()),
@@ -1447,10 +1447,11 @@ mod tests {
             peer_server_hello(&client.client_hello(), &root, prologue);
         let outcome = client.receive_server_hello(&response, 100).unwrap();
         assert_eq!(
-            outcome.server_certificate.static_key.as_slice(),
-            server_static
+            outcome.server_certificate.static_key.as_bytes().as_slice(),
+            server_static.as_slice()
         );
-        let finish = waproto::codec::handshake_message_decode(&outcome.client_finish).unwrap();
+        let finish =
+            waproto::codec::handshake_message_decode(outcome.client_finish.as_slice()).unwrap();
         let client_static = peer
             .decrypt(finish.client_finish.r#static.as_ref().unwrap())
             .unwrap();

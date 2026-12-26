@@ -1007,12 +1007,12 @@ mod tests {
         let mut device = Device::new();
         device.server_cert_chain = Some(CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xAA; 32],
+                key: NoiseCertKey::from_bytes([0xAA; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0xBB; 32],
+                key: NoiseCertKey::from_bytes([0xBB; 32]),
                 not_before: 1_700_000_500,
                 not_after: 1_899_999_500,
             },

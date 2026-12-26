@@ -538,7 +538,7 @@ mod tests {
         DeviceState {
             identity_key: KeyPair::generate(&mut rng),
             noise_key: KeyPair::generate(&mut rng),
-            adv_secret_key: adv,
+            adv_secret_key: AdvSecretKey::from_bytes(adv),
         }
     }
 
@@ -595,7 +595,7 @@ mod tests {
         let qr = PairUtils::make_qr_data(
             &noise_key,
             &identity_key,
-            &[7; 32],
+            &AdvSecretKey::from_bytes([7; 32]),
             "the-ref",
             CompanionWebClientType::OtherWebClient,
         );
@@ -612,7 +612,7 @@ mod tests {
             "ref".to_string(),
             BASE64_STANDARD.encode(state.noise_key.public_key.public_key_bytes()),
             BASE64_STANDARD.encode(state.identity_key.public_key.public_key_bytes()),
-            BASE64_STANDARD.encode(state.adv_secret_key),
+            BASE64_STANDARD.encode(state.adv_secret_key.as_bytes()),
         ]
         .join(",");
         let (pairing_ref, noise, identity) = PairUtils::parse_qr_code(&legacy).unwrap();
@@ -800,7 +800,7 @@ mod tests {
 
     fn build_pair_success_payload(
         state: &DeviceState,
-        adv_secret_for_hmac: &[u8; 32],
+        adv_secret_for_hmac: &AdvSecretKey,
         is_hosted: bool,
     ) -> Vec<u8> {
         build_pair_success_payload_with_key_index(state, adv_secret_for_hmac, is_hosted, Some(0))
@@ -808,7 +808,7 @@ mod tests {
 
     fn build_pair_success_payload_with_key_index(
         state: &DeviceState,
-        adv_secret_for_hmac: &[u8; 32],
+        adv_secret_for_hmac: &AdvSecretKey,
         is_hosted: bool,
         key_index: Option<u32>,
     ) -> Vec<u8> {
@@ -830,7 +830,7 @@ mod tests {
 
     fn build_pair_success_payload_with_types(
         state: &DeviceState,
-        adv_secret_for_hmac: &[u8; 32],
+        adv_secret_for_hmac: &AdvSecretKey,
         account_type: Option<ADVEncryptionType>,
         details: wa::ADVDeviceIdentity,
     ) -> Vec<u8> {
@@ -854,12 +854,12 @@ mod tests {
     }
 
     fn wrap_pair_success(
-        secret: &[u8; 32],
+        secret: &AdvSecretKey,
         account_type: Option<ADVEncryptionType>,
         signed: Vec<u8>,
     ) -> Vec<u8> {
         use waproto::protobuf::Message;
-        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).unwrap();
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
         if account_type == Some(ADVEncryptionType::HOSTED) {
             mac.update(&[6, 5]);
         }
@@ -922,7 +922,9 @@ mod tests {
                     assert_eq!(
                         crate::adv::validate_adv_with_identity_key(
                             &result,
-                            state.identity_key.public_key.public_key_bytes(),
+                            &crate::types::byte_roles::IdentityKeyBytes::from_bytes(
+                                *state.identity_key.public_key.public_key_bytes()
+                            ),
                             None,
                             &Jid::pn_device(TEST_PN, 1),
                         ),
@@ -987,7 +989,9 @@ mod tests {
         assert_eq!(
             crate::adv::validate_adv_with_identity_key(
                 &result,
-                state.identity_key.public_key.public_key_bytes(),
+                &crate::types::byte_roles::IdentityKeyBytes::from_bytes(
+                    *state.identity_key.public_key.public_key_bytes()
+                ),
                 None,
                 &Jid::pn_device(TEST_PN, 1),
             ),
@@ -1152,7 +1156,8 @@ mod tests {
         let state = dummy_device_state();
         // Different secret than the companion holds: tampered/forged pair-success.
         let wrong_secret = [0xCDu8; 32];
-        let payload = build_pair_success_payload(&state, &wrong_secret, false);
+        let payload =
+            build_pair_success_payload(&state, &AdvSecretKey::from_bytes(wrong_secret), false);
         let err = PairUtils::do_pair_crypto(&state, &payload)
             .expect_err("mismatched HMAC must abort pairing");
         assert_eq!(err.code, 401, "expected 401 unauthorized, got {}", err.code);
@@ -1340,7 +1345,8 @@ mod tests {
     fn do_pair_crypto_rejects_mismatched_hmac_for_hosted_account() {
         let state = dummy_device_state();
         let wrong_secret = [0xCDu8; 32];
-        let payload = build_pair_success_payload(&state, &wrong_secret, true);
+        let payload =
+            build_pair_success_payload(&state, &AdvSecretKey::from_bytes(wrong_secret), true);
         let err = PairUtils::do_pair_crypto(&state, &payload)
             .expect_err("hosted-account HMAC with wrong secret must abort pairing");
         assert_eq!(err.code, 401, "expected 401 unauthorized, got {}", err.code);

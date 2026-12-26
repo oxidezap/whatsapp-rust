@@ -38,7 +38,7 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     let image = ImageOptions::default()
         .with_caption("image")
         .with_mimetype("image/png")
-        .with_jpeg_thumbnail(vec![1, 2])
+        .with_jpeg_thumbnail(whatsapp_rust::JpegThumbnail::from_vec(vec![1, 2]))
         .with_context_info(Box::new(wa::ContextInfo::default()));
     let ImageOptions { caption, .. } = &image;
     assert_eq!(caption.as_deref(), Some("image"));
@@ -49,7 +49,7 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     let video = VideoOptions::default()
         .with_caption("video")
         .with_mimetype("video/mp4")
-        .with_jpeg_thumbnail(vec![3])
+        .with_jpeg_thumbnail(whatsapp_rust::JpegThumbnail::from_vec(vec![3]))
         .with_duration_seconds(12)
         .with_gif_playback(false)
         .with_context_info(Box::new(wa::ContextInfo::default()));
@@ -69,7 +69,7 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
         .with_title("Manual")
         .with_caption("document")
         .with_page_count(3)
-        .with_jpeg_thumbnail(vec![4])
+        .with_jpeg_thumbnail(whatsapp_rust::JpegThumbnail::from_vec(vec![4]))
         .with_context_info(Box::new(wa::ContextInfo::default()));
     let DocumentOptions { page_count, .. } = document;
     assert_eq!(page_count, Some(3));
@@ -84,7 +84,7 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
         .with_mimetype("audio/ogg; codecs=opus")
         .with_duration_seconds(5)
         .with_ptt(true)
-        .with_waveform(vec![5])
+        .with_waveform(whatsapp_rust::AudioWaveform::from_vec(vec![5]))
         .with_context_info(Box::new(wa::ContextInfo::default()));
     let AudioOptions { ptt, .. } = audio;
     assert_eq!(ptt, Some(true));

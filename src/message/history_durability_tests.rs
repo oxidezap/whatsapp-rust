@@ -2449,7 +2449,7 @@ async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
     let (client, hook, transport) = client(Arc::new(probe)).await;
     let backend = client.persistence_manager.backend();
     let chat = "15550000002@s.whatsapp.net";
-    let secret = [0x44u8; 32];
+    let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
     let notification =
         on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
     let dup_info = info("ONDEMAND_SECRET_FAIL");
@@ -2518,7 +2518,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
     let backend = client.persistence_manager.backend();
     let chat_a = "15550000011@s.whatsapp.net";
     let chat_b = "15550000012@s.whatsapp.net";
-    let secret = [0x55u8; 32];
+    let secret = crate::MessageSecret::from_bytes([0x55u8; 32]);
     let mut conversation_a = secret_conversation(chat_a, "SECRET_A", &secret);
     conversation_a.tc_token = Some(vec![0xa1, 0xa2]);
     conversation_a.tc_token_timestamp = Some(1000);
@@ -2583,7 +2583,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
             .unwrap()
             .unwrap()
             .token,
-        vec![0xa1, 0xa2],
+        wacore::types::byte_roles::TcToken::from_vec(vec![0xa1, 0xa2]),
         "the identical redelivery must retry the failed tc write"
     );
     assert_eq!(
@@ -2593,7 +2593,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
             .unwrap()
             .unwrap()
             .token,
-        vec![0xb1, 0xb2]
+        wacore::types::byte_roles::TcToken::from_vec(vec![0xb1, 0xb2])
     );
     assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
     assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
@@ -2615,7 +2615,7 @@ async fn on_demand_replay_keeps_best_effort_secret_write_result() {
     let (client, hook, _transport) = client(Arc::new(probe)).await;
     let backend = client.persistence_manager.backend();
     let chat = "15550000002@s.whatsapp.net";
-    let secret = [0x44u8; 32];
+    let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
     let notification =
         on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
     let dup_info = info("ONDEMAND_REPLAY_BEST_EFFORT");

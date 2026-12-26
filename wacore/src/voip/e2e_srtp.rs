@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn srtcp_round_trips_and_authenticates() {
         // SRTCP keys must be distinct from the SRTP keys (different KDF labels).
-        let call_key: Vec<u8> = (0u8..40).collect();
+        let call_key = CallKey::from_vec((0u8..40).collect());
         let lid = "12345:0@lid";
         let srtp = derive_e2e_keys(&call_key, lid).unwrap();
         let srtcp = derive_srtcp_keys(&call_key, lid).unwrap();
@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn srtcp_unprotect_honors_clear_e_flag() {
-        let call_key: Vec<u8> = (0u8..40).collect();
+        let call_key = CallKey::from_vec((0u8..40).collect());
         let srtcp = derive_srtcp_keys(&call_key, "12345:0@lid").unwrap();
 
         let ssrc: u32 = 0x0a0b_0c0d;
@@ -492,7 +492,7 @@ mod tests {
         let mut packet = Vec::with_capacity(sr.len() + 4 + SRTCP_AUTH_TAG_LEN);
         packet.extend_from_slice(&sr);
         packet.extend_from_slice(&index.to_be_bytes());
-        let tag = hmac_sha1_20(&srtcp.auth_key, &packet);
+        let tag = hmac_sha1_20(srtcp.auth_key.as_bytes(), &packet);
         packet.extend_from_slice(&tag[..SRTCP_AUTH_TAG_LEN]);
 
         let (plain, got_index) = unprotect_srtcp(&srtcp, ssrc, &packet).unwrap();
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn srtcp_protect_masks_31_bit_index_for_iv() {
-        let call_key: Vec<u8> = (0u8..40).collect();
+        let call_key = CallKey::from_vec((0u8..40).collect());
         let srtcp = derive_srtcp_keys(&call_key, "12345:0@lid").unwrap();
 
         let ssrc: u32 = 0x0a0b_0c0d;
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn derive_e2e_keys_matches_kat() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let peer = derive_e2e_keys(&call_key, k["inputs"]["peerLid"].as_str().unwrap()).unwrap();
         let expect = keys_from(&k, "peer");
         assert_eq!(peer.cipher_key, expect.cipher_key, "peer cipher_key");
@@ -558,7 +558,7 @@ mod tests {
         let ssrc = k["inputs"]["ssrc"].as_u64().unwrap() as u32;
         let seq = k["inputs"]["seq"].as_u64().unwrap() as u16;
         let roc = k["inputs"]["roc"].as_u64().unwrap() as u32;
-        let iv = build_e2e_rtp_iv(&peer.salt, ssrc, roc, seq);
+        let iv = build_e2e_rtp_iv(peer.salt.as_bytes(), ssrc, roc, seq);
         assert_eq!(hex::encode(iv), k["e2e_srtp"]["rtpIv"].as_str().unwrap());
     }
 
@@ -692,8 +692,8 @@ mod tests {
         // each decrypt under the ROC the recv estimator guesses, even with a small post-wrap reorder.
         // This is the send/recv ROC contract MediaPipeline depends on, exercised through the cipher.
         let keys = E2eSrtpKeys {
-            cipher_key: [7u8; 16],
-            salt: [9u8; 14],
+            cipher_key: SrtpCipherKey::from_bytes([7u8; 16]),
+            salt: SrtpSalt::from_bytes([9u8; 14]),
             auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
         };
         let ssrc = 0x5741_0001u32;

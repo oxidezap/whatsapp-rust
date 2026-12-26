@@ -301,7 +301,7 @@ mod tests {
             .direction(CallDirection::Incoming)
             .self_lid("1:0@lid".into())
             .peer_lid("2:0@lid".into())
-            .call_key(vec![0xAB; 32])
+            .call_key(crate::types::byte_roles::CallKey::from_vec(vec![0xAB; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -313,7 +313,9 @@ mod tests {
             .auth_token(auth_token)
             .relay_ip("198.51.100.9".into())
             .relay_port(3480)
-            .integrity_key(b"EBESExQVFhcYGRobHB0eHw==".to_vec())
+            .integrity_key(crate::types::byte_roles::VoipIntegrityKey::from_vec(
+                b"EBESExQVFhcYGRobHB0eHw==".to_vec(),
+            ))
             .warp_mi_tag_len(4)
             .enable_media(true)
             .enable_video(false)
@@ -326,23 +328,27 @@ mod tests {
     #[test]
     fn ice_ufrag_falls_back_to_the_relay_token_only_without_an_auth_token() {
         let with_auth = RelayEndpointParams::from_spec(&spec_with_tokens(
-            vec![0x11, 0x22, 0x33],
-            vec![0xaa, 0xbb, 0xcc],
+            RelayToken::from_vec(vec![0x11, 0x22, 0x33]),
+            VoipAuthToken::from_vec(vec![0xaa, 0xbb, 0xcc]),
         ))
         .expect("endpoint");
         assert_eq!(with_auth.ice_ufrag, "qrvM");
 
-        let without_auth =
-            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
-                .expect("endpoint");
+        let without_auth = RelayEndpointParams::from_spec(&spec_with_tokens(
+            RelayToken::from_vec(vec![0x11, 0x22, 0x33]),
+            VoipAuthToken::default(),
+        ))
+        .expect("endpoint");
         assert_eq!(without_auth.ice_ufrag, "ESIz");
     }
 
     #[test]
     fn debug_redacts_both_ice_credentials() {
-        let params =
-            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
-                .expect("endpoint");
+        let params = RelayEndpointParams::from_spec(&spec_with_tokens(
+            RelayToken::from_vec(vec![0x11, 0x22, 0x33]),
+            VoipAuthToken::default(),
+        ))
+        .expect("endpoint");
         let debug = format!("{params:?}");
         assert!(!debug.contains(&params.ice_ufrag), "{debug}");
         assert!(!debug.contains(&params.ice_pwd), "{debug}");

@@ -8785,7 +8785,7 @@ mod tests {
         let mapping = client.get_lid_pn_entry(author_lid).await.unwrap().unwrap();
         let author_pn = Jid::pn_device(mapping.phone_number.as_ref(), 0);
         let parent_id = "CAGPOST";
-        let secret = [0x6b; 32];
+        let secret = crate::MessageSecret::from_bytes([0x6b; 32]);
         client
             .persistence_manager
             .backend()
@@ -13151,7 +13151,7 @@ mod tests {
                                                 .build(),
                                             NodeBuilder::new("key-index-list")
                                                 .attr("ts", "1000")
-                                                .bytes(signed.clone())
+                                                .bytes(signed.clone().into_vec())
                                                 .build(),
                                         ])
                                         .build()])
@@ -15840,15 +15840,17 @@ mod tests {
         seed_peer_send_state(&client, &peer).await;
         let address = peer.to_protocol_address();
         let snapshot = client.persistence_manager.get_device_snapshot();
-        let expected: [u8; 32] = client
-            .signal_cache
-            .get_identity(&address, snapshot.backend.as_ref())
-            .await
-            .unwrap()
-            .unwrap()
-            .as_ref()
-            .try_into()
-            .unwrap();
+        let expected = IdentityKeyBytes::from_bytes(
+            client
+                .signal_cache
+                .get_identity(&address, snapshot.backend.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref()
+                .try_into()
+                .unwrap(),
+        );
         let mut adapter = client.signal_adapter();
         let before = adapter
             .session_store
@@ -15895,7 +15897,8 @@ mod tests {
         // Cache equality alone is insufficient: the active SessionRecord may
         // still belong to a different remote identity after replacement.
         let old_key =
-            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&expected).unwrap();
+            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(expected.as_bytes())
+                .unwrap();
         seed_peer_send_state(&client, &peer).await;
         adapter
             .identity_store
@@ -16698,7 +16701,7 @@ mod tests {
         seed_pn(&client, "5511000000001:0@s.whatsapp.net").await;
         let chat: Jid = "5511777776666@s.whatsapp.net".parse().unwrap();
         let sender: Jid = "5511000000001:0@s.whatsapp.net".parse().unwrap();
-        let secret = [0x55u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x55u8; 32]);
         client
             .persist_outbound_msg_secret(
                 &chat,
@@ -16733,7 +16736,7 @@ mod tests {
                 &chat_with_dev,
                 &sender_with_dev,
                 "MID_4",
-                &[2u8; 32],
+                &crate::MessageSecret::from_bytes([2u8; 32]),
                 wacore::msg_secret::RetentionClass::Text,
                 SendInstant::now(),
             )
@@ -16810,7 +16813,7 @@ mod tests {
         // Simulate a LID-mode group: addressing identity is our LID, not PN.
         let group_chat: Jid = "120363021033254949@g.us".parse().unwrap();
         let lid_sender: Jid = "999888777666555:0@lid".parse().unwrap();
-        let secret = [0x4Du8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x4Du8; 32]);
         client
             .persist_outbound_msg_secret(
                 &group_chat,
@@ -16876,7 +16879,7 @@ mod tests {
         let result = result.unwrap();
         // PreparedDmStanza/PreparedGroupStanza carry this exact array through to
         // send_message_impl, which calls persist_outbound_msg_secret with it.
-        assert_eq!(result.message_secret.len(), 32);
+        assert_eq!(result.message_secret.as_bytes().len(), 32);
     }
 
     /// A send names its message once and every downstream stage reads that same
@@ -18732,7 +18735,9 @@ mod tests {
                     &chat,
                     &sender,
                     "FILLER-SECRET",
-                    [7u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    crate::MessageSecret::from_bytes(
+                        [7u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     now + 3600,
                     now,
                 );
@@ -18860,7 +18865,9 @@ mod tests {
                     &chat,
                     &sender,
                     "FILLER-SECRET",
-                    [7u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    crate::MessageSecret::from_bytes(
+                        [7u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     now + 3600,
                     now,
                 );
@@ -21367,7 +21374,7 @@ mod tests {
                         3,
                         4242,
                         0,
-                        &[7u8; 32],
+                        crate::MessageSecret::from_bytes([7u8; 32]).as_bytes(),
                         pair.public_key,
                         Some(pair.private_key),
                     )
@@ -21934,8 +21941,13 @@ mod tests {
                 proto.conversation = Some(ids[original].into());
                 proto.message_context_info = waproto::protobuf::MessageField::some({
                     let mut proto = wa::MessageContextInfo::default();
-                    proto.message_secret =
-                        Some(snapshots[original].message_secret.unwrap().to_vec());
+                    proto.message_secret = Some(
+                        snapshots[original]
+                            .message_secret
+                            .unwrap()
+                            .as_bytes()
+                            .to_vec(),
+                    );
                     proto.reporting_token_version =
                         Some(wacore::reporting_token::REPORTING_TOKEN_VERSION);
                     proto
@@ -22028,7 +22040,7 @@ mod tests {
                             NodeBuilder::new("device-list").children(devices).build(),
                             NodeBuilder::new("key-index-list")
                                 .attr("ts", "1000")
-                                .bytes(signed)
+                                .bytes(signed.into_vec())
                                 .build(),
                         ])
                         .build()])

@@ -326,7 +326,10 @@ mod tests {
         assert_eq!(req.rp_id.as_deref(), Some("web.whatsapp.com"));
         assert_eq!(req.user_verification, UserVerification::Required);
         assert_eq!(req.timeout_ms, Some(60000));
-        assert_eq!(req.allow_credentials, vec![cred.to_vec()]);
+        assert_eq!(
+            req.allow_credentials,
+            vec![CredentialId::from_vec(cred.to_vec())]
+        );
         assert_eq!(req.raw_options_json, json); // verbatim for Credential Manager
     }
 

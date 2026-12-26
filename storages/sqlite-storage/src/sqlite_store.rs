@@ -9382,7 +9382,9 @@ mod tests {
                 chat: Arc::from("19045550180@s.whatsapp.net"),
                 sender: Arc::from("19045550180@s.whatsapp.net"),
                 msg_id: Arc::from("OLD_ROW"),
-                secret: [0x42; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x42; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             }])
@@ -10666,7 +10668,7 @@ mod tests {
         let store = create_test_store().await;
 
         let entry = TcTokenEntry {
-            token: vec![1, 2, 3, 4, 5],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3, 4, 5]),
             token_timestamp: 1707000000,
             sender_timestamp: Some(1707000100),
         };
@@ -10682,7 +10684,7 @@ mod tests {
             .expect("get failed")
             .expect("should exist");
 
-        assert_eq!(loaded.token, vec![1, 2, 3, 4, 5]);
+        assert_eq!(loaded.token.as_slice(), [1, 2, 3, 4, 5]);
         assert_eq!(loaded.token_timestamp, 1707000000);
         assert_eq!(loaded.sender_timestamp, Some(1707000100));
     }
@@ -10698,7 +10700,7 @@ mod tests {
                 .put_tc_token(
                     jid,
                     &TcTokenEntry {
-                        token: vec![byte],
+                        token: wacore::types::byte_roles::TcToken::from_vec(vec![byte]),
                         token_timestamp: 1000 + i64::from(byte),
                         sender_timestamp: None,
                     },
@@ -10720,7 +10722,12 @@ mod tests {
             got.iter()
                 .map(|entry| entry.as_ref().map(|entry| entry.token.clone()))
                 .collect::<Vec<_>>(),
-            vec![Some(vec![3]), None, Some(vec![1]), Some(vec![3])],
+            vec![
+                Some(wacore::types::byte_roles::TcToken::from_vec(vec![3])),
+                None,
+                Some(wacore::types::byte_roles::TcToken::from_vec(vec![1])),
+                Some(wacore::types::byte_roles::TcToken::from_vec(vec![3])),
+            ],
         );
         assert!(
             store
@@ -10736,21 +10743,21 @@ mod tests {
         let store = create_test_store().await;
 
         let entry1 = TcTokenEntry {
-            token: vec![1, 2, 3],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
         store.put_tc_token("user@lid", &entry1).await.unwrap();
 
         let entry2 = TcTokenEntry {
-            token: vec![4, 5, 6],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![4, 5, 6]),
             token_timestamp: 2000,
             sender_timestamp: Some(1500),
         };
         store.put_tc_token("user@lid", &entry2).await.unwrap();
 
         let loaded = store.get_tc_token("user@lid").await.unwrap().unwrap();
-        assert_eq!(loaded.token, vec![4, 5, 6]);
+        assert_eq!(loaded.token.as_slice(), [4, 5, 6]);
         assert_eq!(loaded.token_timestamp, 2000);
         assert_eq!(loaded.sender_timestamp, Some(1500));
     }
@@ -10760,7 +10767,7 @@ mod tests {
         let store = create_test_store().await;
 
         let entry = TcTokenEntry {
-            token: vec![1, 2, 3],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
@@ -10782,11 +10789,15 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_received_tc_token("user@lid", &[7, 8, 9], 4000)
+            .store_received_tc_token(
+                "user@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![7, 8, 9]),
+                4000,
+            )
             .await
             .unwrap();
         let a = store.get_tc_token("user@lid").await.unwrap().unwrap();
-        assert_eq!(a.token, vec![7, 8, 9]);
+        assert_eq!(a.token.as_slice(), [7, 8, 9]);
         assert_eq!(a.token_timestamp, 4000);
         assert_eq!(a.sender_timestamp, Some(5000));
 
@@ -10796,7 +10807,11 @@ mod tests {
             .await
             .unwrap();
         let b = store.get_tc_token("user@lid").await.unwrap().unwrap();
-        assert_eq!(b.token, vec![7, 8, 9], "touch must keep the real token");
+        assert_eq!(
+            b.token.as_slice(),
+            [7, 8, 9],
+            "touch must keep the real token"
+        );
         assert_eq!(b.sender_timestamp, Some(6000));
 
         // An older touch must not regress the sender bucket.
@@ -10814,27 +10829,43 @@ mod tests {
 
         // First real token at t=5000.
         store
-            .store_received_tc_token("c@lid", &[1, 1, 1], 5000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![1, 1, 1]),
+                5000,
+            )
             .await
             .unwrap();
 
         // A stale write (older timestamp) must not clobber the fresher token —
         // this is the atomic newer-wins that replaces the tc_token_lock.
         store
-            .store_received_tc_token("c@lid", &[2, 2, 2], 3000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![2, 2, 2]),
+                3000,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![1, 1, 1], "older write must not overwrite");
+        assert_eq!(
+            e.token.as_slice(),
+            [1, 1, 1],
+            "older write must not overwrite"
+        );
         assert_eq!(e.token_timestamp, 5000);
 
         // A newer write wins.
         store
-            .store_received_tc_token("c@lid", &[3, 3, 3], 7000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![3, 3, 3]),
+                7000,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![3, 3, 3]);
+        assert_eq!(e.token.as_slice(), [3, 3, 3]);
         assert_eq!(e.token_timestamp, 7000);
 
         store
@@ -10842,15 +10873,23 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_received_tc_token("c@lid", &[0, 5], 7000)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![0, 5]),
+                7000,
+            )
             .await
             .unwrap();
         store
-            .store_received_tc_token("c@lid", &[6], 6999)
+            .store_received_tc_token(
+                "c@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![6]),
+                6999,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![0, 5]);
+        assert_eq!(e.token.as_slice(), [0, 5]);
         assert_eq!(e.token_timestamp, 7000);
         assert_eq!(e.sender_timestamp, Some(8000));
 
@@ -10861,11 +10900,19 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_received_tc_token("p@lid", &[4, 4, 4], 6000)
+            .store_received_tc_token(
+                "p@lid",
+                &wacore::types::byte_roles::TcToken::from_vec(vec![4, 4, 4]),
+                6000,
+            )
             .await
             .unwrap();
         let e = store.get_tc_token("p@lid").await.unwrap().unwrap();
-        assert_eq!(e.token, vec![4, 4, 4], "placeholder must accept real token");
+        assert_eq!(
+            e.token.as_slice(),
+            [4, 4, 4],
+            "placeholder must accept real token"
+        );
         assert_eq!(e.token_timestamp, 6000);
         assert_eq!(e.sender_timestamp, Some(9000), "sender bucket preserved");
     }
@@ -10890,7 +10937,7 @@ mod tests {
             .put_tc_token(
                 "expired_live_sender@lid",
                 &TcTokenEntry {
-                    token: vec![1],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
                     token_timestamp: 1,
                     sender_timestamp: Some(2500),
                 },
@@ -10902,7 +10949,7 @@ mod tests {
             .put_tc_token(
                 "orphan_expired@lid",
                 &TcTokenEntry {
-                    token: vec![2],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![2]),
                     token_timestamp: 1,
                     sender_timestamp: None,
                 },
@@ -10935,7 +10982,7 @@ mod tests {
         let store = create_test_store().await;
 
         let entry = TcTokenEntry {
-            token: vec![1],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
@@ -10953,12 +11000,12 @@ mod tests {
         let store = create_test_store().await;
 
         let old = TcTokenEntry {
-            token: vec![1],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
             token_timestamp: 1000,
             sender_timestamp: None,
         };
         let recent = TcTokenEntry {
-            token: vec![2],
+            token: wacore::types::byte_roles::TcToken::from_vec(vec![2]),
             token_timestamp: 5000,
             sender_timestamp: None,
         };
@@ -11302,10 +11349,10 @@ mod tests {
             let mut source = CoreDevice::new();
             if with_mobile && id == 142 {
                 let binding = MobileSessionBinding::new(
-                    [1; 32],
+                    wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
                     source.mobile_identity_hash(),
                     StoredMobilePlatform::Android,
-                    vec![3],
+                    wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![3]),
                     None,
                 )
                 .unwrap();
@@ -11437,10 +11484,10 @@ mod tests {
         for (id, pn) in [(131, "15550000001"), (132, "15550000002")] {
             let mut source = CoreDevice::new();
             let binding = MobileSessionBinding::new(
-                [id as u8; 32],
+                wacore::types::byte_roles::EnvironmentHash::from_bytes([id as u8; 32]),
                 source.mobile_identity_hash(),
                 StoredMobilePlatform::Android,
-                vec![id as u8],
+                wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![id as u8]),
                 None,
             )
             .unwrap();
@@ -11488,10 +11535,10 @@ mod tests {
         let store = database.store(121);
         let mut device = CoreDevice::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
             None,
         )
         .unwrap();
@@ -11564,12 +11611,12 @@ mod tests {
             .unwrap();
         let chain = CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xAB; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAB; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0xCD; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCD; 32]),
                 not_before: 1_700_000_500,
                 not_after: 1_899_999_500,
             },
@@ -11580,10 +11627,10 @@ mod tests {
             ..CoreDevice::new()
         };
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
             None,
         )
         .unwrap();
@@ -11633,10 +11680,10 @@ mod tests {
         let store = database.store(117);
         let mut device = CoreDevice::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
             Some(vec![3]),
         )
         .unwrap();
@@ -11683,14 +11730,16 @@ mod tests {
         let store = database.store(117);
         let mut device = CoreDevice::new();
         let mut binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![8, 9],
-            Some(vec![3]),
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
+            Some(wacore::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![3])),
         )
         .unwrap();
-        binding.primary_state = Some(vec![4, 5]);
+        binding.primary_state = Some(wacore::types::byte_roles::MobilePrimaryState::from_vec(
+            vec![4, 5],
+        ));
         apply_command_to_device(
             &mut device,
             DeviceCommand::SetMobileSessionBinding(binding.clone()),
@@ -11906,12 +11955,12 @@ mod tests {
         let device_id = 7;
         let chain = CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xAB; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAB; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0xCD; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCD; 32]),
                 not_before: 1_700_000_500,
                 not_after: 1_899_999_500,
             },
@@ -12109,8 +12158,10 @@ mod tests {
             .set_app_state_sync_key_for_device(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: vec![7u8; 32],
-                    fingerprint: vec![1, 2, 3],
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7u8; 32]),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![
+                        1, 2, 3,
+                    ]),
                     timestamp: 99,
                 },
                 device_id,
@@ -12122,7 +12173,7 @@ mod tests {
             .await
             .expect("get key")
             .expect("re-shared key must persist over the legacy row");
-        assert_eq!(healed_key.key_data, vec![7u8; 32]);
+        assert_eq!(healed_key.key_data.as_slice(), [7u8; 32]);
         assert_eq!(healed_key.timestamp, 99);
 
         store
@@ -12193,8 +12244,10 @@ mod tests {
             .set_app_state_sync_key_for_device(
                 &good_id,
                 AppStateSyncKey {
-                    key_data: vec![7u8; 32],
-                    fingerprint: vec![1],
+                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7u8; 32]),
+                    fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![
+                        1,
+                    ]),
                     timestamp: 1,
                 },
                 device_id,
@@ -12266,7 +12319,7 @@ mod tests {
     #[tokio::test]
     async fn msg_secret_round_trip_sqlite() {
         let store = create_test_store().await;
-        let secret = [0xABu8; 32];
+        let secret = MessageSecret::from_bytes([0xABu8; 32]);
         store
             .put_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1", &secret)
             .await
@@ -12276,7 +12329,7 @@ mod tests {
             .await
             .expect("get")
             .expect("must exist");
-        assert_eq!(got, secret.to_vec());
+        assert_eq!(got, secret.as_bytes().to_vec());
     }
 
     #[tokio::test]
@@ -12295,11 +12348,11 @@ mod tests {
     async fn msg_secret_upsert_replaces_secret() {
         let store = create_test_store().await;
         store
-            .put_msg_secret("c", "s", "M", &[1u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .expect("put 1");
         store
-            .put_msg_secret("c", "s", "M", &[9u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([9u8; 32]))
             .await
             .expect("put 2");
         let got = store.get_msg_secret("c", "s", "M").await.unwrap().unwrap();
@@ -12310,19 +12363,19 @@ mod tests {
     async fn msg_secret_scoped_by_three_columns() {
         let store = create_test_store().await;
         store
-            .put_msg_secret("c1", "s1", "M1", &[1u8; 32])
+            .put_msg_secret("c1", "s1", "M1", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         store
-            .put_msg_secret("c1", "s1", "M2", &[2u8; 32])
+            .put_msg_secret("c1", "s1", "M2", &MessageSecret::from_bytes([2u8; 32]))
             .await
             .unwrap();
         store
-            .put_msg_secret("c1", "s2", "M1", &[3u8; 32])
+            .put_msg_secret("c1", "s2", "M1", &MessageSecret::from_bytes([3u8; 32]))
             .await
             .unwrap();
         store
-            .put_msg_secret("c2", "s1", "M1", &[4u8; 32])
+            .put_msg_secret("c2", "s1", "M1", &MessageSecret::from_bytes([4u8; 32]))
             .await
             .unwrap();
 
@@ -12352,7 +12405,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: format!("M{index}").into(),
-                secret: [ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 0,
             })
@@ -12363,7 +12418,9 @@ mod tests {
             chat: "c".into(),
             sender: "s".into(),
             msg_id: "M0".into(),
-            secret: [UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            secret: MessageSecret::from_bytes(
+                [UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            ),
             expires_at: 0,
             message_ts: 0,
         });
@@ -12395,7 +12452,9 @@ mod tests {
                     chat: "c".into(),
                     sender: "s".into(),
                     msg_id: "NEVER".into(),
-                    secret: [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: 0,
                     message_ts: 0,
                 },
@@ -12403,7 +12462,9 @@ mod tests {
                     chat: "c".into(),
                     sender: "s".into(),
                     msg_id: "FUTURE".into(),
-                    secret: [2u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [2u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: now + 86_400,
                     message_ts: 0,
                 },
@@ -12411,7 +12472,9 @@ mod tests {
                     chat: "c".into(),
                     sender: "s".into(),
                     msg_id: "PAST".into(),
-                    secret: [3u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [3u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: now - 86_400,
                     message_ts: 0,
                 },
@@ -12461,7 +12524,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "M".into(),
-                secret: [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: now + 90 * 86_400,
                 message_ts: 0,
             }])
@@ -12472,7 +12537,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "M".into(),
-                secret: [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [1u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: now + 30 * 86_400,
                 message_ts: 0,
             }])
@@ -12487,7 +12554,7 @@ mod tests {
 
         // A never-expire (0) write must override any finite deadline.
         store
-            .put_msg_secret("c", "s", "M", &[1u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .unwrap();
         let removed = store
@@ -12506,7 +12573,9 @@ mod tests {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "M".into(),
-                secret: [5u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [5u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: parent_ts,
             }])
@@ -12522,7 +12591,7 @@ mod tests {
 
         // A later write with an unknown ts (0) must not clobber the known one.
         store
-            .put_msg_secret("c", "s", "M", &[5u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([5u8; 32]))
             .await
             .unwrap();
         assert_eq!(
@@ -12629,7 +12698,7 @@ mod tests {
                 &bot.parse().unwrap(),
                 &lid.parse().unwrap(),
                 "PROMPT-SQLITE-1",
-                [0x88; 32],
+                MessageSecret::from_bytes([0x88; 32]),
                 1_900_000_000,
                 100,
             )])
@@ -12788,7 +12857,7 @@ mod tests {
     async fn named_secret_read_reports_unknown_and_invalid_persisted_data() {
         let store = create_test_store().await;
         store
-            .put_msg_secret("c", "s", "M", &[177; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([177; 32]))
             .await
             .unwrap();
         let stored = store
@@ -12862,7 +12931,7 @@ mod tests {
             .store(2);
 
         store_a
-            .put_msg_secret("c", "s", "M", &[7u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([7u8; 32]))
             .await
             .unwrap();
         assert!(
@@ -13209,8 +13278,8 @@ mod read_routing_tests {
         assert_eq!(store.get_sender_key_devices(GROUP).await.unwrap().len(), 1);
 
         let key = AppStateSyncKey {
-            key_data: vec![1; 32],
-            fingerprint: vec![2; 4],
+            key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![1; 32]),
+            fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![2; 4]),
             timestamp: 99,
         };
         store.set_sync_key(b"k1", key.clone()).await.unwrap();
@@ -13320,7 +13389,7 @@ mod read_routing_tests {
             .put_tc_token(
                 "559990000001@s.whatsapp.net",
                 &TcTokenEntry {
-                    token: vec![7],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![7]),
                     token_timestamp: 3,
                     sender_timestamp: None,
                 },
@@ -13341,7 +13410,7 @@ mod read_routing_tests {
                 chat: GROUP.into(),
                 sender: ADDR.into(),
                 msg_id: "m1".into(),
-                secret: [5u8; 32],
+                secret: MessageSecret::from_bytes([5u8; 32]),
                 expires_at: 0,
                 message_ts: 11,
             }])
@@ -14068,7 +14137,9 @@ mod share_for_device_tests {
                     chat: Arc::from("19045550180@s.whatsapp.net"),
                     sender: Arc::from("19045550180@s.whatsapp.net"),
                     msg_id: Arc::from("SHARED_EXPIRED"),
-                    secret: [marker; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [marker; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: now - 86_400,
                     message_ts: 0,
                 }])
@@ -14787,7 +14858,9 @@ mod maintenance_tests {
                     chat: Arc::from(format!("1904555{:04}@s.whatsapp.net", i % 50).as_str()),
                     sender: Arc::from("100000000000002@lid"),
                     msg_id: Arc::from(format!("AV{i:016X}").as_str()),
-                    secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    secret: MessageSecret::from_bytes(
+                        [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    ),
                     expires_at: if i % 2 == 0 { 0 } else { 1 },
                     message_ts: 1_700_000_000,
                 }])
@@ -14809,7 +14882,7 @@ mod maintenance_tests {
         let db = TempDb::new("maintenance_av_populated");
         let plain = SqliteStore::open(&db.url()).await.expect("store opens");
         plain
-            .put_msg_secret("c", "s", "M", &[1u8; 32])
+            .put_msg_secret("c", "s", "M", &MessageSecret::from_bytes([1u8; 32]))
             .await
             .expect("populate");
         drop(plain);
@@ -14905,7 +14978,9 @@ mod maintenance_tests {
                 chat: Arc::from("19045550180@s.whatsapp.net"),
                 sender: Arc::from("100000000000002@lid"),
                 msg_id: Arc::from("MSGURIESCAPED"),
-                secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             }])
@@ -14935,7 +15010,9 @@ mod maintenance_tests {
                 chat: Arc::from("19045550180@s.whatsapp.net"),
                 sender: Arc::from("100000000000002@lid"),
                 msg_id: Arc::from("MSGURIWAL"),
-                secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             }])
@@ -14965,7 +15042,9 @@ mod maintenance_tests {
                 chat: Arc::from(format!("1904555{:04}@s.whatsapp.net", i % 10_000).as_str()),
                 sender: Arc::from("100000000000002@lid"),
                 msg_id: Arc::from(format!("MSG{i:016X}").as_str()),
-                secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                secret: MessageSecret::from_bytes(
+                    [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                ),
                 expires_at: 0,
                 message_ts: 1_700_000_000,
             })
@@ -15055,7 +15134,7 @@ mod retention_sweep_tests {
             .put_tc_token(
                 "old@lid",
                 &TcTokenEntry {
-                    token: vec![1],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
                     token_timestamp: now - 86_400,
                     sender_timestamp: None,
                 },
@@ -15066,7 +15145,7 @@ mod retention_sweep_tests {
             .put_tc_token(
                 "new@lid",
                 &TcTokenEntry {
-                    token: vec![2],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![2]),
                     token_timestamp: now,
                     sender_timestamp: None,
                 },

@@ -1281,7 +1281,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: vec![17; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![17; 32]),
                     ..Default::default()
                 },
             )
