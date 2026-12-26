@@ -839,9 +839,11 @@ impl<'a> Signal<'a> {
         let device_jids = self.client.get_user_devices(recipient_jids).await?;
         self.client.ensure_e2e_sessions(&device_jids).await?;
 
-        // Acquire per-device session locks before encrypting (matches DM send path)
-        let lock_jids = self.client.build_session_lock_keys(&device_jids).await;
-        let session_guards = self.client.session_guards_for(&lock_jids).await;
+        // Acquire per-device session locks before encrypting (matches DM
+        // send path), keeping the anchor bindings so a companion left cold
+        // by the ensure above validates against the locked alias.
+        let (session_guards, anchors) = self.client.lock_device_session_guards(&device_jids).await;
+        let session_guard = wacore::client::context::SessionLockGuard::with_anchors(anchors);
 
         let plaintext = MessageUtils::encode_and_pad(message);
         let mediatype = wacore::send::media_type_from_message(message);
@@ -854,7 +856,7 @@ impl<'a> Signal<'a> {
                 .with_session_fence(session_guards);
             let mut stores = adapter.as_signal_stores();
             wacore::session_engine::publication::PreparedSignal::new(
-                wacore::send::encrypt_for_devices(
+                wacore::send::encrypt_for_devices_guarded(
                     &*self.client.runtime,
                     &mut stores,
                     self.client,
@@ -862,6 +864,7 @@ impl<'a> Signal<'a> {
                     &plaintext,
                     hide_decrypt_fail,
                     mediatype,
+                    session_guard,
                 )
                 .await?,
             )

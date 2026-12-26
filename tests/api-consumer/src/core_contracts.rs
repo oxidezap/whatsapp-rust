@@ -8,6 +8,7 @@ use wacore::appstate::keys::ExpandedAppStateKeys;
 use wacore::appstate::patch_decode::{PatchList, PatchSnapshot, WAPatchName};
 use wacore::appstate::processor::ProcessedSnapshot;
 use wacore::appstate_sync::preparation::prepare_snapshot;
+use wacore::client::context::SessionLockGuard;
 use wacore::messages::MessageUtils;
 use wacore::send::{
     DmStanzaRequest, PairwiseRetryDestination, PairwiseRetryRequest, ResolvedDmDevices,
@@ -85,6 +86,7 @@ pub fn dm_stanza_request<'a>(
         devices,
         pre_encoded: None,
         pq_fanout,
+        session_guard: SessionLockGuard::none(),
     }
 }
 

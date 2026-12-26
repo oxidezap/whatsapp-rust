@@ -6922,8 +6922,35 @@ impl Client {
     }
 
     pub(crate) async fn session_lock_keys_and_anchors(&self, device_jids: &[Jid]) -> LockKeys {
-        let keys = self.resolve_encryption_jids(device_jids).await;
+        // Planning upgrades a PN device only through a reciprocal mapping,
+        // while resolution follows the forward row alone; locking both
+        // namespaces covers whichever session planning actually uses.
+        let mut keys = self.resolve_encryption_jids(device_jids).await;
+        keys.extend(device_jids.iter().cloned());
         self.selected_lock_keys_and_anchors(keys).await
+    }
+
+    /// [`Self::session_lock_keys_and_anchors`] taken, retrying while a
+    /// mapping write lands during acquisition so the anchor bindings name
+    /// the aliases the held locks fence.
+    pub(crate) async fn lock_device_session_guards(
+        &self,
+        device_jids: &[Jid],
+    ) -> (
+        Vec<async_lock::MutexGuardArc<()>>,
+        wacore::client::context::AnchorBindings,
+    ) {
+        loop {
+            let generation = self.lid_pn_cache.mutation_generation();
+            let (keys, anchors) = self.session_lock_keys_and_anchors(device_jids).await;
+            let guards = self.session_guards_for(&keys).await;
+            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
+            {
+                return (guards, anchors);
+            }
+            drop(guards);
+            crate::lid_pn_cache::yield_once().await;
+        }
     }
 
     /// Lock keys for already-selected encryption addresses, preserved
@@ -15435,6 +15462,43 @@ mod tests {
             }
 
             assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        }
+
+        /// Planning upgrades a PN device only through a reciprocal
+        /// mapping, so a forward-only row leaves the group fan-out on the
+        /// PN session: the lock set must cover that session too, not only
+        /// the LID resolution follows.
+        #[tokio::test]
+        async fn forward_only_mapping_locks_both_namespaces() {
+            let client = crate::test_utils::create_test_client().await;
+            let pn = Jid::pn("12025550123");
+            let lid = Jid::lid("100000000000123");
+            client
+                .add_lid_pn_mapping(
+                    &lid.user,
+                    &pn.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+            client.lid_pn_cache.evict_reverse_for_tests(&lid.user).await;
+            assert_eq!(
+                <Client as wacore::client::context::SendContextResolver>::get_lid_for_phone(
+                    &client, &pn.user
+                )
+                .await,
+                None,
+                "setup: planning must reject the non-reciprocal mapping"
+            );
+
+            let device = pn.with_device(7);
+            let keys = client.build_session_lock_keys(&[device.clone()]).await;
+            assert!(keys.contains(&device), "PN session unlocked: {keys:?}");
+            assert!(
+                keys.contains(&lid.with_device(7)),
+                "LID session unlocked: {keys:?}"
+            );
+            client.signal_shutdown_sync();
         }
 
         #[tokio::test]

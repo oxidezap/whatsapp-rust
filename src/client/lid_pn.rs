@@ -1491,8 +1491,13 @@ impl Client {
             if resolved.server.is_pn_family()
                 && let Ok(Some(entry)) = self.get_lid_pn_entry(to).await
             {
-                // Retired caller phone: durable pair names the stable LID.
-                return Jid::lid(&*entry.lid);
+                // Retired caller phone: durable pair names the stable LID,
+                // in the caller's hosting namespace.
+                return Jid::new(
+                    &*entry.lid,
+                    wacore_binary::Server::Lid
+                        .with_hosting(resolved.server == wacore_binary::Server::Hosted),
+                );
             }
             return resolved.into_non_ad();
         }
@@ -2316,9 +2321,28 @@ impl Client {
             return Ok(None);
         };
 
+        // A mapping learned while the backend read was in flight is newer
+        // than the row it returned; never hand the stale row back (a DM
+        // would address the retired LID) or let it overwrite the cache.
+        let current = if is_lid {
+            self.lid_pn_cache.get_entry_by_lid(user).await
+        } else {
+            self.lid_pn_cache.get_entry_by_phone(user).await
+        };
+        if let Some(entry) = current {
+            return Ok(Some(entry));
+        }
+
         let entry = mapping_to_entry(mapping);
         self.lid_pn_cache.add(&entry).await;
-        Ok(Some(entry))
+        // `add` keeps a newer PN row over this one; return what the cache
+        // now holds for the queried direction, not the row just read.
+        let current = if is_lid {
+            self.lid_pn_cache.get_entry_by_lid(user).await
+        } else {
+            self.lid_pn_cache.get_entry_by_phone(user).await
+        };
+        Ok(Some(current.unwrap_or(entry)))
     }
 
     /// Whether two user JIDs identify the same account, ignoring device
@@ -4195,6 +4219,38 @@ mod tests {
             client.resolve_dm_wire_jid(&Jid::pn(pn)).await,
             Jid::lid(lid)
         );
+    }
+
+    /// A hosted recipient whose mapping is only in storage keeps the
+    /// hosted namespace on the LID wire address.
+    #[tokio::test]
+    async fn test_resolve_dm_wire_jid_hosted_storage_mapping_keeps_hosted_lid() {
+        let client: Arc<Client> = create_test_client().await;
+        let pn = "5511987650002";
+        let lid = "111000011112223";
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.to_string(),
+                phone_number: pn.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".to_string(),
+            })
+            .await
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetLidMigrated(true))
+            .await;
+
+        let hosted = Jid::new(pn, Server::Hosted);
+        assert_eq!(
+            client.resolve_dm_wire_jid(&hosted).await,
+            Jid::new(lid, Server::HostedLid)
+        );
+        client.signal_shutdown_sync();
     }
 
     #[tokio::test]

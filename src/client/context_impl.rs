@@ -117,20 +117,9 @@ impl SendContextResolver for Client {
             return SessionLockGuard::none();
         }
         // Reuse the DM path's helpers so both lock the identical per-device
-        // mutexes. The alias primaries in the key set are only a fence for
-        // the mapping they were resolved from, so retry if a direction
-        // write lands while the locks are being taken.
-        loop {
-            let generation = self.lid_pn_cache.mutation_generation();
-            let (keys, anchors) = self.session_lock_keys_and_anchors(device_jids).await;
-            let guards = self.session_guards_for(&keys).await;
-            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
-            {
-                return SessionLockGuard::hold_with_anchors(Box::new(guards), anchors);
-            }
-            drop(guards);
-            crate::lid_pn_cache::yield_once().await;
-        }
+        // mutexes, with the anchor bindings validation reads back.
+        let (guards, anchors) = self.lock_device_session_guards(device_jids).await;
+        SessionLockGuard::hold_with_anchors(Box::new(guards), anchors)
     }
 }
 

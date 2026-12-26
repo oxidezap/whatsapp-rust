@@ -606,7 +606,42 @@ pub async fn encrypt_for_devices(
     hide_decrypt_fail: bool,
     mediatype: Option<&str>,
 ) -> Result<EncryptResult, SessionSetupError> {
-    let plan = ensure_sessions_for_devices(runtime, stores, resolver, devices).await?;
+    encrypt_for_devices_guarded(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        plaintext_to_encrypt,
+        hide_decrypt_fail,
+        mediatype,
+        crate::client::context::SessionLockGuard::none(),
+    )
+    .await
+}
+
+/// [`encrypt_for_devices`] bound to the caller's session locks: a cold
+/// companion's bundle is validated against the alias those locks fence,
+/// not whichever alias is current when the fetch returns.
+#[allow(clippy::too_many_arguments)]
+pub async fn encrypt_for_devices_guarded(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    devices: &[Jid],
+    plaintext_to_encrypt: &[u8],
+    hide_decrypt_fail: bool,
+    mediatype: Option<&str>,
+    session_guard: crate::client::context::SessionLockGuard,
+) -> Result<EncryptResult, SessionSetupError> {
+    let plan = ensure_sessions_for_devices_guarded(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        SessionSignalAddressing::Lookup,
+        session_guard,
+    )
+    .await?;
     let attempt = encrypt_for_devices_with_sessions_detailed(
         runtime,
         stores,

@@ -1992,10 +1992,27 @@ impl Client {
                 None if primary.is_lid()
                     && matches!(self.cached_adv_account_identity(companion).await, Ok(None)) =>
                 {
-                    self.companion_account_identity(companion)
-                        .await
-                        .ok()
-                        .flatten()
+                    // The alias may have been learned during this fetch,
+                    // after the caller's locks bound no alias for this
+                    // account. Remember the anchor in the LID slot first:
+                    // validation reads that locked slot, so a bundle
+                    // certified by the alias key is not dropped as
+                    // unanchored, and a conflicting current identity
+                    // refuses the write instead of keying the companion.
+                    match self.companion_account_identity(companion).await {
+                        Ok(Some(key))
+                            if self
+                                .persist_adv_bootstrap_identity_in_epoch(
+                                    &primary,
+                                    &key,
+                                    bootstrap_epoch,
+                                )
+                                .await? =>
+                        {
+                            Some(key)
+                        }
+                        _ => None,
+                    }
                 }
                 None => None,
             };

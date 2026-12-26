@@ -1520,6 +1520,70 @@ async fn cold_pn_batch_fetch_recovers_a_refused_primary_through_the_lid_alias() 
     client.signal_shutdown_sync();
 }
 
+/// A LID companion whose alias is learned while its fetch is in flight,
+/// with the primary omitted from the reply, keys on the re-fetch and the
+/// recovered anchor lands in the LID slot: a caller whose locks bound no
+/// alias for the account validates the bundle against that slot instead
+/// of dropping it as unanchored.
+#[tokio::test]
+async fn cold_lid_batch_fetch_anchors_a_mid_fetch_alias_in_the_lid_slot() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000207");
+    let pn = Jid::pn("12025550207");
+    let companion = primary.with_device(7);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    // Learned mid-fetch: reciprocal mapping plus the PN slot's key, while
+    // the LID slot is still empty.
+    seed_lid_alias(&client, &pn, &primary).await;
+    client
+        .signal_cache
+        .put_identity(
+            &pn.to_protocol_address(),
+            account.public_key.public_key_bytes(),
+        )
+        .await;
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        None
+    );
+    answer_list(&client, &iq_id(&batch), vec![]).await;
+
+    let refetch = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&refetch, "key"), companion);
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![companion_user(&account, &device, &companion, false)],
+    )
+    .await;
+
+    let outcome = fetch.await.unwrap().unwrap();
+    let bundle = outcome.bundles.get(&companion).expect("companion keyed");
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(*account.public_key.public_key_bytes())
+    );
+    let bound_no_alias =
+        wacore::client::context::SessionLockGuard::with_anchors(vec![(primary.clone(), None)]);
+    <Client as wacore::client::context::SendContextResolver>::validate_prekey_account_identity(
+        &client,
+        &companion,
+        bundle,
+        &bound_no_alias,
+    )
+    .await
+    .expect("bundle validates against the anchored LID slot");
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
 /// A backoff verdict on the LID identity query is throttling, not a refusal.
 /// It propagates and spends no phone-number identity IQ.
 #[tokio::test]

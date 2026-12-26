@@ -11,7 +11,7 @@ use waproto::protobuf::Message as ProtoMessage;
 type DetState = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
 type DetHashMap<K, V> = HashMap<K, V, DetState>;
 use std::hint::black_box;
-use wacore::client::context::{GroupRoutingInfo, SendContextResolver};
+use wacore::client::context::{GroupRoutingInfo, SendContextResolver, SessionLockGuard};
 use wacore::messages::MessageUtils;
 use wacore::runtime::{AbortHandle, Runtime};
 use wacore::send::{
@@ -978,6 +978,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             devices: &d.devices,
             pre_encoded: None,
             pq_fanout: false,
+            session_guard: SessionLockGuard::none(),
         },
     ))
     .unwrap();
