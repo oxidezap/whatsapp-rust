@@ -1632,7 +1632,7 @@ impl CallEngine {
         };
         let mut reaction_last_seen = HashMap::new();
         if carried_last_seen > 0
-            && let Some(direct_device_jid) = direct_peer_device_jid
+            && let Some(direct_device_jid) = &direct_peer_device_jid
         {
             let peer_id = ssrc::format_e2e_srtp_participant_id(&direct_device_jid.to_string());
             let adopted_pid = config
@@ -1641,7 +1641,7 @@ impl CallEngine {
                 .iter()
                 .filter(|p| p.state.as_deref() != Some("disconnected"))
                 .flat_map(|p| &p.devices)
-                .find(|d| d.jid == direct_device_jid)
+                .find(|d| &d.jid == direct_device_jid)
                 .and_then(|d| d.pid);
             reaction_last_seen.insert(
                 peer_id,
@@ -1713,7 +1713,7 @@ impl CallEngine {
                 ssrc::APP_DATA_SSRC_SLOT_WORD,
             );
             let state = media.pipe.take_aux_recv_state(app_data_ssrc);
-            registry.install_app_data_recv_state(device_jid, state);
+            group.registry.install_app_data_recv_state(device_jid, state);
         }
 
         self.group = Some(group);
