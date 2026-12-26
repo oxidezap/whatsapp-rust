@@ -1859,12 +1859,8 @@ impl Client {
             None => PreKeyFetchSpec::new(requested),
         };
 
-        // Pre-load each companion's account (device 0) identity as the ADV
-        // `account_signature_key` fallback: the server omits that field from a
-        // contact's companion `<device-identity>` because it's the contact's
-        // primary identity the client already stores. Without it we'd reject the
-        // bundle and the device would stop receiving (WA Web uses the same stored
-        // identity as the fallback in validateADVwithIdentityKey).
+        // Pre-load each companion's account identity as the ADV
+        // `account_signature_key` fallback the server omits (WA Web parity).
         let spec = spec
             .with_account_identities(account_identities)
             .with_pq_support(pq_support);
@@ -1983,29 +1979,25 @@ impl Client {
                 }
             }
         }
-        // Companions whose primary was recovered but whose bundle the parser
-        // dropped for want of an anchor get one re-fetch now that the anchor
-        // is stored, with the recovered keys as the parser fallback. Best
-        // effort: a refused re-fetch leaves them dropped, as before.
-        let missing_companions: Vec<Jid> = cold_companions
-            .iter()
-            .filter(|companion| {
-                !outcome.bundles.contains_key(*companion)
-                    && recovered_identities
-                        .contains_key(&wacore::types::jid::adv_account_jid(companion))
-            })
-            .cloned()
-            .collect();
+        // Companions the parser dropped for want of an anchor get one
+        // re-fetch with the recovered or reciprocal-alias key as fallback.
+        // Best effort: a refused re-fetch leaves them dropped, as before.
+        let mut anchors: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
+        for companion in &cold_companions {
+            if outcome.bundles.contains_key(companion) {
+                continue;
+            }
+            let primary = wacore::types::jid::adv_account_jid(companion);
+            let anchor = match recovered_identities.get(&primary) {
+                Some(key) => Some(*key),
+                None => self.companion_account_identity(companion).await?,
+            };
+            if let Some(anchor) = anchor {
+                anchors.insert(companion.clone(), anchor);
+            }
+        }
+        let missing_companions: Vec<Jid> = anchors.keys().cloned().collect();
         if !missing_companions.is_empty() {
-            let anchors: std::collections::HashMap<Jid, [u8; 32]> = missing_companions
-                .iter()
-                .map(|companion| {
-                    (
-                        companion.clone(),
-                        recovered_identities[&wacore::types::jid::adv_account_jid(companion)],
-                    )
-                })
-                .collect();
             let spec = match &refetch_reason {
                 Some(reason) => {
                     PreKeyFetchSpec::with_reason(missing_companions.clone(), reason.clone())
@@ -2367,6 +2359,14 @@ impl Client {
         let companions: Vec<Jid> = jids.iter().filter(|j| j.device != 0).cloned().collect();
         futures::stream::iter(companions)
             .map(|jid| async move {
+                // An empty LID slot stays cold here even when the reciprocal
+                // PN key could anchor it: the primary must join the fetch so
+                // bootstrap persistence fences publication. The PN fallback
+                // only rescues companions the bootstrap left unanchored.
+                let account = wacore::types::jid::adv_account_jid(&jid);
+                if account.is_lid() && self.cached_adv_account_identity(&jid).await?.is_none() {
+                    return Ok(None);
+                }
                 Ok(self
                     .companion_account_identity(&jid)
                     .await?

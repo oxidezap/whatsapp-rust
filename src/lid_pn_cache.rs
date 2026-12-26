@@ -5,7 +5,7 @@
 
 mod implementation;
 
-pub(crate) use implementation::LidPnMutationGuard;
+pub(crate) use implementation::{LidPnMutationGuard, yield_once};
 
 pub use wacore::types::{LearningSource, LidPnEntry};
 

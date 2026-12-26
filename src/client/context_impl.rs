@@ -119,9 +119,12 @@ impl SendContextResolver for Client {
             let generation = self.lid_pn_cache.mutation_generation();
             let keys = self.build_session_lock_keys(device_jids).await;
             let guards = self.session_guards_for(&keys).await;
-            if generation % 2 == 0 && self.lid_pn_cache.mutation_generation() == generation {
+            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
+            {
                 return SessionLockGuard::hold(Box::new(guards));
             }
+            drop(guards);
+            crate::lid_pn_cache::yield_once().await;
         }
     }
 }

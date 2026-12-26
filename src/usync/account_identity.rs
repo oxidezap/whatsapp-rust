@@ -31,11 +31,9 @@ pub(super) fn replaced_identity(
 }
 
 impl Client {
-    /// The account's trusted primary. WA Web resolves a phone-number wid to its
-    /// current LID before addressing the identity store
-    /// (`WAWebSignalAddress.toString`), so once the pair is known the LID slot is
-    /// the only one it reads. A phone-number key left behind by a reinstall is
-    /// not evidence against it; it counts only while the LID slot is empty.
+    /// The account's trusted primary. Once the pair is known the LID slot
+    /// is the canonical one; a phone-number key left behind by a reinstall
+    /// is not evidence against it and counts only while the LID slot is empty.
     /// Only a known reciprocal alias can carry the primary across namespaces.
     /// Callers hold the mapping mutation guard through the live reads and
     /// publication or cold CAS/ACK. That same guard excludes companion bootstrap
@@ -102,9 +100,13 @@ impl Client {
             slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             let guards = self.session_guards_for(&slots).await;
             let mapping = self.lid_pn_cache.lock_mutation().await;
-            if generation % 2 == 0 && self.lid_pn_cache.mutation_generation() == generation {
+            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
+            {
                 return (guards, Some(mapping), alias);
             }
+            drop(mapping);
+            drop(guards);
+            crate::lid_pn_cache::yield_once().await;
         }
     }
 

@@ -248,7 +248,7 @@ impl wacore::stats::HeapSize for CachedMapping {
     }
 }
 
-async fn yield_once() {
+pub(crate) async fn yield_once() {
     let mut yielded = false;
     std::future::poll_fn(|cx| {
         if yielded {
@@ -798,7 +798,7 @@ impl LidPnCache {
     pub(crate) async fn reciprocal_phone_number(&self, lid: &str) -> Option<CompactString> {
         loop {
             let generation = self.mutation_generation();
-            if generation % 2 == 1 {
+            if !generation.is_multiple_of(2) {
                 yield_once().await;
                 continue;
             }
@@ -818,7 +818,7 @@ impl LidPnCache {
     pub(crate) async fn reciprocal_lid(&self, phone: &str) -> Option<CompactString> {
         loop {
             let generation = self.mutation_generation();
-            if generation % 2 == 1 {
+            if !generation.is_multiple_of(2) {
                 yield_once().await;
                 continue;
             }
