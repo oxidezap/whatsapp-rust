@@ -154,15 +154,18 @@ pub(crate) fn handle_status_notification(client: &Arc<Client>, node: &NodeRef<'_
     }
 }
 
+fn parse_optional_timestamp_attr(node: &NodeRef<'_>, key: &str) -> Option<wacore::time::Timestamp> {
+    node.attrs()
+        .optional_u64(key)
+        .and_then(|secs| i64::try_from(secs).ok())
+        .and_then(wacore::time::from_secs)
+}
+
 pub(crate) fn notification_timestamp(
     node: &NodeRef<'_>,
     now: impl FnOnce() -> wacore::time::Timestamp,
 ) -> wacore::time::Timestamp {
-    node.attrs()
-        .optional_u64("t")
-        .and_then(|t| i64::try_from(t).ok())
-        .and_then(wacore::time::from_secs)
-        .unwrap_or_else(now)
+    parse_optional_timestamp_attr(node, "t").unwrap_or_else(now)
 }
 
 /// Learn LID-PN mappings from a contacts modify notification.
@@ -290,10 +293,7 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
                 });
         }
         "sync" => {
-            let after = child
-                .attrs()
-                .optional_u64("after")
-                .and_then(|after| wacore::time::from_secs(after as i64));
+            let after = parse_optional_timestamp_attr(child, "after");
 
             debug!(
                 target: "Client/Contacts",
@@ -320,6 +320,98 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
                 "Ignoring unknown contacts notification child {:?}",
                 other
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{TestEventCollector, create_test_client};
+    use wacore::time::Timestamp;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[tokio::test]
+    async fn contacts_sync_rejects_out_of_range_after_timestamps() {
+        let client = create_test_client().await;
+        let max_valid_secs = (Timestamp::MAX_MILLIS / 1000) as u64;
+        let min_wrapping_u64 = (Timestamp::MIN_MILLIS / 1000) as u64;
+
+        for raw in [
+            u64::MAX.to_string(),
+            min_wrapping_u64.to_string(),
+            (i64::MAX as u64 + 1).to_string(),
+            (max_valid_secs + 1).to_string(),
+            "-1".to_string(),
+            "not-a-timestamp".to_string(),
+        ] {
+            let collector = Arc::new(TestEventCollector::default());
+            let sub = client.subscribe_handler(collector.clone());
+
+            let node = NodeBuilder::new("notification")
+                .attr("type", "contacts")
+                .attr("from", "s.whatsapp.net")
+                .attr("id", "contacts-sync-oob")
+                .children([NodeBuilder::new("sync").attr("after", raw.as_str()).build()])
+                .build();
+
+            handle_contacts_notification(&client, &node.as_node_ref()).await;
+            drop(sub);
+
+            let events = collector.events();
+            assert_eq!(events.len(), 1, "raw={raw}");
+            match &*events[0] {
+                Event::ContactSyncRequested(ContactSyncRequested { after, .. }) => {
+                    assert_eq!(
+                        *after, None,
+                        "out-of-range after={raw} must not wrap into a valid timestamp"
+                    );
+                }
+                other => panic!("unexpected event for raw={raw}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn contacts_sync_preserves_valid_after_timestamps() {
+        let client = create_test_client().await;
+        let max_valid_secs = Timestamp::MAX_MILLIS / 1000;
+        let max_valid_str = max_valid_secs.to_string();
+
+        for (raw, expected) in [
+            (Some("0"), Some(Timestamp::UNIX_EPOCH)),
+            (Some("1773519041"), wacore::time::from_secs(1_773_519_041)),
+            (
+                Some(max_valid_str.as_str()),
+                wacore::time::from_secs(max_valid_secs),
+            ),
+            (None, None),
+        ] {
+            let collector = Arc::new(TestEventCollector::default());
+            let sub = client.subscribe_handler(collector.clone());
+
+            let sync_child = match raw {
+                Some(v) => NodeBuilder::new("sync").attr("after", v).build(),
+                None => NodeBuilder::new("sync").build(),
+            };
+            let node = NodeBuilder::new("notification")
+                .attr("type", "contacts")
+                .attr("from", "s.whatsapp.net")
+                .attr("id", "contacts-sync-valid")
+                .children([sync_child])
+                .build();
+
+            handle_contacts_notification(&client, &node.as_node_ref()).await;
+            drop(sub);
+
+            let events = collector.events();
+            assert_eq!(events.len(), 1, "raw={raw:?}");
+            match &*events[0] {
+                Event::ContactSyncRequested(ContactSyncRequested { after, .. }) => {
+                    assert_eq!(*after, expected, "raw={raw:?}");
+                }
+                other => panic!("unexpected event for raw={raw:?}: {other:?}"),
+            }
         }
     }
 }
