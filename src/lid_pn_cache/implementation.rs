@@ -45,17 +45,11 @@ fn contact_hash_key(user: &str) -> u32 {
 const STATE_UNPERSISTED: u8 = 0;
 const STATE_PERSISTED: u8 = FLAG_PERSISTED;
 const STATE_REGISTRY_PENDING: u8 = FLAG_PERSISTED | FLAG_REGISTRY_PENDING;
-/// The persisted and registry bits of the flags byte. The discovery
-/// migration bit sits outside this mask so a registry transition can
-/// preserve it instead of clearing it with a whole byte store.
+/// Persisted/registry bits; migration bit outside so transitions keep it.
 const STATE_MASK: u8 = FLAG_PERSISTED | FLAG_REGISTRY_PENDING;
 
-/// Durable-pair status tracked on the existing persisted marker.
-/// `RegistryPending` means the mapping persisted but its registry
-/// move did not, so the next same-pair observation retries only
-/// that move. Discovery migration pending is a separate dimension
-/// tracked by `FLAG_MIGRATION_PENDING` locally and by the marker key
-/// in the bounded cache, so the two pending states can coexist.
+/// Durable-pair status on the persisted marker; registry-pending and
+/// discovery-migration-pending are separate, coexisting dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistedPairState {
     Unpersisted,
@@ -90,8 +84,7 @@ pub(crate) enum WarmPending<'a> {
     All,
 }
 
-/// Bounded persisted-cache value. The LID allocation is shared with
-/// the mapping entry, and transitions reuse it without copying.
+/// Bounded persisted-cache value; shares the entry's LID allocation.
 #[derive(Clone)]
 struct PersistedValue {
     lid: Arc<str>,
@@ -105,18 +98,9 @@ struct CachedMapping {
     phone_number: Arc<str>,
     created_at: i64,
     learning_source: LearningSource,
-    /// `FLAG_PERSISTED`: the mapping row is durable.
-    /// `FLAG_MIGRATION_PENDING`: discovery migration for this pair
-    /// has not completed. Tracked apart from durability: a durable
-    /// mapping whose registry/Signal migration was skipped by scope
-    /// retirement or failed transiently stays pending so a later
-    /// send or re-learn resumes it.
-    /// `FLAG_REGISTRY_PENDING`: the mapping persisted but its
-    /// registry move has not confirmed. It is its own bit because a
-    /// pair can owe the registry move and the discovery migration
-    /// at the same time, and finishing one must not clear the other.
-    /// One byte for all flags keeps the entry's existing padding;
-    /// the layout test pins the size.
+    /// Flags byte: persisted, migration-pending and registry-pending are
+    /// independent bits (a pair can owe both moves at once); one byte
+    /// keeps the entry's padding, pinned by the layout test.
     #[serde(skip)]
     flags: AtomicU8,
     #[cfg(target_pointer_width = "64")]
@@ -264,6 +248,14 @@ impl wacore::stats::HeapSize for CachedMapping {
     }
 }
 
+async fn yield_once() {
+    std::future::poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
 /// Bidirectional LID/phone-number cache, like WA Web's `LidPnCache`.
 /// Thread-safe; shareable across async tasks.
 pub struct LidPnCache {
@@ -284,14 +276,11 @@ pub struct LidPnCache {
     /// Device-topology tracker; adds record both identifiers here, at the
     /// write chokepoint, so callers cannot forget it.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
-    /// Contact hash -> LID for `<devices>` hash updates; both pair sides
-    /// indexed, always in-process derived state, newest write wins collisions.
+    /// Contact hash -> LID for `<devices>` hash updates, in-process.
     contact_hash_to_lid: TypedCache<u32, Arc<str>>,
-    /// PN -> pair this process durably persisted, plus registry-move status,
-    /// so the learn path can skip re-persists. In-memory only.
+    /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
-    /// Bumped when a mutation guard that changed a direction drops, after
-    /// the write is visible; always available, unlike identity continuity.
+    /// Direction-write seqlock; always available, unlike continuity.
     mutation_generation: portable_atomic::AtomicU64,
 }
 
@@ -329,7 +318,11 @@ impl<'a> LidPnMutationGuard<'a> {
         }
     }
     pub(crate) fn mark_write(&self) {
-        self.dirty.store(true, Ordering::Release);
+        // Seqlock: odd while a direction write is in flight, even once it
+        // is visible, so optimistic readers can exclude active writers.
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }
 impl Drop for LidPnMutationGuard<'_> {
@@ -796,14 +789,16 @@ impl LidPnCache {
             .map(|entry| CompactString::from(entry.phone_number.as_ref()))
     }
 
-    /// The phone number for `lid` only when the pair is reciprocal in one
-    /// snapshot: a stale reverse row surviving a remap must not convert.
-    /// Optimistic, validated by the direction-write generation, so no
-    /// cache read runs under the mutation mutex a custom store callback
-    /// could deadlock learning a mapping through.
+    /// The phone number for `lid` only when reciprocal in one snapshot: a
+    /// stale reverse row must not convert. Optimistic seqlock validation
+    /// keeps cache reads outside the mutation mutex (callback deadlock).
     pub(crate) async fn reciprocal_phone_number(&self, lid: &str) -> Option<CompactString> {
         loop {
             let generation = self.mutation_generation();
+            if generation % 2 == 1 {
+                yield_once().await;
+                continue;
+            }
             let pn = self.get_phone_number_compact(lid).await;
             let reciprocal = match &pn {
                 Some(pn) => self.get_current_lid(pn).await.as_deref() == Some(lid),
@@ -820,6 +815,10 @@ impl LidPnCache {
     pub(crate) async fn reciprocal_lid(&self, phone: &str) -> Option<CompactString> {
         loop {
             let generation = self.mutation_generation();
+            if generation % 2 == 1 {
+                yield_once().await;
+                continue;
+            }
             let lid = self.get_current_lid(phone).await;
             let reciprocal = match &lid {
                 Some(lid) => self.get_phone_number_compact(lid).await.as_deref() == Some(phone),

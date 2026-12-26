@@ -110,7 +110,7 @@ impl Client {
 
     /// The alias only while the pair resolves both ways, matching the pairs
     /// [`Self::device_list_account_identity`] will read across.
-    async fn reciprocal_identity_alias(&self, account: &Jid) -> Option<Jid> {
+    pub(crate) async fn reciprocal_identity_alias(&self, account: &Jid) -> Option<Jid> {
         let alias = self.device_list_identity_alias(account).await?;
         (self.device_list_identity_alias(&alias).await.as_ref() == Some(&account.with_device(0)))
             .then_some(alias)

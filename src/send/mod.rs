@@ -6977,12 +6977,18 @@ impl Client {
         Ok(waproto::codec::message_to_vec(&out))
     }
 
-    /// Build sorted, deduplicated per-device session lock keys.
-    /// INVARIANT: Keys are sorted to prevent deadlocks when acquiring multiple
-    /// session locks (e.g. DM sends that encrypt for recipient + own devices).
-    /// Resolve encryption JIDs and sort for deadlock-free lock acquisition.
+    /// Sorted, deduplicated session lock keys (deadlock-free order).
     pub(crate) async fn build_session_lock_keys(&self, device_jids: &[Jid]) -> Vec<Jid> {
         let mut keys = self.resolve_encryption_jids(device_jids).await;
+        // A companion bundle can anchor on the reciprocal alias primary
+        // (empty LID slot borrowing the PN key), so fence that slot too.
+        let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
+        for companion in &companions {
+            let account = wacore::types::jid::adv_account_jid(companion);
+            if let Some(alias) = self.reciprocal_identity_alias(&account).await {
+                keys.push(alias);
+            }
+        }
         sort_session_lock_keys(&mut keys);
         keys
     }
@@ -7022,17 +7028,9 @@ impl Client {
         keys
     }
 
-    /// Take every per-device session lock, in `jids` order.
-    ///
-    /// INVARIANT: acquisition order IS `jids` order, and callers pass keys from
-    /// [`Self::build_session_lock_keys`], which sorts them. That single order is
-    /// what keeps two sends overlapping on a device from deadlocking, so a
-    /// change here has to preserve it.
-    ///
-    /// Each mutex is locked as it is resolved rather than resolving the whole
-    /// set first: the handles exist only to be locked, so the vector holding
-    /// them was pure staging. The guards themselves must still be collected —
-    /// they are what keeps the locks held for the caller's scope.
+    /// Take every per-device session lock in `jids` order; callers pass
+    /// [`Self::build_session_lock_keys`] output, whose single sorted order
+    /// keeps overlapping sends from deadlocking.
     pub(crate) async fn session_guards_for(
         &self,
         jids: &[Jid],
