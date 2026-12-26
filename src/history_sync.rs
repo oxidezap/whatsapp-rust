@@ -13,6 +13,7 @@ use wacore::store::traits::MsgSecretEntry;
 use wacore::sync_engine::history::{
     HistoryAdmission, HistoryPublication, HistoryReceiptPoint, HistoryRecovery,
 };
+use wacore::types::byte_roles::OnDemandHistoryDigest;
 use wacore_binary::{Jid, JidExt as _};
 
 use sha2::{Digest as _, Sha256};
@@ -130,7 +131,7 @@ fn encode_history_sync_notification(
     DetachedHistorySyncNotification,
     Vec<u8>,
     crate::sync_task::HistorySyncTaskTracker,
-    Option<[u8; 32]>,
+    Option<OnDemandHistoryDigest>,
 ) {
     // Generated models discard unknown fields. Retain the original wire,
     // merging repeated singular submessages by concatenation, not re-encoding.
@@ -141,7 +142,7 @@ fn encode_history_sync_notification(
         }
         encoded.extend_from_slice(&fragment);
     }
-    let digest = hasher.map(|hasher| hasher.finalize().into());
+    let digest = hasher.map(|hasher| OnDemandHistoryDigest::from_bytes(hasher.finalize().into()));
     (notification, encoded, tracker, digest)
 }
 
@@ -424,13 +425,13 @@ impl Client {
             .map(|registration| registration.hook())
     }
 
-    pub(crate) fn completed_on_demand_contains(&self, digest: &[u8; 32]) -> bool {
+    pub(crate) fn completed_on_demand_contains(&self, digest: &OnDemandHistoryDigest) -> bool {
         self.history_sync_durability_registration
             .get()
             .is_some_and(|registration| registration.completed_on_demand_contains(digest))
     }
 
-    pub(crate) fn record_completed_on_demand(&self, digest: [u8; 32]) {
+    pub(crate) fn record_completed_on_demand(&self, digest: OnDemandHistoryDigest) {
         if let Some(registration) = self.history_sync_durability_registration.get() {
             registration.record_completed_on_demand(digest);
         }
@@ -592,7 +593,7 @@ impl Client {
         Option<(
             DetachedHistorySyncNotification,
             crate::sync_task::HistorySyncTaskTracker,
-            Option<[u8; 32]>,
+            Option<OnDemandHistoryDigest>,
         )>,
         HistorySyncError,
     > {

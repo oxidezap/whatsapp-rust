@@ -440,12 +440,12 @@ pub use wacore::types::byte_roles::{
     MediaKeyFingerprint, MobileIdentityHash, MobileNoiseRoot, MobilePrimaryState,
     MobileRegistrationCheckpoint, MobileRegistrationContext, MobileRegistrationKey,
     MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey, NoiseClientFinish,
-    OneTimePreKeyPublicKey, OwnDevicesPlaintext, PairDevicePemKey, PasskeyAssertionJson,
-    PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash, ProfilePictureBytes,
-    RecipientPlaintext, RegistrationAttemptContext, RegistrationProfileFingerprint, RelayKey,
-    RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes, SignedPreKeyPublicKey,
-    SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey, SrtpSalt, StreamingSidecar, VoipAuthToken,
-    VoipIntegrityKey, WrappedEphemeralKey,
+    OnDemandHistoryDigest, OneTimePreKeyPublicKey, OwnDevicesPlaintext, PairDevicePemKey,
+    PasskeyAssertionJson, PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash,
+    ProfilePictureBytes, RecipientPlaintext, RegistrationAttemptContext,
+    RegistrationProfileFingerprint, RelayKey, RelayToken, ShortcakeIv, SignalBaseKey,
+    SignedKeyIndexBytes, SignedPreKeyPublicKey, SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey,
+    SrtpSalt, StreamingSidecar, VoipAuthToken, VoipIntegrityKey, WrappedEphemeralKey,
 };
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,

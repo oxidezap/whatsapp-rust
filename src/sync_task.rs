@@ -6,6 +6,7 @@ pub(crate) use wacore::sync_engine::history::HistoryActivitySnapshot as HistoryS
 use wacore::sync_engine::history::{
     HistoryActivity as HistorySyncActivityState, HistoryGeneration as HistorySyncGeneration,
 };
+use wacore::types::byte_roles::OnDemandHistoryDigest;
 
 /// Shared accounting for queued/running history-sync work. Payload bytes are
 /// logical compressed lengths: this keeps owned downloads comparable with
@@ -105,7 +106,7 @@ struct HistorySyncTaskTrackerInner {
 /// match a completed record. Boxing keeps ordinary tasks at their old size.
 pub(crate) struct DurableTaskContext {
     pub(crate) key: crate::HistorySyncKey,
-    pub(crate) on_demand_digest: Option<[u8; 32]>,
+    pub(crate) on_demand_digest: Option<OnDemandHistoryDigest>,
 }
 
 struct HistorySyncTaskState {
@@ -161,7 +162,7 @@ impl HistorySyncTaskTracker {
     pub(crate) fn set_durable_context(
         &mut self,
         key: crate::HistorySyncKey,
-        on_demand_digest: Option<[u8; 32]>,
+        on_demand_digest: Option<OnDemandHistoryDigest>,
     ) {
         self.state().durable_context = Some(Box::new(DurableTaskContext {
             key,

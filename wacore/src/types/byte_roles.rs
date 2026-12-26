@@ -707,6 +707,14 @@ fixed_role!(
     debug
 );
 
+fixed_role!(
+    /// Digest of a completed on-demand history notification, used only to
+    /// coalesce exact copies. Distinct from [`HistoryPayloadHash`].
+    OnDemandHistoryDigest,
+    32,
+    debug
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

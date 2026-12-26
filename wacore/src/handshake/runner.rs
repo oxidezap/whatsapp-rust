@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::net::{Transport, TransportEvent};
 use crate::runtime::{Runtime, timeout as rt_timeout};
 use crate::store::Device;
+use crate::types::byte_roles::NoiseCertKey;
 use wacore_binary::consts::WA_CONN_HEADER;
 use wacore_noise::{
     HandshakeError as CoreHandshakeError, IkHandshakeState, IkKemFsHandshakeState,
@@ -109,7 +110,7 @@ pub enum HandshakePattern {
     /// Cold start / pairing / forced fallback after an earlier IK failure.
     Xx,
     /// Cached server static + valid cert chain available; attempt IK.
-    Ik([u8; 32]),
+    Ik(NoiseCertKey),
 }
 
 pub fn select_pattern(
@@ -140,7 +141,7 @@ pub fn select_pattern(
     {
         return HandshakePattern::Xx;
     }
-    HandshakePattern::Ik(*chain.leaf.key.as_bytes())
+    HandshakePattern::Ik(chain.leaf.key)
 }
 
 /// Coalesced bytes are the rare path; boxing keeps every handshake and
@@ -210,7 +211,7 @@ pub async fn run_xx_handshake(
 pub async fn run_ik_handshake(
     runtime: &Arc<dyn Runtime>,
     device: &Device,
-    server_static_pub: [u8; 32],
+    server_static_pub: NoiseCertKey,
     transport: Arc<dyn Transport>,
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     fallback_taken: &mut bool,
@@ -222,7 +223,7 @@ pub async fn run_ik_handshake(
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
     let ik = IkHandshakeState::new(
         device.noise_key.clone(),
-        server_static_pub,
+        server_static_pub.into_bytes(),
         client_payload,
         &WA_CONN_HEADER,
         &mut rand::rng(),
@@ -605,7 +606,7 @@ mod mobile_boundary_tests {
                 run_ik_handshake(
                     &runtime,
                     &device,
-                    [2; 32],
+                    NoiseCertKey::from_bytes([2; 32]),
                     transport,
                     &mut events,
                     &mut fallback_taken,

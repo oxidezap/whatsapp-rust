@@ -2236,7 +2236,7 @@ async fn on_demand_external_duplicate_skips_second_download_but_repeats_receipt(
 
 async fn completed_match_receipt_count_after_permit(shutdown: bool) -> usize {
     let (client, hook, transport) = memory_client().await;
-    let digest = [7u8; 32];
+    let digest = wacore::types::byte_roles::OnDemandHistoryDigest::from_bytes([7u8; 32]);
     client.record_completed_on_demand(digest);
     let match_info = info("ONDEMAND_TERMINAL");
     let mut tracker = client.begin_history_sync_task(0);

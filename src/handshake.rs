@@ -279,13 +279,13 @@ mod tests {
     use wacore::store::CachedServerCertChain;
 
     fn cached_chain(
-        leaf_key: [u8; 32],
+        leaf_key: wacore::types::byte_roles::NoiseCertKey,
         leaf_not_after: i64,
         intermediate_not_after: i64,
     ) -> CachedServerCertChain {
         CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0xCC; 32],
+                key: wacore::types::byte_roles::NoiseCertKey::from_bytes([0xCC; 32]),
                 not_before: 1_700_000_000,
                 not_after: intermediate_not_after,
             },
@@ -339,7 +339,7 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_valid_cache_returns_ik() {
         let pm = paired_pm().await;
-        let pub_key = [0xAA; 32];
+        let pub_key = wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]);
         let device =
             snapshot_with_chain(&pm, cached_chain(pub_key, 1_900_000_000, 1_900_000_000)).await;
         assert_eq!(
@@ -351,8 +351,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_after_one_failure_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(
                 &device,
@@ -367,8 +374,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_expired_leaf_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_700_000_500, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_700_000_500,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(&device, 0, 1_800_000_000, NoiseCertPolicy::Strict),
             HandshakePattern::Xx
@@ -378,8 +392,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_expired_intermediate_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_700_000_500)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_700_000_500,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(&device, 0, 1_800_000_000, NoiseCertPolicy::Strict),
             HandshakePattern::Xx
@@ -389,8 +410,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_clock_before_leaf_not_before_returns_xx() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(&device, 0, 1_699_999_999, NoiseCertPolicy::Strict),
             HandshakePattern::Xx
@@ -400,7 +428,11 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_with_clock_before_intermediate_not_before_returns_xx() {
         let pm = paired_pm().await;
-        let mut chain = cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000);
+        let mut chain = cached_chain(
+            wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+            1_900_000_000,
+            1_900_000_000,
+        );
         chain.intermediate.not_before = 1_800_000_001;
         let device = snapshot_with_chain(&pm, chain).await;
         assert_eq!(
@@ -416,8 +448,15 @@ mod tests {
                 .await
                 .expect("persistence manager"),
         );
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert!(!device.is_registered(), "fresh backend must be unpaired");
         assert_eq!(
             select_pattern(&device, 0, 1_800_000_000, NoiseCertPolicy::Strict),
@@ -428,8 +467,15 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_bypass_ignores_valid_cache() {
         let pm = paired_pm().await;
-        let device =
-            snapshot_with_chain(&pm, cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000)).await;
+        let device = snapshot_with_chain(
+            &pm,
+            cached_chain(
+                wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+                1_900_000_000,
+                1_900_000_000,
+            ),
+        )
+        .await;
         assert_eq!(
             select_pattern(
                 &device,
@@ -444,7 +490,11 @@ mod tests {
     #[tokio::test]
     async fn select_pattern_unmarked_cache_returns_xx() {
         let pm = paired_pm().await;
-        let mut chain = cached_chain([0xAA; 32], 1_900_000_000, 1_900_000_000);
+        let mut chain = cached_chain(
+            wacore::types::byte_roles::NoiseCertKey::from_bytes([0xAA; 32]),
+            1_900_000_000,
+            1_900_000_000,
+        );
         chain.signature_verified = false;
         let device = snapshot_with_chain(&pm, chain).await;
         assert_eq!(
