@@ -58,7 +58,19 @@ impl SendContextResolver for Client {
         &self,
         jids: &[Jid],
     ) -> Result<wacore::prekeys::PreKeyFetchOutcome, SendContextError> {
-        self.fetch_pre_keys(jids, Some(PreKeyFetchReason::Identity))
+        self.fetch_prekeys_for_identity_check_guarded(
+            jids,
+            &wacore::client::context::SessionLockGuard::none(),
+        )
+        .await
+    }
+
+    async fn fetch_prekeys_for_identity_check_guarded(
+        &self,
+        jids: &[Jid],
+        guard: &wacore::client::context::SessionLockGuard,
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, SendContextError> {
+        self.fetch_pre_keys_guarded(jids, Some(PreKeyFetchReason::Identity), guard)
             .await
             .map_err(|e| {
                 // Re-wrap server errors as wacore::ServerErrorCode so

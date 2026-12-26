@@ -2300,13 +2300,7 @@ impl Client {
         user: &str,
         is_lid: bool,
     ) -> wacore::store::error::Result<Option<LidPnEntry>> {
-        let hit = if is_lid {
-            self.lid_pn_cache.get_entry_by_lid(user).await
-        } else {
-            self.lid_pn_cache.get_entry_by_phone(user).await
-        };
-
-        if let Some(entry) = hit {
+        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
         }
 
@@ -2324,12 +2318,7 @@ impl Client {
         // A mapping learned while the backend read was in flight is newer
         // than the row it returned; never hand the stale row back (a DM
         // would address the retired LID) or let it overwrite the cache.
-        let current = if is_lid {
-            self.lid_pn_cache.get_entry_by_lid(user).await
-        } else {
-            self.lid_pn_cache.get_entry_by_phone(user).await
-        };
-        if let Some(entry) = current {
+        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
         }
 
@@ -2337,11 +2326,7 @@ impl Client {
         self.lid_pn_cache.add(&entry).await;
         // `add` keeps a newer PN row over this one; return what the cache
         // now holds for the queried direction, not the row just read.
-        let current = if is_lid {
-            self.lid_pn_cache.get_entry_by_lid(user).await
-        } else {
-            self.lid_pn_cache.get_entry_by_phone(user).await
-        };
+        let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))
     }
 

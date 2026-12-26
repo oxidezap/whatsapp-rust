@@ -1256,7 +1256,7 @@ async fn ensure_sessions_for_devices_scoped(
         // condemning the rest of the batch.
         let mut prekey_bundles =
             match resolver
-                .fetch_prekeys_for_identity_check(&jids_for_fetch)
+                .fetch_prekeys_for_identity_check_guarded(&jids_for_fetch, &session_guard)
                 .await
             {
                 Ok(outcome) => {

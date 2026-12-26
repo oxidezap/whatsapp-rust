@@ -1531,12 +1531,13 @@ async fn cold_lid_batch_fetch_anchors_a_mid_fetch_alias_in_the_lid_slot() {
     let primary = Jid::lid("100000000000207");
     let pn = Jid::pn("12025550207");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     // Learned mid-fetch: reciprocal mapping plus the PN slot's key, while
@@ -1555,16 +1556,32 @@ async fn cold_lid_batch_fetch_anchors_a_mid_fetch_alias_in_the_lid_slot() {
     );
     answer_list(&client, &iq_id(&batch), vec![]).await;
 
+    // Both companions re-fetch: remembering the anchor for the first must
+    // not make the sibling read the filled slot as a reason to skip.
     let refetch = decode_sent_iq(&transport, 1).await;
-    assert_eq!(request_jid(&refetch, "key"), companion);
+    let refetched: Vec<_> = refetch
+        .get()
+        .get_optional_child("key")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(refetched.len(), 2);
+    assert!(refetched.contains(&companion) && refetched.contains(&sibling));
     answer_list(
         &client,
         &iq_id(&refetch),
-        vec![companion_user(&account, &device, &companion, false)],
+        vec![
+            companion_user(&account, &device, &companion, false),
+            companion_user(&account, &device, &sibling, false),
+        ],
     )
     .await;
 
     let outcome = fetch.await.unwrap().unwrap();
+    assert!(outcome.bundles.contains_key(&sibling), "sibling keyed");
     let bundle = outcome.bundles.get(&companion).expect("companion keyed");
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
@@ -1875,12 +1892,13 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000194");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     assert!(batch.get().get_optional_child("key").is_some());
@@ -2026,12 +2044,13 @@ async fn cold_batch_fetch_keeps_companion_when_recovered_primary_matches_embedde
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000195");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     answer_list(
@@ -2212,12 +2231,13 @@ async fn cold_batch_fetch_does_not_recover_a_throttled_primary() {
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000196");
     let companion = primary.with_device(7);
+    let sibling = primary.with_device(9);
     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
     let fetch = {
         let client = client.clone();
-        let companion = companion.clone();
-        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+        let requested = vec![companion.clone(), sibling.clone()];
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
     };
     let batch = decode_sent_iq(&transport, 0).await;
     answer_list(

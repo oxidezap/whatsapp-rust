@@ -1823,6 +1823,19 @@ impl Client {
         self.fetch_pre_keys_scoped(jids, reason, false).await
     }
 
+    /// [`Self::fetch_pre_keys`] under the caller's session locks: identity
+    /// collection reads the guard's anchor bindings, never mapping state
+    /// that could re-enter host code needing those locks.
+    pub(crate) async fn fetch_pre_keys_guarded(
+        &self,
+        jids: &[Jid],
+        reason: Option<PreKeyFetchReason>,
+        guard: &wacore::client::context::SessionLockGuard,
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
+        self.fetch_pre_keys_scoped_guarded(jids, reason, false, Some(guard))
+            .await
+    }
+
     /// [`Self::fetch_pre_keys`], plus Kyber prekeys when `pq_support`.
     pub(crate) async fn fetch_pre_keys_scoped(
         &self,
@@ -1830,8 +1843,19 @@ impl Client {
         reason: Option<PreKeyFetchReason>,
         pq_support: bool,
     ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
+        self.fetch_pre_keys_scoped_guarded(jids, reason, pq_support, None)
+            .await
+    }
+
+    async fn fetch_pre_keys_scoped_guarded(
+        &self,
+        jids: &[Jid],
+        reason: Option<PreKeyFetchReason>,
+        pq_support: bool,
+        guard: Option<&wacore::client::context::SessionLockGuard>,
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
         let bootstrap_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let account_identities = self.collect_account_identities(jids).await?;
+        let account_identities = self.collect_account_identities(jids, guard).await;
         let mut primary_snapshots = Vec::new();
         for jid in jids.iter().filter(|jid| jid.device == 0) {
             primary_snapshots.push((jid.clone(), self.cached_adv_account_identity(jid).await?));
@@ -1979,6 +2003,10 @@ impl Client {
         // Re-fetch only companions still lacking an own-slot anchor: an
         // omitted one must not delay the batch; unreadable drops alone.
         let mut anchors: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
+        // Anchors rescued from an alias slot, per primary: remembering one
+        // fills the LID slot, so sibling companions reuse it instead of
+        // reading the now-filled slot as a reason to skip the re-fetch.
+        let mut rescued: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
         for companion in &cold_companions {
             if outcome.bundles.contains_key(companion) {
                 continue;
@@ -1987,7 +2015,10 @@ impl Client {
             if conflicted.contains(&primary) {
                 continue;
             }
-            let anchor = match recovered_identities.get(&primary) {
+            let anchor = match recovered_identities
+                .get(&primary)
+                .or_else(|| rescued.get(&primary))
+            {
                 Some(key) => Some(*key),
                 None if primary.is_lid()
                     && matches!(self.cached_adv_account_identity(companion).await, Ok(None)) =>
@@ -1997,21 +2028,54 @@ impl Client {
                     // account. Remember the anchor in the LID slot first:
                     // validation reads that locked slot, so a bundle
                     // certified by the alias key is not dropped as
-                    // unanchored, and a conflicting current identity
-                    // refuses the write instead of keying the companion.
-                    match self.companion_account_identity(companion).await {
-                        Ok(Some(key))
-                            if self
-                                .persist_adv_bootstrap_identity_in_epoch(
+                    // unanchored. The source alias rides along so the
+                    // write is refused if the mapping moved off it, and a
+                    // failed write only leaves this companion unkeyed.
+                    let found = match guard.and_then(|g| g.anchor_alias(&primary)) {
+                        Some(alias) => self
+                            .companion_anchor_identity(companion, alias)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|key| (key, alias.cloned())),
+                        None => self
+                            .companion_account_identity_with_alias(companion)
+                            .await
+                            .ok()
+                            .flatten(),
+                    };
+                    match found {
+                        Some((key, alias)) => {
+                            // Fresh epoch: learning the alias during this
+                            // fetch is the rescue's premise, not a change
+                            // to refuse; the alias check above fences the
+                            // write itself.
+                            match self
+                                .persist_adv_bootstrap_identity_with_alias_in_epoch(
                                     &primary,
                                     &key,
-                                    bootstrap_epoch,
+                                    self.signal_cache.identity_continuity.primary_snapshot(),
+                                    alias,
+                                    None,
                                 )
-                                .await? =>
-                        {
-                            Some(key)
+                                .await
+                            {
+                                Ok(true) => {
+                                    rescued.insert(primary.clone(), key);
+                                    Some(key)
+                                }
+                                Ok(false) => None,
+                                Err(error) => {
+                                    log::debug!(
+                                        "remembering the rescued anchor for {} failed: {error:?}; \
+                                         its companions stay unkeyed this round",
+                                        primary.observe()
+                                    );
+                                    None
+                                }
+                            }
                         }
-                        _ => None,
+                        None => None,
                     }
                 }
                 None => None,
@@ -2373,25 +2437,43 @@ impl Client {
     async fn collect_account_identities(
         &self,
         jids: &[Jid],
-    ) -> Result<std::collections::HashMap<Jid, [u8; 32]>, CachedAdvIdentityError> {
-        use futures::{StreamExt, TryStreamExt};
+        guard: Option<&wacore::client::context::SessionLockGuard>,
+    ) -> std::collections::HashMap<Jid, [u8; 32]> {
+        use futures::StreamExt;
         let companions: Vec<Jid> = jids.iter().filter(|j| j.device != 0).cloned().collect();
         futures::stream::iter(companions)
             .map(|jid| async move {
                 // Empty LID slot stays cold: the primary joins the fetch so
                 // bootstrap fences publication; PN fallback rescues later.
+                // A failed slot read also stays cold: preloading is a
+                // fallback for the parser, and one unreadable account must
+                // not stop the batch for unrelated devices. Under the
+                // caller's locks, read only the bound alias's slot.
                 let account = wacore::types::jid::adv_account_jid(&jid);
-                if account.is_lid() && self.cached_adv_account_identity(&jid).await?.is_none() {
-                    return Ok(None);
+                if account.is_lid()
+                    && matches!(self.cached_adv_account_identity(&jid).await, Ok(None))
+                {
+                    return None;
                 }
-                Ok(self
-                    .companion_account_identity(&jid)
-                    .await?
-                    .map(|identity| (jid, identity)))
+                let identity = match guard.and_then(|g| g.anchor_alias(&account)) {
+                    Some(alias) => self.companion_anchor_identity(&jid, alias).await,
+                    None => self.companion_account_identity(&jid).await,
+                };
+                match identity {
+                    Ok(identity) => identity.map(|identity| (jid, identity)),
+                    Err(error) => {
+                        log::debug!(
+                            "account identity preload for {} failed: {error:?}; \
+                             treating the companion as cold",
+                            jid.observe()
+                        );
+                        None
+                    }
+                }
             })
             .buffer_unordered(16)
-            .try_filter_map(|entry| async move { Ok(entry) })
-            .try_collect()
+            .filter_map(|entry| async move { entry })
+            .collect()
             .await
     }
 

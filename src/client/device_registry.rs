@@ -889,7 +889,7 @@ impl Client {
         // a stanza that mixes PN and LID participants, so align own devices to LID
         // for a LID recipient (whatsmeow switches ownID to LID before fanout;
         // Server::Pn becomes Server::Lid, Server::Hosted becomes Server::HostedLid).
-        if recipient_bare.is_lid() {
+        if recipient_bare.server.is_lid_family() {
             let lid = own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
             for j in all_dm_jids.iter_mut() {
                 if j.server.is_pn_family() && j.is_same_user_as(own_jid) {

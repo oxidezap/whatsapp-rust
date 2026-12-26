@@ -6917,6 +6917,7 @@ impl Client {
     }
 
     /// Sorted, deduplicated session lock keys (deadlock-free order).
+    #[cfg(any(test, feature = "voip-control"))]
     pub(crate) async fn build_session_lock_keys(&self, device_jids: &[Jid]) -> Vec<Jid> {
         self.session_lock_keys_and_anchors(device_jids).await.0
     }
@@ -7097,8 +7098,10 @@ pub(crate) fn is_self_dm_recipient(
     own_lid: Option<&Jid>,
 ) -> bool {
     match recipient_bare.server {
-        Server::Lid => own_lid.is_some_and(|lid| recipient_bare.user == lid.user),
-        Server::Pn => recipient_bare.user == own_pn.user,
+        Server::Lid | Server::HostedLid => {
+            own_lid.is_some_and(|lid| recipient_bare.user == lid.user)
+        }
+        Server::Pn | Server::Hosted => recipient_bare.user == own_pn.user,
         _ => false,
     }
 }
@@ -7112,7 +7115,7 @@ pub(crate) fn is_self_dm_recipient(
 /// to the bare chat jid. A `to` mixing namespaces with the participants is
 /// rejected wholesale by the server with `ack error="400"`.
 pub(crate) fn dm_stanza_to(recipient_bare: &Jid, to: &Jid) -> Jid {
-    if recipient_bare.is_lid() || to.is_lid() {
+    if recipient_bare.server.is_lid_family() || to.server.is_lid_family() {
         recipient_bare.clone()
     } else {
         to.to_non_ad()
@@ -7400,6 +7403,11 @@ mod tests {
         // LID caller downgraded to PN wire (unmigrated account): `to` must be
         // the PN — reusing the caller's LID would mix namespaces.
         assert_eq!(dm_stanza_to(&pn, &lid), pn);
+        // Hosted namespaces follow the same family rule.
+        let hosted: Jid = "5511987650001@hosted".parse().unwrap();
+        let hosted_lid: Jid = "111000011112222@hosted.lid".parse().unwrap();
+        assert_eq!(dm_stanza_to(&hosted_lid, &hosted), hosted_lid);
+        assert_eq!(dm_stanza_to(&hosted, &hosted_lid), hosted);
         // Device-qualified caller jid is normalized to the bare chat jid.
         let pn_device: Jid = "5511987650001:5@s.whatsapp.net".parse().unwrap();
         assert_eq!(dm_stanza_to(&pn, &pn_device), pn);
@@ -15492,7 +15500,9 @@ mod tests {
             );
 
             let device = pn.with_device(7);
-            let keys = client.build_session_lock_keys(&[device.clone()]).await;
+            let keys = client
+                .build_session_lock_keys(std::slice::from_ref(&device))
+                .await;
             assert!(keys.contains(&device), "PN session unlocked: {keys:?}");
             assert!(
                 keys.contains(&lid.with_device(7)),

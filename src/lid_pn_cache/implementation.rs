@@ -842,6 +842,14 @@ impl LidPnCache {
         self.pn_to_entry.get(phone).await.map(|e| e.to_entry())
     }
 
+    pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
+        if is_lid {
+            self.get_entry_by_lid(user).await
+        } else {
+            self.get_entry_by_phone(user).await
+        }
+    }
+
     /// Add or update a mapping: LID direction always, PN direction only
     /// for newer-or-equal `created_at` (WA Web behavior), under the guard.
     pub async fn add(&self, entry: &LidPnEntry) {

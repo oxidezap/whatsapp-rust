@@ -7156,6 +7156,17 @@ async fn companion_bootstrap_waits_for_publication_and_checks_the_known_alias() 
             None
         );
         let response = migration_response(&pn);
+        let companion = lid.with_device(7);
+        let companion_mutex = client
+            .session_lock_for(companion.to_protocol_address().as_str())
+            .await;
+        let _companion_guard = companion_mutex.lock_arc().await;
+        // Start the bootstrap first so its epoch predates the publication's
+        // identity move however the owned publication worker is scheduled.
+        let requested = [companion.clone()];
+        let mut bootstrap = Box::pin(client.fetch_pre_keys(&requested, None));
+        assert!(futures::poll!(bootstrap.as_mut()).is_pending());
+        let iq = decode_sent_iq(&transport, 0).await;
         let mut publication =
             Box::pin(client.process_device_list_response(&response, Freshness::Refresh));
         assert!(futures::poll!(publication.as_mut()).is_pending());
@@ -7163,15 +7174,6 @@ async fn companion_bootstrap_waits_for_publication_and_checks_the_known_alias() 
             .await
             .unwrap()
             .unwrap();
-        let companion = lid.with_device(7);
-        let companion_mutex = client
-            .session_lock_for(companion.to_protocol_address().as_str())
-            .await;
-        let _companion_guard = companion_mutex.lock_arc().await;
-        let requested = [companion.clone()];
-        let mut bootstrap = Box::pin(client.fetch_pre_keys(&requested, None));
-        assert!(futures::poll!(bootstrap.as_mut()).is_pending());
-        let iq = decode_sent_iq(&transport, 0).await;
         let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
         let changed = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         let account = if conflicting {

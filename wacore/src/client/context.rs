@@ -499,9 +499,12 @@ impl crate::stats::HeapSize for GroupRoutingInfo {
     }
 }
 
+/// Account -> alias primary locked with it, captured when the locks were
+/// taken; validation binds to that alias instead of re-resolving it.
+pub type AnchorBindings = Vec<(Jid, Option<Jid>)>;
+
 /// Opaque RAII holder for per-device session locks held across a fan-out;
 /// clones share ownership, releasing after the last chunk drops.
-pub type AnchorBindings = Vec<(Jid, Option<Jid>)>;
 #[must_use = "the session locks release the moment this guard is dropped"]
 #[derive(Clone)]
 pub struct SessionLockGuard {
@@ -592,6 +595,18 @@ pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
         &self,
         jids: &[Jid],
     ) -> Result<crate::prekeys::PreKeyFetchOutcome, SendContextError>;
+
+    /// [`Self::fetch_prekeys_for_identity_check`] under the caller's
+    /// session locks. Hosts whose identity collection reads mapping state
+    /// must use the guard's anchor bindings instead: a mapping read under
+    /// a session lock can re-enter host code that needs that same lock.
+    async fn fetch_prekeys_for_identity_check_guarded(
+        &self,
+        jids: &[Jid],
+        _guard: &SessionLockGuard,
+    ) -> Result<crate::prekeys::PreKeyFetchOutcome, SendContextError> {
+        self.fetch_prekeys_for_identity_check(jids).await
+    }
 
     /// Recheck a fetched bundle's certificate anchor before installation.
     /// Hosts serialize this check and installation with account-key rotation.

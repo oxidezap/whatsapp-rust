@@ -141,6 +141,24 @@ impl Client {
         self.companion_anchor_identity(jid, alias.as_ref()).await
     }
 
+    /// [`Self::companion_account_identity`] with the alias slot the key was
+    /// read from, when it came from the other namespace: a caller
+    /// remembering that key under this account must refuse the write if
+    /// the mapping has since moved off the source alias.
+    pub(crate) async fn companion_account_identity_with_alias(
+        &self,
+        jid: &Jid,
+    ) -> Result<Option<([u8; 32], Option<Jid>)>, crate::prekeys::CachedAdvIdentityError> {
+        let account = wacore::types::jid::adv_account_jid(jid);
+        let own = self.cached_adv_account_identity(jid).await?;
+        if own.is_some() && account.is_lid() || own.is_none() && !account.is_lid() {
+            return Ok(own.map(|key| (key, None)));
+        }
+        let alias = self.reciprocal_identity_alias(&account).await;
+        let key = self.companion_anchor_identity(jid, alias.as_ref()).await?;
+        Ok(key.map(|key| (key, alias)))
+    }
+
     /// [`Self::companion_account_identity`] bound to the alias
     /// [`Self::lock_companion_anchor`] locked, reading only identity slots:
     /// no mapping-cache read runs under the mutation guard.
