@@ -1077,7 +1077,7 @@ pub struct GroupOverviewData {
 )]
 #[non_exhaustive]
 pub struct GroupParticipatingResponse {
-    #[child(name = "group", parent_alias = "community")]
+    #[child(name = "group", alias = "community", parent_alias = "communities")]
     pub groups: Vec<GroupMetadataResponse>,
 }
 
@@ -1091,7 +1091,7 @@ pub struct GroupParticipatingResponse {
 )]
 #[non_exhaustive]
 pub struct GroupParticipatingOverviewResponse {
-    #[child(name = "group", parent_alias = "community")]
+    #[child(name = "group", alias = "community", parent_alias = "communities")]
     pub groups: Vec<GroupOverviewData>,
 }
 

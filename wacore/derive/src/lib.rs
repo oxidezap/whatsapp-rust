@@ -156,8 +156,9 @@ mod wire_unit;
 ///   `container = "list"` child when present. On an `Option<T>`
 ///   field a malformed child reads as absent, and `alias = "tag"`
 ///   accepts a legacy child tag.
-/// - `parent_alias = "community"` - the child tag follows the
-///   parent's alias (`<communities>` carries `<community>` children).
+/// - `alias = "community", parent_alias = "communities"` - the
+///   child tag follows the envelope (`<communities>` carries
+///   `<community>` children, `<groups>` carries `<group>`).
 /// - `max_len = "MAX_CONST"` - reject more than that many children.
 /// - `with_parse = "path"` / `with_emit = "path"` - a named codec
 ///   for shapes with no generic form: `parse(&NodeRef) -> Field` and

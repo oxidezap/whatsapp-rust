@@ -553,6 +553,13 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 "missing required `name` in #[child(...)]",
             ));
         };
+        if let Some(value) = equals
+            && let Some(info) = &mut child_attr
+        {
+            // A bool field gated on one exact attribute value.
+            info.equals = Some(value);
+            info.attr_type = AttrType::Bool;
+        }
         let kind = if let (Some(parse), Some(emit)) = (with_parse, with_emit) {
             ChildKind::With { parse, emit }
         } else if let Some(nested_tag) = text_child {
@@ -569,12 +576,7 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 attr: info.attr_name,
                 value,
             }
-        } else if let Some(mut info) = child_attr {
-            if let Some(value) = equals {
-                // A bool field gated on one exact attribute value.
-                info.equals = Some(value);
-                info.attr_type = AttrType::Bool;
-            }
+        } else if let Some(info) = child_attr {
             ChildKind::Attr(Box::new(info))
         } else if text {
             if !is_option_type(&field.ty) {

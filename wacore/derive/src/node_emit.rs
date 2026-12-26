@@ -236,7 +236,12 @@ fn standalone_child_setter(info: &ChildFieldInfo) -> proc_macro2::TokenStream {
         } => match (be_width, optional) {
             (Some(width), _) => {
                 let start = 4 - width;
+                let maximum = (1u64 << (8 * width)) - 1;
                 quote! {
+                    debug_assert!(
+                        u64::from(self.#field_ident) <= #maximum,
+                        "be_u32 id exceeds its wire width"
+                    );
                     children.push(
                         ::wacore_binary::builder::NodeBuilder::new(#child_name)
                             .bytes(self.#field_ident.to_be_bytes()[#start..].to_vec())

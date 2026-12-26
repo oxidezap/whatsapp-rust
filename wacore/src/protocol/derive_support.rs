@@ -97,6 +97,17 @@ pub fn optional_child_text_enum<T: ParseStringEnum>(node: &NodeRef<'_>, tag: &st
     parse_string_enum(&text).ok()
 }
 
+/// Lossy text of a nested child: invalid UTF-8 is replaced, matching
+/// `NodeRef::content_as_string`, so a description with a stray byte
+/// keeps its readable text instead of disappearing.
+#[doc(hidden)]
+pub fn nested_child_text_lossy(node: &NodeRef<'_>, tag: &str, nested: &str) -> Option<String> {
+    crate::iq::node::optional_child(node, tag)?
+        .get_optional_child(nested)?
+        .content_as_string()
+        .map(|text| text.into_string())
+}
+
 /// Whether `node` carries a `<child attr="value">` grandchild.
 #[doc(hidden)]
 pub fn nested_child_attr_equals(

@@ -437,9 +437,13 @@ pub(crate) fn child_parser(
                     }
                 }
             } else if let Some(parent_alias) = &info.parent_alias {
+                // The envelope tag selects the child alias: a
+                // `<communities>` parent holds `<community>` children
+                // where `<groups>` holds `<group>`.
+                let alias = info.alias.as_deref().unwrap_or(child_name);
                 quote! {
                     node.get_children_by_tag(
-                        if node.tag.as_ref() == #parent_alias { #parent_alias } else { #child_name },
+                        if node.tag.as_ref() == #parent_alias { #alias } else { #child_name },
                     )
                     .map(|child| {
                         <#elem_ty as ::wacore::protocol::ProtocolNode>::try_from_node_ref(child)
@@ -567,8 +571,9 @@ pub(crate) fn child_parser(
             )
         },
         ChildKind::TextChild { nested } => quote! {
-            node.get_optional_child(#child_name)
-                .and_then(|child| ::wacore::protocol::optional_child_text(child, #nested))
+            ::wacore::protocol::derive_support::nested_child_text_lossy(
+                node, #child_name, #nested,
+            )
         },
         ChildKind::Bytes {
             be_width,
