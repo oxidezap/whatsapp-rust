@@ -23,10 +23,13 @@ use crate::time::Instant;
 use crate::voip::audio::EncodedAudioFrame;
 use crate::voip::demux::{RelayPacketKind, classify_relay_packet};
 use crate::voip::engine::{self, CallEngine, CallEvent, Input, KeyframeUrgency, Output};
+use crate::voip::event_delivery::{
+    publish_engine_event, publish_reaction_event, queue_media_connected_event,
+    retry_media_connected_event, retry_reaction_events,
+};
 use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
 use crate::voip::group_media::GroupMediaError;
 use crate::voip::h264::VideoFrame;
-use crate::voip::registry::force_send_call_event;
 use crate::voip::rtp::{RTP_PAYLOAD_TYPE_H264, VIDEO_MEDIA_FRAME_INFO_IDR, parse_rtp_header};
 use crate::voip::transport::{RelayTransport, RelayTransportEvent};
 use crate::voip_control::MediaCloseReason;
@@ -322,63 +325,6 @@ fn apply_group_epoch_control(
             });
         }
     }
-}
-
-/// `false` when a saturated queue swallowed the event.
-///
-/// Force-sent: an event that is emitted ONCE and that the consumer has to act on. Both halves are
-/// required, and they are what keeps this list from growing to everything.
-///
-/// Said once matters because a `try_send` that loses the race with a slow consumer loses the fact
-/// itself rather than a copy of it -- unlike a re-alarming `AudioSilent` or a per-frame drop
-/// report, which will be said again. Actionable matters because displacing a queued event is a
-/// real cost, worth paying only when the consumer must do something: a call stays deaf, or keeps
-/// sending audio its peer cannot decode, until it does.
-///
-/// `AudioCodecSwitched` deliberately stays on the ordinary path even though it is also said once:
-/// the engine has already re-pointed its own decoder, so nothing is asked of the consumer. Where a
-/// switch DOES demand action -- an encoded source that cannot follow it -- the demand rides on
-/// `AudioCodecSourceIsFixed`, which carries both codecs and is force-sent.
-///
-/// Forcing goes through [`force_send_call_event`], which never sheds a keyframe request to make
-/// room, here or from the registry's own publishers. Everything else, the request included, is
-/// offered without evicting anything; see [`retry_keyframe_request`] for how the one event that
-/// cannot be lost survives being refused outright.
-fn publish_engine_event(events: &async_channel::Sender<CallEvent>, event: CallEvent) -> bool {
-    if matches!(
-        &event,
-        CallEvent::RelayAllocated
-            | CallEvent::RelayAllocateFailed(_)
-            | CallEvent::RelayAllocateTimedOut
-            | CallEvent::RelayReconnectTimedOut
-            | CallEvent::AudioReceptionStalled { .. }
-            | CallEvent::AudioCodecSourceIsFixed { .. }
-    ) {
-        force_send_call_event(events, event)
-    } else {
-        events.try_send(event).is_ok()
-    }
-}
-
-/// Keep the one-shot readiness notification pending when the public queue is full. In particular,
-/// it must not evict RelayAllocated from a single-slot queue. The snapshot is already committed;
-/// this bounded retry does not block media or allocate another queue.
-fn retry_media_connected_event(events: &async_channel::Sender<CallEvent>, pending: &mut bool) {
-    if *pending {
-        *pending = matches!(
-            events.try_send(CallEvent::MediaConnected),
-            Err(async_channel::TrySendError::Full(_))
-        );
-    }
-}
-
-fn queue_media_connected_event(
-    events: &async_channel::Sender<CallEvent>,
-    stats: &crate::voip::media_stats::MediaStatsCell,
-    pending: &mut bool,
-) {
-    *pending = stats.notify_media_connected();
-    retry_media_connected_event(events, pending);
 }
 
 /// Re-offer a keyframe request the consumer has not taken yet, clearing
@@ -931,6 +877,7 @@ async fn run_call_with_clock_and_wallclock(
     // A keyframe request a saturated consumer queue refused, retried below.
     let mut undelivered_keyframe_request = false;
     let mut undelivered_media_connected = false;
+    let mut undelivered_reactions: VecDeque<CallEvent> = VecDeque::new();
     // Idle sentinel: a terminated `Fuse` is safe to re-select every iteration and never fires until a
     // real send replaces it; on completion it terminates itself, so no manual reset / re-poll hazard.
     // `BoxFuture` is `Send` natively but `?Send` on wasm (the transport is single-threaded there).
@@ -1025,6 +972,10 @@ async fn run_call_with_clock_and_wallclock(
                             &channels.media_stats,
                             &mut undelivered_media_connected,
                         );
+                        continue;
+                    }
+                    if matches!(ev, CallEvent::Reaction { .. }) {
+                        publish_reaction_event(&channels.events, &mut undelivered_reactions, ev);
                         continue;
                     }
                     let keyframe_request = matches!(ev, CallEvent::VideoKeyframeNeeded);
@@ -1134,6 +1085,7 @@ async fn run_call_with_clock_and_wallclock(
             break 'drive;
         }
         retry_media_connected_event(&channels.events, &mut undelivered_media_connected);
+        retry_reaction_events(&channels.events, &mut undelivered_reactions);
 
         if let Some(endpoint) = reconnect_to {
             // An in-flight write belongs to the retired channel and is delivery-ambiguous. Drop it;

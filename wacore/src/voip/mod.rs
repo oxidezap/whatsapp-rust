@@ -37,6 +37,7 @@ pub use crate::voip_control::resident_session as media_session;
 // and a foreign backend count the same fields. Re-exported so the historical `crate::voip::*` paths
 // and the watchdog's module path keep resolving.
 pub use crate::voip_control::media_stats;
+pub(crate) mod event_delivery;
 #[cfg(feature = "voip-mlow")]
 pub mod mlow;
 pub mod opus_packet;
