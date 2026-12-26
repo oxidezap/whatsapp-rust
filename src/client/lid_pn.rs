@@ -1087,6 +1087,18 @@ impl Client {
             {
                 return Ok(PersistedMappingBatch::default());
             }
+            // Durable evidence outranks an unpersisted forward entry:
+            // a stored row naming a newer number for this LID must not
+            // be overwritten by resuming the old pair.
+            if let Ok(Some(row)) = self
+                .persistence_manager
+                .backend()
+                .get_lid_mapping(lid)
+                .await
+                && row.phone_number != *phone
+            {
+                return Ok(PersistedMappingBatch::default());
+            }
         }
         let mut token_repairs = Vec::new();
         // Explicit durable re-learns repair legacy token rows. Background
