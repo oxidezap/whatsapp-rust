@@ -2346,7 +2346,9 @@ mod tests {
             preview: LinkPreview::builder()
                 .url("https://example.com/a")
                 .title("Fetched")
-                .jpeg_thumbnail(wacore::types::byte_roles::JpegThumbnail::from_vec(vec![0xFF, 0xD8]))
+                .jpeg_thumbnail(wacore::types::byte_roles::JpegThumbnail::from_vec(vec![
+                    0xFF, 0xD8,
+                ]))
                 .build(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };

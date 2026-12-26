@@ -1521,7 +1521,9 @@ fn fetch_preview(
                 .filter(|bytes| bytes.len() <= SMALL_JPEG_MAX_BYTES)
         });
         if let Some(Some(bytes)) = small_jpeg {
-            jpeg_thumbnail = Some(wacore::types::byte_roles::JpegThumbnail::from_vec(bytes.clone()));
+            jpeg_thumbnail = Some(wacore::types::byte_roles::JpegThumbnail::from_vec(
+                bytes.clone(),
+            ));
         } else if options.include_hq_thumbnail {
             let (width, height) = dims.unzip();
             hq_thumbnail_bytes = Some(jpeg.unwrap_or(fetched.body));
@@ -2437,7 +2439,10 @@ mod tests {
         let thumb = preview
             .jpeg_thumbnail
             .expect("small jpeg attached verbatim");
-        assert!(!thumb.as_slice().windows(4).any(|w| w == b"Exif"), "EXIF stripped");
+        assert!(
+            !thumb.as_slice().windows(4).any(|w| w == b"Exif"),
+            "EXIF stripped"
+        );
         assert!(preview.hq_thumbnail_bytes.is_none());
     }
 

@@ -332,9 +332,15 @@ impl FreshDeviceRow {
             .account
             .as_ref()
             .map(|v| wacore::store::device::account_serde::to_bytes(v));
-        row.edge_routing_info = supplied.edge_routing_info.as_ref().map(|info| info.as_slice().to_vec());
+        row.edge_routing_info = supplied
+            .edge_routing_info
+            .as_ref()
+            .map(|info| info.as_slice().to_vec());
         row.props_hash = supplied.props_hash.clone();
-        row.nct_salt = supplied.nct_salt.as_ref().map(|salt| salt.as_slice().to_vec());
+        row.nct_salt = supplied
+            .nct_salt
+            .as_ref()
+            .map(|salt| salt.as_slice().to_vec());
         row.server_cert_chain = supplied
             .server_cert_chain
             .as_ref()
@@ -2564,8 +2570,10 @@ impl SqliteStore {
         let app_version_secondary = device_data.app_version_secondary as i32;
         let app_version_tertiary = device_data.app_version_tertiary as i64;
         let app_version_last_fetched_ms = device_data.app_version_last_fetched_ms;
-        let edge_routing_info: Option<Arc<[u8]>> =
-            device_data.edge_routing_info.as_ref().map(|info| Arc::from(info.as_slice()));
+        let edge_routing_info: Option<Arc<[u8]>> = device_data
+            .edge_routing_info
+            .as_ref()
+            .map(|info| Arc::from(info.as_slice()));
         let props_hash: Option<Arc<str>> = device_data.props_hash.as_deref().map(Arc::from);
         // JSON rather than a column per field: the record is a deadline plus
         // the build it was issued for, and splitting a version triple across
@@ -2578,7 +2586,10 @@ impl SqliteStore {
         let next_pre_key_id = device_data.next_pre_key_id as i32;
         let first_unupload_pre_key_id = device_data.first_unupload_pre_key_id as i32;
         let server_has_prekeys = device_data.server_has_prekeys;
-        let nct_salt: Option<Arc<[u8]>> = device_data.nct_salt.as_ref().map(|salt| Arc::from(salt.as_slice()));
+        let nct_salt: Option<Arc<[u8]>> = device_data
+            .nct_salt
+            .as_ref()
+            .map(|salt| Arc::from(salt.as_slice()));
         let status_privacy: Option<Arc<[u8]>> = device_data.status_privacy.as_ref().map(|action| {
             Arc::from(wacore::store::device::status_privacy_serde::to_bytes(
                 action,
@@ -2943,19 +2954,19 @@ impl SqliteStore {
             let identity_key = self.deserialize_keypair(&row.identity_key)?;
             let signed_pre_key = self.deserialize_keypair(&row.signed_pre_key)?;
 
-            let signed_pre_key_signature = wacore::types::byte_roles::SignedPreKeySignature::try_from(
-                row.signed_pre_key_signature.as_slice(),
-            )
+            let signed_pre_key_signature =
+                wacore::types::byte_roles::SignedPreKeySignature::try_from(
+                    row.signed_pre_key_signature.as_slice(),
+                )
                 .map_err(|_| {
                     StoreError::Validation("Invalid signed_pre_key_signature length".to_string())
                 })?;
 
-            let adv_secret_key = wacore::types::byte_roles::AdvSecretKey::try_from(
-                row.adv_secret_key.as_slice(),
-            )
-            .map_err(|_| {
-                    StoreError::Validation("Invalid adv_secret_key length".to_string())
-                })?;
+            let adv_secret_key =
+                wacore::types::byte_roles::AdvSecretKey::try_from(row.adv_secret_key.as_slice())
+                    .map_err(|_| {
+                        StoreError::Validation("Invalid adv_secret_key length".to_string())
+                    })?;
 
             let account = row
                 .account

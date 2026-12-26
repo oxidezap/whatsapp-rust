@@ -158,8 +158,16 @@ impl LinkPreview {
         }
         let hq_thumbnail = response.hq_thumbnail.as_option().map(|hq| HqThumbnail {
             direct_path: hq.direct_path.clone(),
-            thumb_hash: hq.thumb_hash.as_deref().and_then(decode_hash).and_then(|hash| hash.try_into().ok()),
-            enc_thumb_hash: hq.enc_thumb_hash.as_deref().and_then(decode_hash).and_then(|hash| hash.try_into().ok()),
+            thumb_hash: hq
+                .thumb_hash
+                .as_deref()
+                .and_then(decode_hash)
+                .and_then(|hash| hash.try_into().ok()),
+            enc_thumb_hash: hq
+                .enc_thumb_hash
+                .as_deref()
+                .and_then(decode_hash)
+                .and_then(|hash| hash.try_into().ok()),
             media_key: hq.media_key.clone().and_then(|key| key.try_into().ok()),
             media_key_timestamp_ms: hq.media_key_timestamp_ms,
             width: positive_u32(hq.thumb_width),

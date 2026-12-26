@@ -438,10 +438,11 @@ pub use wacore::types::byte_roles::{
     IdentityKeyBytes, JpegThumbnail, KyberPreKeySignature, KyberPublicKey, LidHash,
     MobileIdentityHash, MobilePrimaryState, MobileRegistrationCheckpoint,
     MobileRegistrationContext, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
-    OneTimePreKeyPublicKey, OwnDevicesPlaintext, PasskeyAssertionJson, PasskeyChallenge, PhoneHash, PollOptionHash,
-    PreKeyBundleHash, ProfilePictureBytes, RecipientPlaintext, RelayKey, RelayToken, ShortcakeIv,
-    SignalBaseKey, SignedKeyIndexBytes, SignedPreKeyPublicKey, SignedPreKeySignature, SrtpAuthKey,
-    SrtpCipherKey, SrtpSalt, StreamingSidecar, VoipAuthToken, VoipIntegrityKey,
+    OneTimePreKeyPublicKey, OwnDevicesPlaintext, PasskeyAssertionJson, PasskeyChallenge, PhoneHash,
+    PollOptionHash, PreKeyBundleHash, ProfilePictureBytes, RecipientPlaintext, RelayKey,
+    RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes, SignedPreKeyPublicKey,
+    SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey, SrtpSalt, StreamingSidecar, VoipAuthToken,
+    VoipIntegrityKey,
 };
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,

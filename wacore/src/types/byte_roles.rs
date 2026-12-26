@@ -601,7 +601,8 @@ vec_role!(
 vec_role!(
     /// WebAuthn assertion JSON bytes for the `<webauthn_assertion>` node.
     /// Distinct from the raw [`CredentialId`] carried beside it.
-    PasskeyAssertionJson, redacted
+    PasskeyAssertionJson,
+    redacted
 );
 
 #[cfg(test)]
