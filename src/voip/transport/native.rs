@@ -172,6 +172,8 @@ impl From<StackError> for RelayDisconnectReason {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RelayRole {
     Initiator,
+    // Only the loopback relay in tests accepts; production always dials.
+    #[cfg(test)]
     Acceptor,
 }
 

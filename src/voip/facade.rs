@@ -7927,8 +7927,8 @@ mod tests {
         let (preaccept, accept) = build_answer_signaling(
             &incoming_offer(true),
             AudioFormat::OPUS_RFC7587_16KHZ_60MS,
-            true,
-            false,
+            wacore::types::call::CallMedia::Video,
+            wacore::types::call::AnswerScope::Direct,
             "PREACCEPT-VIDEO-ID",
             "ACCEPT-VIDEO-ID",
         )
