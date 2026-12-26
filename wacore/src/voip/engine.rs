@@ -1707,12 +1707,9 @@ impl CallEngine {
             && let Some(media) = self.media.as_mut()
         {
             let peer_id = ssrc::format_e2e_srtp_participant_id(&device_jid.to_string());
-            let app_data_ssrc = ssrc::derive_wasm_participant_ssrc(
-                &self.call_id,
-                &peer_id,
-                ssrc::APP_DATA_SSRC_SLOT_WORD,
-            );
-            let state = media.pipe.take_aux_recv_state(app_data_ssrc);
+            let slot = ssrc::APP_DATA_SSRC_SLOT_WORD;
+            let app_ssrc = ssrc::derive_wasm_participant_ssrc(&self.call_id, &peer_id, slot);
+            let state = media.pipe.take_aux_recv_state(app_ssrc);
             group
                 .registry
                 .install_app_data_recv_state(device_jid, state);
