@@ -6184,7 +6184,7 @@ impl Client {
         // Every cached hit, persisted or not, gets the
         // precedence verdict; adoption is scoped like the
         // resume above.
-        let verdict = self.pair_verdict(&to.user, &lid).fuse();
+        let verdict = self.pair_verdict(&to.user, lid).fuse();
         futures::pin_mut!(verdict);
         let verdict = futures::select_biased! {
             error = self.wait_cold_lid_scope_retired(scope).fuse() => {
