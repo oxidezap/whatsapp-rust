@@ -75,11 +75,12 @@ impl Client {
     /// move the account to another alias between the anchor check and
     /// committing the session. Only a reciprocal alias can carry the anchor,
     /// so a stale forward mapping left by a number change does not make the
-    /// install wait on another account's lock. The mapping generation sampled
-    /// before reading the alias is rechecked under the guard instead of
-    /// rereading the alias there: a custom cache callback must never run
-    /// under the mutation lock it could try to learn a mapping through.
-    /// The returned alias binds the anchor check to the locked pair.
+    /// install wait on another account's lock. The pair is re-resolved under
+    /// the guard, as device-list publication does: the mapping generation is
+    /// only a coarse hint (writers bump it before either direction is
+    /// visible, and bounded/custom caches report a constant), so it cannot
+    /// validate the pair. The returned alias binds the anchor check to the
+    /// locked pair, reading only identity slots.
     pub(crate) async fn lock_companion_anchor<'a>(
         &'a self,
         jid: &Jid,
@@ -93,14 +94,13 @@ impl Client {
         }
         let account = wacore::types::jid::adv_account_jid(jid);
         loop {
-            let generation = self.lid_pn_cache.mapping_generation();
             let alias = self.reciprocal_identity_alias(&account).await;
             let mut slots = vec![account.clone()];
             slots.extend(alias.iter().map(wacore::types::jid::adv_account_jid));
             slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             let guards = self.session_guards_for(&slots).await;
             let mapping = self.lid_pn_cache.lock_mutation().await;
-            if self.lid_pn_cache.mapping_generation() == generation {
+            if self.reciprocal_identity_alias(&account).await == alias {
                 return (guards, Some(mapping), alias);
             }
         }

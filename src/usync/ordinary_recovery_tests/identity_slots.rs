@@ -381,11 +381,11 @@ async fn companion_anchor_lock_skips_a_stale_forward_mapping() {
     .await
     .expect("the unrelated LID lock must not block the install");
     assert_eq!(guards.0.len(), 1, "only the PN primary is held");
-    assert_eq!(
-        client.resolve_encryption_jid(&old_pn.with_device(7)).await,
-        old_pn.with_device(7),
-        "a stale forward mapping must not upgrade to another account's LID"
-    );
     drop(guards);
+    assert_eq!(
+        client.lid_pn_cache.reciprocal_lid(&old_pn.user).await,
+        None,
+        "group planning must not upgrade a stale forward row to another LID"
+    );
     client.signal_shutdown_sync();
 }
