@@ -257,12 +257,64 @@ impl Admission {
     }
 }
 
+/// One stanza ack's lifecycle. `Sent` and `Failed` are terminal and
+/// absorbing: a failure recorded after the ack was claimed cannot un-send
+/// it, and a failed stanza never becomes ackable again, so neither state
+/// needs to remember whether the producer had finished or a request had
+/// been recorded. The remaining phases keep exactly the two facts the
+/// claim gate reads, which makes a sent-but-open or sent-but-unrequested
+/// ack unrepresentable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReceiptPhase {
+    /// Producer still running, no ack requested yet.
+    #[default]
+    Open,
+    /// Producer still running, ack already requested.
+    OpenRequested,
+    /// Producer finished, no ack requested yet.
+    Closed,
+    /// Producer finished and ack requested; only an uncommitted sibling
+    /// (`pending`) can still block the claim.
+    ClosedRequested,
+    /// Ack claimed by exactly one caller to send.
+    Sent,
+    /// Ack permanently withheld so the stanza is redelivered.
+    Failed,
+}
+impl ReceiptPhase {
+    fn request(self) -> Self {
+        match self {
+            Self::Open => Self::OpenRequested,
+            Self::Closed => Self::ClosedRequested,
+            other => other,
+        }
+    }
+    fn close(self) -> Self {
+        match self {
+            Self::Open => Self::Closed,
+            Self::OpenRequested => Self::ClosedRequested,
+            other => other,
+        }
+    }
+    /// A producer dropped before finishing fails the stanza; one dropped
+    /// after finishing (or after a terminal outcome) changes nothing.
+    fn abandon(self) -> Self {
+        match self {
+            Self::Open | Self::OpenRequested => Self::Failed,
+            other => other,
+        }
+    }
+    fn fail(self) -> Self {
+        match self {
+            Self::Sent => Self::Sent,
+            _ => Self::Failed,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReceiptState {
-    closed: bool,
-    failed: bool,
-    requested: bool,
-    sent: bool,
+    phase: ReceiptPhase,
     // Consumer deliveries of this stanza whose commit has not landed. A
     // protocol-only sibling (rejected edit, SKDM) may request the stanza's
     // ack, but the ack covers the whole stanza: it stays blocked until
@@ -285,8 +337,7 @@ impl ReceiptScope {
         Arc::new(Self {
             _arrival: Arc::downgrade(info),
             state: Mutex::new(ReceiptState {
-                closed: true,
-                failed: true,
+                phase: ReceiptPhase::Failed,
                 ..Default::default()
             }),
         })
@@ -299,10 +350,10 @@ impl ReceiptScope {
     /// has cleared: producer finished, a request recorded, no failed or
     /// still-uncommitted sibling, and not already sent.
     fn claim_send(state: &mut ReceiptState) -> bool {
-        if state.failed || !state.closed || !state.requested || state.sent || state.pending > 0 {
+        if state.phase != ReceiptPhase::ClosedRequested || state.pending > 0 {
             return false;
         }
-        state.sent = true;
+        state.phase = ReceiptPhase::Sent;
         true
     }
 
@@ -311,13 +362,12 @@ impl ReceiptScope {
     /// uncommitted, failed, or already sent); `false` means send now.
     pub fn defer(&self) -> bool {
         let mut state = lock(&self.state);
-        state.requested = true;
+        state.phase = state.phase.request();
         !Self::claim_send(&mut state)
     }
 
     pub fn is_failed(&self) -> bool {
-        let state = lock(&self.state);
-        state.failed && !state.sent
+        lock(&self.state).phase == ReceiptPhase::Failed
     }
 
     pub fn delivery_started(&self) {
@@ -330,7 +380,9 @@ impl ReceiptScope {
     pub fn delivery_committed(&self, acknowledge: bool) -> bool {
         let mut state = lock(&self.state);
         state.pending = state.pending.saturating_sub(1);
-        state.requested |= acknowledge;
+        if acknowledge {
+            state.phase = state.phase.request();
+        }
         Self::claim_send(&mut state)
     }
 
@@ -346,7 +398,7 @@ impl ReceiptScope {
     pub fn delivery_dropped(&self) {
         let mut state = lock(&self.state);
         state.pending = state.pending.saturating_sub(1);
-        state.failed = true;
+        state.phase = state.phase.fail();
     }
 }
 // The active producer owns its receipt envelope. Detached/resident delivery
@@ -359,17 +411,14 @@ impl ReceiptProducer {
     }
     pub fn finish(&self) -> bool {
         let mut state = lock(&self.0.state);
-        state.closed = true;
+        state.phase = state.phase.close();
         ReceiptScope::claim_send(&mut state)
     }
 }
 impl Drop for ReceiptProducer {
     fn drop(&mut self) {
         let mut state = lock(&self.0.state);
-        if !state.closed {
-            state.closed = true;
-            state.failed = true;
-        }
+        state.phase = state.phase.abandon();
     }
 }
 impl LiveRetention {
@@ -466,7 +515,8 @@ impl LiveRetention {
     }
     pub fn fail_receipt(&self, info: &Arc<MessageInfo>) {
         if let Some(scope) = self.receipt_for(info) {
-            lock(&scope.state).failed = true;
+            let mut state = lock(&scope.state);
+            state.phase = state.phase.fail();
         }
     }
     pub fn defer_receipt(&self, info: &Arc<MessageInfo>) -> bool {
@@ -1301,7 +1351,7 @@ mod tests {
         assert!(retention.defer_receipt(&info));
         drop(producer);
         assert!(retention.defer_receipt(&info));
-        assert!(lock(&detached_commit.state).failed);
+        assert_eq!(lock(&detached_commit.state).phase, ReceiptPhase::Failed);
     }
 
     #[test]
@@ -1314,7 +1364,68 @@ mod tests {
         drop(producer);
         assert!(!retention.defer_receipt(&info));
         assert!(retention.defer_receipt(&info));
-        assert!(lock(&detached_commit.state).sent);
+        assert_eq!(lock(&detached_commit.state).phase, ReceiptPhase::Sent);
+    }
+    #[test]
+    fn receipt_terminal_phases_absorb_late_events() {
+        let retention = LiveRetention::default();
+        let info = Arc::new(MessageInfo::default());
+
+        // A failure recorded after the ack was claimed cannot un-send it:
+        // the scope stays sent, never failed, and no second claim fires.
+        let producer = retention.begin_receipts(&info).unwrap();
+        let scope = retention.receipt_for(&info).unwrap();
+        assert!(!producer.finish());
+        assert!(!scope.defer());
+        scope.delivery_started();
+        scope.delivery_dropped();
+        retention.fail_receipt(&info);
+        assert!(!scope.is_failed());
+        assert!(scope.defer());
+        assert!(!scope.delivery_committed(true));
+        drop(producer);
+        assert!(!scope.is_failed());
+        // Release the sent scope so the reused arrival registers afresh;
+        // shadowing alone would keep the first registration live and
+        // `receipt_for` would return it again below.
+        drop(scope);
+
+        // A failure before the producer finishes is equally terminal:
+        // finishing, requesting and committing afterwards never send.
+        let producer = retention.begin_receipts(&info).unwrap();
+        let scope = retention.receipt_for(&info).unwrap();
+        retention.fail_receipt(&info);
+        assert!(scope.is_failed());
+        assert!(scope.defer());
+        assert!(!producer.finish());
+        scope.delivery_started();
+        assert!(!scope.delivery_committed(true));
+        assert!(scope.defer());
+        drop(producer);
+        assert!(scope.is_failed());
+
+        // A withheld scope starts failed and stays that way.
+        let withheld = ReceiptScope::withheld(&info);
+        assert!(withheld.is_failed());
+        assert!(withheld.defer());
+        assert!(!withheld.delivery_committed(true));
+    }
+    #[test]
+    fn receipt_merged_sibling_releases_without_claiming() {
+        let retention = LiveRetention::default();
+        let info = Arc::new(MessageInfo::default());
+        let producer = retention.begin_receipts(&info).unwrap();
+        let scope = retention.receipt_for(&info).unwrap();
+        scope.delivery_started();
+        assert!(scope.defer());
+        assert!(!producer.finish());
+        // Merging releases the duplicate's count but claims nothing; the
+        // already-recorded request is claimed by the next finish/defer.
+        scope.delivery_merged();
+        assert!(producer.finish());
+        assert!(scope.defer());
+        drop(producer);
+        assert!(!scope.is_failed());
     }
     #[test]
     fn protocol_request_waits_for_uncommitted_sibling_delivery() {
