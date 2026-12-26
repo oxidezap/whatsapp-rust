@@ -41,19 +41,19 @@ fn parse_account_sync_device_list_ignores_out_of_range_key_index() {
     let devices_node = NodeBuilder::new("devices")
         .children([
             NodeBuilder::new("device")
-                .attr("jid", "15551234567:1@s.whatsapp.net")
+                .attr("jid", "12025550111:1@s.whatsapp.net")
                 .attr("key-index", u32::MAX.to_string())
                 .build(),
             NodeBuilder::new("device")
-                .attr("jid", "15551234567:2@s.whatsapp.net")
+                .attr("jid", "12025550111:2@s.whatsapp.net")
                 .attr("key-index", (u64::from(u32::MAX) + 1).to_string())
                 .build(),
             NodeBuilder::new("device")
-                .attr("jid", "15551234567:3@s.whatsapp.net")
+                .attr("jid", "12025550111:3@s.whatsapp.net")
                 .attr("key-index", (u64::from(u32::MAX) + 2).to_string())
                 .build(),
             NodeBuilder::new("device")
-                .attr("jid", "15551234567:4@s.whatsapp.net")
+                .attr("jid", "12025550111:4@s.whatsapp.net")
                 .attr("key-index", u64::MAX.to_string())
                 .build(),
         ])
@@ -70,17 +70,17 @@ fn parse_account_sync_device_list_ignores_out_of_range_key_index() {
 #[tokio::test]
 async fn handle_account_sync_devices_ignores_out_of_range_timestamp() {
     let client = crate::test_utils::create_test_client_with_name("account_sync_ts_overflow").await;
-    let own_pn: Jid = "15559876543@s.whatsapp.net".parse().unwrap();
+    let own_pn: Jid = "12025550112@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
-        .modify_device(|d| {
-            d.pn = Some(own_pn.clone());
-        })
+        .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+            own_pn.clone(),
+        )))
         .await;
 
     let devices_node = NodeBuilder::new("devices")
         .children([NodeBuilder::new("device")
-            .attr("jid", "15559876543:5@s.whatsapp.net")
+            .attr("jid", "12025550112:5@s.whatsapp.net")
             .attr("key-index", (u64::from(u32::MAX) + 1).to_string())
             .build()])
         .build();
@@ -91,15 +91,17 @@ async fn handle_account_sync_devices_ignores_out_of_range_timestamp() {
         .children([devices_node.clone()])
         .build();
 
+    let before = client.runtime.wall_time_secs();
     handle_account_sync_devices(&client, &node.as_node_ref(), &devices_node.as_node_ref()).await;
+    let after = client.runtime.wall_time_secs();
 
     let record = client
         .load_device_record(&own_pn.user)
         .await
         .expect("device list record should be stored");
     assert!(
-        record.timestamp > 0,
-        "out-of-range timestamp should fall back to wall clock, got {}",
+        (before..=after).contains(&record.timestamp),
+        "out-of-range timestamp should fall back to wall clock in [{before}, {after}], got {}",
         record.timestamp
     );
     assert_eq!(record.devices.len(), 1);
