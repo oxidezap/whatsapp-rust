@@ -837,6 +837,26 @@ impl Client {
             }
             recipient_cached = self.get_devices_from_registry(recipient_bare).await;
         }
+        if recipient_cached.is_none()
+            && recipient_bare.server.is_lid_family()
+            && to.server.is_pn_family()
+            && let Some(devices) = self.get_devices_from_registry(to).await
+        {
+            // Roster still keyed by PN (migration pending): align its
+            // devices to the LID wire namespace.
+            recipient_cached = Some(
+                devices
+                    .into_iter()
+                    .map(|device| {
+                        if device.server.is_pn_family() {
+                            recipient_bare.with_device_hosting(device.device, device.is_hosted())
+                        } else {
+                            device
+                        }
+                    })
+                    .collect(),
+            );
+        }
 
         let is_self_dm = crate::send::is_self_dm_recipient(recipient_bare, own_jid, own_lid);
 

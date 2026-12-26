@@ -1094,21 +1094,34 @@ impl Client {
             // overwritten by resuming an old pair, however it was
             // cached. A failed remap write retries on its next live
             // learn, not through a send's resume.
-            if let Ok(Some(row)) = self
+            let durable_conflict = match self
                 .persistence_manager
                 .backend()
                 .get_lid_mapping(lid)
                 .await
-                && row.phone_number != *phone
             {
-                // An authoritative reciprocal remap whose write failed
-                // retries here; an observational pair does not.
+                Ok(Some(row)) if row.phone_number != *phone => Some(row.updated_at),
+                _ => match self
+                    .persistence_manager
+                    .backend()
+                    .get_pn_mapping(phone)
+                    .await
+                {
+                    Ok(Some(row)) if row.lid != *lid => Some(row.updated_at),
+                    _ => None,
+                },
+            };
+            if let Some(durable_updated_at) = durable_conflict {
+                // An authoritative reciprocal remap learned after the
+                // durable row, whose write failed, retries here; an
+                // observational or delayed pair does not.
                 let authoritative =
                     self.lid_pn_cache
                         .get_entry(phone, false)
                         .await
                         .is_some_and(|entry| {
                             entry.lid.as_ref() == lid.as_str()
+                                && entry.created_at > durable_updated_at
                                 && matches!(
                                     entry.learning_source,
                                     LearningSource::Usync
@@ -1251,7 +1264,12 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                updated_at: entry.created_at.max(self.runtime.wall_time_secs()),
+                // Historical rows keep their ordering below live ones.
+                updated_at: if entry.created_at == 0 || is_stale_source(entry.learning_source) {
+                    entry.created_at
+                } else {
+                    entry.created_at.max(self.runtime.wall_time_secs())
+                },
                 learning_source: entry.learning_source.as_str().to_string(),
             })
             .collect();
