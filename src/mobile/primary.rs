@@ -10,6 +10,7 @@ use wacore::download::FileEncSha256;
 use wacore::download::{FileSha256, MediaKey};
 use wacore::mobile::primary::*;
 use wacore::store::MobileSessionBinding;
+use wacore::types::byte_roles::IdentityKeyBytes;
 use wacore::types::jid::JidExt as _;
 use wacore_binary::{Jid, JidExt as _};
 use waproto::protobuf::{Enumeration as _, Message as _};
@@ -134,7 +135,7 @@ pub enum PrimaryOperationStage {
 pub struct PendingCompanionApproval {
     reference: Vec<u8>,
     device: Option<Jid>,
-    peer_identity: [u8; 32],
+    peer_identity: IdentityKeyBytes,
     key_index: u32,
     stage: PrimaryOperationStage,
     continuation: Option<PairDeviceContinuation>,
@@ -164,7 +165,7 @@ impl PendingCompanionApproval {
 #[serde(deny_unknown_fields)]
 struct PendingOperation {
     reference: Vec<u8>,
-    peer_identity: [u8; 32],
+    peer_identity: IdentityKeyBytes,
     noise_public: [u8; 32],
     issued_identity: Vec<u8>,
     signed_indexes: Vec<u8>,
@@ -220,7 +221,7 @@ impl ApprovalSettlement {
 #[serde(deny_unknown_fields)]
 pub struct HostedCompanion {
     device_jid: Jid,
-    peer_identity: [u8; 32],
+    peer_identity: IdentityKeyBytes,
     signed_identity: Vec<u8>,
     key_index: u32,
     history_sent: bool,
@@ -278,7 +279,7 @@ enum Maintenance {
     },
     Bootstrap {
         device: Jid,
-        peer_identity: [u8; 32],
+        peer_identity: IdentityKeyBytes,
         key_index: u32,
         payload_hash: [u8; 32],
         media_key_fingerprint: Option<[u8; 32]>,
@@ -290,7 +291,7 @@ enum Maintenance {
     },
     History {
         device: Jid,
-        peer_identity: [u8; 32],
+        peer_identity: IdentityKeyBytes,
         key_index: u32,
         cursor: HistoryCursor,
         message_id: String,
@@ -453,7 +454,7 @@ impl PrimaryCodeExchange {
         &self,
         device: &wacore::store::Device,
         reference: &[u8],
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
         wrapped_bundle: &[u8],
     ) -> Result<CompanionQr, PrimaryManagementError> {
         if !bool::from(self.reference.as_bytes().ct_eq(reference))
@@ -1014,7 +1015,7 @@ impl MobilePrimaryApi<'_> {
         &self,
         exchange: &PrimaryCodeExchange,
         notification_reference: &[u8],
-        companion_identity: &[u8; 32],
+        companion_identity: &IdentityKeyBytes,
         wrapped_bundle: &[u8],
         timestamp_seconds: u64,
         live_indexes: &[u32],
@@ -2486,7 +2487,7 @@ impl MobilePrimaryApi<'_> {
         device: &Jid,
         message: &wa::Message,
         message_id: &str,
-        expected_identity: [u8; 32],
+        expected_identity: IdentityKeyBytes,
     ) -> Result<(), PrimaryManagementError> {
         self.client
             .send_message_impl(

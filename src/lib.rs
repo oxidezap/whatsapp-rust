@@ -431,6 +431,17 @@ pub use wacore::client_profile::{ClientProfile, WebSubPlatform};
 pub use wacore::store::traits::StoredMessageSecret;
 /// Optional metrics emission (the `metrics` feature). No-op when the feature is off.
 pub use wacore::telemetry;
+pub use wacore::types::byte_roles::{
+    AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AudioWaveform, BusinessCertificateBytes,
+    CallKey, CompanionInstallationId, CredentialId, DeviceIdentityBytes, EdgeRoutingInfo,
+    EnvironmentHash, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt, IdentityKeyBytes,
+    JpegThumbnail, KeyIndexBytes, KyberPreKeySignature, KyberPublicKey, LidHash,
+    MobileIdentityHash, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
+    OneTimePreKeyPublicKey, PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash,
+    ProfilePictureBytes, RelayKey, RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes,
+    SignedPreKeyPublicKey, SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey, SrtpSalt,
+    StreamingSidecar, TcToken, VoipAuthToken, VoipIntegrityKey,
+};
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
 };

@@ -1,4 +1,5 @@
 //! Test-only destructor/parked-I/O backend, retaining the backend's overrides.
+use wacore::types::byte_roles::GroupRetirementToken;
 
 use super::release::tests::ProbeBackend;
 use super::traits::*;
@@ -348,9 +349,9 @@ macro_rules! forward_domains {
                 fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
                 fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
-                fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
+                fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b GroupRetirementToken) -> Result<()>;
                 fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<[u8; 16]>>;
-                fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<bool>;
+                fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b GroupRetirementToken) -> Result<bool>;
                 fn get_tc_token<'s, 'a>(this: &'s Self, jid: &'a str) -> Result<Option<TcTokenEntry>>;
                 fn get_tc_tokens<'s, 'a>(this: &'s Self, jids: &'a [String]) -> Result<Vec<Option<TcTokenEntry>>>;
                 fn put_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, entry: &'b TcTokenEntry) -> Result<()>;

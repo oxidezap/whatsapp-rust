@@ -30,6 +30,7 @@
 //! All three implement [`PasskeyAuthenticator`]; the default build ships only the
 //! generic [`CallbackAuthenticator`] (host provides the assertion) so no platform
 //! dependency leaks into headless/library builds.
+use wacore::types::byte_roles::{CredentialId, PasskeyChallenge};
 
 pub mod flow;
 
@@ -75,11 +76,11 @@ impl UserVerification {
 #[non_exhaustive]
 pub struct AssertionRequest {
     /// Server challenge (raw bytes).
-    pub challenge: Vec<u8>,
+    pub challenge: PasskeyChallenge,
     /// Relying-party id (e.g. "web.whatsapp.com") the authenticator must sign for.
     pub rp_id: Option<String>,
     /// Allowed credential ids (raw bytes); empty = discoverable.
-    pub allow_credentials: Vec<Vec<u8>>,
+    pub allow_credentials: Vec<CredentialId>,
     pub user_verification: UserVerification,
     pub timeout_ms: Option<u64>,
     /// The verbatim server JSON — pass straight to Android Credential Manager's
@@ -97,7 +98,7 @@ pub struct Assertion {
     /// `{id, rawId(b64url), type:"public-key", response:{clientDataJSON, authenticatorData, signature, userHandle}}`.
     pub assertion_json: Vec<u8>,
     /// Raw credential rawId bytes for `<credential_id>`.
-    pub credential_id: Vec<u8>,
+    pub credential_id: CredentialId,
 }
 
 impl Assertion {

@@ -6,6 +6,9 @@
 //! - [`AppSyncStore`]: WhatsApp app state synchronization
 //! - [`ProtocolStore`]: WhatsApp Web protocol alignment (SKDM, LID mapping, device registry)
 //! - [`DeviceStore`]: Device persistence operations
+use crate::types::byte_roles::{
+    AppStateKeyData, AppStateKeyFingerprint, GroupRetirementToken, TcToken,
+};
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
@@ -234,8 +237,8 @@ impl StoredMessageSecret {
 /// App state synchronization key for WhatsApp's app state protocol.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppStateSyncKey {
-    pub key_data: Vec<u8>,
-    pub fingerprint: Vec<u8>,
+    pub key_data: AppStateKeyData,
+    pub fingerprint: AppStateKeyFingerprint,
     pub timestamp: i64,
 }
 
@@ -260,7 +263,7 @@ pub struct LidPnMappingEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TcTokenEntry {
     /// Raw token bytes received from the server.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Unix timestamp (seconds) when the token was received.
     pub token_timestamp: i64,
     /// Unix timestamp (seconds) when we last issued our token to this contact.
@@ -1638,7 +1641,11 @@ pub trait ProtocolStore: Send + Sync {
     /// for the group. The default reports unsupported so callers can
     /// distinguish stores without durable confirmation from stores that
     /// confirm no intent.
-    async fn put_group_retirement_intent(&self, _group_jid: &str, _token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        _group_jid: &str,
+        _token: &GroupRetirementToken,
+    ) -> Result<()> {
         Err(crate::store::error::StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "group retirement intent unsupported",
@@ -1647,7 +1654,10 @@ pub trait ProtocolStore: Send + Sync {
 
     /// The pending retirement intent token for `group_jid`, if any. The
     /// default reports unsupported, never a durable confirmation.
-    async fn group_retirement_intent(&self, _group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        _group_jid: &str,
+    ) -> Result<Option<GroupRetirementToken>> {
         Err(crate::store::error::StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "group retirement intent unsupported",
@@ -1661,7 +1671,7 @@ pub trait ProtocolStore: Send + Sync {
     async fn clear_group_retirement_intent(
         &self,
         _group_jid: &str,
-        _token: &[u8; 16],
+        _token: &GroupRetirementToken,
     ) -> Result<bool> {
         Err(crate::store::error::StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

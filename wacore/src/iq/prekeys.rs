@@ -36,6 +36,10 @@
 //!   <count value="42"/>
 //! </iq>
 //! ```
+use crate::types::byte_roles::{
+    DeviceIdentityBytes, IdentityKeyBytes, KyberPreKeySignature, KyberPublicKey,
+    OneTimePreKeyPublicKey, PreKeyBundleHash, SignedPreKeyPublicKey, SignedPreKeySignature,
+};
 
 use crate::iq::node::{extract_content_bytes, extract_content_uint, required_child};
 use crate::iq::spec::IqSpec;
@@ -396,13 +400,13 @@ pub struct DigestKeyBundleResponse {
     /// Registration ID (4-byte big-endian uint).
     pub reg_id: u32,
     /// Identity public key (32 bytes).
-    pub identity: Vec<u8>,
+    pub identity: IdentityKeyBytes,
     /// Signed pre-key ID (3-byte big-endian uint).
     pub skey_id: u32,
     /// Signed pre-key public key (32 bytes).
-    pub skey_pubkey: Vec<u8>,
+    pub skey_pubkey: SignedPreKeyPublicKey,
     /// Signed pre-key signature (64 bytes).
-    pub skey_signature: Vec<u8>,
+    pub skey_signature: SignedPreKeySignature,
     /// List of pre-key IDs currently on the server (each 3-byte big-endian uint).
     pub prekey_ids: Vec<u32>,
     /// One-time Kyber prekey IDs on the server (`<pq_list>`), in server order.
@@ -411,7 +415,7 @@ pub struct DigestKeyBundleResponse {
     pub pq_last_resort_id: Option<u32>,
     /// Hash of the key bundle: 20 bytes (SHA-1, classic keys only) or 32
     /// bytes (SHA-256, classic and Kyber keys).
-    pub hash: Vec<u8>,
+    pub hash: PreKeyBundleHash,
 }
 
 impl DigestKeyBundleResponse {
@@ -545,7 +549,7 @@ pub struct PreKeyUploadSpec {
     /// Signed pre-key public
     pub signed_pre_key_public: PublicKey,
     /// 64-byte signature
-    pub signed_pre_key_signature: Vec<u8>,
+    pub signed_pre_key_signature: SignedPreKeySignature,
     /// Pre-keys to upload: (id, public key)
     pub pre_keys: Vec<(u32, PublicKey)>,
 }
@@ -557,7 +561,7 @@ impl PreKeyUploadSpec {
         identity_key: PublicKey,
         signed_pre_key_id: u32,
         signed_pre_key_public: PublicKey,
-        signed_pre_key_signature: Vec<u8>,
+        signed_pre_key_signature: SignedPreKeySignature,
         pre_keys: Vec<(u32, PublicKey)>,
     ) -> Self {
         Self {
@@ -730,11 +734,11 @@ impl IqSpec for PreKeyUploadSpec {
 pub struct RotateSignedPreKeySpec {
     pub id: u32,
     pub public: PublicKey,
-    pub signature: Vec<u8>,
+    pub signature: SignedPreKeySignature,
 }
 
 impl RotateSignedPreKeySpec {
-    pub fn new(id: u32, public: PublicKey, signature: Vec<u8>) -> Self {
+    pub fn new(id: u32, public: PublicKey, signature: SignedPreKeySignature) -> Self {
         Self {
             id,
             public,
@@ -777,8 +781,8 @@ impl IqSpec for RotateSignedPreKeySpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KyberPreKeyNode {
     pub id: u32,
-    pub public: Vec<u8>,
-    pub signature: [u8; 64],
+    pub public: KyberPublicKey,
+    pub signature: KyberPreKeySignature,
 }
 
 impl KyberPreKeyNode {
@@ -948,12 +952,16 @@ fn expand_from_3bytes(bytes: &[u8]) -> Result<u32, PreKeyParseError> {
 #[derive(Debug, Clone)]
 pub struct SignedPreKeyNode {
     pub id: u32,
-    pub public_bytes: Vec<u8>,
-    pub signature: Vec<u8>,
+    pub public_bytes: SignedPreKeyPublicKey,
+    pub signature: SignedPreKeySignature,
 }
 
 impl SignedPreKeyNode {
-    pub fn new(id: u32, public_bytes: Vec<u8>, signature: Vec<u8>) -> Self {
+    pub fn new(
+        id: u32,
+        public_bytes: SignedPreKeyPublicKey,
+        signature: SignedPreKeySignature,
+    ) -> Self {
         Self {
             id,
             public_bytes,
@@ -1040,11 +1048,11 @@ impl ProtocolNode for SignedPreKeyNode {
 #[derive(Debug, Clone)]
 pub struct OneTimePreKeyNode {
     pub id: u32,
-    pub public_bytes: Vec<u8>,
+    pub public_bytes: OneTimePreKeyPublicKey,
 }
 
 impl OneTimePreKeyNode {
-    pub fn new(id: u32, public_bytes: Vec<u8>) -> Self {
+    pub fn new(id: u32, public_bytes: OneTimePreKeyPublicKey) -> Self {
         Self { id, public_bytes }
     }
 }
@@ -1120,12 +1128,12 @@ impl ProtocolNode for OneTimePreKeyNode {
 pub struct PreKeyBundleUserNode {
     pub jid: Jid,
     pub registration_id: u32,
-    pub identity_key: Vec<u8>, // Must be 32 bytes (raw key, not 33-byte serialized)
+    pub identity_key: IdentityKeyBytes,
     pub signed_pre_key: SignedPreKeyNode,
     pub one_time_pre_key: Option<OneTimePreKeyNode>,
     /// Signed Kyber prekey (`<pqkey>`), sent only for a `pqsupport` fetch.
     pub kyber_pre_key: Option<KyberPreKeyNode>,
-    pub device_identity: Option<Vec<u8>>, // ADVSignedDeviceIdentity protobuf (companion only)
+    pub device_identity: Option<DeviceIdentityBytes>,
 }
 
 impl PreKeyBundleUserNode {
@@ -1136,7 +1144,7 @@ impl PreKeyBundleUserNode {
     pub fn from_bundle(
         jid: Jid,
         bundle: &PreKeyBundle,
-        device_identity: Option<Vec<u8>>,
+        device_identity: Option<DeviceIdentityBytes>,
     ) -> Result<Self, crate::libsignal::protocol::SignalProtocolError> {
         let registration_id = bundle.registration_id()?;
 

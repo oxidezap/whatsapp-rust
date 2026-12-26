@@ -3,6 +3,7 @@
 //! "current"; both maps are unbounded and never expire by default, like
 //! WA Web's plain `Map`s (a capacity bound trades memory for LRU eviction
 //! silently downgrading Signal addresses to `@c.us`).
+use wacore::types::byte_roles::{LidHash, PhoneHash};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -105,10 +106,10 @@ struct CachedMapping {
     flags: AtomicU8,
     #[cfg(target_pointer_width = "64")]
     #[serde(skip)]
-    lid_hash: [u8; 3],
+    lid_hash: LidHash,
     #[cfg(target_pointer_width = "64")]
     #[serde(skip)]
-    phone_hash: [u8; 3],
+    phone_hash: PhoneHash,
 }
 
 impl From<LidPnEntry> for CachedMapping {

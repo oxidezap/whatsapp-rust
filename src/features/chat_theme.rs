@@ -1,5 +1,6 @@
 //! Shared chat themes: set or clear the theme everyone in a DM or group
 //! sees (wallpaper + bubble color scheme).
+use wacore::types::byte_roles::ProfilePictureBytes;
 
 use thiserror::Error;
 use wacore::download::MediaType;
@@ -102,7 +103,7 @@ impl<'a> ChatThemes<'a> {
     pub async fn set_custom_image(
         &self,
         chat: impl Into<Jid>,
-        image: Vec<u8>,
+        image: ProfilePictureBytes,
         color_scheme_id: Option<String>,
         dim_level: Option<f32>,
     ) -> Result<SendResult, ChatThemeError> {

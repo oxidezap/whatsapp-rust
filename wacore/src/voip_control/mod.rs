@@ -12,6 +12,7 @@
 //! spec across this boundary. Events need no translation: the public event type is the engine's own
 //! event type under its seam name. `wacore/tests/voip_control_boundary.rs` guards
 //! this facade with `voip` disabled.
+use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use std::sync::Arc;
 
@@ -367,17 +368,17 @@ pub struct MediaSessionSpec {
     pub self_lid: String,
     pub peer_lid: String,
     /// The 32-byte callKey. Secret.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
     pub ssrc: u32,
     pub audio: MediaAudioSpec,
     /// The STUN `RELAY-TOKEN` attribute. Secret.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The `<auth_token>` used to build a synthetic SDP `ice-ufrag`. Secret.
-    pub auth_token: Vec<u8>,
+    pub auth_token: VoipAuthToken,
     pub relay_ip: String,
     pub relay_port: u16,
     /// The relay `<key>` (ASCII) used as the STUN MESSAGE-INTEGRITY key. Secret.
-    pub integrity_key: Vec<u8>,
+    pub integrity_key: VoipIntegrityKey,
     pub warp_mi_tag_len: usize,
     pub enable_media: bool,
     pub enable_video: bool,
@@ -417,7 +418,7 @@ pub struct MediaDirectPeer {
     pub user_jid: Jid,
     pub device_jid: Jid,
     /// The direct-call callKey. Secret.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
 }
 
 impl core::fmt::Debug for MediaDirectPeer {

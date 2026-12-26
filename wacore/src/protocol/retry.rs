@@ -4,6 +4,7 @@
 //! runtime dependencies (`self`, `Client`, spawn, sleep). All orchestration
 //! (session management, message resend, cache interaction) remains in
 //! `whatsapp-rust/src/retry.rs`.
+use crate::types::byte_roles::{DeviceIdentityBytes, SignedPreKeySignature};
 
 use crate::iq::prekeys::{OneTimePreKeyNode, SignedPreKeyNode};
 use crate::libsignal::protocol::PublicKey;
@@ -380,8 +381,8 @@ pub fn build_retry_keys_node(
     prekey_pub: &PublicKey,
     signed_prekey_id: u32,
     signed_prekey_pub: &PublicKey,
-    signed_prekey_signature: Vec<u8>,
-    device_identity: Vec<u8>,
+    signed_prekey_signature: SignedPreKeySignature,
+    device_identity: DeviceIdentityBytes,
 ) -> Node {
     build_retry_keys_node_with_device_identity(
         identity_pub,
@@ -402,8 +403,8 @@ pub fn build_retry_keys_node_with_device_identity(
     prekey_pub: &PublicKey,
     signed_prekey_id: u32,
     signed_prekey_pub: &PublicKey,
-    signed_prekey_signature: Vec<u8>,
-    device_identity: Option<Vec<u8>>,
+    signed_prekey_signature: SignedPreKeySignature,
+    device_identity: Option<DeviceIdentityBytes>,
 ) -> Node {
     build_retry_keys_node_with_kyber(
         identity_pub,
@@ -427,9 +428,9 @@ pub fn build_retry_keys_node_with_kyber(
     prekey_pub: &PublicKey,
     signed_prekey_id: u32,
     signed_prekey_pub: &PublicKey,
-    signed_prekey_signature: Vec<u8>,
+    signed_prekey_signature: SignedPreKeySignature,
     kyber_pre_key: Option<&crate::iq::prekeys::KyberPreKeyNode>,
-    device_identity: Option<Vec<u8>>,
+    device_identity: Option<DeviceIdentityBytes>,
 ) -> Node {
     let children = [
         NodeBuilder::new("type").bytes(vec![5u8]).build(),

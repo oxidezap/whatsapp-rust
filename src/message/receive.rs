@@ -1,4 +1,5 @@
 //! Core incoming-message pipeline: classify, decrypt and process.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use super::*;
 use crate::client::PermitSuspension;
@@ -354,7 +355,7 @@ impl Client {
         &self,
         sender: &Jid,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
     ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_at_address(
             sender,
@@ -371,7 +372,7 @@ impl Client {
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
     ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_inner(
             sender,
@@ -443,7 +444,7 @@ impl Client {
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
         account_locked: bool,
     ) -> Result<(), CompanionValidationError> {
         let backend = self

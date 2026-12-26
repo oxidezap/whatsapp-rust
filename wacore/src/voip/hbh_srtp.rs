@@ -6,6 +6,9 @@
 //! audio), but is reproduced faithfully so vectors match.
 //!
 //! wacrg spec: srtp-hop-by-hop (CRY-03).
+use crate::types::byte_roles::{
+    HbhKey, HbhMasterKey, HbhMasterSalt, SrtpAuthKey, SrtpCipherKey, SrtpSalt,
+};
 
 use aes::Aes128;
 use aes::cipher::{Block, BlockCipherEncrypt, KeyInit};
@@ -49,8 +52,8 @@ pub const HBH_SRTCP_MODES: [HbhSrtcpMode; 2] = [HbhSrtcpMode::Directional, HbhSr
 /// 16B master key + 14B master salt.
 #[derive(Clone)]
 pub struct SrtpKeyingMaterial {
-    pub master_key: [u8; 16],
-    pub master_salt: [u8; 14],
+    pub master_key: HbhMasterKey,
+    pub master_salt: HbhMasterSalt,
 }
 
 // Manual Debug so a stray `{:?}` can't leak key material.
@@ -63,9 +66,9 @@ impl core::fmt::Debug for SrtpKeyingMaterial {
 /// Expanded per-session keys (AES_CM_128_HMAC_SHA1_80).
 #[derive(Clone)]
 pub struct LibsrtpSessionKeys {
-    pub session_key: [u8; 16],
-    pub session_salt: [u8; 14],
-    pub auth_key: [u8; 20],
+    pub session_key: SrtpCipherKey,
+    pub session_salt: SrtpSalt,
+    pub auth_key: SrtpAuthKey,
 }
 
 impl core::fmt::Debug for LibsrtpSessionKeys {
@@ -87,7 +90,7 @@ fn keying_from_crypto_key(crypto_key: &[u8]) -> SrtpKeyingMaterial {
 /// Android copies the wire seed as 14B salt material followed by 16B key material.
 /// Returns `None` on malformed relay input (the only valid `hbh_key` is exactly 30 bytes).
 fn derive_hbh_key_with_labels(
-    hbh_key: &[u8],
+    hbh_key: &HbhKey,
     salt_label: &str,
     key_label: &str,
 ) -> Option<Vec<u8>> {
@@ -105,15 +108,15 @@ fn derive_hbh_key_with_labels(
     ))
 }
 
-pub fn derive_hbh_srtcp_key_uplink(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtcp_key_uplink(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(hbh_key, HBH_UPLINK_SALT_LABEL, HBH_UPLINK_KEY_LABEL)
 }
 
-pub fn derive_hbh_srtcp_key_downlink(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtcp_key_downlink(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(hbh_key, HBH_DOWNLINK_SALT_LABEL, HBH_DOWNLINK_KEY_LABEL)
 }
 
-pub fn derive_hbh_srtp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtp_key_shared(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(
         hbh_key,
         HBH_SHARED_SRTP_SALT_LABEL,
@@ -121,7 +124,7 @@ pub fn derive_hbh_srtp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-pub fn derive_hbh_srtcp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
+pub fn derive_hbh_srtcp_key_shared(hbh_key: &HbhKey) -> Option<Vec<u8>> {
     derive_hbh_key_with_labels(
         hbh_key,
         HBH_SHARED_SRTCP_SALT_LABEL,
@@ -129,25 +132,25 @@ pub fn derive_hbh_srtcp_key_shared(hbh_key: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-pub fn keying_from_hbh_srtcp_key_uplink(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtcp_key_uplink(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtcp_key_uplink(
         hbh_key,
     )?))
 }
 
-pub fn keying_from_hbh_srtcp_key_downlink(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtcp_key_downlink(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtcp_key_downlink(
         hbh_key,
     )?))
 }
 
-pub fn keying_from_hbh_srtcp_key_shared(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtcp_key_shared(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtcp_key_shared(
         hbh_key,
     )?))
 }
 
-pub fn keying_from_hbh_srtp_key_shared(hbh_key: &[u8]) -> Option<SrtpKeyingMaterial> {
+pub fn keying_from_hbh_srtp_key_shared(hbh_key: &HbhKey) -> Option<SrtpKeyingMaterial> {
     Some(keying_from_crypto_key(&derive_hbh_srtp_key_shared(
         hbh_key,
     )?))
@@ -265,7 +268,7 @@ fn expand_srtcp(keying: &SrtpKeyingMaterial) -> E2eSrtpKeys {
 }
 
 pub fn derive_hbh_srtcp_keys_uplink_for_mode(
-    hbh_key: &[u8],
+    hbh_key: &HbhKey,
     mode: HbhSrtcpMode,
 ) -> Option<E2eSrtpKeys> {
     let keying = match mode {
@@ -276,7 +279,7 @@ pub fn derive_hbh_srtcp_keys_uplink_for_mode(
 }
 
 pub fn derive_hbh_srtcp_keys_downlink_for_mode(
-    hbh_key: &[u8],
+    hbh_key: &HbhKey,
     mode: HbhSrtcpMode,
 ) -> Option<E2eSrtpKeys> {
     let keying = match mode {
@@ -287,12 +290,12 @@ pub fn derive_hbh_srtcp_keys_downlink_for_mode(
 }
 
 /// Session keys for RTCP sent from this client to the relay.
-pub fn derive_hbh_srtcp_keys_uplink(hbh_key: &[u8]) -> Option<E2eSrtpKeys> {
+pub fn derive_hbh_srtcp_keys_uplink(hbh_key: &HbhKey) -> Option<E2eSrtpKeys> {
     derive_hbh_srtcp_keys_uplink_for_mode(hbh_key, HbhSrtcpMode::Directional)
 }
 
 /// Session keys for RTCP received from the relay.
-pub fn derive_hbh_srtcp_keys_downlink(hbh_key: &[u8]) -> Option<E2eSrtpKeys> {
+pub fn derive_hbh_srtcp_keys_downlink(hbh_key: &HbhKey) -> Option<E2eSrtpKeys> {
     derive_hbh_srtcp_keys_downlink_for_mode(hbh_key, HbhSrtcpMode::Directional)
 }
 

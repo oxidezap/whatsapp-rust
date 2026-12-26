@@ -3,6 +3,7 @@
 //! Provides methods for listing, fetching, and managing newsletter channels.
 //! Uses MEX (GraphQL) for metadata/management and standard IQ for message operations.
 //! Newsletter messages are plaintext (no Signal E2E encryption).
+use wacore::types::byte_roles::{NewsletterRcat, PollOptionHash};
 
 use std::collections::{HashMap, HashSet};
 use wacore::WireEnum;
@@ -332,7 +333,7 @@ pub struct NewsletterPollVote {
     /// [`wacore::poll::compute_option_hash`] produces. Match it against the
     /// options of the `pollCreationMessage` in
     /// [`NewsletterMessage::message`] to recover which option was voted for.
-    pub option_hash: [u8; 32],
+    pub option_hash: PollOptionHash,
     /// How many followers picked this option.
     pub count: u64,
 }
@@ -434,7 +435,7 @@ pub struct NewsletterMessage {
     /// associates it with `type="media"` and `mediatype="url"` link
     /// previews; this parser intentionally accepts it on any message for
     /// forward compatibility and carries it verbatim without interpreting it.
-    pub rcat: Option<Vec<u8>>,
+    pub rcat: Option<NewsletterRcat>,
 }
 
 impl NewsletterMessage {
@@ -930,7 +931,7 @@ impl<'a> Newsletter<'a> {
     pub async fn send_poll_vote(
         &self,
         target: &crate::NewsletterMessageRef<'_>,
-        option_hashes: &[[u8; 32]],
+        option_hashes: &[PollOptionHash],
     ) -> Result<crate::StanzaId, NewsletterError> {
         let server_id = target.require_server_id()?;
         self.send_poll_vote_raw(target.chat(), server_id.get(), option_hashes)
@@ -1002,7 +1003,7 @@ impl<'a> Newsletter<'a> {
         &self,
         jid: &Jid,
         server_id: u64,
-        option_hashes: &[[u8; 32]],
+        option_hashes: &[PollOptionHash],
     ) -> Result<crate::StanzaId, NewsletterError> {
         if !jid.is_newsletter() {
             return Err(NewsletterError::InvalidRequest(
@@ -1131,7 +1132,7 @@ const MAX_POLL_VOTE_OPTIONS: usize = 1000;
 /// Refuse a selection WA Web could never send. Its UI produces a set of at
 /// most [`MAX_POLL_VOTE_OPTIONS`] distinct options, and how the server answers
 /// anything else has not been observed, so neither is left for it to decide.
-fn validate_poll_vote(option_hashes: &[[u8; 32]]) -> Result<(), NewsletterError> {
+fn validate_poll_vote(option_hashes: &[PollOptionHash]) -> Result<(), NewsletterError> {
     if option_hashes.len() > MAX_POLL_VOTE_OPTIONS {
         return Err(NewsletterError::InvalidRequest(format!(
             "a poll vote carries at most {MAX_POLL_VOTE_OPTIONS} options, got {}",
@@ -1159,7 +1160,7 @@ fn build_poll_vote_node(
     jid: &Jid,
     id: &str,
     server_id: u64,
-    option_hashes: &[[u8; 32]],
+    option_hashes: &[PollOptionHash],
 ) -> wacore_binary::Node {
     let votes = option_hashes
         .iter()

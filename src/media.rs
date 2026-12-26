@@ -13,6 +13,7 @@
 //! let _msg = media::image_message(upload, ImageOptions::default().with_caption("hi"));
 //! # }
 //! ```
+use wacore::types::byte_roles::{AudioWaveform, JpegThumbnail};
 
 use crate::upload::UploadResponse;
 #[cfg(test)]
@@ -26,7 +27,7 @@ pub struct ImageOptions {
     pub caption: Option<String>,
     /// Defaults to `image/jpeg`.
     pub mimetype: Option<String>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 
@@ -37,7 +38,7 @@ pub struct VideoOptions {
     pub caption: Option<String>,
     /// Defaults to `video/mp4`.
     pub mimetype: Option<String>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub duration_seconds: Option<u32>,
     /// Send as a looping GIF-style clip.
     pub gif_playback: Option<bool>,
@@ -55,7 +56,7 @@ pub struct DocumentOptions {
     pub title: Option<String>,
     pub caption: Option<String>,
     pub page_count: Option<u32>,
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 
@@ -69,7 +70,7 @@ pub struct AudioOptions {
     /// Push-to-talk (voice note) flag.
     pub ptt: Option<bool>,
     /// PCM waveform preview bytes (voice notes).
-    pub waveform: Option<Vec<u8>>,
+    pub waveform: Option<AudioWaveform>,
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 

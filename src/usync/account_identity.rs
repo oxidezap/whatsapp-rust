@@ -1,4 +1,5 @@
 //! Which stored key is an account's trusted primary.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use super::*;
 use wacore::libsignal::protocol::ProtocolAddress;
@@ -7,8 +8,8 @@ use wacore::libsignal::protocol::ProtocolAddress;
 /// is the key stored under `user` and `alias` the one under its counterpart.
 pub(super) fn lid_slot_first(
     user: &Jid,
-    own: Option<[u8; 32]>,
-    alias: Option<[u8; 32]>,
+    own: Option<IdentityKeyBytes>,
+    alias: Option<IdentityKeyBytes>,
 ) -> Option<[u8; 32]> {
     if user.is_lid() {
         own.or(alias)
@@ -24,7 +25,7 @@ pub(super) fn lid_slot_first(
 pub(super) fn replaced_identity(
     user: &Jid,
     slots: &[(ProtocolAddress, Option<[u8; 32]>)],
-    identity: [u8; 32],
+    identity: IdentityKeyBytes,
 ) -> Option<[u8; 32]> {
     let stored = |index: usize| slots.get(index).and_then(|(_, key)| *key);
     lid_slot_first(user, stored(0), stored(1)).filter(|previous| *previous != identity)

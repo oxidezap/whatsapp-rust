@@ -1,3 +1,4 @@
+use crate::types::byte_roles::{DeviceIdentityBytes, SignedKeyIndexBytes};
 use rand::{CryptoRng, Rng};
 use subtle::ConstantTimeEq;
 use wacore_binary::JidExt as _;
@@ -48,8 +49,8 @@ impl IdentityParameters<'_> {
 /// Signed public material for one companion; this does not prove it was linked.
 #[derive(Clone)]
 pub struct SignedCompanionIdentity {
-    pub device_identity: Vec<u8>,
-    pub key_index_list: Vec<u8>,
+    pub device_identity: DeviceIdentityBytes,
+    pub key_index_list: SignedKeyIndexBytes,
 }
 
 pub fn build_signed_key_index_list<R: Rng + CryptoRng>(

@@ -1,5 +1,8 @@
 use crate::client_profile::ClientProfile;
 use crate::libsignal::protocol::{IdentityKeyPair, KeyPair};
+use crate::types::byte_roles::{
+    AdvSecretKey, EdgeRoutingInfo, NctSalt, NoiseCertKey, SignedPreKeySignature,
+};
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 use std::sync::{Arc, LazyLock};
@@ -344,9 +347,8 @@ pub struct Device {
     #[serde(with = "key_pair_serde")]
     pub signed_pre_key: KeyPair,
     pub signed_pre_key_id: u32,
-    #[serde(with = "BigArray")]
-    pub signed_pre_key_signature: [u8; 64],
-    pub adv_secret_key: [u8; 32],
+    pub signed_pre_key_signature: SignedPreKeySignature,
+    pub adv_secret_key: AdvSecretKey,
     // Arc: immutable after pairing, so per-snapshot clones bump a refcount
     // instead of deep-copying its four Vec<u8> fields.
     #[serde(with = "account_serde", default)]
@@ -366,7 +368,7 @@ pub struct Device {
     /// Edge routing info received from server, used for optimized reconnection.
     /// When present, this should be sent as a pre-intro before the Noise handshake.
     #[serde(default)]
-    pub edge_routing_info: Option<Vec<u8>>,
+    pub edge_routing_info: Option<EdgeRoutingInfo>,
     /// Hash from the last props (A/B experiment config) fetch.
     /// Sent on subsequent connects to enable delta updates instead of full fetches.
     #[serde(default)]
@@ -388,7 +390,7 @@ pub struct Device {
     pub server_has_prekeys: bool,
     /// NCT salt provisioned by the server via app state sync or history sync.
     #[serde(default)]
-    pub nct_salt: Option<Vec<u8>>,
+    pub nct_salt: Option<NctSalt>,
     /// Runtime-only marker that an authoritative nct_salt_sync mutation was seen.
     /// This prevents stale history sync data from resurrecting a cleared salt.
     #[serde(skip)]
@@ -446,7 +448,7 @@ pub struct Device {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedNoiseCert {
     /// 32-byte X25519 public key from `NoiseCertificate.Details.key`.
-    pub key: [u8; 32],
+    pub key: NoiseCertKey,
     /// Unix epoch seconds. Validation window from `NoiseCertificate.Details`.
     pub not_before: i64,
     pub not_after: i64,

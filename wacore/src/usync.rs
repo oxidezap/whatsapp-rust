@@ -1,4 +1,5 @@
 use crate::iq::usync::{parse_usync_response, project_device_list_response};
+use crate::types::byte_roles::KeyIndexBytes;
 use wacore_binary::{Jid, Node};
 
 #[derive(thiserror::Error)]
@@ -51,7 +52,7 @@ pub struct UserDeviceList {
     pub user: Jid,
     pub devices: Vec<UsyncDevice>,
     pub phash: Option<String>,
-    pub key_index_bytes: Option<Vec<u8>>,
+    pub key_index_bytes: Option<KeyIndexBytes>,
 }
 
 /// Parse usync response returning devices grouped by user with phash.

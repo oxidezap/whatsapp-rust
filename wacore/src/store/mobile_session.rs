@@ -1,5 +1,9 @@
 //! Persistent role binding, retained even when mobile support is disabled.
 use super::error::{Result, StoreError};
+use crate::types::byte_roles::{
+    AdvSecretKey, CompanionInstallationId, EnvironmentHash, MobileIdentityHash,
+    SignedPreKeySignature,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,12 +28,12 @@ pub enum StoredMobileRole {
 #[non_exhaustive]
 pub struct MobileSessionBinding {
     pub schema_version: u32,
-    pub environment_hash: [u8; 32],
-    pub identity_hash: [u8; 32],
+    pub environment_hash: EnvironmentHash,
+    pub identity_hash: MobileIdentityHash,
     pub platform: StoredMobilePlatform,
     pub role: StoredMobileRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_installation: Option<[u8; 32]>,
+    pub companion_installation: Option<CompanionInstallationId>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub companion_bootstrap_complete: bool,
     pub registration_context: Vec<u8>,
@@ -46,12 +50,12 @@ fn is_false(value: &bool) -> bool {
 #[serde(deny_unknown_fields)]
 struct BindingWire {
     schema_version: u32,
-    environment_hash: [u8; 32],
-    identity_hash: [u8; 32],
+    environment_hash: EnvironmentHash,
+    identity_hash: MobileIdentityHash,
     platform: StoredMobilePlatform,
     role: StoredMobileRole,
     #[serde(default)]
-    companion_installation: Option<[u8; 32]>,
+    companion_installation: Option<CompanionInstallationId>,
     #[serde(default)]
     companion_bootstrap_complete: bool,
     #[serde(deserialize_with = "deserialize_secret_bytes")]
@@ -160,10 +164,10 @@ where
 }
 impl MobileSessionBinding {
     pub fn companion(
-        environment_hash: [u8; 32],
-        identity_hash: [u8; 32],
+        environment_hash: EnvironmentHash,
+        identity_hash: MobileIdentityHash,
         platform: StoredMobilePlatform,
-        installation: [u8; 32],
+        installation: CompanionInstallationId,
     ) -> Result<Self> {
         let value = Self {
             schema_version: 1,
@@ -182,8 +186,8 @@ impl MobileSessionBinding {
     }
 
     pub fn new(
-        environment_hash: [u8; 32],
-        identity_hash: [u8; 32],
+        environment_hash: EnvironmentHash,
+        identity_hash: MobileIdentityHash,
         platform: StoredMobilePlatform,
         registration_context: Vec<u8>,
         registration_checkpoint: Option<Vec<u8>>,
@@ -344,8 +348,8 @@ pub struct MobileDeviceKeys {
     pub identity_key: crate::libsignal::protocol::KeyPair,
     pub signed_pre_key: crate::libsignal::protocol::KeyPair,
     pub signed_pre_key_id: u32,
-    pub signed_pre_key_signature: [u8; 64],
-    pub adv_secret_key: [u8; 32],
+    pub signed_pre_key_signature: SignedPreKeySignature,
+    pub adv_secret_key: AdvSecretKey,
 }
 impl MobileDeviceKeys {
     pub fn into_device(self, binding: MobileSessionBinding) -> Result<super::Device> {

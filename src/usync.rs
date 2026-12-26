@@ -1,6 +1,7 @@
 //! User device list synchronization.
 //!
 //! Device list IQ specification is defined in `wacore::iq::usync`.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use crate::client::{Client, SignalMaintenance};
 use crate::request::IqError;
@@ -804,7 +805,7 @@ struct DeviceListAuthentication {
 #[derive(Clone)]
 struct VerifiedDeviceListEnvelope {
     verified: wacore::adv::VerifiedKeyIndexList,
-    key: [u8; 32],
+    key: IdentityKeyBytes,
     /// Staging's stored signed bound when this row was classified stale
     /// for a non-group call. Carried so the planner can discard the row
     /// without the mapping staging filtered out.
@@ -831,7 +832,7 @@ struct StagedAccounts {
 
 struct StagedAccount {
     user: Jid,
-    identity: Option<[u8; 32]>,
+    identity: Option<IdentityKeyBytes>,
     prepared: Option<[u8; 32]>,
     desired: Option<[u8; 32]>,
     rejected: bool,
@@ -1472,7 +1473,7 @@ impl AdvIdentityReactions {
 
 struct RecoveredAccountIdentity {
     user: Jid,
-    identity: [u8; 32],
+    identity: IdentityKeyBytes,
     snapshot: AdvRecoverySnapshot,
 }
 
@@ -1549,8 +1550,8 @@ pub(crate) struct DeviceListEvictionAliasChanged;
 struct AdvIdentityUpdate<'a> {
     authentication_epoch: Option<u64>,
     user: &'a Jid,
-    identity: [u8; 32],
-    previous_identity: Option<[u8; 32]>,
+    identity: IdentityKeyBytes,
+    previous_identity: Option<IdentityKeyBytes>,
     identities: Vec<(
         wacore::libsignal::protocol::ProtocolAddress,
         Option<[u8; 32]>,
@@ -5337,7 +5338,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
     ) -> Result<bool, AdvBootstrapPersistenceError> {
         self.persist_adv_bootstrap_identity_in_epoch(
             primary,
@@ -5350,7 +5351,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity_in_epoch(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
         epoch: Option<u64>,
     ) -> Result<bool, AdvBootstrapPersistenceError> {
         self.persist_adv_bootstrap_identity_with_alias_in_epoch(primary, key, epoch, None, None)
@@ -5363,7 +5364,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity_with_alias_in_epoch(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
         epoch: Option<u64>,
         queried_alias: Option<Jid>,
         scope: Option<DeviceRefreshScope>,
@@ -5403,7 +5404,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity_inner_with_alias(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
         epoch: Option<u64>,
         queried_alias: Option<&Jid>,
         scope: Option<&DeviceRefreshScope>,

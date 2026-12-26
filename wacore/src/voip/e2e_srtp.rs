@@ -4,6 +4,7 @@
 //! the rollover counter is advanced (see `session::unprotect_audio`).
 //!
 //! wacrg spec: srtp-e2e (CRY-05), srtp-master-key (CRY-02), call-key (CRY-01).
+use crate::types::byte_roles::{CallKey, SrtpAuthKey, SrtpCipherKey, SrtpSalt};
 
 use aes::Aes128;
 use ctr::Ctr128BE;
@@ -22,9 +23,9 @@ type AesCtr = Ctr128BE<Aes128>;
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct E2eSrtpKeys {
-    pub cipher_key: [u8; 16],
-    pub salt: [u8; 14],
-    pub auth_key: [u8; 20],
+    pub cipher_key: SrtpCipherKey,
+    pub salt: SrtpSalt,
+    pub auth_key: SrtpAuthKey,
 }
 
 // Manual Debug so a stray `{:?}` can't leak the session keys.
@@ -68,7 +69,7 @@ fn derive_session_keys_from_master(master: &[u8]) -> E2eSrtpKeys {
 /// self LID and the recv keys from the peer LID (note SFrame uses the opposite convention).
 /// Returns `None` when `call_key` is shorter than 32 bytes (a malformed peer callKey).
 #[doc(hidden)]
-pub fn derive_e2e_keys(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
+pub fn derive_e2e_keys(call_key: &CallKey, participant_lid: &str) -> Option<E2eSrtpKeys> {
     if call_key.len() < 32 {
         return None;
     }
@@ -158,7 +159,7 @@ fn hmac_sha1_20(key: &[u8], data: &[u8]) -> [u8; 20] {
 
 /// SRTCP session keys derived with the RFC 3711 labels used by the native client.
 #[doc(hidden)]
-pub fn derive_srtcp_keys(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
+pub fn derive_srtcp_keys(call_key: &CallKey, participant_lid: &str) -> Option<E2eSrtpKeys> {
     if call_key.len() < 32 {
         return None;
     }

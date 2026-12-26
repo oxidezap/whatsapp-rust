@@ -1,4 +1,5 @@
 //! Host capabilities for direct-call control. Signal and connection ownership remain with the host.
+use wacore::types::byte_roles::DeviceIdentityBytes;
 
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ const ANSWER_TRANSITION_LANES: usize = 16;
 pub struct DirectCallKeys {
     pub device_keys: Vec<OfferDeviceKey>,
     pub ring_devices: Vec<Jid>,
-    pub device_identity: Option<Vec<u8>>,
+    pub device_identity: Option<DeviceIdentityBytes>,
 }
 
 /// The host owns its live ratchets, key-store transactions, connection and response correlation.

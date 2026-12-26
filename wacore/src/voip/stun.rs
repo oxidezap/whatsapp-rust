@@ -7,6 +7,7 @@
 //! dynamic) come with the waproto voip schemas.
 //!
 //! wacrg spec: stun-relay (REL-02), relay-candidates (REL-01).
+use crate::types::byte_roles::{RelayToken, VoipIntegrityKey};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
@@ -349,9 +350,9 @@ pub fn build_wasm_group_stun_allocate_request(
 /// Descriptors must carry this call's derived SSRCs rather than values captured from another call.
 pub fn build_wasm_stun_allocate_request(
     transaction_id: &[u8; 12],
-    relay_token: &[u8],
+    relay_token: &RelayToken,
     endpoint_xor: &[u8; 6],
-    integrity_key: &[u8],
+    integrity_key: &VoipIntegrityKey,
     call_id: &str,
     self_participant_id: &str,
 ) -> Vec<u8> {
@@ -580,10 +581,10 @@ pub fn create_apk_stream_descriptors(ssrc: u32) -> Vec<u8> {
 /// APK Allocate: 0x4000 token + 0x4025 sender subs + 0x4024 stream desc + MI.
 pub fn build_android_stun_allocate_request(
     transaction_id: &[u8; 12],
-    relay_token: &[u8],
+    relay_token: &RelayToken,
     ssrc: u32,
     pid: Option<u32>,
-    integrity_key: &[u8],
+    integrity_key: &VoipIntegrityKey,
     include_fingerprint: bool,
 ) -> Vec<u8> {
     let mut attrs = stun_attr(ATTR_RELAY_TOKEN, relay_token);

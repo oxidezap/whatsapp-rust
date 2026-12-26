@@ -3,6 +3,7 @@
 //! Intended for testing and as a reference implementation for FFI bridges.
 //! All data lives in RAM behind a single [`async_lock::Mutex`] and is lost
 //! when the struct is dropped.
+use crate::types::byte_roles::GroupRetirementToken;
 
 use hashbrown::hash_map::{Entry, EntryRef};
 use hashbrown::{Equivalent, HashMap as HbHashMap, HashSet as HbHashSet};
@@ -526,7 +527,7 @@ struct StoredDeviceList {
 #[derive(Default)]
 struct GroupMetadataEntry {
     blob: Option<Vec<u8>>,
-    retirement_token: Option<[u8; 16]>,
+    retirement_token: Option<GroupRetirementToken>,
 }
 
 #[derive(Default)]
@@ -2274,7 +2275,11 @@ impl ProtocolStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &GroupRetirementToken,
+    ) -> Result<()> {
         let mut state = self.state.lock().await;
         state
             .group_metadata
@@ -2284,7 +2289,10 @@ impl ProtocolStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        group_jid: &str,
+    ) -> Result<Option<GroupRetirementToken>> {
         Ok(self
             .state
             .lock()
@@ -2297,7 +2305,7 @@ impl ProtocolStore for InMemoryBackend {
     async fn clear_group_retirement_intent(
         &self,
         group_jid: &str,
-        token: &[u8; 16],
+        token: &GroupRetirementToken,
     ) -> Result<bool> {
         let mut state = self.state.lock().await;
         let Some(entry) = state.group_metadata.get_mut(group_jid) else {

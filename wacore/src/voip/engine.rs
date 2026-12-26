@@ -11,6 +11,7 @@
 //! This is the portable orchestration the example's `run_media` task did by hand, lifted into pure
 //! logic so the Tokio driver, the WASM bridge, and (for the control plane) embedded consumers all
 //! drive one implementation.
+use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -223,12 +224,12 @@ pub struct CallConfig {
     /// The peer's participant LID (the E2E-SRTP recv keys are derived from this).
     pub peer_lid: String,
     /// The 32-byte callKey.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
     pub ssrc: u32,
     /// Codec, timing, and whether the engine sees PCM or complete encoded payloads.
     pub audio: AudioConfig,
     /// Relay endpoint allocate inputs.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The selected endpoint's `<auth_token>`, which is a different indexed set from
     /// [`Self::relay_token`] and is indexed by `auth_token_id` rather than `token_id`.
     ///
@@ -246,11 +247,11 @@ pub struct CallConfig {
     /// Empty when the offer genuinely carries no matching token, because such a call must still
     /// connect for media (`get_media_relay_endpoint` says so). Best-effort, therefore, and the
     /// transport that cannot do without it is the one that says so.
-    pub auth_token: Vec<u8>,
+    pub auth_token: VoipAuthToken,
     pub relay_ip: String,
     pub relay_port: u16,
     /// The relay `<key>` (ASCII) used as the STUN MESSAGE-INTEGRITY key.
-    pub integrity_key: Vec<u8>,
+    pub integrity_key: VoipIntegrityKey,
     /// The relay `<warp_mi_tag_len>` (default 4); a non-4 length must not desync the WARP MI tag.
     pub warp_mi_tag_len: usize,
     /// Run the media plane (MLow + playout). Off for the esp32 control plane.
@@ -296,7 +297,7 @@ pub struct GroupEngineConfig {
 pub struct DirectPeer {
     pub user_jid: Jid,
     pub device_jid: Jid,
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
 }
 
 // Manual Debug so a stray `{:?}` can't leak the SRTP callKey, the STUN integrity key, or the relay
@@ -372,7 +373,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         use super::{relay_parse, ssrc};
@@ -445,7 +446,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         Self::from_relay(
@@ -464,7 +465,7 @@ impl CallConfig {
         call_id: &str,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &super::relay_parse::RelayData,
     ) -> Result<Self, SetupError> {
         Self::from_relay(
@@ -695,7 +696,7 @@ struct MediaState {
     audio_reception: RtpReceptionStats,
     /// Retained so the caller can re-derive the recv keys once the answering device is known (the
     /// callee's `<accept>` carries its device LID). See [`CallEngine::rekey_recv`].
-    call_key: Vec<u8>,
+    call_key: CallKey,
     /// Retained for a mid-call [`CallEngine::enable_video`]: the video pipeline derives its own
     /// SSRC and send keys from these on demand.
     self_lid: String,
@@ -1138,7 +1139,7 @@ fn fold_video_reassembly(stats: &mut CallMediaStats, r: &VideoReassemblyStats) {
 /// malformed callKey (a setup invariant the audio plane already validated).
 fn make_video_plane(
     call_id: &str,
-    call_key: &[u8],
+    call_key: &CallKey,
     self_lid: &str,
     recv_peer_lid: &str,
     warp_mi_tag_len: usize,
@@ -1247,10 +1248,10 @@ pub struct CallEngine {
     call_id: String,
     direction: CallDirection,
     // Control plane.
-    relay_token: Vec<u8>,
+    relay_token: RelayToken,
     endpoint_xor: [u8; 6],
     relay_addr: SocketAddr,
-    integrity_key: Vec<u8>,
+    integrity_key: VoipIntegrityKey,
     allocate: Bytes,
     allocate_transaction_id: Option<[u8; 12]>,
     tx_ids: Box<dyn TxIdSource>,
@@ -5024,9 +5025,9 @@ type GroupRelayAllocateMaterial = (Vec<u8>, [u8; 6], Vec<u8>);
 
 struct GroupRelayRefresh {
     relay_addr: SocketAddr,
-    relay_token: Vec<u8>,
+    relay_token: RelayToken,
     endpoint_xor: [u8; 6],
-    integrity_key: Vec<u8>,
+    integrity_key: VoipIntegrityKey,
     warp_mi_tag_len: usize,
 }
 
@@ -7556,7 +7557,7 @@ mod tests {
         .expect("peer audio pipeline")
     }
 
-    fn direct_peer_audio(call_key: &[u8]) -> MediaPipeline {
+    fn direct_peer_audio(call_key: &CallKey) -> MediaPipeline {
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         MediaPipeline::new(&MediaPipelineParams {
             call_key,
@@ -11747,7 +11748,7 @@ mod tests {
     /// The one PLI the engine has just queued, decrypted.
     fn last_peer_keyframe_request(
         eng: &mut CallEngine,
-        call_key: &[u8],
+        call_key: &CallKey,
         local_ssrc: u32,
     ) -> Vec<u8> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
@@ -11775,7 +11776,7 @@ mod tests {
     /// stream cannot be counted as a request.
     fn peer_keyframe_requests(
         eng: &mut CallEngine,
-        call_key: &[u8],
+        call_key: &CallKey,
         local_ssrc: u32,
     ) -> Vec<Vec<u8>> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
@@ -14235,7 +14236,7 @@ mod tests {
         );
     }
 
-    fn without_video_frame_info(packet: &[u8], call_key: &[u8]) -> Vec<u8> {
+    fn without_video_frame_info(packet: &[u8], call_key: &CallKey) -> Vec<u8> {
         use crate::voip::{e2e_srtp, rtp};
         let mut header = parse_rtp_header(packet).unwrap();
         let payload_start = rtp::rtp_header_byte_length(packet).unwrap();

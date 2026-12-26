@@ -2,6 +2,7 @@
 //! indexed tokens, te2 endpoints) and select outbound relay candidates.
 //!
 //! wacrg spec: relay-candidates (REL-01), stun-relay (REL-02).
+use crate::types::byte_roles::{HbhKey, RelayKey, RelayToken, VoipAuthToken};
 
 use base64::prelude::*;
 use std::collections::HashMap;
@@ -58,18 +59,18 @@ pub struct RelayCandidate {
 
 #[derive(Clone, Default)]
 pub struct RelayData {
-    pub hbh_key: Option<Vec<u8>>,
+    pub hbh_key: Option<HbhKey>,
     /// Raw `<hbh_key>` content (ASCII base64); used as the STUN MESSAGE-INTEGRITY key.
     pub hbh_key_ascii: Option<Vec<u8>>,
-    pub relay_key: Option<Vec<u8>>,
+    pub relay_key: Option<RelayKey>,
     /// Raw `<key>` content before base64 decode; the STUN MESSAGE-INTEGRITY key material.
     pub relay_key_ascii: Option<Vec<u8>>,
     pub warp_mi_tag_len: Option<u32>,
     pub uuid: Option<String>,
     pub self_pid: Option<u32>,
     pub peer_pid: Option<u32>,
-    pub relay_tokens: Vec<Vec<u8>>,
-    pub auth_tokens: Vec<Vec<u8>>,
+    pub relay_tokens: Vec<RelayToken>,
+    pub auth_tokens: Vec<VoipAuthToken>,
     pub endpoints: Vec<RelayEndpoint>,
 }
 
@@ -569,7 +570,7 @@ pub fn token_to_ice_ufrag(token_bytes: &[u8]) -> String {
 /// exists, a ufrag built from the allocate token instead is refused at the browser's first
 /// connectivity check, which surfaces as a call that will not connect rather than as a bad
 /// credential.
-pub fn endpoint_ice_ufrag(auth_token: &[u8], relay_token: &[u8]) -> String {
+pub fn endpoint_ice_ufrag(auth_token: &VoipAuthToken, relay_token: &RelayToken) -> String {
     if auth_token.is_empty() {
         token_to_ice_ufrag(relay_token)
     } else {

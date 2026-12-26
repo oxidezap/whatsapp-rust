@@ -1,5 +1,6 @@
 //! Link preview metadata: what a URL preview carries, and how the primary
 //! phone's PDO answer becomes it.
+use crate::types::byte_roles::JpegThumbnail;
 
 use crate::stats::HeapSize;
 use base64::Engine;
@@ -127,7 +128,7 @@ pub struct LinkPreview {
     #[builder(into)]
     pub matched_text: Option<String>,
     /// Small inline JPEG thumbnail, attached verbatim.
-    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub jpeg_thumbnail: Option<JpegThumbnail>,
     pub hq_thumbnail: Option<HqThumbnail>,
     /// Original image bytes a generator fetched for the HQ thumbnail but
     /// has not uploaded yet. `Client::generate_link_preview_with` uploads

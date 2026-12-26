@@ -2,6 +2,7 @@ use crate::client_profile::ClientProfile;
 use crate::libsignal::protocol::KeyPair;
 use crate::store::Device;
 use crate::store::device::{CachedServerCertChain, DevicePropsOverride};
+use crate::types::byte_roles::{AdvSecretKey, NctSalt, SignedPreKeySignature};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -31,9 +32,9 @@ pub enum DeviceCommand {
         next_pre_key_id: u32,
         first_unupload_pre_key_id: u32,
     },
-    SetAdvSecretKey([u8; 32]),
-    SetNctSalt(Option<Vec<u8>>),
-    SetNctSaltFromHistorySync(Vec<u8>),
+    SetAdvSecretKey(AdvSecretKey),
+    SetNctSalt(Option<NctSalt>),
+    SetNctSaltFromHistorySync(NctSalt),
     SetStatusPrivacy(wa::sync_action_value::StatusPrivacyAction),
     /// Cache the server cert chain extracted from a successful XX (or
     /// XX-fallback) handshake. Enables Noise IK on the next connect.
@@ -59,7 +60,7 @@ pub enum DeviceCommand {
     SetSignedPreKey {
         key_pair: KeyPair,
         id: u32,
-        signature: [u8; 64],
+        signature: SignedPreKeySignature,
         rotation_ms: i64,
     },
     /// Seed the rotation cadence baseline without touching the key. Used once

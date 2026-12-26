@@ -31,6 +31,7 @@
 //! retaining text, type and optional backoff. Runtime `Client::execute` attaches
 //! the original stanza, as it does for an IQ-envelope rejection. Core parsing
 //! alone does not own or attach a runtime response stanza.
+use crate::types::byte_roles::{ProfilePictureBytes, TcToken};
 
 use crate::iq::spec::IqSpec;
 use crate::iq::tctoken::build_tc_token_node;
@@ -138,7 +139,7 @@ pub struct ProfilePictureSpec {
     pub jid: Jid,
     pub picture_type: ProfilePictureType,
     /// Optional tctoken to include in the IQ for privacy gating.
-    pub tc_token: Option<Vec<u8>>,
+    pub tc_token: Option<TcToken>,
     /// Current known picture ID. When set, the server can skip re-sending
     /// if the picture hasn't changed (cache optimization).
     pub existing_id: Option<String>,
@@ -464,7 +465,7 @@ pub struct SetProfilePictureSpec {
     /// If Some, set picture for a group. If None, set for self.
     pub target: Option<Jid>,
     /// Image bytes. None means remove the picture.
-    pub image_data: Option<Vec<u8>>,
+    pub image_data: Option<ProfilePictureBytes>,
 }
 
 impl SetProfilePictureSpec {

@@ -2,6 +2,7 @@
 //!
 //! Relay credentials and encrypted key payloads are intentionally excluded from
 //! serde output. They are runtime material, not part of the public event surface.
+use crate::types::byte_roles::{HbhKey, RelayKey, RelayToken, VoipAuthToken};
 
 use core::mem::size_of;
 
@@ -193,16 +194,16 @@ pub struct GroupCallRelay {
     pub warp_mi_tag_len: Option<u32>,
     #[serde(skip)]
     #[builder(default)]
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: RelayKey,
     #[serde(skip)]
     #[builder(default)]
-    pub(crate) hbh_key: Vec<u8>,
+    pub(crate) hbh_key: HbhKey,
     #[serde(skip)]
     #[builder(default)]
-    pub(crate) tokens: Vec<Vec<u8>>,
+    pub(crate) tokens: Vec<RelayToken>,
     #[serde(skip)]
     #[builder(default)]
-    pub(crate) auth_tokens: Vec<Vec<u8>>,
+    pub(crate) auth_tokens: Vec<VoipAuthToken>,
     pub endpoints: Vec<GroupCallRelayEndpoint>,
 }
 

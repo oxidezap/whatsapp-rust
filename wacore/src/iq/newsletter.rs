@@ -5,6 +5,7 @@
 //!   `*_newsletter*` modules in `crate::iq::mex_operations` for document IDs
 //!   and typed variables
 //! - Standard IQ (xmlns="newsletter") for message operations
+use crate::types::byte_roles::PollOptionHash;
 
 /// IQ namespace for newsletter operations (message history, reactions, live updates).
 pub const NEWSLETTER_XMLNS: &str = "newsletter";
@@ -71,7 +72,7 @@ pub struct NewsletterMyPollVote {
     /// The selected options, each the SHA-256 of an option name
     /// ([`crate::poll::compute_option_hash`]), the key channel poll tallies
     /// are counted by. Empty after the vote was removed.
-    pub option_hashes: Vec<[u8; 32]>,
+    pub option_hashes: Vec<PollOptionHash>,
 }
 
 /// Read this account's own add-ons on a newsletter's recent messages:

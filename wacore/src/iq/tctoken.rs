@@ -37,6 +37,7 @@
 //! ```xml
 //! <tctoken><!-- raw token bytes --></tctoken>
 //! ```
+use crate::types::byte_roles::TcToken;
 
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
@@ -210,7 +211,7 @@ pub struct ReceivedTcToken {
     /// The JID this token belongs to.
     pub jid: Jid,
     /// Raw token bytes.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Timestamp from the `t` attribute.
     pub timestamp: i64,
 }
@@ -219,7 +220,7 @@ pub struct ReceivedTcToken {
 #[derive(Debug, Clone)]
 pub struct ParsedTokenData {
     /// Raw token bytes.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Timestamp from the `t` attribute.
     pub timestamp: i64,
 }

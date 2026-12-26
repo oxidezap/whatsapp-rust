@@ -3,6 +3,7 @@
 //! Pre-key IDs use a persistent monotonic counter (Device::next_pre_key_id)
 //! matching WhatsApp Web's NEXT_PK_ID pattern. IDs only increase to prevent
 //! collisions when prekeys are consumed non-sequentially from the store.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use crate::client::Client;
 use futures::FutureExt as _;
@@ -80,7 +81,7 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
 /// that alias so a mapping change during the lookup cannot pair the answer
 /// with a different owner.
 pub(crate) struct QueriedAccountIdentity {
-    pub key: [u8; 32],
+    pub key: IdentityKeyBytes,
     pub alias: Option<Jid>,
     /// Identity epoch a group-refresh batch fetched this key in, when the
     /// key came from that batch. Persistence must run in this epoch, not a
@@ -325,7 +326,7 @@ struct GroupIdentityMiss {
 }
 
 struct ParkedIdentityKey {
-    key: [u8; 32],
+    key: IdentityKeyBytes,
     epoch: Option<u64>,
     /// Connection generation that fetched the answer; the registry
     /// outlives reconnects, the answer must not.
@@ -3420,7 +3421,7 @@ enum PrekeyDigestError {
 /// result is `UnknownPreKey` (here [`PrekeyDigestError::Missing`]).
 async fn pq_digest_prekey_records(
     runtime: &dyn wacore::runtime::Runtime,
-    identity: &[u8; 32],
+    identity: &IdentityKeyBytes,
     signed: &[u8; 32],
     signature: &[u8],
     response: &wacore::iq::prekeys::DigestKeyBundleResponse,

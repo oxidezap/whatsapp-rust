@@ -1,6 +1,7 @@
 //! Business notification stanza types.
 //!
 //! Reference: WhatsApp Web `WAWebHandleBusinessNotification`
+use crate::types::byte_roles::BusinessCertificateBytes;
 
 use serde::{Deserialize, Serialize};
 use wacore_binary::Jid;
@@ -64,7 +65,7 @@ pub struct VerifiedName {
         serialize_with = "crate::serde_helpers::serialize_optional_bytes",
         deserialize_with = "crate::serde_helpers::deserialize_optional_bytes"
     )]
-    pub certificate: Option<Vec<u8>>,
+    pub certificate: Option<BusinessCertificateBytes>,
 }
 
 impl crate::stats::HeapSize for VerifiedName {

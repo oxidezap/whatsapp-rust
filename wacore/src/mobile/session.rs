@@ -9,6 +9,7 @@
 //!
 //! Field presence is explicit: reference mobile clients differ on optional login
 //! fields. Callers supply installation metadata, build version, entropy and time.
+use crate::types::byte_roles::MobileStaticKey;
 
 use core::mem::size_of;
 use subtle::ConstantTimeEq;
@@ -610,7 +611,7 @@ impl MobileNoiseTrust {
 /// Only constructed after signature and handshake-static verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMobileCertificate {
-    pub static_key: [u8; 32],
+    pub static_key: MobileStaticKey,
     pub serial: Option<u32>,
     pub issuer: Option<String>,
     pub subject: Option<String>,

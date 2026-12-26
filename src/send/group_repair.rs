@@ -69,7 +69,7 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) connection_generation: u64,
     pub(crate) identity: GroupIdentitySnapshot,
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
-    pub(crate) message_secret: Option<[u8; 32]>,
+    pub(crate) message_secret: Option<wacore::types::message_secret::MessageSecret>,
     pub(crate) addressing_mode: AddressingMode,
     /// The sending chain this stanza distributed, when it
     /// distributed at all. A rollback that pends its cold cleanup

@@ -5,6 +5,7 @@ use crate::adv::{
 use crate::companion_reg::CompanionWebClientType;
 use crate::libsignal::crypto::aes_256_gcm_encrypt;
 use crate::libsignal::protocol::{KeyPair, PublicKey};
+use crate::types::byte_roles::AdvSecretKey;
 use base64::Engine as _;
 use base64::prelude::*;
 use hmac::{Hmac, Mac};
@@ -113,7 +114,7 @@ impl std::error::Error for PairCryptoError {
 pub struct DeviceState {
     pub identity_key: KeyPair,
     pub noise_key: KeyPair,
-    pub adv_secret_key: [u8; 32],
+    pub adv_secret_key: AdvSecretKey,
 }
 
 /// Core pairing utilities that are platform-independent
@@ -126,7 +127,7 @@ impl PairUtils {
     pub fn make_qr_data(
         noise_public_key: &PublicKey,
         identity_public_key: &PublicKey,
-        adv_secret_key: &[u8; 32],
+        adv_secret_key: &AdvSecretKey,
         ref_str: &str,
         client_type: CompanionWebClientType,
     ) -> String {
@@ -142,7 +143,7 @@ impl PairUtils {
     pub fn make_qr_data_with_platform(
         noise_public_key: &PublicKey,
         identity_public_key: &PublicKey,
-        adv_secret_key: &[u8; 32],
+        adv_secret_key: &AdvSecretKey,
         ref_str: &str,
         client_type: crate::companion_reg::CompanionQrPlatform,
     ) -> String {
@@ -273,7 +274,7 @@ impl PairUtils {
     /// external Signal store) can complete pairing.
     pub fn do_pair_crypto_with(
         identity_key: &KeyPair,
-        adv_secret_key: &[u8; 32],
+        adv_secret_key: &AdvSecretKey,
         device_identity_bytes: &[u8],
     ) -> Result<(Vec<u8>, u32), PairCryptoError> {
         let hmac_container = waproto::codec::adv_signed_device_identity_hmac_decode(

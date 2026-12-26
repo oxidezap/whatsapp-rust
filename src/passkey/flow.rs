@@ -10,6 +10,7 @@
 //! The handshake state machine (`ShortcakeSession`) drives against a
 //! `ShortcakeIo` seam rather than the concrete [`Client`], so the full IQ
 //! sequence is unit-testable with a scripted stand-in.
+use wacore::types::byte_roles::CredentialId;
 
 use crate::client::Client;
 use crate::client::subsystem::Subsystem;
@@ -319,7 +320,7 @@ fn child_payload(nr: &NodeRef<'_>, tag: &str) -> Option<Vec<u8>> {
 
 /// Pure so the wire shape (child tags + conditional proof) is unit-testable.
 fn build_prologue_node(
-    credential_id: Vec<u8>,
+    credential_id: CredentialId,
     webauthn_assertion: Vec<u8>,
     prologue_payload: Vec<u8>,
     handoff_proof: Option<PairingHandoffProof>,

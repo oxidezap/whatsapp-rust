@@ -1,6 +1,7 @@
 //! Call state machine and the media pipeline composition (Opus payload to RTP WARP header to
 //! E2E SRTP protect, and the reverse). The byte-level crypto/framing lives in the sibling
 //! `wacore::voip` modules; this stitches it together. Pure logic: no socket, clock, or runtime.
+use crate::types::byte_roles::CallKey;
 
 use super::e2e_srtp::{
     E2eSrtpKeys, RecvRocTracker, RocTracker, append_warp_mi_tag_in_place, crypt_payload,
@@ -300,7 +301,7 @@ struct SrtcpSender {
 
 impl SrtcpSender {
     fn new(
-        call_key: &[u8],
+        call_key: &CallKey,
         self_lid: &str,
         cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
         config: SrtcpSenderConfig,
@@ -647,7 +648,7 @@ impl MediaPipeline {
     /// Send keys are untouched (they key on our self LID). The recv ROC resets: the answerer's RTP
     /// stream is fresh, so a stale `s_l` would mis-guess the index of its first packets. Returns
     /// `false` only on a malformed `call_key` (a setup invariant already checked in [`new`](Self::new)).
-    pub fn rekey_recv(&mut self, call_key: &[u8], answering_peer_lid: &str) -> bool {
+    pub fn rekey_recv(&mut self, call_key: &CallKey, answering_peer_lid: &str) -> bool {
         let participant_id = format_e2e_srtp_participant_id(answering_peer_lid);
         let Some(keys) = derive_e2e_keys(call_key, &participant_id) else {
             return false;
@@ -1312,7 +1313,7 @@ impl VideoPipeline {
     /// recv keys are derived from the identical participant id, so they go
     /// stale together with the audio ones. The in-flight reassembly state is
     /// dropped: pre-rekey fragments decrypted to garbage anyway.
-    pub fn rekey_recv(&mut self, call_key: &[u8], answering_peer_lid: &str) -> bool {
+    pub fn rekey_recv(&mut self, call_key: &CallKey, answering_peer_lid: &str) -> bool {
         let Some(keys) = derive_e2e_keys(
             call_key,
             &format_e2e_srtp_participant_id(answering_peer_lid),

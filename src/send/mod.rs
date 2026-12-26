@@ -4,6 +4,7 @@
 //! and carried to every stamp. A new timestamp here should take that instant
 //! rather than read again, or the path silently accumulates reads the way it
 //! had accumulated four.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use crate::client::Client;
 use crate::types::message::EditAttribute;
@@ -1547,7 +1548,7 @@ pub(crate) struct SendPipelineOptions<'a> {
     pub(crate) peer: bool,
     /// A proven companion identity, checked again under the encryption session lock.
     /// Only valid for peer sends; None preserves ordinary send behavior.
-    pub(crate) expected_peer_identity: Option<[u8; 32]>,
+    pub(crate) expected_peer_identity: Option<IdentityKeyBytes>,
     /// A peer recovery must use the socket its request generation names.
     pub(crate) send_scope: Option<SendScope>,
     pub(crate) send_observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
@@ -5284,7 +5285,7 @@ impl Client {
         to: &Jid,
         message: &wa::Message,
         request_id: &str,
-        expected_identity: Option<[u8; 32]>,
+        expected_identity: Option<IdentityKeyBytes>,
     ) -> Result<SendBranchOutput, SendError> {
         let node = {
             // Peer messages are only valid for individual users, not groups

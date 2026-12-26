@@ -3,6 +3,7 @@
 //! Packets are routed by deterministic SSRC before authentication. A shared
 //! keygen-v2 epoch is then derived with the authenticated sender's device id;
 //! keys are never tried across participants.
+use crate::types::byte_roles::CallKey;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -239,7 +240,7 @@ impl GroupMediaRegistry {
     /// its authenticated receiver until a PID-bearing group roster is ready.
     pub fn seed_direct_peer(
         &mut self,
-        call_key: &[u8],
+        call_key: &CallKey,
         user_jid: &Jid,
         device_jid: &Jid,
         video: bool,
