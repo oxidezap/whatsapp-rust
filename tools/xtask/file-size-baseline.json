@@ -109,7 +109,7 @@
     "src/store/signal_adapter.rs": 1785,
     "src/test_utils.rs": 1802,
     "src/upload.rs": 1849,
-    "src/usync.rs": 20964,
+    "src/usync.rs": 20963,
     "src/usync/device_list_flights_tests.rs": 2195,
     "src/usync/device_list_flights_tests/refusals.rs": 1267,
     "src/usync/group_cache_progress_tests.rs": 2222,

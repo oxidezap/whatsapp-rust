@@ -6455,8 +6455,7 @@ impl Client {
                             &user_list.user,
                             &identities,
                             identity,
-                        )
-                        .or(previous_identity),
+                        ),
                         identities,
                         reset_primary_session: !hosted,
                         previous_record: if changed {

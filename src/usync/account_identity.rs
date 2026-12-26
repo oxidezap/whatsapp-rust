@@ -17,20 +17,17 @@ pub(super) fn lid_slot_first(
     }
 }
 
-/// The key `identity` replaces, LID slot first so the report does not depend on
-/// how the reply addressed the account. `slots` holds `user`'s then its alias'.
+/// The account key `identity` replaces, however the reply addressed the
+/// account. `None` when it already was the account's key: overwriting a stale
+/// phone-number slot is cleanup, not an identity change. `slots` holds `user`'s
+/// key then its alias'.
 pub(super) fn replaced_identity(
     user: &Jid,
     slots: &[(ProtocolAddress, Option<[u8; 32]>)],
     identity: [u8; 32],
 ) -> Option<[u8; 32]> {
-    let replaced = |index: usize| {
-        slots
-            .get(index)
-            .and_then(|(_, previous)| *previous)
-            .filter(|previous| *previous != identity)
-    };
-    lid_slot_first(user, replaced(0), replaced(1))
+    let stored = |index: usize| slots.get(index).and_then(|(_, key)| *key);
+    lid_slot_first(user, stored(0), stored(1)).filter(|previous| *previous != identity)
 }
 
 impl Client {

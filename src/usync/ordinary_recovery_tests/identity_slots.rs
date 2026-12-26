@@ -172,6 +172,10 @@ fn replaced_identity_reports_the_lid_slot() {
     assert_eq!(replaced_identity(&pn, &by_pn, new), Some(old_lid));
     assert_eq!(replaced_identity(&lid, &by_lid, new), Some(old_lid));
     let lid_current = [slot(&pn, old_pn), slot(&lid, new)];
-    assert_eq!(replaced_identity(&pn, &lid_current, new), Some(old_pn));
+    assert_eq!(replaced_identity(&pn, &lid_current, new), None);
+    assert_eq!(
+        replaced_identity(&pn, &[slot(&pn, old_pn)], new),
+        Some(old_pn)
+    );
     assert_eq!(replaced_identity(&pn, &[slot(&pn, new)], new), None);
 }
