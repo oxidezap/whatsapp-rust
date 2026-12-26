@@ -13,16 +13,6 @@ use wacore::stanza::ib::InfoBulletinType;
 use wacore::store::commands::DeviceCommand;
 use wacore::store::device::{ClientExpirationUpdate, ServerClientExpiration};
 
-fn parse_non_negative_i32_attr(
-    attrs: &mut wacore_binary::attrs::AttrParserRef<'_>,
-    key: &str,
-) -> i32 {
-    attrs
-        .optional_u64(key)
-        .and_then(|value| i32::try_from(value).ok())
-        .unwrap_or(0)
-}
-
 /// Handler for `<ib>` (information broadcast) stanzas.
 ///
 /// Processes various server notifications including:
@@ -138,20 +128,18 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
             }
             InfoBulletinType::OfflinePreview => {
                 let mut attrs = child.attrs();
-                let total = parse_non_negative_i32_attr(&mut attrs, "count");
-                let app_data_changes = parse_non_negative_i32_attr(&mut attrs, "appdata");
-                let messages = parse_non_negative_i32_attr(&mut attrs, "message");
-                let notifications = parse_non_negative_i32_attr(&mut attrs, "notification");
-                let receipts = parse_non_negative_i32_attr(&mut attrs, "receipt");
-                let calls = parse_non_negative_i32_attr(&mut attrs, "call");
-                let statuses = parse_non_negative_i32_attr(&mut attrs, "status");
-
+                let total = attrs.count_i32("count");
+                let app_data_changes = attrs.count_i32("appdata");
+                let messages = attrs.count_i32("message");
+                let notifications = attrs.count_i32("notification");
+                let receipts = attrs.count_i32("receipt");
+                let calls = attrs.count_i32("call");
+                let statuses = attrs.count_i32("status");
                 debug!(
                     target: "Client/OfflineSync",
                     "Offline preview: {} total ({} messages, {} statuses, {} notifications, {} receipts, {} calls, {} app data changes)",
                     total, messages, statuses, notifications, receipts, calls, app_data_changes,
                 );
-
                 client.core.event_bus.dispatch(Event::OfflineSyncPreview(
                     OfflineSyncPreview::builder()
                         .total(total)
@@ -163,7 +151,6 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                         .statuses(statuses)
                         .build(),
                 ));
-
                 // Drive pull-based delivery: without this the server stops
                 // after the ~5-stanza primer and the rest of the backlog is
                 // never delivered (`WAWebOfflineHandler`). The claim binds
@@ -179,7 +166,7 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
             }
             InfoBulletinType::Offline => {
                 let mut attrs = child.attrs();
-                let count = parse_non_negative_i32_attr(&mut attrs, "count");
+                let count = attrs.count_i32("count");
 
                 debug!(target: "Client/OfflineSync", "Offline sync completed, received {} items", count);
                 client.complete_offline_sync(count).await;
@@ -706,6 +693,9 @@ async fn handle_client_expiration(client: &Arc<Client>, child: &wacore_binary::N
         .dispatch(Event::ClientExpirationChanged(event));
 }
 
+#[cfg(test)]
+#[path = "ib/offline_count_tests.rs"]
+mod offline_count_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2430,161 +2420,6 @@ mod tests {
             cleaned,
             vec![("groups".to_string(), Some("1725000201".to_string()))]
         );
-        client.signal_shutdown_sync();
-    }
-
-    #[tokio::test]
-    async fn offline_preview_rejects_out_of_range_counts() {
-        for raw in [
-            (i32::MAX as u64 + 1).to_string(),
-            (u32::MAX as u64 + 1).to_string(),
-            (u32::MAX as u64 + 2).to_string(),
-            u64::MAX.to_string(),
-            "-1".to_string(),
-            "not-a-number".to_string(),
-        ] {
-            let client = create_test_client().await;
-            let collector = Arc::new(TestEventCollector::default());
-            let _subscription = client.subscribe_handler(collector.clone());
-            let node = ib_with(
-                NodeBuilder::new("offline_preview")
-                    .attr("count", raw.as_str())
-                    .attr("appdata", raw.as_str())
-                    .attr("message", raw.as_str())
-                    .attr("notification", raw.as_str())
-                    .attr("receipt", raw.as_str())
-                    .attr("call", raw.as_str())
-                    .attr("status", raw.as_str())
-                    .build(),
-            );
-
-            handle_ib_impl(client.clone(), &node.as_node_ref()).await;
-
-            let preview = collector
-                .events()
-                .iter()
-                .find_map(|event| match &**event {
-                    Event::OfflineSyncPreview(preview) => Some(preview.clone()),
-                    _ => None,
-                })
-                .expect("OfflineSyncPreview should be dispatched");
-            assert_eq!(preview.total, 0, "raw={raw}");
-            assert_eq!(preview.app_data_changes, 0, "raw={raw}");
-            assert_eq!(preview.messages, 0, "raw={raw}");
-            assert_eq!(preview.notifications, 0, "raw={raw}");
-            assert_eq!(preview.receipts, 0, "raw={raw}");
-            assert_eq!(preview.calls, 0, "raw={raw}");
-            assert_eq!(preview.statuses, 0, "raw={raw}");
-            client.signal_shutdown_sync();
-        }
-
-        // Valid upper-bound i32::MAX counts are preserved.
-        let client = create_test_client().await;
-        let collector = Arc::new(TestEventCollector::default());
-        let _subscription = client.subscribe_handler(collector.clone());
-        let max_str = i32::MAX.to_string();
-        let node = ib_with(
-            NodeBuilder::new("offline_preview")
-                .attr("count", max_str.as_str())
-                .attr("appdata", "1")
-                .attr("message", "2")
-                .attr("notification", "3")
-                .attr("receipt", "4")
-                .attr("call", "5")
-                .attr("status", "6")
-                .build(),
-        );
-
-        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
-
-        let preview = collector
-            .events()
-            .iter()
-            .find_map(|event| match &**event {
-                Event::OfflineSyncPreview(preview) => Some(preview.clone()),
-                _ => None,
-            })
-            .expect("OfflineSyncPreview should be dispatched");
-        assert_eq!(preview.total, i32::MAX);
-        assert_eq!(preview.app_data_changes, 1);
-        assert_eq!(preview.messages, 2);
-        assert_eq!(preview.notifications, 3);
-        assert_eq!(preview.receipts, 4);
-        assert_eq!(preview.calls, 5);
-        assert_eq!(preview.statuses, 6);
-        client.signal_shutdown_sync();
-    }
-
-    #[tokio::test]
-    async fn offline_completed_rejects_out_of_range_count() {
-        for raw in [
-            (i32::MAX as u64 + 1).to_string(),
-            (u32::MAX as u64 + 1).to_string(),
-            (u32::MAX as u64 + 2).to_string(),
-            u64::MAX.to_string(),
-            "-1".to_string(),
-            "not-a-number".to_string(),
-        ] {
-            let client = create_test_client().await;
-            client.enter_drain_mode_for_tests();
-            let collector = Arc::new(TestEventCollector::default());
-            let _subscription = client.subscribe_handler(collector.clone());
-            let node = ib_with(
-                NodeBuilder::new("offline")
-                    .attr("count", raw.as_str())
-                    .build(),
-            );
-
-            handle_ib_impl(client.clone(), &node.as_node_ref()).await;
-            crate::test_utils::poll_until("offline sync completed", || {
-                collector
-                    .events()
-                    .iter()
-                    .any(|event| matches!(&**event, Event::OfflineSyncCompleted(_)))
-            })
-            .await;
-
-            let completed = collector
-                .events()
-                .iter()
-                .find_map(|event| match &**event {
-                    Event::OfflineSyncCompleted(completed) => Some(completed.count),
-                    _ => None,
-                })
-                .expect("OfflineSyncCompleted should be dispatched");
-            assert_eq!(completed, 0, "raw={raw}");
-            client.signal_shutdown_sync();
-        }
-
-        let client = create_test_client().await;
-        client.enter_drain_mode_for_tests();
-        let collector = Arc::new(TestEventCollector::default());
-        let _subscription = client.subscribe_handler(collector.clone());
-        let max_str = i32::MAX.to_string();
-        let node = ib_with(
-            NodeBuilder::new("offline")
-                .attr("count", max_str.as_str())
-                .build(),
-        );
-
-        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
-        crate::test_utils::poll_until("offline sync completed", || {
-            collector
-                .events()
-                .iter()
-                .any(|event| matches!(&**event, Event::OfflineSyncCompleted(_)))
-        })
-        .await;
-
-        let completed = collector
-            .events()
-            .iter()
-            .find_map(|event| match &**event {
-                Event::OfflineSyncCompleted(completed) => Some(completed.count),
-                _ => None,
-            })
-            .expect("OfflineSyncCompleted should be dispatched");
-        assert_eq!(completed, i32::MAX);
         client.signal_shutdown_sync();
     }
 

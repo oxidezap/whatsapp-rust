@@ -804,8 +804,8 @@ impl Client {
                 let count: usize = preview
                     .get_attr("count")
                     .map(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
 
                 if !offline_resume::completion_started(self, generation) {
                     if count == 0 {

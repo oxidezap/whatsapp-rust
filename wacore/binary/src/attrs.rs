@@ -178,6 +178,14 @@ impl<'a> AttrParserRef<'a> {
             })
     }
 
+    /// Count attribute for the frozen `i32` event surface: absence or a
+    /// malformed value is zero, and a count past `i32::MAX` saturates
+    /// instead of wrapping or reading as an empty backlog.
+    pub fn count_i32(&mut self, key: &str) -> i32 {
+        self.optional_u64(key)
+            .map_or(0, |value| i32::try_from(value).unwrap_or(i32::MAX))
+    }
+
     pub fn unix_time(&mut self, key: &str) -> i64 {
         self.get_i64(key, true).unwrap_or_default()
     }
