@@ -6050,11 +6050,11 @@ impl ProtocolStore for SqliteStore {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &wacore::types::byte_roles::TcToken,
         token_timestamp: i64,
     ) -> Result<()> {
         let device_id = self.device_id;
-        let input = Arc::new((jid.to_owned(), token.to_vec()));
+        let input = Arc::new((jid.to_owned(), token.as_slice().to_vec()));
         let updated_at = self.wall_time_secs();
         self.with_retry("store_received_tc_token", || {
             let input = Arc::clone(&input);

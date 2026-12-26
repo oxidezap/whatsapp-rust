@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wacore::noise::NoiseCipher;
 use wacore::runtime::Runtime;
 use wacore::store::DeviceCommand;
+#[cfg(test)]
+use wacore::types::byte_roles::{
+    IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
+};
 
 pub use wacore::handshake::HandshakeError as CoreHandshakeError;
 pub use wacore::handshake::NoiseCertPolicy;
@@ -99,7 +103,7 @@ pub(crate) async fn do_mobile_handshake_for_session(
         let outcome = handshake
             .receive_server_hello(&response, read_time()?)
             .map_err(HandshakeError::Mobile)?;
-        let finish = wacore::framing::encode_frame(&outcome.client_finish, None)?;
+        let finish = wacore::framing::encode_frame(outcome.client_finish.as_slice(), None)?;
         transport.send(bytes::Bytes::from(finish)).await?;
         Ok::<_, HandshakeError>((outcome, buffered))
     };
@@ -607,19 +611,23 @@ mod mobile_transport_tests {
             "synthetic-sdk",
             RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
             TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-            MobileTrust::new([1; 32], *root.public_key.public_key_bytes()).unwrap(),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([1; 32]),
+                MobileNoiseRoot::from_bytes(*root.public_key.public_key_bytes()),
+            )
+            .unwrap(),
         )
         .unwrap();
         let device = pm.get_device_snapshot();
         let identity = RegistrationIdentity::from_public_keys(
-            device.identity_key.public_key.public_key_bytes(),
-            device.noise_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
+            &MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes()),
         );
         let binding = MobileSessionBinding::new(
-            *environment.binding().as_bytes(),
-            *identity.as_bytes(),
+            environment.binding().hash(),
+            identity.hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            wacore::types::byte_roles::MobileRegistrationContext::default(),
             None,
         )
         .unwrap();
@@ -980,9 +988,10 @@ mod mobile_transport_tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let f = fixture().await;
             let device = f.pm.get_device_snapshot();
-            let expected_static = *device.noise_key.public_key.public_key_bytes();
+            let expected_static =
+                MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes());
             let identity = RegistrationIdentity::from_public_keys(
-                device.identity_key.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
                 &expected_static,
             );
             let mut props = wa::DeviceProps::default();

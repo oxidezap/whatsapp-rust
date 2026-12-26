@@ -61,7 +61,7 @@ impl IqSpec for SpamReportSpec {
     fn build_iq(&self) -> InfoQuery<'static> {
         let mut children: Vec<Node> = vec![build_spam_list_node(&self.request)];
         if let Some(token) = &self.tc_token {
-            children.push(build_tc_token_node(token.as_slice()));
+            children.push(build_tc_token_node(token));
         }
 
         InfoQuery::set(

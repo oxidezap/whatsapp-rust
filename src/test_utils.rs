@@ -1594,6 +1594,10 @@ async fn primary_client_with_factory_and_identity_policy(
         RegistrationIdentity, TcpEndpoint,
     };
     use wacore::store::{DeviceCommand, MobileSessionBinding, StoredMobilePlatform};
+    use wacore::types::byte_roles::{
+        IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationContext, MobileRegistrationKey,
+        MobileStaticKey,
+    };
 
     struct NoHandshakeKeys;
     impl crate::MobileEphemeralKeyProvider for NoHandshakeKeys {
@@ -1612,21 +1616,25 @@ async fn primary_client_with_factory_and_identity_policy(
         "synthetic-startup",
         RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
         TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-        MobileTrust::new([1; 32], [2; 32]).unwrap(),
+        MobileTrust::new(
+            MobileRegistrationKey::from_bytes([1; 32]),
+            MobileNoiseRoot::from_bytes([2; 32]),
+        )
+        .unwrap(),
     )
     .unwrap();
     let device = persistence.get_device_snapshot();
     let binding = MobileSessionBinding::new(
-        *environment.binding().as_bytes(),
+        environment.binding().hash(),
         device.mobile_identity_hash(),
         StoredMobilePlatform::Android,
-        vec![],
+        wacore::types::byte_roles::MobileRegistrationContext::default(),
         None,
     )
     .unwrap();
     let identity = RegistrationIdentity::from_public_keys(
-        device.identity_key.public_key.public_key_bytes(),
-        device.noise_key.public_key.public_key_bytes(),
+        &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
+        &MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes()),
     );
     if device.mobile_session.is_none() {
         persistence

@@ -203,7 +203,7 @@ pub struct PreparedDmStanza {
     /// `MessageContextInfo.message_secret` generated for this stanza so the
     /// caller can persist it for later addon (msmsg/poll/edit) decryption.
     /// `None` when the message had no reporting token (no secret was used).
-    pub message_secret: Option<[u8; crate::reporting_token::MESSAGE_SECRET_SIZE]>,
+    pub message_secret: Option<crate::types::message_secret::MessageSecret>,
 }
 
 pub struct DmStanzaRequest<'a> {
@@ -519,7 +519,7 @@ async fn prepare_dm_stanza_inner(
     {
         message_content_nodes.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }
@@ -865,7 +865,7 @@ where
     if let Some(device_identity_bytes) = needs_device_identity_for_role(is_prekey, account, role)? {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(device_identity_bytes)
+                .bytes(device_identity_bytes.into_vec())
                 .build(),
         );
     }

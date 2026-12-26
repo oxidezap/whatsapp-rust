@@ -17,6 +17,7 @@ use whatsapp_rust::mobile::{
     RegistrationEndpoint, RegistrationIdentity, RegistrationPolicy, RegistrationRunId,
     RegistrationWorkflow, TcpEndpoint,
 };
+use whatsapp_rust::{IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey};
 
 #[cfg(feature = "mobile-ports")]
 #[path = "mobile_runtime_fixture.rs"]
@@ -78,7 +79,10 @@ pub fn exercise_login_payload() -> Result<(), Box<dyn std::error::Error>> {
         .profile(profile)
         .options(options)
         .username(99910000000)
-        .identity(RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]))
+        .identity(RegistrationIdentity::from_public_keys(
+            &IdentityKeyBytes::from_bytes([3; 32]),
+            &MobileStaticKey::from_bytes([4; 32]),
+        ))
         .prologue(MobileNoisePrologue::new(3))
         .ephemeral_keys(Arc::new(NoConnectionEntropy))
         .build()?
@@ -102,7 +106,9 @@ pub fn exercise_registration_envelope() -> Result<(), Box<dyn std::error::Error>
         Ok(result)
     }
     let secret = bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?;
-    let recipient = bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")?;
+    let recipient = MobileRegistrationKey::from_bytes(bytes(
+        "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    )?);
     let envelope =
         EphemeralRegistrationKey::from_bytes(secret).seal(&recipient, b"cc=999&in=10000000")?;
     assert_eq!(
@@ -110,7 +116,8 @@ pub fn exercise_registration_envelope() -> Result<(), Box<dyn std::error::Error>
         "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmqzyqIiPBXyIaX7wcy1xwrck5Lj4_ZPR5frJIN2D73fK7Or"
     );
     assert!(matches!(
-        EphemeralRegistrationKey::from_bytes([3; 32]).seal(&[0; 32], b"cc=999"),
+        EphemeralRegistrationKey::from_bytes([3; 32])
+            .seal(&MobileRegistrationKey::from_bytes([0; 32]), b"cc=999"),
         Err(RegistrationWireError::InvalidServerKey)
     ));
     Ok(())
@@ -121,7 +128,10 @@ pub fn mock_environment(port: u16) -> Result<MobileEnvironment, MobileConfigurat
         "isolated-mobile-fixture",
         RegistrationEndpoint::for_test_http("http://mock.test:8080/v2")?,
         TcpEndpoint::new("mock.test", port)?,
-        MobileTrust::new([1; 32], [2; 32])?,
+        MobileTrust::new(
+            MobileRegistrationKey::from_bytes([1; 32]),
+            MobileNoiseRoot::from_bytes([2; 32]),
+        )?,
     )
 }
 
@@ -229,7 +239,10 @@ mod tests {
         );
 
         let policy = RegistrationPolicy::new(3, 100).expect("bounded policy");
-        let identity = RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]);
+        let identity = RegistrationIdentity::from_public_keys(
+            &IdentityKeyBytes::from_bytes([3; 32]),
+            &MobileStaticKey::from_bytes([4; 32]),
+        );
         let mut original = workflow(
             &environment,
             identity,
@@ -265,7 +278,10 @@ mod tests {
         let policy = RegistrationPolicy::new(1, 100).expect("bounded policy");
         let core_workflow: wacore::mobile::RegistrationWorkflow = RegistrationWorkflow::new(
             core_binding,
-            RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]),
+            RegistrationIdentity::from_public_keys(
+                &IdentityKeyBytes::from_bytes([3; 32]),
+                &MobileStaticKey::from_bytes([4; 32]),
+            ),
             RegistrationRunId::from_bytes([7; 32]),
             policy,
         );
@@ -275,7 +291,10 @@ mod tests {
     #[test]
     fn durable_acknowledgement_is_phase_and_workflow_bound() {
         let environment = mock_environment(4443).expect("synthetic environment");
-        let identity = RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]);
+        let identity = RegistrationIdentity::from_public_keys(
+            &IdentityKeyBytes::from_bytes([3; 32]),
+            &MobileStaticKey::from_bytes([4; 32]),
+        );
         let policy = RegistrationPolicy::new(2, 100).expect("bounded policy");
         let mut original = workflow(
             &environment,

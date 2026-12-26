@@ -259,7 +259,10 @@ impl DirectCallHost for Host {
         message.call = waproto::protobuf::MessageField::some(call);
         Ok(MessageUtils::encode_and_pad(&message))
     }
-    async fn read_token(&self, _peer: &Jid) -> Result<Option<Vec<u8>>, CallError> {
+    async fn read_token(
+        &self,
+        _peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError> {
         if self.fail_token.load(Ordering::Relaxed) {
             return Err(CallError::Setup("synthetic token store failure".into()));
         }

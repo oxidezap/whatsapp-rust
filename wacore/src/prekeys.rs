@@ -332,7 +332,7 @@ impl PreKeyUtils {
     /// from the identity store; pass an empty map when no fallback is available.
     pub fn parse_prekeys_response(
         resp_node: &NodeRef<'_>,
-        account_identities: &HashMap<Jid, [u8; 32]>,
+        account_identities: &HashMap<Jid, crate::types::byte_roles::IdentityKeyBytes>,
     ) -> Result<PreKeyFetchOutcome, MissingPreKeyList> {
         let list_node = resp_node
             .get_optional_child("list")
@@ -366,7 +366,7 @@ impl PreKeyUtils {
                 .public_key()
                 .verify_signature(&prekey.serialize(), signature)
             {
-                primary_identities.insert(jid, *identity.public_key().public_key_bytes());
+                primary_identities.insert(jid, crate::types::byte_roles::IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes()));
             }
         }
         let mut outcome = PreKeyFetchOutcome {
@@ -445,7 +445,7 @@ impl PreKeyUtils {
     fn node_to_pre_key_bundle_ref(
         jid: &Jid,
         node: &NodeRef<'_>,
-        account_identity: Option<&[u8; 32]>,
+        account_identity: Option<&crate::types::byte_roles::IdentityKeyBytes>,
     ) -> Result<PreKeyBundle, PreKeyBundleError> {
         use crate::xml::DisplayableNodeRef;
         use wacore_binary::NodeContentRef;
@@ -539,7 +539,7 @@ impl PreKeyUtils {
             match device_identity {
                 Some(di) => match crate::adv::validate_adv_with_identity_key(
                     di,
-                    &identity_key_array,
+                    &crate::types::byte_roles::IdentityKeyBytes::from_bytes(identity_key_array),
                     account_identity,
                     jid,
                 ) {
@@ -547,7 +547,7 @@ impl PreKeyUtils {
                         let signed =
                             waproto::whatsapp::ADVSignedDeviceIdentityView::decode_view(di)?;
                         let key = account_identity
-                            .map(|key| key.as_slice())
+                            .map(|key| key.as_bytes() as &[u8])
                             .or(signed.account_signature_key.filter(|key| !key.is_empty()))
                             .ok_or(PreKeyBundleError::MissingAccountIdentity)?;
                         let parent = IdentityKey::new(PublicKey::from_djb_public_key_bytes(key)?);
@@ -1199,7 +1199,10 @@ mod tests {
                         let response = NodeBuilder::new("iq")
                             .children([NodeBuilder::new("list").children([user]).build()])
                             .build();
-                        let fallbacks = HashMap::from([(jid.clone(), *account_key)]);
+                        let fallbacks = HashMap::from([(
+                            jid.clone(),
+                            crate::types::byte_roles::IdentityKeyBytes::from_bytes(*account_key),
+                        )]);
                         let outcome = PreKeyUtils::parse_prekeys_response(
                             &response.as_node_ref(),
                             &fallbacks,

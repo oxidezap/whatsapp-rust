@@ -321,16 +321,16 @@ fn child_payload(nr: &NodeRef<'_>, tag: &str) -> Option<Vec<u8>> {
 /// Pure so the wire shape (child tags + conditional proof) is unit-testable.
 fn build_prologue_node(
     credential_id: CredentialId,
-    webauthn_assertion: Vec<u8>,
+    webauthn_assertion: wacore::types::byte_roles::PasskeyAssertionJson,
     prologue_payload: Vec<u8>,
     handoff_proof: Option<PairingHandoffProof>,
 ) -> Node {
     let mut children = vec![
         NodeBuilder::new(TAG_CREDENTIAL_ID)
-            .bytes(credential_id)
+            .bytes(credential_id.into_vec())
             .build(),
         NodeBuilder::new(TAG_WEBAUTHN_ASSERTION)
-            .bytes(webauthn_assertion)
+            .bytes(webauthn_assertion.into_vec())
             .build(),
         NodeBuilder::new(TAG_PROLOGUE_PAYLOAD)
             .bytes(prologue_payload)
@@ -401,7 +401,9 @@ impl ShortcakeIo for Client {
 
     async fn commit_adv_secret(&self, secret: AdvSecret) {
         self.persistence_manager
-            .process_command(DeviceCommand::SetAdvSecretKey(secret.into_bytes()))
+            .process_command(DeviceCommand::SetAdvSecretKey(
+                wacore::types::byte_roles::AdvSecretKey::from_bytes(secret.into_bytes()),
+            ))
             .await;
     }
 }
@@ -558,7 +560,7 @@ async fn drive_passkey_request(client: &Arc<Client>, options_json: String) {
         snapshot.account.is_some() || snapshot.pn.is_some() || snapshot.lid.is_some();
     let handoff_key = if previously_linked {
         ShortcakeUtils::derive_pairing_handoff_hmac_key(&AdvSecret::from_bytes(
-            snapshot.adv_secret_key,
+            snapshot.adv_secret_key.into_bytes(),
         ))
         .inspect_err(|e| warn!("failed to derive pairing-handoff key: {e}"))
         .ok()

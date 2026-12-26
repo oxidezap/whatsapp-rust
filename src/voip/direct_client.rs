@@ -153,7 +153,10 @@ impl DirectCallHost for Client {
             })
     }
 
-    async fn read_token(&self, peer: &Jid) -> Result<Option<Vec<u8>>, CallError> {
+    async fn read_token(
+        &self,
+        peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError> {
         Ok(self.lookup_tc_token_for_jid(peer).await)
     }
 

@@ -787,7 +787,7 @@ impl DeviceListApplyMode {
 
 #[derive(Clone, Copy)]
 enum PreparedAccountIdentity {
-    Trusted([u8; 32]),
+    Trusted(IdentityKeyBytes),
     /// Keep a rejected group contact out of this publication even if trust changes.
     Rejected,
 }
@@ -833,8 +833,8 @@ struct StagedAccounts {
 struct StagedAccount {
     user: Jid,
     identity: Option<IdentityKeyBytes>,
-    prepared: Option<[u8; 32]>,
-    desired: Option<[u8; 32]>,
+    prepared: Option<IdentityKeyBytes>,
+    desired: Option<IdentityKeyBytes>,
     rejected: bool,
     empty: bool,
     requires_maintenance: bool,
@@ -907,7 +907,7 @@ fn staged_mapping<'a>(
 }
 
 #[inline(never)]
-fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<[u8; 32]> {
+fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<IdentityKeyBytes> {
     keys.row(user).and_then(|row| row.identity)
 }
 
@@ -1419,8 +1419,8 @@ struct AdvIdentityReactions(std::sync::Mutex<Vec<DeferredAdvIdentityChange>>);
 
 struct DeferredAdvIdentityChange {
     user: Jid,
-    previous: [u8; 32],
-    current: [u8; 32],
+    previous: IdentityKeyBytes,
+    current: IdentityKeyBytes,
 }
 
 /// Borrow the admission lifetime without sharing the non-Sync save guard.
@@ -1481,7 +1481,7 @@ struct AdvRecoverySnapshot {
     primary_epoch: Option<u64>,
     observed_alias: Option<Jid>,
     publication_alias: Option<Jid>,
-    identities: Vec<(Jid, Option<[u8; 32]>)>,
+    identities: Vec<(Jid, Option<IdentityKeyBytes>)>,
 }
 
 impl AdvRecoverySnapshot {
@@ -1554,7 +1554,7 @@ struct AdvIdentityUpdate<'a> {
     previous_identity: Option<IdentityKeyBytes>,
     identities: Vec<(
         wacore::libsignal::protocol::ProtocolAddress,
-        Option<[u8; 32]>,
+        Option<IdentityKeyBytes>,
     )>,
     previous_record: Option<wacore::store::traits::DeviceListRecord>,
     reset_primary_session: bool,
@@ -2747,7 +2747,7 @@ impl Client {
             if list.devices.iter().any(|device| device.is_hosted) {
                 continue;
             }
-            let Some(bytes) = list.key_index_bytes.as_deref() else {
+            let Some(bytes) = list.key_index_bytes.as_ref().map(|bytes| bytes.as_slice()) else {
                 continue;
             };
             let (identity, slots_differ) = {
@@ -3021,7 +3021,7 @@ impl Client {
                 .device_lists
                 .iter()
                 .find(|list| list.user == *user)
-                .and_then(|list| list.key_index_bytes.as_deref())
+                .and_then(|list| list.key_index_bytes.as_ref().map(|bytes| bytes.as_slice()))
             else {
                 return Err(error);
             };
@@ -4352,7 +4352,7 @@ impl Client {
                                 .get_identity(address, self.persistence_manager.backend_ref())
                                 .await?
                                 .as_deref()
-                                == expected.as_ref().map(|key| key.as_slice());
+                                == expected.as_ref().map(|key| key.as_bytes() as &[u8]);
                         }
                     }
                     for (user, prepared) in identities.prepared {
@@ -4661,7 +4661,7 @@ impl Client {
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
             let cleanup_record = cleanup_records.next().flatten();
-            let Some(bytes) = list.key_index_bytes.as_deref() else {
+            let Some(bytes) = list.key_index_bytes.as_ref().map(|bytes| bytes.as_slice()) else {
                 // An unsigned row carries no signature to verify, so
                 // the epoch check the hosted branch performs below is
                 // the only thing standing between a reply begun before
@@ -6250,7 +6250,11 @@ impl Client {
                 .and_then(Option::as_ref);
             let proof_signed_bound = proof.and_then(|proof| proof.signed_bound);
             let mut verified_identity = None;
-            let verified_key_index = if let Some(bytes) = user_list.key_index_bytes.as_deref() {
+            let verified_key_index = if let Some(bytes) = user_list
+                .key_index_bytes
+                .as_ref()
+                .map(|bytes| bytes.as_slice())
+            {
                 let decoded =
                     if let Some(stale_proof) = proof.filter(|proof| proof.signed_bound.is_some()) {
                         // Staging verified this row and classified it stale;

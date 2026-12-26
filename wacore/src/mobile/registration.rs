@@ -1,24 +1,31 @@
 use super::EnvironmentBinding;
+use crate::types::byte_roles::{
+    IdentityKeyBytes, MobileIdentityHash, MobileStaticKey, RegistrationAttemptContext,
+};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Identity of the public keys used by one registration attempt sequence.
 /// This is an accidental-mixup guard, not authentication of persisted storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RegistrationIdentity([u8; 32]);
+pub struct RegistrationIdentity(MobileIdentityHash);
 
 impl RegistrationIdentity {
     /// Public-key identity digest for binding host persistence, not private key material.
     pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        self.0.as_bytes()
     }
 
-    pub fn from_public_keys(identity_key: &[u8; 32], noise_key: &[u8; 32]) -> Self {
+    pub fn hash(&self) -> MobileIdentityHash {
+        self.0
+    }
+
+    pub fn from_public_keys(identity_key: &IdentityKeyBytes, noise_key: &MobileStaticKey) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"whatsapp-rust/mobile-registration-identity/v1");
-        hash.update(identity_key);
-        hash.update(noise_key);
-        Self(hash.finalize().into())
+        hash.update(identity_key.as_bytes());
+        hash.update(noise_key.as_bytes());
+        Self(MobileIdentityHash::from_bytes(hash.finalize().into()))
     }
 }
 
@@ -65,7 +72,7 @@ impl RegistrationRunId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttemptToken {
     sequence: u32,
-    context: [u8; 32],
+    context: RegistrationAttemptContext,
 }
 
 /// Correlates final identity-state durability with one verified checkpoint.
@@ -203,7 +210,7 @@ pub struct RegistrationCheckpoint {
 #[derive(Debug)]
 pub struct RegistrationWorkflow {
     checkpoint: RegistrationCheckpoint,
-    context: [u8; 32],
+    context: RegistrationAttemptContext,
 }
 
 impl RegistrationWorkflow {
@@ -472,7 +479,7 @@ impl RegistrationWorkflow {
         Ok(())
     }
 
-    fn persistence_binding(&self) -> Option<(u64, u32, &[u8; 32])> {
+    fn persistence_binding(&self) -> Option<(u64, u32, &RegistrationAttemptContext)> {
         (self.checkpoint.stage == RegistrationStage::Verified).then_some((
             self.checkpoint.last_time_ms,
             self.checkpoint.attempts,
@@ -509,13 +516,13 @@ fn attempt_context(
     environment: EnvironmentBinding,
     identity: RegistrationIdentity,
     run_id: RegistrationRunId,
-) -> [u8; 32] {
+) -> RegistrationAttemptContext {
     let mut hash = Sha256::new();
     hash.update(b"whatsapp-rust/mobile-registration-attempt/v2");
     hash.update(environment.as_bytes());
     hash.update(identity.0);
     hash.update(run_id.0);
-    hash.finalize().into()
+    RegistrationAttemptContext::from_bytes(hash.finalize().into())
 }
 
 fn allows(stage: RegistrationStage, operation: RegistrationOperation) -> bool {
@@ -553,12 +560,19 @@ mod tests {
             "test",
             RegistrationEndpoint::new("https://register.test/v2").unwrap(),
             TcpEndpoint::new("stream.test", 443).unwrap(),
-            MobileTrust::new([1; 32], [2; 32]).unwrap(),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([1; 32]),
+                MobileNoiseRoot::from_bytes([2; 32]),
+            )
+            .unwrap(),
         )
         .unwrap();
         RegistrationWorkflow::new(
             env.binding(),
-            RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]),
+            RegistrationIdentity::from_public_keys(
+                &IdentityKeyBytes::from_bytes([3; 32]),
+                &MobileStaticKey::from_bytes([4; 32]),
+            ),
             RegistrationRunId::from_bytes([7; 32]),
             RegistrationPolicy::new(max, 100).unwrap(),
         )
@@ -634,7 +648,11 @@ mod tests {
             "other-test",
             RegistrationEndpoint::new("https://other-register.test/v2").unwrap(),
             TcpEndpoint::new("other-stream.test", 443).unwrap(),
-            MobileTrust::new([1; 32], [2; 32]).unwrap(),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([1; 32]),
+                MobileNoiseRoot::from_bytes([2; 32]),
+            )
+            .unwrap(),
         )
         .unwrap();
         [
@@ -646,7 +664,10 @@ mod tests {
             ),
             RegistrationWorkflow::new(
                 checkpoint.environment,
-                RegistrationIdentity::from_public_keys(&[5; 32], &[4; 32]),
+                RegistrationIdentity::from_public_keys(
+                    &IdentityKeyBytes::from_bytes([5; 32]),
+                    &MobileStaticKey::from_bytes([4; 32]),
+                ),
                 checkpoint.run_id,
                 checkpoint.policy,
             ),
@@ -750,7 +771,10 @@ mod tests {
             RegistrationWorkflow::restore(
                 flow.checkpoint(),
                 flow.checkpoint.environment,
-                RegistrationIdentity::from_public_keys(&[5; 32], &[4; 32])
+                RegistrationIdentity::from_public_keys(
+                    &IdentityKeyBytes::from_bytes([5; 32]),
+                    &MobileStaticKey::from_bytes([4; 32])
+                )
             ),
             Err(RegistrationError::IdentityMismatch)
         ));

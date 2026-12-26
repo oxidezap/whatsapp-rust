@@ -363,7 +363,7 @@ impl SignedPreKeyStore for Device {
             let record = record_helpers::new_signed_pre_key_record(
                 self.signed_pre_key_id,
                 &self.signed_pre_key,
-                self.signed_pre_key_signature,
+                self.signed_pre_key_signature.into_bytes(),
                 self.backend.instance_clock().map_or_else(
                     || wacore::time::now_utc().as_secs(),
                     |clock| {

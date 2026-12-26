@@ -2,6 +2,8 @@ use fluent_uri::{Uri, component::Host};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::types::byte_roles::{EnvironmentHash, MobileNoiseRoot, MobileRegistrationKey};
+
 /// Configuration errors intentionally omit endpoint and credential contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -121,16 +123,16 @@ fn portable_host(host: Host<'_>) -> bool {
 /// the key for its algorithm and the evidence source must qualify its origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MobileTrust {
-    registration_key: [u8; 32],
-    noise_root: [u8; 32],
+    registration_key: MobileRegistrationKey,
+    noise_root: MobileNoiseRoot,
 }
 
 impl MobileTrust {
     pub fn new(
-        registration_key: [u8; 32],
-        noise_root: [u8; 32],
+        registration_key: MobileRegistrationKey,
+        noise_root: MobileNoiseRoot,
     ) -> Result<Self, MobileConfigurationError> {
-        if registration_key == [0; 32] || noise_root == [0; 32] {
+        if registration_key.as_bytes() == &[0; 32] || noise_root.as_bytes() == &[0; 32] {
             return Err(MobileConfigurationError::InvalidTrust);
         }
         Ok(Self {
@@ -139,11 +141,11 @@ impl MobileTrust {
         })
     }
 
-    pub fn registration_key(&self) -> &[u8; 32] {
+    pub fn registration_key(&self) -> &MobileRegistrationKey {
         &self.registration_key
     }
 
-    pub fn noise_root(&self) -> &[u8; 32] {
+    pub fn noise_root(&self) -> &MobileNoiseRoot {
         &self.noise_root
     }
 }
@@ -154,11 +156,15 @@ impl MobileTrust {
 /// does not authenticate untrusted storage. Changing any endpoint or trust key
 /// requires an explicit credential migration rather than implicit fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EnvironmentBinding([u8; 32]);
+pub struct EnvironmentBinding(EnvironmentHash);
 
 impl EnvironmentBinding {
     pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        self.0.as_bytes()
+    }
+
+    pub fn hash(&self) -> EnvironmentHash {
+        self.0
     }
 }
 
@@ -200,9 +206,9 @@ impl MobileEnvironment {
             hash.update(field);
         }
         hash.update(connection.port.to_be_bytes());
-        hash.update(trust.registration_key);
-        hash.update(trust.noise_root);
-        let binding = EnvironmentBinding(hash.finalize().into());
+        hash.update(trust.registration_key.as_bytes());
+        hash.update(trust.noise_root.as_bytes());
+        let binding = EnvironmentBinding(EnvironmentHash::from_bytes(hash.finalize().into()));
         Ok(Self {
             id,
             registration,
@@ -281,7 +287,11 @@ mod tests {
             "fixture",
             RegistrationEndpoint::for_test_http("http://mock.test/v2").unwrap(),
             TcpEndpoint::new("mock.test", port).unwrap(),
-            MobileTrust::new([key; 32], [2; 32]).unwrap(),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([key; 32]),
+                MobileNoiseRoot::from_bytes([2; 32]),
+            )
+            .unwrap(),
         )
         .unwrap()
     }

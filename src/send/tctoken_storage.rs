@@ -32,7 +32,7 @@ impl Client {
     pub(crate) async fn persist_tc_token_owned(
         &self,
         jid: Jid,
-        received: Option<(Vec<u8>, i64)>,
+        received: Option<(wacore::types::byte_roles::TcToken, i64)>,
         sender_timestamp: Option<i64>,
         notification: bool,
     ) -> Result<TcTokenStorageOutcome, TcTokenStorageError> {
@@ -59,7 +59,7 @@ impl Client {
     async fn persist_tc_token_inner(
         &self,
         mut jid: Jid,
-        received: Option<(Vec<u8>, i64)>,
+        received: Option<(wacore::types::byte_roles::TcToken, i64)>,
         sender_timestamp: Option<i64>,
         notification: bool,
     ) -> Result<TcTokenStorageOutcome, TcTokenStorageError> {

@@ -1162,9 +1162,11 @@ fn build_poll_vote_node(
     server_id: u64,
     option_hashes: &[PollOptionHash],
 ) -> wacore_binary::Node {
-    let votes = option_hashes
-        .iter()
-        .map(|hash| NodeBuilder::new("vote").bytes(hash.as_slice()).build());
+    let votes = option_hashes.iter().map(|hash| {
+        NodeBuilder::new("vote")
+            .bytes(hash.as_bytes().as_slice())
+            .build()
+    });
     NodeBuilder::new("message")
         .attr("to", jid)
         .attr("id", id)
@@ -1569,7 +1571,7 @@ pub(crate) fn parse_poll_votes(node: &NodeRef<'_>) -> Vec<NewsletterPollVote> {
         for v in children.iter().filter(|n| n.tag.as_ref() == "vote") {
             let Some(option_hash) = v
                 .content_bytes()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .and_then(|bytes| PollOptionHash::try_from(bytes).ok())
             else {
                 continue;
             };
@@ -1739,7 +1741,7 @@ fn parse_newsletter_messages_response(
             rcat: msg_node
                 .get_optional_child("rcat")
                 .and_then(|n| n.content_bytes())
-                .map(<[u8]>::to_vec),
+                .map(|bytes| NewsletterRcat::from_vec(bytes.to_vec())),
         });
     }
 

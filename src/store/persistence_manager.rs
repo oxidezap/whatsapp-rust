@@ -868,7 +868,7 @@ impl PersistenceManager {
     pub async fn update_mobile_primary_state(
         &self,
         expected: wacore::store::MobileSessionBinding,
-        primary_state: Vec<u8>,
+        primary_state: wacore::types::byte_roles::MobilePrimaryState,
     ) -> Result<(), StoreError> {
         self.update_mobile_primary_state_if(expected, primary_state, || true)
             .await
@@ -877,7 +877,7 @@ impl PersistenceManager {
     pub(crate) async fn update_mobile_primary_state_if<F>(
         &self,
         expected: wacore::store::MobileSessionBinding,
-        primary_state: Vec<u8>,
+        primary_state: wacore::types::byte_roles::MobilePrimaryState,
         should_commit: F,
     ) -> Result<(), StoreError>
     where
@@ -983,7 +983,8 @@ impl PersistenceManager {
         }
         let valid_key = |key: &wacore::store::traits::AppStateSyncKey| {
             key.key_data.len() == 32
-                && waproto::codec::app_state_sync_key_fingerprint_decode(&key.fingerprint).is_ok()
+                && waproto::codec::app_state_sync_key_fingerprint_decode(key.fingerprint.as_slice())
+                    .is_ok()
         };
         if let Some(existing_id) = device.backend.get_latest_sync_key_id().await? {
             let existing = device
@@ -3136,10 +3137,10 @@ mod tests {
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let mut device = wacore::store::Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![3],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![3]),
             None,
         )
         .unwrap();
@@ -3229,10 +3230,10 @@ mod tests {
             adv_secret_key: source.adv_secret_key,
         };
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             source.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![3],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![3]),
             None,
         )
         .unwrap();
@@ -3286,10 +3287,10 @@ mod tests {
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let mut device = wacore::store::Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![9],
+            wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![9]),
             Some(vec![1]),
         )
         .unwrap();

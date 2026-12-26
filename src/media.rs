@@ -254,7 +254,7 @@ pub fn video_message(upload: UploadResponse, opts: VideoOptions) -> wa::Message 
             proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.streaming_sidecar = upload.streaming_sidecar;
+            proto.streaming_sidecar = upload.streaming_sidecar.map(|sidecar| sidecar.into_vec());
             proto.mimetype = Some(opts.mimetype.unwrap_or_else(|| "video/mp4".to_string()));
             proto.caption = opts.caption;
             proto.jpeg_thumbnail = opts.jpeg_thumbnail.map(|thumb| thumb.into_vec());
@@ -316,7 +316,7 @@ pub fn audio_message(upload: UploadResponse, opts: AudioOptions) -> wa::Message 
             proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.streaming_sidecar = upload.streaming_sidecar;
+            proto.streaming_sidecar = upload.streaming_sidecar.map(|sidecar| sidecar.into_vec());
             proto.mimetype = Some(
                 opts.mimetype
                     .unwrap_or_else(|| "audio/ogg; codecs=opus".to_string()),

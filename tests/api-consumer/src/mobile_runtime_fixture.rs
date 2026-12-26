@@ -15,6 +15,10 @@ use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
 use wacore::store::traits::DeviceStore as _;
 use wacore::store::{InMemoryBackend, MobileDeviceKeys, StoredMobilePlatform};
 use wacore::time::{Clock, Instant, VirtualClock};
+use wacore::types::byte_roles::{
+    AdvSecretKey, ExperienceId, IdentityKeyBytes, MobileStaticKey, SignedPreKeyPublicKey,
+    SignedPreKeySignature,
+};
 use whatsapp_rust::mobile::registration_wire::{
     AttestationPolicy, Base64Padding, EphemeralRegistrationKey, RegistrationAppVersion,
     RegistrationCommonFields, RegistrationEncoding, RegistrationForm, RegistrationHeaderProfile,
@@ -47,10 +51,7 @@ struct SuppliedRuntime {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Runtime for SuppliedRuntime {
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_spawn_detached(
-        &self,
-        future: wacore::runtime::BoxFuture<'static, ()>,
-    ) -> bool {
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
         self.spawn_detached(future);
         true
     }
@@ -130,8 +131,8 @@ impl HttpClient for SuppliedHttp {
         )
         .map_err(whatsapp_rust::http::HttpError::adapter)?;
         let identity = whatsapp_rust::mobile::RegistrationIdentity::from_public_keys(
-            durable.identity_key.public_key.public_key_bytes(),
-            durable.noise_key.public_key.public_key_bytes(),
+            &IdentityKeyBytes::from_bytes(*durable.identity_key.public_key.public_key_bytes()),
+            &MobileStaticKey::from_bytes(*durable.noise_key.public_key.public_key_bytes()),
         );
         let restored = whatsapp_rust::mobile::RegistrationWorkflow::restore(
             checkpoint,
@@ -189,8 +190,8 @@ fn supplied_keys(seed: u64) -> Result<MobileDeviceKeys, Box<dyn std::error::Erro
         identity_key: identity,
         signed_pre_key: prekey,
         signed_pre_key_id: 1,
-        signed_pre_key_signature: signature,
-        adv_secret_key: [6; 32],
+        signed_pre_key_signature: SignedPreKeySignature::from_bytes(signature),
+        adv_secret_key: AdvSecretKey::from_bytes([6; 32]),
     })
 }
 
@@ -198,9 +199,11 @@ fn supplied_keys(seed: u64) -> Result<MobileDeviceKeys, Box<dyn std::error::Erro
 /// Fabricated replies do not establish server acceptance or process-crash persistence.
 pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::Error>> {
     let keys = supplied_keys(773)?;
-    let noise_public = *keys.noise_key.public_key.public_key_bytes();
-    let identity_public = *keys.identity_key.public_key.public_key_bytes();
-    let prekey_public = *keys.signed_pre_key.public_key.public_key_bytes();
+    let noise_public = MobileStaticKey::from_bytes(*keys.noise_key.public_key.public_key_bytes());
+    let identity_public =
+        IdentityKeyBytes::from_bytes(*keys.identity_key.public_key.public_key_bytes());
+    let prekey_public =
+        SignedPreKeyPublicKey::from_bytes(*keys.signed_pre_key.public_key.public_key_bytes());
     let signature = keys.signed_pre_key_signature;
     let header = RegistrationHeaderProfile::new(
         RegistrationPlatform::Android,
@@ -239,7 +242,7 @@ pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::E
                 signed_prekey_id: 1,
                 signed_prekey_public: &prekey_public,
                 signed_prekey_signature: &signature,
-                experience_id: &[5; 16],
+                experience_id: &ExperienceId::from_bytes([5; 16]),
                 identity_id: b"synthetic-id",
             },
         },
@@ -390,8 +393,8 @@ pub async fn exercise_native_companion() -> Result<(), Box<dyn std::error::Error
     use whatsapp_rust::waproto::{codec, whatsapp as wa};
     let keys = supplied_keys(774)?;
     let identity = whatsapp_rust::mobile::RegistrationIdentity::from_public_keys(
-        keys.identity_key.public_key.public_key_bytes(),
-        keys.noise_key.public_key.public_key_bytes(),
+        &IdentityKeyBytes::from_bytes(*keys.identity_key.public_key.public_key_bytes()),
+        &MobileStaticKey::from_bytes(*keys.noise_key.public_key.public_key_bytes()),
     );
     let profile = MobileLoginProfile::new(
         MobilePlatform::Android,

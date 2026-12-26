@@ -253,7 +253,7 @@ pub fn parse_request_options(json: &str) -> Result<AssertionRequest, PasskeyErro
                     "allowCredentials[].id is empty".into(),
                 ));
             }
-            allow_credentials.push(bytes);
+            allow_credentials.push(CredentialId::from_vec(bytes));
         }
     }
 
@@ -267,7 +267,7 @@ pub fn parse_request_options(json: &str) -> Result<AssertionRequest, PasskeyErro
     let timeout_ms = v.get("timeout").and_then(|t| t.as_u64());
 
     Ok(AssertionRequest {
-        challenge,
+        challenge: PasskeyChallenge::from_vec(challenge),
         rp_id,
         allow_credentials,
         user_verification,

@@ -147,7 +147,7 @@ pub struct PreKeyFetchSpec {
     /// Per-companion-JID account (device 0) identity keys, used as the ADV
     /// `account_signature_key` fallback when the server omits it from
     /// `<device-identity>`. Empty when the caller has no stored fallback.
-    pub account_identities: std::collections::HashMap<Jid, [u8; 32]>,
+    pub account_identities: std::collections::HashMap<Jid, IdentityKeyBytes>,
     /// Ask for each device's signed Kyber prekey (`<key pqsupport="true">`).
     pub pq_support: bool,
 }
@@ -182,7 +182,7 @@ impl PreKeyFetchSpec {
     /// Attach the ADV account-identity fallbacks (see [`Self::account_identities`]).
     pub fn with_account_identities(
         mut self,
-        account_identities: std::collections::HashMap<Jid, [u8; 32]>,
+        account_identities: std::collections::HashMap<Jid, IdentityKeyBytes>,
     ) -> Self {
         self.account_identities = account_identities;
         self
@@ -252,7 +252,7 @@ impl IdentityKeysSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityKeyEntry {
     pub jid: Jid,
-    pub identity: Result<[u8; 32], IdentityKeyUserError>,
+    pub identity: Result<IdentityKeyBytes, IdentityKeyUserError>,
 }
 
 /// Why one `<user>` of an otherwise successful identity-keys answer has no key.
@@ -339,7 +339,7 @@ impl IqSpec for IdentityKeysSpec {
                     .map(|node| node.content.as_ref())
                 {
                     Some(Some(NodeContentRef::Bytes(bytes))) => {
-                        <[u8; 32]>::try_from(bytes.as_ref())
+                        IdentityKeyBytes::try_from(bytes.as_ref())
                             .map_err(|_| IdentityKeyUserError::Malformed)
                     }
                     _ => Err(IdentityKeyUserError::Malformed),
@@ -1406,7 +1406,7 @@ mod tests {
             vec![
                 IdentityKeyEntry {
                     jid: ok,
-                    identity: Ok([7; 32]),
+                    identity: Ok(IdentityKeyBytes::from_bytes([7; 32])),
                 },
                 IdentityKeyEntry {
                     jid: refused,

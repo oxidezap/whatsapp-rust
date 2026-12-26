@@ -9,7 +9,9 @@
 //!
 //! Field presence is explicit: reference mobile clients differ on optional login
 //! fields. Callers supply installation metadata, build version, entropy and time.
-use crate::types::byte_roles::MobileStaticKey;
+use crate::types::byte_roles::{
+    CompanionInstallationId, MobileNoiseRoot, MobileStaticKey, NoiseClientFinish,
+};
 
 use core::mem::size_of;
 use subtle::ConstantTimeEq;
@@ -264,7 +266,7 @@ impl MobileLoginProfile {
 
     /// Bind stable installation identifiers while permitting version, OS and
     /// locale updates. Field presence and lengths prevent ambiguous encodings.
-    pub fn companion_installation_binding(&self) -> [u8; 32] {
+    pub fn companion_installation_binding(&self) -> CompanionInstallationId {
         use sha2::{Digest as _, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"whatsapp-rust/mobile-companion-installation/v1");
@@ -278,7 +280,7 @@ impl MobileLoginProfile {
                 None => hash.update([0]),
             }
         }
-        hash.finalize().into()
+        CompanionInstallationId::from_bytes(hash.finalize().into())
     }
 
     pub fn build_payload(
@@ -526,7 +528,7 @@ impl MobileNoisePrologue {
 /// Immutable strict flat-certificate trust; it never accepts a signature bypass.
 #[derive(Clone, Copy)]
 pub struct MobileNoiseTrust {
-    root: [u8; 32],
+    root: MobileNoiseRoot,
     expiry_policy: MobileCertificateExpiryPolicy,
 }
 
@@ -539,8 +541,8 @@ pub enum MobileCertificateExpiryPolicy {
 }
 
 impl MobileNoiseTrust {
-    pub fn new(root: [u8; 32]) -> Result<Self, MobileSessionError> {
-        if root == [0; 32] {
+    pub fn new(root: MobileNoiseRoot) -> Result<Self, MobileSessionError> {
+        if root.as_bytes() == &[0; 32] {
             return Err(MobileSessionError::InvalidTrust);
         }
         Ok(Self {
@@ -557,13 +559,13 @@ impl MobileNoiseTrust {
     pub fn verify_certificate(
         &self,
         encoded: &[u8],
-        expected_static: &[u8; 32],
+        expected_static: &MobileStaticKey,
         now_secs: u64,
     ) -> Result<VerifiedMobileCertificate, MobileSessionError> {
         if encoded.len() > MAX_CERTIFICATE {
             return Err(MobileSessionError::SizeLimit);
         }
-        if expected_static == &[0; 32] {
+        if expected_static.as_bytes() == &[0; 32] {
             return Err(MobileSessionError::InvalidCertificate("zero static key"));
         }
         strict_certificate_fields(encoded, false)?;
@@ -577,7 +579,7 @@ impl MobileNoiseTrust {
         if signature.len() != 64 {
             return Err(MobileSessionError::InvalidCertificate("signature length"));
         }
-        let root = PublicKey::from_djb_public_key_bytes(&self.root)
+        let root = PublicKey::from_djb_public_key_bytes(self.root.as_bytes())
             .map_err(|_| MobileSessionError::InvalidTrust)?;
         if !root.verify_signature(&details, &signature) {
             return Err(MobileSessionError::InvalidCertificate("signature"));
@@ -587,7 +589,7 @@ impl MobileNoiseTrust {
         let key = details
             .key
             .ok_or(MobileSessionError::InvalidCertificate("missing key"))?;
-        if key.as_slice() != expected_static {
+        if key.as_slice() != expected_static.as_bytes() {
             return Err(MobileSessionError::InvalidCertificate("static key binding"));
         }
         if details.expires.is_none()
@@ -599,7 +601,7 @@ impl MobileNoiseTrust {
             return Err(MobileSessionError::ExpiredCertificate);
         }
         Ok(VerifiedMobileCertificate {
-            static_key: MobileStaticKey::from_bytes(*expected_static),
+            static_key: *expected_static,
             serial: details.serial,
             issuer: details.issuer,
             subject: details.subject,
@@ -704,7 +706,7 @@ pub struct MobileXxHandshake {
 }
 
 pub struct MobileXxHandshakeOutcome {
-    pub client_finish: Vec<u8>,
+    pub client_finish: NoiseClientFinish,
     pub write_cipher: NoiseCipher,
     pub read_cipher: NoiseCipher,
     pub server_certificate: VerifiedMobileCertificate,
@@ -765,10 +767,16 @@ impl MobileXxHandshake {
         self.noise.authenticate(&ephemeral);
         checked_agreement(&mut self.noise, &self.ephemeral_key, &ephemeral)?;
         let decrypted_static = self.noise.decrypt(&encrypted_static)?;
-        let server_static: [u8; 32] = decrypted_static
-            .try_into()
-            .map_err(|_| MobileSessionError::InvalidKeyMaterial)?;
-        checked_agreement(&mut self.noise, &self.ephemeral_key, &server_static)?;
+        let server_static = MobileStaticKey::from_bytes(
+            decrypted_static
+                .try_into()
+                .map_err(|_| MobileSessionError::InvalidKeyMaterial)?,
+        );
+        checked_agreement(
+            &mut self.noise,
+            &self.ephemeral_key,
+            server_static.as_bytes(),
+        )?;
         let certificate = self.noise.decrypt(&encrypted_certificate)?;
         let server_certificate =
             self.trust
@@ -783,7 +791,7 @@ impl MobileXxHandshake {
         );
         let (write_cipher, read_cipher) = self.noise.finish()?;
         Ok(MobileXxHandshakeOutcome {
-            client_finish,
+            client_finish: NoiseClientFinish::from_vec(client_finish),
             write_cipher,
             read_cipher,
             server_certificate,
@@ -1077,7 +1085,10 @@ mod tests {
     }
 
     fn trust(root: &KeyPair) -> MobileNoiseTrust {
-        MobileNoiseTrust::new(*root.public_key.public_key_bytes()).unwrap()
+        MobileNoiseTrust::new(MobileNoiseRoot::from_bytes(
+            *root.public_key.public_key_bytes(),
+        ))
+        .unwrap()
     }
 
     #[test]
@@ -1267,41 +1278,53 @@ mod tests {
         let server_public: [u8; 32] = *server.public_key.public_key_bytes();
         let encoded = signed_certificate(&root, &server_public, Some(101));
         let verified = trust(&root)
-            .verify_certificate(&encoded, &server_public, 100)
+            .verify_certificate(&encoded, &MobileStaticKey::from_bytes(server_public), 100)
             .unwrap();
         assert_eq!(verified.expires, Some(101));
         assert_eq!(verified.serial, Some(7));
         assert!(matches!(
-            trust(&root).verify_certificate(&encoded, &server_public, 101),
+            trust(&root).verify_certificate(
+                &encoded,
+                &MobileStaticKey::from_bytes(server_public),
+                101
+            ),
             Err(MobileSessionError::ExpiredCertificate)
         ));
         assert!(
             trust(&key(13))
-                .verify_certificate(&encoded, &server_public, 100)
+                .verify_certificate(&encoded, &MobileStaticKey::from_bytes(server_public), 100)
                 .is_err()
         );
         assert!(
             trust(&root)
-                .verify_certificate(&encoded, &[9; 32], 100)
+                .verify_certificate(&encoded, &MobileStaticKey::from_bytes([9; 32]), 100)
                 .is_err()
         );
         let mut corrupt = encoded.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(
             trust(&root)
-                .verify_certificate(&corrupt, &server_public, 100)
+                .verify_certificate(&corrupt, &MobileStaticKey::from_bytes(server_public), 100)
                 .is_err()
         );
         let no_expiration = signed_certificate(&root, &server_public, None);
         assert!(
             trust(&root)
-                .verify_certificate(&no_expiration, &server_public, 100)
+                .verify_certificate(
+                    &no_expiration,
+                    &MobileStaticKey::from_bytes(server_public),
+                    100
+                )
                 .is_err()
         );
         assert_eq!(
             trust(&root)
                 .with_expiry_policy(MobileCertificateExpiryPolicy::IfPresent)
-                .verify_certificate(&no_expiration, &server_public, 100)
+                .verify_certificate(
+                    &no_expiration,
+                    &MobileStaticKey::from_bytes(server_public),
+                    100
+                )
                 .unwrap()
                 .expires,
             None
@@ -1309,27 +1332,27 @@ mod tests {
         assert!(
             trust(&root)
                 .with_expiry_policy(MobileCertificateExpiryPolicy::IfPresent)
-                .verify_certificate(&encoded, &server_public, 101)
+                .verify_certificate(&encoded, &MobileStaticKey::from_bytes(server_public), 101)
                 .is_err()
         );
         let zero_key = signed_certificate(&root, &[0; 32], Some(101));
         assert!(
             trust(&root)
-                .verify_certificate(&zero_key, &[0; 32], 100)
+                .verify_certificate(&zero_key, &MobileStaticKey::from_bytes([0; 32]), 100)
                 .is_err()
         );
         let mut unknown = encoded.clone();
         scalar(&mut unknown, 3, 1);
         assert!(
             trust(&root)
-                .verify_certificate(&unknown, &server_public, 100)
+                .verify_certificate(&unknown, &MobileStaticKey::from_bytes(server_public), 100)
                 .is_err()
         );
         let mut duplicate = encoded.clone();
         bytes(&mut duplicate, 1, b"duplicate");
         assert!(
             trust(&root)
-                .verify_certificate(&duplicate, &server_public, 100)
+                .verify_certificate(&duplicate, &MobileStaticKey::from_bytes(server_public), 100)
                 .is_err()
         );
         let mut details = Vec::new();
@@ -1337,10 +1360,14 @@ mod tests {
         scalar(&mut details, 6, 1);
         assert!(
             trust(&root)
-                .verify_certificate(&sign_details(&root, &details), &server_public, 100)
+                .verify_certificate(
+                    &sign_details(&root, &details),
+                    &MobileStaticKey::from_bytes(server_public),
+                    100
+                )
                 .is_err()
         );
-        assert!(MobileNoiseTrust::new([0; 32]).is_err());
+        assert!(MobileNoiseTrust::new(MobileNoiseRoot::from_bytes([0; 32])).is_err());
     }
 
     /// Independently drives the responder transcript with the generic Noise

@@ -18,7 +18,7 @@ use crate::reporting_token::MESSAGE_SECRET_SIZE;
 /// assert_eq!(secret.into_bytes(), [177; 32]);
 /// # Ok::<(), wacore::types::message_secret::InvalidMessageSecret>(())
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MessageSecret([u8; MESSAGE_SECRET_SIZE]);
 
 /// A secret with an invalid length. Contains only its length, never its bytes.
@@ -65,6 +65,32 @@ impl TryFrom<Vec<u8>> for MessageSecret {
 
     fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
         Self::try_from(bytes.as_slice())
+    }
+}
+
+impl AsRef<[u8]> for MessageSecret {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl zeroize::Zeroize for MessageSecret {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl serde::Serialize for MessageSecret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MessageSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(<[u8; MESSAGE_SECRET_SIZE]>::deserialize(
+            deserializer,
+        )?))
     }
 }
 

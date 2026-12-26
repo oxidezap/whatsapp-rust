@@ -301,15 +301,17 @@ fn de_b64_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: TryFrom<Vec<u8>>,
+    T::Error: std::fmt::Display,
 {
     use base64::engine::{Engine, general_purpose::STANDARD};
     let raw = Option::<String>::deserialize(d)?;
     match raw {
-        Some(s) if !s.is_empty() => Ok(STANDARD
+        Some(s) if !s.is_empty() => STANDARD
             .decode(s)
             .map_err(serde::de::Error::custom)?
             .try_into()
-            .ok()),
+            .map(Some)
+            .map_err(serde::de::Error::custom),
         _ => Ok(None),
     }
 }

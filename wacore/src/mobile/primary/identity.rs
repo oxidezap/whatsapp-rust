@@ -1,4 +1,6 @@
-use crate::types::byte_roles::{DeviceIdentityBytes, SignedKeyIndexBytes};
+use crate::types::byte_roles::{
+    AdvSecretKey, DeviceIdentityBytes, IdentityKeyBytes, SignedKeyIndexBytes,
+};
 use rand::{CryptoRng, Rng};
 use subtle::ConstantTimeEq;
 use wacore_binary::JidExt as _;
@@ -57,7 +59,7 @@ pub fn build_signed_key_index_list<R: Rng + CryptoRng>(
     primary: &KeyPair,
     params: &IdentityParameters<'_>,
     rng: &mut R,
-) -> Result<Vec<u8>, PrimaryLinkError> {
+) -> Result<SignedKeyIndexBytes, PrimaryLinkError> {
     params.validate()?;
     validate_pair(primary)?;
     let mut details = wa::ADVKeyIndexList::default();
@@ -74,13 +76,15 @@ pub fn build_signed_key_index_list<R: Rng + CryptoRng>(
     let mut signed = wa::ADVSignedKeyIndexList::default();
     signed.details = Some(encoded);
     signed.account_signature = Some(signature.to_vec());
-    Ok(waproto::codec::adv_signed_key_index_list_to_vec(&signed))
+    Ok(SignedKeyIndexBytes::from_vec(
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+    ))
 }
 
 pub fn build_signed_companion_identity<R: Rng + CryptoRng>(
     primary: &KeyPair,
-    companion_identity: &[u8; 32],
-    adv_secret: &[u8; 32],
+    companion_identity: &IdentityKeyBytes,
+    adv_secret: &AdvSecretKey,
     params: &IdentityParameters<'_>,
     rng: &mut R,
 ) -> Result<SignedCompanionIdentity, PrimaryLinkError> {
@@ -89,7 +93,7 @@ pub fn build_signed_companion_identity<R: Rng + CryptoRng>(
     if params.key_index == 0 || !params.valid_indexes.contains(&params.key_index) {
         return Err(PrimaryLinkError::InvalidInput("companion key index"));
     }
-    let companion = PublicKey::from_djb_public_key_bytes(companion_identity)?;
+    let companion = PublicKey::from_djb_public_key_bytes(companion_identity.as_bytes())?;
     let agreement = zeroize::Zeroizing::new(
         primary
             .private_key
@@ -116,16 +120,14 @@ pub fn build_signed_companion_identity<R: Rng + CryptoRng>(
     signed.account_signature = Some(signature.to_vec());
     let encoded = waproto::codec::adv_signed_device_identity_to_vec(&signed);
     let mut wrapped = wa::ADVSignedDeviceIdentityHMAC::default();
-    wrapped.hmac = Some(hmac_sha256_two_part(adv_secret, &encoded, b"").to_vec());
+    wrapped.hmac = Some(hmac_sha256_two_part(adv_secret.as_bytes(), &encoded, b"").to_vec());
     wrapped.details = Some(encoded);
     wrapped.account_type = params.encryption_type();
     Ok(SignedCompanionIdentity {
         device_identity: DeviceIdentityBytes::from_vec(
             waproto::codec::adv_signed_device_identity_hmac_to_vec(&wrapped),
         ),
-        key_index_list: SignedKeyIndexBytes::from_vec(build_signed_key_index_list(
-            primary, params, rng,
-        )?),
+        key_index_list: build_signed_key_index_list(primary, params, rng)?,
     })
 }
 
@@ -150,7 +152,7 @@ pub fn next_companion_key_index(
 /// primary key. A self-consistent certificate cannot introduce another account key.
 pub fn validate_primary_account_identity(
     bytes: &[u8],
-    primary_identity: &[u8; 32],
+    primary_identity: &IdentityKeyBytes,
     own_account: &wacore_binary::Jid,
 ) -> Result<wa::ADVSignedDeviceIdentity, PrimaryLinkError> {
     validate_primary_account_identity_with_profile(
@@ -173,7 +175,7 @@ pub enum PrimarySelfIdentityProfile {
 /// Both profiles retain exact signed detail bytes and pin the registered key.
 pub fn validate_primary_account_identity_with_profile(
     bytes: &[u8],
-    primary_identity: &[u8; 32],
+    primary_identity: &IdentityKeyBytes,
     own_account: &wacore_binary::Jid,
     profile: PrimarySelfIdentityProfile,
 ) -> Result<wa::ADVSignedDeviceIdentity, PrimaryLinkError> {
@@ -197,7 +199,7 @@ pub fn validate_primary_account_identity_with_profile(
         || signed
             .account_signature_key
             .as_deref()
-            .is_none_or(|key| !bool::from(key.ct_eq(primary_identity)))
+            .is_none_or(|key| !bool::from(key.ct_eq(primary_identity.as_bytes() as &[u8])))
     {
         return Err(PrimaryLinkError::Authentication);
     }
@@ -218,7 +220,7 @@ pub fn validate_primary_account_identity_with_profile(
         }
         return Ok(signed);
     }
-    let key = PublicKey::from_djb_public_key_bytes(primary_identity)?;
+    let key = PublicKey::from_djb_public_key_bytes(primary_identity.as_bytes())?;
     let signature: &[u8; 64] = signed
         .account_signature
         .as_deref()
@@ -244,7 +246,7 @@ fn validate_pair(pair: &KeyPair) -> Result<(), PrimaryLinkError> {
 pub fn verify_companion_proof(
     issued: &SignedCompanionIdentity,
     proof: &[u8],
-    companion_identity: &[u8; 32],
+    companion_identity: &IdentityKeyBytes,
     own_accounts: &[wacore_binary::Jid],
     companion_jid: &wacore_binary::Jid,
 ) -> Result<(), PrimaryLinkError> {
@@ -272,13 +274,14 @@ pub fn verify_companion_proof(
     if !bool::from(expected_details.ct_eq(supplied_details)) {
         return Err(PrimaryLinkError::Authentication);
     }
-    let account: &[u8; 32] = signed
-        .account_signature_key
-        .as_deref()
-        .ok_or(PrimaryLinkError::Authentication)?
-        .try_into()
-        .map_err(|_| PrimaryLinkError::Authentication)?;
-    if validate_adv_with_identity_key(proof, companion_identity, Some(account), companion_jid)
+    let account = IdentityKeyBytes::try_from(
+        signed
+            .account_signature_key
+            .as_deref()
+            .ok_or(PrimaryLinkError::Authentication)?,
+    )
+    .map_err(|_| PrimaryLinkError::Authentication)?;
+    if validate_adv_with_identity_key(proof, companion_identity, Some(&account), companion_jid)
         != AdvValidation::Valid
     {
         return Err(PrimaryLinkError::Authentication);

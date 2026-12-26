@@ -122,8 +122,8 @@ impl From<LidPnEntry> for CachedMapping {
                 created_at: entry.created_at,
                 learning_source: entry.learning_source,
                 flags: AtomicU8::new(STATE_UNPERSISTED),
-                lid_hash: [0; 3],
-                phone_hash: [0; 3],
+                lid_hash: LidHash::from_bytes([0; 3]),
+                phone_hash: PhoneHash::from_bytes([0; 3]),
             }
         }
         #[cfg(not(target_pointer_width = "64"))]
@@ -181,18 +181,25 @@ impl CachedMapping {
         Self {
             #[cfg(target_pointer_width = "64")]
             lid_hash: previous_lid
-                .filter(|previous| previous.lid_hash != [0; 3] && previous.lid == entry.lid)
+                .filter(|previous| {
+                    previous.lid_hash != LidHash::from_bytes([0; 3]) && previous.lid == entry.lid
+                })
                 .map_or_else(
-                    || wacore::crypto::contact_notification_hash(&entry.lid),
+                    || LidHash::from_bytes(wacore::crypto::contact_notification_hash(&entry.lid)),
                     |previous| previous.lid_hash,
                 ),
             #[cfg(target_pointer_width = "64")]
             phone_hash: previous_pn
                 .filter(|previous| {
-                    previous.phone_hash != [0; 3] && previous.phone_number == entry.phone_number
+                    previous.phone_hash != PhoneHash::from_bytes([0; 3])
+                        && previous.phone_number == entry.phone_number
                 })
                 .map_or_else(
-                    || wacore::crypto::contact_notification_hash(&entry.phone_number),
+                    || {
+                        PhoneHash::from_bytes(wacore::crypto::contact_notification_hash(
+                            &entry.phone_number,
+                        ))
+                    },
                     |previous| previous.phone_hash,
                 ),
             lid: entry.lid,
@@ -206,8 +213,8 @@ impl CachedMapping {
     fn lid_hash_key(&self) -> u32 {
         #[cfg(target_pointer_width = "64")]
         {
-            if self.lid_hash != [0; 3] {
-                pack_contact_hash(self.lid_hash)
+            if self.lid_hash != LidHash::from_bytes([0; 3]) {
+                pack_contact_hash(self.lid_hash.into_bytes())
             } else {
                 contact_hash_key(&self.lid)
             }
@@ -221,8 +228,8 @@ impl CachedMapping {
     fn phone_hash_key(&self) -> u32 {
         #[cfg(target_pointer_width = "64")]
         {
-            if self.phone_hash != [0; 3] {
-                pack_contact_hash(self.phone_hash)
+            if self.phone_hash != PhoneHash::from_bytes([0; 3]) {
+                pack_contact_hash(self.phone_hash.into_bytes())
             } else {
                 contact_hash_key(&self.phone_number)
             }

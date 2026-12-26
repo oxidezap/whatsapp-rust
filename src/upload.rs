@@ -426,7 +426,7 @@ impl std::fmt::Debug for UploadResponse {
             .field("media_key_timestamp", &self.media_key_timestamp)
             .field(
                 "streaming_sidecar_len",
-                &self.streaming_sidecar.as_ref().map(Vec::len),
+                &self.streaming_sidecar.as_ref().map(|sidecar| sidecar.len()),
             )
             .finish()
     }

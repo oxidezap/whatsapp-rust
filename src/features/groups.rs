@@ -3531,7 +3531,7 @@ impl GroupMetadataGuard<'_> {
     async fn record_retirement_intent(
         &self,
     ) -> Result<Option<GroupRetirementToken>, wacore::store::error::StoreError> {
-        let token: [u8; 16] = rand::random();
+        let token = GroupRetirementToken::from_bytes(rand::random());
         match self
             .client
             .persistence_manager
@@ -8543,7 +8543,7 @@ impl<'a> Groups<'a> {
     pub async fn set_profile_picture(
         &self,
         group_jid: impl Into<Jid>,
-        image_data: Vec<u8>,
+        image_data: wacore::types::byte_roles::ProfilePictureBytes,
     ) -> Result<SetProfilePictureResponse, GroupError> {
         if image_data.is_empty() {
             return Err(GroupError::EmptyPicture);
@@ -8732,7 +8732,10 @@ impl<'a> Groups<'a> {
     }
 
     /// Returns the tc_token if present and not expired.
-    async fn lookup_valid_token(&self, token_key: &str) -> Option<Vec<u8>> {
+    async fn lookup_valid_token(
+        &self,
+        token_key: &str,
+    ) -> Option<wacore::types::byte_roles::TcToken> {
         use wacore::iq::tctoken::is_tc_token_expired_with_at;
         let tc_config = self.client.tc_token_config().await;
         let backend = self.client.persistence_manager.backend();

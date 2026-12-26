@@ -232,9 +232,11 @@ impl GroupCallRelay {
         for token in &mut self.tokens {
             token.zeroize();
         }
+        self.tokens.clear();
         for token in &mut self.auth_tokens {
             token.zeroize();
         }
+        self.auth_tokens.clear();
     }
 }
 

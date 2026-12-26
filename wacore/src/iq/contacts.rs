@@ -307,7 +307,7 @@ impl IqSpec for ProfilePictureSpec {
 
             // tctoken is a child of <picture>, matching WhatsApp Web's mixin merge pattern
             if let Some(token) = &self.tc_token {
-                picture_builder = picture_builder.children([build_tc_token_node(token.as_slice())]);
+                picture_builder = picture_builder.children([build_tc_token_node(token)]);
             }
 
             let query = InfoQuery::get(

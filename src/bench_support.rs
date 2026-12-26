@@ -488,7 +488,7 @@ async fn establish_acknowledged_session(client: &Arc<Client>, peer: &Jid) -> Arc
         None,
         peer_snapshot.signed_pre_key_id.into(),
         peer_snapshot.signed_pre_key.public_key,
-        peer_snapshot.signed_pre_key_signature,
+        peer_snapshot.signed_pre_key_signature.into_bytes(),
         IdentityKey::new(peer_snapshot.identity_key.public_key),
     )
     .expect("companion prekey bundle");

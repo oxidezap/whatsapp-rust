@@ -148,7 +148,7 @@ impl<'a> Polls<'a> {
 
         let selected_hashes: Vec<Vec<u8>> = option_names
             .iter()
-            .map(|name| poll::compute_option_hash(name).to_vec())
+            .map(|name| poll::compute_option_hash(name).as_bytes().to_vec())
             .collect();
 
         let (enc_payload, iv) = poll::encrypt_poll_vote_with_secret(
@@ -394,7 +394,7 @@ impl<'a> Polls<'a> {
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
     ) -> Result<Vec<PollOptionResult>, PollError> {
-        let option_hashes: Vec<([u8; 32], &str)> = poll_options
+        let option_hashes: Vec<(wacore::types::byte_roles::PollOptionHash, &str)> = poll_options
             .iter()
             .map(|name| (poll::compute_option_hash(name), name.as_str()))
             .collect();
@@ -443,7 +443,9 @@ impl<'a> Polls<'a> {
                     let mut selected_indices = Vec::new();
                     for hash in &hashes {
                         if let Ok(arr) = <[u8; 32]>::try_from(hash.as_slice())
-                            && let Some(idx) = option_hashes.iter().position(|(oh, _)| *oh == arr)
+                            && let Some(idx) = option_hashes
+                                .iter()
+                                .position(|(oh, _)| oh.as_bytes() == &arr)
                             && seen_option_gen[idx] != vote_gen
                         {
                             seen_option_gen[idx] = vote_gen;

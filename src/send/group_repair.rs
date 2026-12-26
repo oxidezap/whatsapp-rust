@@ -482,7 +482,7 @@ impl Client {
             .filter(|_| scheduled.is_none())
             .map(|secret| {
                 let mut proto_ = waproto::whatsapp::MessageContextInfo::default();
-                proto_.message_secret = Some(secret.to_vec());
+                proto_.message_secret = Some(secret.as_bytes().to_vec());
                 proto_.reporting_token_version =
                     Some(wacore::reporting_token::REPORTING_TOKEN_VERSION);
                 proto_
@@ -591,7 +591,7 @@ impl Client {
         )? {
             children.push(
                 wacore_binary::builder::NodeBuilder::new("device-identity")
-                    .bytes(identity)
+                    .bytes(identity.into_vec())
                     .build(),
             );
         }

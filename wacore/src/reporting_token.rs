@@ -29,6 +29,8 @@ use wacore_binary::builder::NodeBuilder;
 use waproto::protobuf::RECURSION_LIMIT;
 use waproto::whatsapp as wa;
 
+use crate::types::message_secret::MessageSecret;
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReportingTokenError {
@@ -410,12 +412,12 @@ static REPORTING_TOKEN_EXTRACT_HMAC: LazyLock<Hmac<Sha256>> =
     LazyLock::new(|| Hmac::<Sha256>::new_from_slice(&[0u8; 32]).expect("32-byte HMAC key"));
 
 /// Generate a random message secret (32 bytes)
-pub fn generate_message_secret() -> [u8; MESSAGE_SECRET_SIZE] {
+pub fn generate_message_secret() -> MessageSecret {
     use rand::RngExt;
     // Pull straight from the thread RNG (an auto-reseeding CSPRNG) rather than
     // seeding a fresh StdRng per call; the discarded per-send ChaCha reseed
     // showed up as ~16% of the small-message send-token cost in the flamegraph.
-    rand::rng().random()
+    MessageSecret::from_bytes(rand::rng().random())
 }
 
 /// Build the HKDF info bytes for reporting token key derivation.
@@ -893,7 +895,7 @@ fn calculate_reporting_token_over_pieces(
 #[derive(Debug, Clone)]
 pub struct ReportingTokenResult {
     /// The message secret (to be stored in MessageContextInfo)
-    pub message_secret: [u8; MESSAGE_SECRET_SIZE],
+    pub message_secret: MessageSecret,
     /// The reporting token (16 bytes binary)
     pub reporting_token: ReportingToken,
     /// The reporting token version
@@ -947,19 +949,19 @@ pub fn generate_reporting_token_from_encoded(
     }
     let pieces = collect_reporting_token_pieces(encoded_message, REPORTING_FIELDS)?;
 
-    let message_secret: [u8; MESSAGE_SECRET_SIZE] = if let Some(secret) = existing_secret {
+    let message_secret: MessageSecret = if let Some(secret) = existing_secret {
         if secret.len() != MESSAGE_SECRET_SIZE {
             log::warn!("Invalid existing secret size, generating new one");
             generate_message_secret()
         } else {
-            secret.try_into().ok()?
+            MessageSecret::try_from(secret).ok()?
         }
     } else {
         generate_message_secret()
     };
 
     let key =
-        derive_reporting_token_key_for_jids(&message_secret, stanza_id, sender_jid, remote_jid)
+        derive_reporting_token_key_for_jids(message_secret.as_bytes(), stanza_id, sender_jid, remote_jid)
             .ok()?;
 
     let token = calculate_reporting_token_over_pieces(&key, encoded_message, &pieces)?;
@@ -996,11 +998,11 @@ pub fn build_reporting_node(result: &ReportingTokenResult) -> Node {
 /// Prepare a message with MessageContextInfo containing the message secret.
 pub fn prepare_message_with_context(
     message: &wa::Message,
-    message_secret: &[u8; MESSAGE_SECRET_SIZE],
+    message_secret: &MessageSecret,
 ) -> wa::Message {
     let mut new_message = message.clone();
     let mut context_info = new_message.message_context_info.take().unwrap_or_default();
-    context_info.message_secret = Some(message_secret.to_vec());
+    context_info.message_secret = Some(message_secret.as_bytes().to_vec());
     context_info.reporting_token_version = Some(REPORTING_TOKEN_VERSION);
     new_message.message_context_info = waproto::protobuf::MessageField::some(context_info);
     new_message
@@ -1014,7 +1016,7 @@ pub fn prepare_message_with_context(
 pub fn reporting_context_info(result: &ReportingTokenResult) -> wa::MessageContextInfo {
     {
         let mut proto = wa::MessageContextInfo::default();
-        proto.message_secret = Some(result.message_secret.to_vec());
+        proto.message_secret = Some(result.message_secret.as_bytes().to_vec());
         proto.reporting_token_version = Some(REPORTING_TOKEN_VERSION);
         proto
     }

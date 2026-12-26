@@ -658,7 +658,7 @@ impl UsyncProtocol {
             Self::Status => user
                 .tc_token
                 .as_ref()
-                .map(|token| build_tc_token_node(token.as_slice())),
+                .map(|token| build_tc_token_node(token)),
             Self::Lid => user.known_lid.as_ref().map(|lid| {
                 NodeBuilder::new(UsyncProtocolKind::Lid.as_str())
                     .attr(ATTR_JID, lid)

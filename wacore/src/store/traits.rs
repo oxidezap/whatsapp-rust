@@ -22,10 +22,6 @@ use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::Jid;
 use waproto::whatsapp::ADVEncryptionType;
 
-/// Inline protocol-sized message secret. The array makes invalid lengths
-/// unrepresentable without a heap allocation or pointer indirection per row.
-pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
-
 /// A stored Kyber (ML-KEM-1024) prekey of this device.
 ///
 /// `record` is a serialized `KyberPreKeyRecord`: the 64-byte decapsulation
@@ -281,7 +277,7 @@ pub struct MsgSecretEntry {
     /// Message identifier. `Arc<str>` keeps entry clones used by buffered
     /// persistence cheap without changing the serialized representation.
     pub msg_id: Arc<str>,
-    pub secret: MessageSecretBytes,
+    pub secret: MessageSecret,
     /// Absolute unix-seconds retention deadline. `0` means never expire.
     /// Computed by the caller from the parent message's event time plus a
     /// per-add-on-kind horizon (see `MsgSecretRetention`). The store prunes
@@ -318,7 +314,7 @@ impl MsgSecretEntry {
         chat: &Jid,
         sender: &Jid,
         msg_id: &str,
-        secret: MessageSecretBytes,
+        secret: MessageSecret,
         expires_at: i64,
         message_ts: i64,
     ) -> Self {
@@ -1750,7 +1746,7 @@ pub trait ProtocolStore: Send + Sync {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &TcToken,
         token_timestamp: i64,
     ) -> Result<()>;
 
@@ -2351,7 +2347,7 @@ pub trait MsgSecretStore: Send + Sync {
         chat: &str,
         sender: &str,
         msg_id: &str,
-        secret: &[u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+        secret: &MessageSecret,
     ) -> Result<()> {
         self.put_msg_secrets(vec![MsgSecretEntry {
             chat: Arc::from(chat),

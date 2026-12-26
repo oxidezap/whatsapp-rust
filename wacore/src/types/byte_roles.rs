@@ -605,6 +605,108 @@ vec_role!(
     redacted
 );
 
+fixed_role!(
+    /// SHA-256 of a prepared external-history payload, binding the retained
+    /// upload descriptor to the exact history bytes. Distinct from the
+    /// message and media-key hashes stored beside it in the bootstrap journal.
+    HistoryPayloadHash,
+    32,
+    debug
+);
+
+fixed_role!(
+    /// SHA-256 fingerprint of a history media key. Distinct from
+    /// [`HistoryPayloadHash`] and [`BootstrapMessageHash`].
+    MediaKeyFingerprint,
+    32,
+    debug
+);
+
+fixed_role!(
+    /// SHA-256 of a bootstrap protocol message (history or app-state share).
+    /// Distinct from [`HistoryPayloadHash`] and [`MediaKeyFingerprint`].
+    BootstrapMessageHash,
+    32,
+    debug
+);
+
+fixed_role!(
+    /// Pair-device PEM key material. Distinct from the ADV secret and
+    /// companion Noise key it is derived beside.
+    PairDevicePemKey,
+    32,
+    redacted
+);
+
+fixed_role!(
+    /// Mobile registration server public key (trust anchor). Distinct from
+    /// [`MobileNoiseRoot`], which it is configured beside.
+    MobileRegistrationKey,
+    32,
+    debug
+);
+
+fixed_role!(
+    /// Mobile Noise certificate root public key. Distinct from
+    /// [`MobileRegistrationKey`], which it is configured beside.
+    MobileNoiseRoot,
+    32,
+    debug
+);
+
+fixed_role!(
+    /// Registration experience identifier. Distinct from the identity/noise
+    /// public keys it is submitted beside.
+    ExperienceId,
+    16,
+    debug
+);
+
+fixed_role!(
+    /// Digest binding a registration driver context to its profile/material.
+    /// Distinct from [`EnvironmentHash`] and [`MobileIdentityHash`].
+    RegistrationProfileFingerprint,
+    32,
+    debug
+);
+
+vec_role!(
+    /// Registration CAPTCHA image bytes. Distinct from [`CaptchaAudio`],
+    /// which it is delivered beside.
+    CaptchaImage,
+    debug
+);
+
+vec_role!(
+    /// Registration CAPTCHA audio bytes. Distinct from [`CaptchaImage`],
+    /// which it is delivered beside.
+    CaptchaAudio,
+    debug
+);
+
+vec_role!(
+    /// Encoded Noise client-finish handshake message. Distinct from the
+    /// server-hello bytes it answers.
+    NoiseClientFinish,
+    redacted
+);
+
+fixed_role!(
+    /// Pair-code wrapped ephemeral public key: salt, IV and ciphertext.
+    /// Distinct from the unwrapped ephemeral key it carries.
+    WrappedEphemeralKey,
+    80,
+    redacted
+);
+
+fixed_role!(
+    /// Digest binding a registration attempt token to its run, environment
+    /// and identity. Distinct from the persisted registration context blob.
+    RegistrationAttemptContext,
+    32,
+    debug
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,9 +724,10 @@ mod tests {
         assert_eq!(legacy, key);
 
         let sig = SignedPreKeySignature::from_bytes([9; 64]);
+        let legacy_json = format!("[{}]", ["9"; 64].join(","));
+        assert_eq!(serde_json::to_string(&sig).expect("serialize"), legacy_json);
         let legacy: SignedPreKeySignature =
-            serde_json::from_str(&serde_json::to_string(&[9u8; 64]).expect("raw"))
-                .expect("legacy 64-byte array decodes");
+            serde_json::from_str(&legacy_json).expect("legacy 64-byte array decodes");
         assert_eq!(legacy, sig);
     }
 

@@ -352,7 +352,7 @@ pub(crate) mod tests {
         async fn store_received_tc_token(
             &self,
             jid: &str,
-            token: &[u8],
+            token: &wacore::types::byte_roles::TcToken,
             token_timestamp: i64,
         ) -> StoreResult<()> {
             self.token_store

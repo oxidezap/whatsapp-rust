@@ -215,7 +215,7 @@ impl<'a> Signal<'a> {
         let base_key = session.alice_base_key()?;
         let registration_id = session.remote_registration_id()?;
         Ok(Some(SignalSessionInfo {
-            base_key: base_key.to_vec(),
+            base_key: SignalBaseKey::from_vec(base_key.to_vec()),
             registration_id,
         }))
     }

@@ -336,7 +336,7 @@ impl HistorySecretSeedCollector {
         };
 
         let secret = match <&[u8; HISTORY_MSG_SECRET_SIZE]>::try_from(record.secret) {
-            Ok(secret) => *secret,
+            Ok(secret) => wacore::store::traits::MessageSecret::from_bytes(*secret),
             Err(_) => return,
         };
         let chat_id = Arc::clone(chat_non_ad_id);
@@ -1364,7 +1364,7 @@ impl Client {
             .persist_tc_token_owned(
                 jid.clone(),
                 Some((
-                    candidate.tc_token.into_vec(),
+                    wacore::types::byte_roles::TcToken::from_vec(candidate.tc_token.into_vec()),
                     candidate.tc_token_timestamp as i64,
                 )),
                 candidate

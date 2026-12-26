@@ -4,7 +4,7 @@
 //! the backend opens, deriving our participant SSRC and selecting the endpoint, token and integrity
 //! key. It is pure, so the whole media-config build is offline testable, and it lives on the
 //! control plane so the facade can build a spec without the engine.
-use crate::types::byte_roles::{CallKey, VoipIntegrityKey};
+use crate::types::byte_roles::CallKey;
 
 use super::relay_parse::{
     RelayData, get_media_relay_endpoint, get_primary_ipv4_address, select_auth_token,

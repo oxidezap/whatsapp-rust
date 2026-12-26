@@ -128,7 +128,11 @@ impl<'a> ChatThemes<'a> {
         .validate()?;
         let upload = self
             .client
-            .upload(image, MediaType::ChatWallpaperImage, UploadOptions::new())
+            .upload(
+                image.into_vec(),
+                MediaType::ChatWallpaperImage,
+                UploadOptions::new(),
+            )
             .await?;
         let theme = ChatTheme::new(
             color_scheme_id,

@@ -9,6 +9,10 @@ use super::{
     header_value,
 };
 use crate::mobile::RegistrationConsentRequirement;
+use crate::types::byte_roles::{
+    ExperienceId, IdentityKeyBytes, MobileRegistrationKey, MobileStaticKey,
+    RegistrationProfileFingerprint, SignedPreKeyPublicKey, SignedPreKeySignature,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, crate::WireEnum)]
 pub enum VerificationMethod {
@@ -215,13 +219,13 @@ impl RegistrationHeaderProfile {
 
 /// Signal/Noise public registration identity. All key sizes are checked by type.
 pub struct RegistrationIdentityFields<'a> {
-    pub noise_public_key: &'a [u8; 32],
+    pub noise_public_key: &'a MobileStaticKey,
     pub registration_id: u32,
-    pub identity_public_key: &'a [u8; 32],
+    pub identity_public_key: &'a IdentityKeyBytes,
     pub signed_prekey_id: u32,
-    pub signed_prekey_public: &'a [u8; 32],
-    pub signed_prekey_signature: &'a [u8; 64],
-    pub experience_id: &'a [u8; 16],
+    pub signed_prekey_public: &'a SignedPreKeyPublicKey,
+    pub signed_prekey_signature: &'a SignedPreKeySignature,
+    pub experience_id: &'a ExperienceId,
     pub identity_id: &'a [u8],
 }
 
@@ -303,19 +307,21 @@ impl<'a> RegistrationRequestBuilder<'a> {
         let identity = &self.common.identity;
         identity.registration_id == device.registration_id
             && identity.signed_prekey_id == device.signed_pre_key_id
-            && identity.noise_public_key.as_slice()
+            && identity.noise_public_key.as_bytes()
                 == device.noise_key.public_key.public_key_bytes()
-            && identity.identity_public_key.as_slice()
+            && identity.identity_public_key.as_bytes()
                 == device.identity_key.public_key.public_key_bytes()
-            && identity.signed_prekey_public.as_slice()
+            && identity.signed_prekey_public.as_bytes() as &[u8]
                 == device.signed_pre_key.public_key.public_key_bytes()
-            && identity.signed_prekey_signature == device.signed_pre_key_signature.as_bytes()
+            && identity.signed_prekey_signature == &device.signed_pre_key_signature
     }
 
     /// Domain-separated, length-delimited immutable profile/material binding.
     /// OTPs, PINs, request tokens and per-attempt extras are deliberately excluded.
     /// The returned digest does not authorize untrusted storage or expose secrets.
-    pub fn context_fingerprint(&self) -> Result<[u8; 32], RegistrationWireError> {
+    pub fn context_fingerprint(
+        &self,
+    ) -> Result<RegistrationProfileFingerprint, RegistrationWireError> {
         let mut hash = Sha256::new();
         hash.update(b"whatsapp-rust/mobile-registration-context/v1");
         fn field(hash: &mut Sha256, bytes: &[u8]) {
@@ -365,17 +371,19 @@ impl<'a> RegistrationRequestBuilder<'a> {
         hash.update(identity.registration_id.to_be_bytes());
         hash.update(identity.signed_prekey_id.to_be_bytes());
         for value in [
-            identity.noise_public_key.as_slice(),
-            identity.identity_public_key.as_slice(),
-            identity.signed_prekey_public.as_slice(),
-            identity.signed_prekey_signature.as_slice(),
-            identity.experience_id.as_slice(),
+            identity.noise_public_key.as_bytes() as &[u8],
+            identity.identity_public_key.as_bytes() as &[u8],
+            identity.signed_prekey_public.as_bytes() as &[u8],
+            identity.signed_prekey_signature.as_bytes() as &[u8],
+            identity.experience_id.as_bytes() as &[u8],
             identity.identity_id,
         ] {
             field(&mut hash, value);
         }
         field(&mut hash, c.platform_fields.encode(&[])?.as_bytes());
-        Ok(hash.finalize().into())
+        Ok(RegistrationProfileFingerprint::from_bytes(
+            hash.finalize().into(),
+        ))
     }
     pub fn new(
         profile: &'a RegistrationHeaderProfile,
@@ -562,7 +570,7 @@ impl<'a> RegistrationRequestBuilder<'a> {
         form.push_wire("lg", c.language)?;
         form.push_wire("lc", c.locale_country)?;
         let padding = self.encoding.signal_padding;
-        form.push_base64("authkey", c.identity.noise_public_key, padding)?;
+        form.push_base64("authkey", c.identity.noise_public_key.as_bytes(), padding)?;
         if let Some(cert) = c.business_certificate {
             form.push_wire("vname", cert)?;
         }
@@ -572,21 +580,33 @@ impl<'a> RegistrationRequestBuilder<'a> {
             padding,
         )?;
         form.push_base64("e_keytype", &[5], padding)?;
-        form.push_base64("e_ident", c.identity.identity_public_key, padding)?;
+        form.push_base64(
+            "e_ident",
+            c.identity.identity_public_key.as_bytes(),
+            padding,
+        )?;
         form.push_base64(
             "e_skey_id",
             &c.identity.signed_prekey_id.to_be_bytes()[1..],
             padding,
         )?;
-        form.push_base64("e_skey_val", c.identity.signed_prekey_public, padding)?;
-        form.push_base64("e_skey_sig", c.identity.signed_prekey_signature, padding)?;
+        form.push_base64(
+            "e_skey_val",
+            c.identity.signed_prekey_public.as_bytes(),
+            padding,
+        )?;
+        form.push_base64(
+            "e_skey_sig",
+            c.identity.signed_prekey_signature.as_bytes(),
+            padding,
+        )?;
         let fdid = if self.profile.platform.is_android() {
             c.family_device_id.to_ascii_lowercase()
         } else {
             c.family_device_id.to_ascii_uppercase()
         };
         form.push_wire("fdid", &fdid)?;
-        form.push_base64("expid", c.identity.experience_id, padding)?;
+        form.push_base64("expid", c.identity.experience_id.as_bytes(), padding)?;
         form.push_percent_bytes("id", c.identity.identity_id)?;
         form.push_wire("access_session_id", c.access_session_id)?;
         if include_token {
@@ -678,7 +698,7 @@ impl RegistrationRequest {
     pub fn seal(
         self,
         key: EphemeralRegistrationKey,
-        server_public_key: &[u8; 32],
+        server_public_key: &MobileRegistrationKey,
     ) -> Result<SealedRegistrationRequest, RegistrationWireError> {
         let envelope = key.seal(server_public_key, self.plaintext.as_bytes())?;
         Ok(SealedRegistrationRequest {
@@ -748,7 +768,7 @@ pub struct RegistrationMaterial {
     profile: RegistrationHeaderProfile,
     encoding: RegistrationEncoding,
     platform_fields: RegistrationForm,
-    signature: [u8; 64],
+    signature: SignedPreKeySignature,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -788,13 +808,13 @@ struct MaterialSnapshot {
     access_session_id: String,
     registration_token: Option<String>,
     business_certificate: Option<String>,
-    noise_public_key: [u8; 32],
+    noise_public_key: MobileStaticKey,
     registration_id: u32,
-    identity_public_key: [u8; 32],
+    identity_public_key: IdentityKeyBytes,
     signed_prekey_id: u32,
-    signed_prekey_public: [u8; 32],
-    signed_prekey_signature: Vec<u8>,
-    experience_id: [u8; 16],
+    signed_prekey_public: SignedPreKeyPublicKey,
+    signed_prekey_signature: SignedPreKeySignature,
+    experience_id: ExperienceId,
     identity_id: Vec<u8>,
     platform_fields: Vec<(String, String)>,
 }
@@ -889,7 +909,7 @@ impl RegistrationMaterial {
             identity_public_key: *i.identity_public_key,
             signed_prekey_id: i.signed_prekey_id,
             signed_prekey_public: *i.signed_prekey_public,
-            signed_prekey_signature: i.signed_prekey_signature.to_vec(),
+            signed_prekey_signature: *i.signed_prekey_signature,
             experience_id: *i.experience_id,
             identity_id: i.identity_id.to_vec(),
             platform_fields,
@@ -957,11 +977,7 @@ impl RegistrationMaterial {
         for (name, value) in &snapshot.platform_fields {
             platform_fields.push_wire(name, value)?;
         }
-        let signature = snapshot
-            .signed_prekey_signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| RegistrationWireError::InvalidField("material signature"))?;
+        let signature = snapshot.signed_prekey_signature;
         let material = Self {
             snapshot,
             profile,
@@ -1154,6 +1170,11 @@ impl SealedRegistrationRequest {
 mod tests {
     use super::*;
     const UUID: &str = "12345678-1234-1234-1234-123456789abc";
+    static NOISE: MobileStaticKey = MobileStaticKey::from_bytes([1; 32]);
+    static IDENTITY: IdentityKeyBytes = IdentityKeyBytes::from_bytes([2; 32]);
+    static PREKEY: SignedPreKeyPublicKey = SignedPreKeyPublicKey::from_bytes([3; 32]);
+    static SIGNATURE: SignedPreKeySignature = SignedPreKeySignature::from_bytes([4; 64]);
+    static EXPERIENCE: ExperienceId = ExperienceId::from_bytes([5; 16]);
     fn profile(
         additional: Vec<(String, String)>,
     ) -> Result<RegistrationHeaderProfile, RegistrationWireError> {
@@ -1179,13 +1200,13 @@ mod tests {
             business_certificate: None,
             platform_fields: fields,
             identity: RegistrationIdentityFields {
-                noise_public_key: &[1; 32],
+                noise_public_key: &NOISE,
                 registration_id: 1,
-                identity_public_key: &[2; 32],
+                identity_public_key: &IDENTITY,
                 signed_prekey_id: 7,
-                signed_prekey_public: &[3; 32],
-                signed_prekey_signature: &[4; 64],
-                experience_id: &[5; 16],
+                signed_prekey_public: &PREKEY,
+                signed_prekey_signature: &SIGNATURE,
+                experience_id: &EXPERIENCE,
                 identity_id: &[0, 255],
             },
         }
@@ -1239,7 +1260,10 @@ mod tests {
                 .any(|part| part.starts_with("code=") || part.starts_with("token="))
         );
         let sealed = request
-            .seal(EphemeralRegistrationKey::from_bytes([7; 32]), &[9; 32])
+            .seal(
+                EphemeralRegistrationKey::from_bytes([7; 32]),
+                &MobileRegistrationKey::from_bytes([9; 32]),
+            )
             .unwrap();
         assert!(sealed.query().is_none());
 
@@ -1336,8 +1360,9 @@ mod tests {
         let encoding = encoding();
         let builder =
             RegistrationRequestBuilder::new(&profile, &encoding, common(&fields)).unwrap();
-        let mut peer = [0; 32];
-        peer[0] = 9;
+        let mut peer_bytes = [0; 32];
+        peer_bytes[0] = 9;
+        let peer = MobileRegistrationKey::from_bytes(peer_bytes);
         let request = builder
             .submit_code("12-3 456", Some(UUID), &fields)
             .unwrap();
@@ -1417,8 +1442,9 @@ mod tests {
                 .plaintext()
                 .contains("token=synthetic%2Btoken%2F%3D")
         );
-        let mut peer = [0; 32];
-        peer[0] = 9;
+        let mut peer_bytes = [0; 32];
+        peer_bytes[0] = 9;
+        let peer = MobileRegistrationKey::from_bytes(peer_bytes);
         let result = request
             .seal(EphemeralRegistrationKey::from_bytes([9; 32]), &peer)
             .unwrap()

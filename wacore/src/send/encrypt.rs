@@ -285,7 +285,7 @@ pub fn needs_device_identity_for_role(
     includes_prekey: bool,
     account: Option<&wa::ADVSignedDeviceIdentity>,
     role: SenderIdentityRole,
-) -> Result<Option<Vec<u8>>, DeviceIdentityError> {
+) -> Result<Option<crate::types::byte_roles::DeviceIdentityBytes>, DeviceIdentityError> {
     role.validate()?;
     if !includes_prekey {
         return Ok(None);
@@ -293,11 +293,17 @@ pub fn needs_device_identity_for_role(
     match role {
         SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::Omit) => Ok(None),
         SenderIdentityRole::MobilePrimary(PrimaryDeviceIdentityPolicy::AttachWhenAvailable) => {
-            Ok(account.map(waproto::codec::adv_signed_device_identity_to_vec))
+            Ok(account.map(|account| {
+                crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                    waproto::codec::adv_signed_device_identity_to_vec(account),
+                )
+            }))
         }
         SenderIdentityRole::Companion => {
             let acc = account.ok_or(DeviceIdentityError::MissingAccount)?;
-            Ok(Some(waproto::codec::adv_signed_device_identity_to_vec(acc)))
+            Ok(Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                waproto::codec::adv_signed_device_identity_to_vec(acc),
+            )))
         }
         SenderIdentityRole::Unknown => unreachable!("validated above"),
     }
@@ -313,7 +319,7 @@ pub fn needs_device_identity_for_role(
 pub fn needs_device_identity(
     includes_prekey: bool,
     account: Option<&wa::ADVSignedDeviceIdentity>,
-) -> Result<Option<Vec<u8>>, DeviceIdentityError> {
+) -> Result<Option<crate::types::byte_roles::DeviceIdentityBytes>, DeviceIdentityError> {
     needs_device_identity_for_role(includes_prekey, account, SenderIdentityRole::Companion)
 }
 

@@ -660,13 +660,13 @@ impl Device {
         }
     }
 
-    pub fn mobile_identity_hash(&self) -> [u8; 32] {
+    pub fn mobile_identity_hash(&self) -> crate::types::byte_roles::MobileIdentityHash {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"whatsapp-rust/mobile-registration-identity/v1");
         hash.update(self.identity_key.public_key.public_key_bytes());
         hash.update(self.noise_key.public_key.public_key_bytes());
-        hash.finalize().into()
+        crate::types::byte_roles::MobileIdentityHash::from_bytes(hash.finalize().into())
     }
 
     /// Validate imported mobile key material and identity binding.

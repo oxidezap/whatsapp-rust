@@ -59,7 +59,10 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         enc_type: EncType,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, CallError>;
-    async fn read_token(&self, peer: &Jid) -> Result<Option<Vec<u8>>, CallError>;
+    async fn read_token(
+        &self,
+        peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError>;
     async fn issue_token(&self, peer: &Jid);
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.

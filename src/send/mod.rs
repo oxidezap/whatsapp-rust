@@ -642,7 +642,7 @@ enum MarkingOwnership {
 struct SendBranchOutput {
     node: wacore::session_engine::publication::PreparedSignal<Node>,
     /// Generated `MessageContextInfo.message_secret`, persisted after send_node.
-    msg_secret: Option<[u8; 32]>,
+    msg_secret: Option<wacore::types::message_secret::MessageSecret>,
     /// Group sends: the identity (LID or PN) the secret must be keyed under,
     /// matching what `<meta target_sender_jid>` echoes back.
     group_sender_identity: Option<Jid>,
@@ -5320,8 +5320,8 @@ impl Client {
                     .map_err(|_| SendInternalError::ProvenPeerSessionInvalidIdentity)?
                     .ok_or(SendInternalError::ProvenPeerSessionMissingRemoteIdentity)?;
                 // Both comparisons bind public identity keys to the confirmed peer.
-                if cached.as_ref() != expected.as_slice()
-                    || remote.public_key().public_key_bytes() != expected.as_slice()
+                if cached.as_ref() != expected.as_bytes() as &[u8]
+                    || remote.public_key().public_key_bytes() != expected.as_bytes()
                 {
                     return Err(SendInternalError::PeerIdentityChangedAfterProof.into());
                 }
@@ -5360,7 +5360,7 @@ impl Client {
         } = request;
         let topology_generation = self.device_topology.current();
         // Every arm of the prepare match below assigns these four.
-        let outbound_msg_secret: Option<[u8; 32]>;
+        let outbound_msg_secret: Option<wacore::types::message_secret::MessageSecret>;
         let outbound_group_sender_identity: Option<Jid>;
         let skdm_update: Option<Box<SkdmUpdate>>;
         // A group stanza carries a phash on every send, and the server answers
@@ -6317,8 +6317,11 @@ impl Client {
                     .as_deref()
                     .is_none_or(|s| s.len() != wacore::reporting_token::MESSAGE_SECRET_SIZE)
                 {
-                    mci.message_secret =
-                        Some(wacore::reporting_token::generate_message_secret().to_vec());
+                    mci.message_secret = Some(
+                        wacore::reporting_token::generate_message_secret()
+                            .as_bytes()
+                            .to_vec(),
+                    );
                 }
                 if mci.bot_metadata.is_unset() {
                     let mut meta = wa::BotMetadata::default();
@@ -6799,7 +6802,7 @@ impl Client {
         chat: &Jid,
         sender: &Jid,
         msg_id: &str,
-        secret: &[u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+        secret: &wacore::types::message_secret::MessageSecret,
         class: wacore::msg_secret::RetentionClass,
         sent_at: SendInstant,
     ) {
@@ -6855,7 +6858,7 @@ impl Client {
         msg_id: &str,
         message: &wa::Message,
         pre_encoded: Option<&[u8]>,
-    ) -> Result<Vec<u8>, SendError> {
+    ) -> Result<wacore::types::byte_roles::RecipientPlaintext, SendError> {
         let first = self
             .encrypt_wasa_message(bot, msg_id, message, pre_encoded)
             .await;
@@ -6909,7 +6912,7 @@ impl Client {
         msg_id: &str,
         message: &wa::Message,
         pre_encoded: Option<&[u8]>,
-    ) -> Result<Vec<u8>, SendError> {
+    ) -> Result<wacore::types::byte_roles::RecipientPlaintext, SendError> {
         let bot_non_ad = bot.to_non_ad();
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
@@ -6950,7 +6953,9 @@ impl Client {
 
         let mut out = wa::Message::default();
         out.secret_encrypted_message = waproto::protobuf::MessageField::some(secret_msg);
-        Ok(waproto::codec::message_to_vec(&out))
+        Ok(wacore::types::byte_roles::RecipientPlaintext::from_vec(
+            waproto::codec::message_to_vec(&out),
+        ))
     }
 
     /// Sorted, deduplicated session lock keys (deadlock-free order).

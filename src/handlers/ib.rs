@@ -119,7 +119,10 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                             client_clone
                                 .persistence_manager
                                 .modify_device(|device| {
-                                    device.edge_routing_info = Some(routing_bytes);
+                                    device.edge_routing_info =
+                                        Some(wacore::types::byte_roles::EdgeRoutingInfo::from_vec(
+                                            routing_bytes,
+                                        ));
                                 })
                                 .await;
                         }))
@@ -128,20 +131,18 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
             }
             InfoBulletinType::OfflinePreview => {
                 let mut attrs = child.attrs();
-                let total = attrs.optional_u64("count").unwrap_or(0) as i32;
-                let app_data_changes = attrs.optional_u64("appdata").unwrap_or(0) as i32;
-                let messages = attrs.optional_u64("message").unwrap_or(0) as i32;
-                let notifications = attrs.optional_u64("notification").unwrap_or(0) as i32;
-                let receipts = attrs.optional_u64("receipt").unwrap_or(0) as i32;
-                let calls = attrs.optional_u64("call").unwrap_or(0) as i32;
-                let statuses = attrs.optional_u64("status").unwrap_or(0) as i32;
-
+                let total = attrs.count_i32("count");
+                let app_data_changes = attrs.count_i32("appdata");
+                let messages = attrs.count_i32("message");
+                let notifications = attrs.count_i32("notification");
+                let receipts = attrs.count_i32("receipt");
+                let calls = attrs.count_i32("call");
+                let statuses = attrs.count_i32("status");
                 debug!(
                     target: "Client/OfflineSync",
                     "Offline preview: {} total ({} messages, {} statuses, {} notifications, {} receipts, {} calls, {} app data changes)",
                     total, messages, statuses, notifications, receipts, calls, app_data_changes,
                 );
-
                 client.core.event_bus.dispatch(Event::OfflineSyncPreview(
                     OfflineSyncPreview::builder()
                         .total(total)
@@ -153,7 +154,6 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                         .statuses(statuses)
                         .build(),
                 ));
-
                 // Drive pull-based delivery: without this the server stops
                 // after the ~5-stanza primer and the rest of the backlog is
                 // never delivered (`WAWebOfflineHandler`). The claim binds
@@ -169,7 +169,7 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
             }
             InfoBulletinType::Offline => {
                 let mut attrs = child.attrs();
-                let count = attrs.optional_u64("count").unwrap_or(0) as i32;
+                let count = attrs.count_i32("count");
 
                 debug!(target: "Client/OfflineSync", "Offline sync completed, received {} items", count);
                 client.complete_offline_sync(count).await;
@@ -696,6 +696,9 @@ async fn handle_client_expiration(client: &Arc<Client>, child: &wacore_binary::N
         .dispatch(Event::ClientExpirationChanged(event));
 }
 
+#[cfg(test)]
+#[path = "ib/offline_count_tests.rs"]
+mod offline_count_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

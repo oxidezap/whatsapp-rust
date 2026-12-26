@@ -34,6 +34,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::proto_helpers::MessageExt;
+use crate::types::message_secret::MessageSecret;
 use waproto::whatsapp as wa;
 
 /// How the core manages `messageSecret` persistence.
@@ -257,7 +258,12 @@ pub fn within_seed_horizon(
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 pub trait OriginalMessageResolver: Send + Sync {
-    async fn resolve_msg_secret(&self, chat: &str, sender: &str, msg_id: &str) -> Option<[u8; 32]>;
+    async fn resolve_msg_secret(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Option<MessageSecret>;
 
     /// Metadata-carrying variant of [`Self::resolve_msg_secret`].
     ///
@@ -287,7 +293,12 @@ pub trait OriginalMessageResolver: Send + Sync {
 #[cfg(target_arch = "wasm32")]
 #[async_trait(?Send)]
 pub trait OriginalMessageResolver {
-    async fn resolve_msg_secret(&self, chat: &str, sender: &str, msg_id: &str) -> Option<[u8; 32]>;
+    async fn resolve_msg_secret(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Option<MessageSecret>;
 
     /// See the native trait's [`OriginalMessageResolver::resolve_msg_secret_with_metadata`].
     async fn resolve_msg_secret_with_metadata(
@@ -307,7 +318,7 @@ pub trait OriginalMessageResolver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedMessageSecret {
     /// The 32-byte `messageSecret` of the parent message.
-    pub secret: [u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+    pub secret: MessageSecret,
     /// Parent message event time (unix seconds), or `None` when the app does
     /// not track it. `Some` enables the edit-processing window check; `None`
     /// leaves it unenforced, the historical behaviour.
@@ -316,9 +327,7 @@ pub struct ResolvedMessageSecret {
 
 impl ResolvedMessageSecret {
     /// A secret with no known parent timestamp: the edit window is not checked.
-    pub const fn without_timestamp(
-        secret: [u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
-    ) -> Self {
+    pub const fn without_timestamp(secret: MessageSecret) -> Self {
         Self {
             secret,
             message_ts: None,
@@ -349,8 +358,8 @@ mod tests {
         struct Legacy;
         #[async_trait]
         impl OriginalMessageResolver for Legacy {
-            async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<[u8; 32]> {
-                Some([0x11; 32])
+            async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<MessageSecret> {
+                Some(MessageSecret::from_bytes([0x11; 32]))
             }
         }
 
@@ -358,7 +367,7 @@ mod tests {
             .resolve_msg_secret_with_metadata("c", "s", "m")
             .await
             .expect("the legacy secret must surface");
-        assert_eq!(got.secret, [0x11; 32]);
+        assert_eq!(got.secret, MessageSecret::from_bytes([0x11; 32]));
         assert_eq!(got.message_ts, None);
         assert_eq!(
             got.message_ts_or_zero(),
@@ -373,7 +382,7 @@ mod tests {
         struct WithTs;
         #[async_trait]
         impl OriginalMessageResolver for WithTs {
-            async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<[u8; 32]> {
+            async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<MessageSecret> {
                 None
             }
             async fn resolve_msg_secret_with_metadata(
@@ -383,7 +392,7 @@ mod tests {
                 msg_id: &str,
             ) -> Option<ResolvedMessageSecret> {
                 (msg_id == "hit").then_some(ResolvedMessageSecret {
-                    secret: [0x22; 32],
+                    secret: MessageSecret::from_bytes([0x22; 32]),
                     message_ts: Some(1_700_000_000),
                 })
             }
@@ -393,7 +402,7 @@ mod tests {
             .resolve_msg_secret_with_metadata("c", "s", "hit")
             .await
             .expect("hit");
-        assert_eq!(hit.secret, [0x22; 32]);
+        assert_eq!(hit.secret, MessageSecret::from_bytes([0x22; 32]));
         assert_eq!(hit.message_ts_or_zero(), 1_700_000_000);
         assert!(
             WithTs

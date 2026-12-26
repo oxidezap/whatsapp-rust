@@ -421,7 +421,9 @@ impl Client {
             let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) else {
                 continue;
             };
-            let identity = *message.identity_key().public_key().public_key_bytes();
+            let identity = IdentityKeyBytes::from_bytes(
+                *message.identity_key().public_key().public_key_bytes(),
+            );
             drop(message);
             let validation = self
                 .validate_incoming_companion_identity_inner(
@@ -453,7 +455,7 @@ impl Client {
             .backend
             .clone();
         match self.signal_cache.get_identity(address, &*backend).await? {
-            Some(known) if known.as_ref() == identity => return Ok(()),
+            Some(known) if known.as_ref() == identity.as_bytes() as &[u8] => return Ok(()),
             None => {
                 let ordinary = sender.to_protocol_address();
                 if address != &ordinary
@@ -461,7 +463,7 @@ impl Client {
                         .signal_cache
                         .get_identity(&ordinary, &*backend)
                         .await?
-                        .is_some_and(|known| known.as_ref() == identity)
+                        .is_some_and(|known| known.as_ref() == identity.as_bytes() as &[u8])
                 {
                     return Ok(());
                 }
@@ -533,7 +535,9 @@ impl Client {
             .filter(|payload| payload.enc_type == EncType::PreKeyMessage)
         {
             if let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) {
-                let identity = *message.identity_key().public_key().public_key_bytes();
+                let identity = IdentityKeyBytes::from_bytes(
+                    *message.identity_key().public_key().public_key_bytes(),
+                );
                 let validation = self
                     .validate_incoming_companion_identity_inner(
                         sender,
@@ -4236,7 +4240,7 @@ impl Client {
         &self,
         lid: &Jid,
         pn: &str,
-    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, crate::prekeys::CachedAdvIdentityError> {
         if let Some(identity) = self.cached_adv_account_identity(lid).await? {
             return Ok(Some(identity));
         }

@@ -9,6 +9,7 @@ use super::{
     PrimaryLinkError, SignedCompanionIdentity, validate_accounts, validate_companion,
     verify_companion_proof,
 };
+use crate::types::byte_roles::{DeviceIdentityBytes, IdentityKeyBytes};
 
 /// Account- and reference-bound pending approval. Hosts retain this alongside
 /// their request journal; it contains public signed material, never the QR secret.
@@ -16,7 +17,7 @@ use super::{
 pub struct PendingCompanion {
     reference: Vec<u8>,
     own_accounts: Vec<Jid>,
-    peer_identity: [u8; 32],
+    peer_identity: IdentityKeyBytes,
     issued: SignedCompanionIdentity,
 }
 
@@ -24,7 +25,7 @@ impl PendingCompanion {
     pub fn new(
         reference: &[u8],
         own_accounts: &[Jid],
-        peer_identity: &[u8; 32],
+        peer_identity: &IdentityKeyBytes,
         issued: SignedCompanionIdentity,
     ) -> Result<Self, PrimaryLinkError> {
         validate_accounts(own_accounts)?;
@@ -90,7 +91,7 @@ impl AcknowledgedCompanion {
         Ok(VerifiedCompanion {
             device_jid: device_jid.clone(),
             peer_identity: self.pending.peer_identity,
-            proof: proof.to_vec(),
+            proof: DeviceIdentityBytes::from_vec(proof.to_vec()),
         })
     }
 }
@@ -108,7 +109,7 @@ impl CompanionProofSpec {
     pub fn new(
         acknowledged: AcknowledgedCompanion,
         reference: &[u8],
-        primary_identity: &[u8; 32],
+        primary_identity: &IdentityKeyBytes,
     ) -> Result<Self, PrimaryLinkError> {
         if !bool::from(acknowledged.pending.reference.as_slice().ct_eq(reference)) {
             return Err(PrimaryLinkError::Authentication);
@@ -125,7 +126,7 @@ impl CompanionProofSpec {
         if signed
             .account_signature_key
             .as_deref()
-            .is_none_or(|key| !bool::from(key.ct_eq(primary_identity)))
+            .is_none_or(|key| !bool::from(key.ct_eq(primary_identity.as_bytes() as &[u8])))
         {
             return Err(PrimaryLinkError::Authentication);
         }
@@ -219,7 +220,7 @@ impl IqSpec for CompanionProofSpec {
             identity
                 .public_key()
                 .public_key_bytes()
-                .ct_eq(&self.acknowledged.pending.peer_identity),
+                .ct_eq(self.acknowledged.pending.peer_identity.as_bytes()),
         ) {
             return Err(PrimaryLinkError::Authentication);
         }
@@ -235,17 +236,17 @@ impl IqSpec for CompanionProofSpec {
 /// This type deliberately makes no claim about storage or bootstrap completion.
 pub struct VerifiedCompanion {
     device_jid: Jid,
-    peer_identity: [u8; 32],
-    proof: Vec<u8>,
+    peer_identity: IdentityKeyBytes,
+    proof: DeviceIdentityBytes,
 }
 impl VerifiedCompanion {
     pub fn device_jid(&self) -> &Jid {
         &self.device_jid
     }
-    pub fn peer_identity(&self) -> &[u8; 32] {
+    pub fn peer_identity(&self) -> &IdentityKeyBytes {
         &self.peer_identity
     }
-    pub fn signed_identity(&self) -> &[u8] {
+    pub fn signed_identity(&self) -> &DeviceIdentityBytes {
         &self.proof
     }
 }
@@ -331,7 +332,7 @@ mod tests {
             CompanionProofSpec::new(
                 self.acknowledged(),
                 b"synthetic-reference",
-                self.primary.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*self.primary.public_key.public_key_bytes()),
             )
             .unwrap()
         }
@@ -392,12 +393,16 @@ mod tests {
             CompanionProofSpec::new(
                 fixture.acknowledged(),
                 b"different-reference",
-                fixture.primary.public_key.public_key_bytes()
+                &IdentityKeyBytes::from_bytes(*fixture.primary.public_key.public_key_bytes())
             ),
             Err(PrimaryLinkError::Authentication)
         ));
         assert!(matches!(
-            CompanionProofSpec::new(fixture.acknowledged(), b"synthetic-reference", &[9; 32]),
+            CompanionProofSpec::new(
+                fixture.acknowledged(),
+                b"synthetic-reference",
+                &IdentityKeyBytes::from_bytes([9; 32]),
+            ),
             Err(PrimaryLinkError::Authentication)
         ));
         let mut trimmed =

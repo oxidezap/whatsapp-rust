@@ -1347,7 +1347,10 @@ mod tests {
         async fn decrypt(&self, _: &Jid, _: EncType, _: &[u8]) -> Result<Vec<u8>, CallError> {
             panic!("acceptance must not mutate ratchets")
         }
-        async fn read_token(&self, _: &Jid) -> Result<Option<Vec<u8>>, CallError> {
+        async fn read_token(
+            &self,
+            _: &Jid,
+        ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError> {
             panic!("ingress must not read tokens")
         }
         async fn issue_token(&self, _: &Jid) {

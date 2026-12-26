@@ -613,12 +613,16 @@ pub(crate) async fn handle_local_identity_change(
                     .user(sender)
                     .maybe_lid_user(None)
                     .implicit(true)
-                    .maybe_previous_identity_key(
-                        keys.map(|(previous, _)| *previous.public_key().public_key_bytes()),
-                    )
-                    .maybe_current_identity_key(
-                        keys.map(|(_, current)| *current.public_key().public_key_bytes()),
-                    )
+                    .maybe_previous_identity_key(keys.map(|(previous, _)| {
+                        wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                            *previous.public_key().public_key_bytes(),
+                        )
+                    }))
+                    .maybe_current_identity_key(keys.map(|(_, current)| {
+                        wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                            *current.public_key().public_key_bytes(),
+                        )
+                    }))
                     .build(),
             )
         });

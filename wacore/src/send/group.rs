@@ -33,7 +33,7 @@ pub struct PreparedGroupStanza {
     pub stale_device_users: Vec<String>,
     /// Generated `MessageContextInfo.message_secret`; populated when the
     /// reporting token was produced for this send.
-    pub message_secret: Option<[u8; crate::reporting_token::MESSAGE_SECRET_SIZE]>,
+    pub message_secret: Option<crate::types::message_secret::MessageSecret>,
     /// The identity we addressed this group send under (LID for LID-mode
     /// groups, PN for PN-mode). Used to key the persisted `messageSecret`
     /// so msmsg bot replies referencing this msg_id hit the same row that
@@ -840,7 +840,7 @@ async fn prepare_group_stanza_inner(
                 if let Some(device_identity_bytes) = device_identity {
                     message_children.push(
                         NodeBuilder::new("device-identity")
-                            .bytes(device_identity_bytes)
+                            .bytes(device_identity_bytes.into_vec())
                             .build(),
                     );
                 }
