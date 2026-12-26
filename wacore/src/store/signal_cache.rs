@@ -3168,7 +3168,11 @@ impl SignalStoreCache {
                 previous
                     .iter()
                     .find(|(known, _)| known.as_ref() == address.as_str())
-                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key.as_bytes()))
+                    .is_some_and(|(_, known)| {
+                        known
+                            .as_deref()
+                            .is_none_or(|key| key == write.key.as_bytes())
+                    })
             });
             if matches && write.epoch_unchanged(&self.identity_continuity) {
                 for address in write.addresses() {
