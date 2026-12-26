@@ -55,9 +55,9 @@ fn encrypt_snapshot_fixture(bytes: &[u8]) -> (wa::ExternalBlobReference, Vec<u8>
     let encrypted = wacore::upload::encrypt_media(bytes, MediaType::AppState).unwrap();
     let mut reference = wa::ExternalBlobReference::default();
     reference.direct_path = Some("/synthetic-snapshot".into());
-    reference.media_key = Some(encrypted.media_key.to_vec());
-    reference.file_sha256 = Some(encrypted.file_sha256.to_vec());
-    reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    reference.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+    reference.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+    reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
     reference.file_size_bytes = Some(bytes.len() as u64);
     (reference, encrypted.data_to_upload)
 }

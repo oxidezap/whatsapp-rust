@@ -24,9 +24,9 @@ impl From<&UploadResponse> for UploadedMediaParts {
         Self {
             url: upload.url.clone(),
             direct_path: upload.direct_path.clone(),
-            media_key: upload.media_key.to_vec(),
-            file_sha256: upload.file_sha256.to_vec(),
-            file_enc_sha256: upload.file_enc_sha256.to_vec(),
+            media_key: upload.media_key.as_bytes().to_vec(),
+            file_sha256: upload.file_sha256.as_bytes().to_vec(),
+            file_enc_sha256: upload.file_enc_sha256.as_bytes().to_vec(),
             file_length: upload.file_length,
         }
     }
@@ -151,14 +151,13 @@ async fn test_upload_image() -> anyhow::Result<()> {
         !resp.direct_path.is_empty(),
         "direct_path should not be empty"
     );
-    assert!(!resp.media_key.is_empty(), "media_key should not be empty");
+    assert!(resp.media_key.as_bytes().iter().any(|byte| *byte != 0));
+    assert!(resp.file_sha256.as_bytes().iter().any(|byte| *byte != 0));
     assert!(
-        !resp.file_sha256.is_empty(),
-        "file_sha256 should not be empty"
-    );
-    assert!(
-        !resp.file_enc_sha256.is_empty(),
-        "file_enc_sha256 should not be empty"
+        resp.file_enc_sha256
+            .as_bytes()
+            .iter()
+            .any(|byte| *byte != 0)
     );
     assert_eq!(resp.file_length, data.len() as u64);
 
@@ -248,9 +247,9 @@ async fn test_upload_then_download_image() -> anyhow::Result<()> {
         .download(
             &DownloadParams::encrypted(
                 &upload.direct_path,
-                &upload.media_key,
-                &upload.file_sha256,
-                &upload.file_enc_sha256,
+                upload.media_key.as_bytes(),
+                upload.file_sha256.as_bytes(),
+                upload.file_enc_sha256.as_bytes(),
                 upload.file_length,
                 MediaType::Image,
             )?,
@@ -284,9 +283,9 @@ async fn test_upload_then_download_video() -> anyhow::Result<()> {
         .download(
             &DownloadParams::encrypted(
                 &upload.direct_path,
-                &upload.media_key,
-                &upload.file_sha256,
-                &upload.file_enc_sha256,
+                upload.media_key.as_bytes(),
+                upload.file_sha256.as_bytes(),
+                upload.file_enc_sha256.as_bytes(),
                 upload.file_length,
                 MediaType::Video,
             )?,
@@ -317,9 +316,9 @@ async fn test_upload_then_download_document() -> anyhow::Result<()> {
         .download(
             &DownloadParams::encrypted(
                 &upload.direct_path,
-                &upload.media_key,
-                &upload.file_sha256,
-                &upload.file_enc_sha256,
+                upload.media_key.as_bytes(),
+                upload.file_sha256.as_bytes(),
+                upload.file_enc_sha256.as_bytes(),
                 upload.file_length,
                 MediaType::Document,
             )?,
@@ -350,9 +349,9 @@ async fn test_upload_then_download_via_downloadable_trait() -> anyhow::Result<()
         let mut proto_contract_fixture = wa::message::ImageMessage::default();
         proto_contract_fixture.url = Some(upload.url.clone());
         proto_contract_fixture.direct_path = Some(upload.direct_path.clone());
-        proto_contract_fixture.media_key = Some(upload.media_key.to_vec());
-        proto_contract_fixture.file_sha256 = Some(upload.file_sha256.to_vec());
-        proto_contract_fixture.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        proto_contract_fixture.media_key = Some(upload.media_key.as_bytes().to_vec());
+        proto_contract_fixture.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+        proto_contract_fixture.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
         proto_contract_fixture.file_length = Some(upload.file_length);
         proto_contract_fixture.mimetype = Some("image/jpeg".to_string());
         proto_contract_fixture
@@ -386,9 +385,9 @@ async fn test_upload_then_download_to_writer() -> anyhow::Result<()> {
         .download_to_writer(
             &DownloadParams::encrypted(
                 &upload.direct_path,
-                &upload.media_key,
-                &upload.file_sha256,
-                &upload.file_enc_sha256,
+                upload.media_key.as_bytes(),
+                upload.file_sha256.as_bytes(),
+                upload.file_enc_sha256.as_bytes(),
                 upload.file_length,
                 MediaType::Image,
             )?,
@@ -431,9 +430,9 @@ async fn test_download_after_disconnect_with_injected_route() -> anyhow::Result<
 
     let params = DownloadParams::encrypted(
         &upload.direct_path,
-        &upload.media_key,
-        &upload.file_sha256,
-        &upload.file_enc_sha256,
+        upload.media_key.as_bytes(),
+        upload.file_sha256.as_bytes(),
+        upload.file_enc_sha256.as_bytes(),
         upload.file_length,
         MediaType::Image,
     )?;
@@ -905,9 +904,9 @@ async fn test_upload_download_large_file() -> anyhow::Result<()> {
         .download(
             &DownloadParams::encrypted(
                 &upload.direct_path,
-                &upload.media_key,
-                &upload.file_sha256,
-                &upload.file_enc_sha256,
+                upload.media_key.as_bytes(),
+                upload.file_sha256.as_bytes(),
+                upload.file_enc_sha256.as_bytes(),
                 upload.file_length,
                 MediaType::Document,
             )?,
@@ -946,9 +945,9 @@ async fn test_multiple_uploads_reuse_media_conn() -> anyhow::Result<()> {
             .download(
                 &DownloadParams::encrypted(
                     &resp.direct_path,
-                    &resp.media_key,
-                    &resp.file_sha256,
-                    &resp.file_enc_sha256,
+                    resp.media_key.as_bytes(),
+                    resp.file_sha256.as_bytes(),
+                    resp.file_enc_sha256.as_bytes(),
                     resp.file_length,
                     MediaType::Image,
                 )?,

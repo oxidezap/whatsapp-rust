@@ -1,6 +1,6 @@
 use base64::Engine;
 use serde::Deserialize;
-use wacore::download::MediaType;
+use wacore::download::{FileEncSha256, FileSha256, MediaKey, MediaType};
 use wacore::net::WHATSAPP_WEB_ORIGIN;
 use wacore::sync_marker::MaybeSend;
 
@@ -145,9 +145,9 @@ fn is_throttle_error(error: &ClientUploadError) -> bool {
 /// Crypto metadata needed to finalize an upload, independent of how the
 /// encrypted body is transmitted (buffered or streamed).
 struct UploadCrypto {
-    media_key: [u8; 32],
-    file_sha256: [u8; 32],
-    file_enc_sha256: [u8; 32],
+    media_key: MediaKey,
+    file_sha256: FileSha256,
+    file_enc_sha256: FileEncSha256,
     streaming_sidecar: Option<Vec<u8>>,
 }
 
@@ -266,7 +266,8 @@ async fn upload_media_with_retry_dyn<'a>(
     send_body: &mut SendBodyDyn<'a>,
     media_profile: Option<wacore::download::MobileMediaHttpProfile>,
 ) -> Result<UploadResponse, ClientUploadError> {
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crypto.file_enc_sha256);
+    let token =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crypto.file_enc_sha256.as_bytes());
     let upload_path = media_profile
         .as_ref()
         .map(|p| p.upload_path(media_type))
@@ -401,9 +402,9 @@ async fn upload_media_with_retry_dyn<'a>(
 pub struct UploadResponse {
     pub url: String,
     pub direct_path: String,
-    pub media_key: [u8; 32],
-    pub file_enc_sha256: [u8; 32],
-    pub file_sha256: [u8; 32],
+    pub media_key: MediaKey,
+    pub file_enc_sha256: FileEncSha256,
+    pub file_sha256: FileSha256,
     pub file_length: u64,
     /// Unix timestamp (seconds) when the media key was generated.
     pub media_key_timestamp: i64,
@@ -453,7 +454,7 @@ struct RawUploadResponse {
 #[derive(Default, Clone)]
 pub struct UploadOptions {
     /// Reuse an existing media key instead of generating a fresh one.
-    pub media_key: Option<[u8; 32]>,
+    pub media_key: Option<MediaKey>,
     /// Override streaming-sidecar generation; `None` selects it by media type
     /// (audio/video only).
     pub streaming_sidecar: Option<bool>,
@@ -497,7 +498,7 @@ impl UploadOptions {
         Self::default()
     }
 
-    pub fn with_media_key(mut self, key: [u8; 32]) -> Self {
+    pub fn with_media_key(mut self, key: MediaKey) -> Self {
         self.media_key = Some(key);
         self
     }
@@ -667,9 +668,9 @@ mod tests {
         let response = UploadResponse {
             url: "https://cdn.example.com/file?auth=synthetic-url-secret".into(),
             direct_path: "/file?sig=synthetic-path-secret".into(),
-            media_key: [179; 32],
-            file_enc_sha256: [1; 32],
-            file_sha256: [2; 32],
+            media_key: MediaKey::from_bytes([179; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([1; 32]),
+            file_sha256: FileSha256::from_bytes([2; 32]),
             file_length: 12345,
             media_key_timestamp: 6789,
             streaming_sidecar: Some(vec![17; 10]),
@@ -681,7 +682,7 @@ mod tests {
             assert!(rendered.contains("6789"), "{rendered}");
         }
         let converted: wacore::sticker_pack::MediaUploadInfo = response.into();
-        assert_eq!(converted.media_key, [179; 32]);
+        assert_eq!(converted.media_key, MediaKey::from_bytes([179; 32]));
         assert_eq!(converted.file_length, 12345);
     }
 
@@ -999,9 +1000,9 @@ mod tests {
             let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
             let seen = Arc::new(Mutex::new(Vec::new()));
             let crypto = UploadCrypto {
-                media_key: [0u8; 32],
-                file_sha256: [0u8; 32],
-                file_enc_sha256: [9u8; 32],
+                media_key: MediaKey::from_bytes([0u8; 32]),
+                file_sha256: FileSha256::from_bytes([0u8; 32]),
+                file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
                 streaming_sidecar: None,
             };
             let err = tokio::time::timeout(
@@ -1074,9 +1075,9 @@ mod tests {
         let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let crypto = UploadCrypto {
-            media_key: [0u8; 32],
-            file_sha256: [0u8; 32],
-            file_enc_sha256: [9u8; 32],
+            media_key: MediaKey::from_bytes([0u8; 32]),
+            file_sha256: FileSha256::from_bytes([0u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
             streaming_sidecar: None,
         };
         let result = tokio::time::timeout(
@@ -1139,9 +1140,9 @@ mod tests {
         let captured: Arc<Mutex<Option<(String, u64, u64)>>> = Arc::new(Mutex::new(None));
 
         let crypto = UploadCrypto {
-            media_key: [0u8; 32],
-            file_sha256: [0u8; 32],
-            file_enc_sha256: [9u8; 32],
+            media_key: MediaKey::from_bytes([0u8; 32]),
+            file_sha256: FileSha256::from_bytes([0u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
             streaming_sidecar: Some(vec![1, 2, 3]),
         };
 
@@ -1212,9 +1213,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn stream_info(len: u64) -> wacore::upload::EncryptedMediaInfo {
         wacore::upload::EncryptedMediaInfo {
-            media_key: [0u8; 32],
-            file_sha256: [0u8; 32],
-            file_enc_sha256: [9u8; 32],
+            media_key: MediaKey::from_bytes([0u8; 32]),
+            file_sha256: FileSha256::from_bytes([0u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([9u8; 32]),
             file_length: len,
             streaming_sidecar: None,
         }
@@ -1678,9 +1679,9 @@ mod mobile_media_http_tests {
                 .unwrap();
                 let result = upload_media_with_retry(
                     UploadCrypto {
-                        media_key: [1; 32],
-                        file_sha256: [2; 32],
-                        file_enc_sha256: [3; 32],
+                        media_key: MediaKey::from_bytes([1; 32]),
+                        file_sha256: FileSha256::from_bytes([2; 32]),
+                        file_enc_sha256: FileEncSha256::from_bytes([3; 32]),
                         streaming_sidecar: None,
                     },
                     MediaType::Sticker,
@@ -1792,14 +1793,14 @@ mod mobile_media_http_tests {
             let encrypted = wacore::upload::encrypt_media_with_key(
                 plaintext,
                 MediaType::Sticker,
-                Some(&[73; 32]),
+                Some(&MediaKey::from_bytes([73; 32])),
             )
             .unwrap();
             let params = crate::download::DownloadParams::encrypted(
                 "/mms/sticker/exact",
-                &encrypted.media_key,
-                &encrypted.file_sha256,
-                &encrypted.file_enc_sha256,
+                encrypted.media_key.as_bytes(),
+                encrypted.file_sha256.as_bytes(),
+                encrypted.file_enc_sha256.as_bytes(),
                 plaintext.len() as u64,
                 MediaType::Sticker,
             )

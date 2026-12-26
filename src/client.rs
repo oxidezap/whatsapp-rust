@@ -206,97 +206,6 @@ impl Drop for SentFrameLease {
     }
 }
 
-/// Publishes the plaintext frames that reached the transport as
-/// [`Event::SentFrame`](wacore::types::events::Event::SentFrame).
-///
-/// The client owns it and hands the noise sender a clone of the `Arc`, the same
-/// way it hands over [`SessionStats`](wacore::stats::SessionStats): the gate has
-/// to be readable from the one point every send crosses, and that task cannot
-/// hold the client without keeping it alive.
-pub(crate) struct SentFrameTap {
-    /// Number of consumers currently requesting the event.
-    forwarding: AtomicUsize,
-    bus: wacore::types::events::CoreEventBus,
-    /// Proves the no-lease path builds nothing, rather than only that it
-    /// dispatches nothing.
-    #[cfg(test)]
-    published: AtomicUsize,
-}
-
-impl SentFrameTap {
-    pub(crate) fn new(bus: wacore::types::events::CoreEventBus) -> Self {
-        Self {
-            forwarding: AtomicUsize::new(0),
-            bus,
-            #[cfg(test)]
-            published: AtomicUsize::new(0),
-        }
-    }
-
-    /// Enable forwarding for one consumer. The public door is
-    /// [`Client::acquire_sent_frame_forwarding`], which pairs this with a lease
-    /// that releases it on drop; a caller here owns that pairing itself.
-    pub(crate) fn acquire(&self) {
-        let incremented = self
-            .forwarding
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .is_ok();
-        assert!(incremented, "sent-frame forwarding lease counter overflow");
-    }
-
-    pub(crate) fn release(&self) {
-        let previous = self.forwarding.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "sent-frame forwarding lease underflow");
-    }
-
-    #[inline]
-    pub(crate) fn enabled(&self) -> bool {
-        self.forwarding.load(Ordering::Relaxed) != 0
-    }
-
-    /// Hand one frame to the observers.
-    ///
-    /// The dispatch is caught: a consumer that only watches must not be able to
-    /// take the send pipeline down with it, and this runs on the noise sender
-    /// task, whose death would end every send on the connection. Containment is
-    /// per dispatch, not per handler, so a panicking observer costs this frame
-    /// for the observers behind it — the bus offers no per-handler isolation for
-    /// any kind, and plugins already wrap their own handlers. A handler that
-    /// *blocks* still stalls sends, the contract every handler has on the read
-    /// loop.
-    pub(crate) fn publish(&self, plaintext: bytes::Bytes) {
-        #[cfg(test)]
-        self.published.fetch_add(1, Ordering::Relaxed);
-        let dispatch = std::panic::AssertUnwindSafe(|| {
-            self.bus.dispatch(Event::SentFrame(
-                wacore::types::events::SentFrame::builder()
-                    .plaintext(plaintext)
-                    .build(),
-            ));
-        });
-        if std::panic::catch_unwind(dispatch).is_err() {
-            warn!("A sent-frame observer panicked; the send pipeline is unaffected.");
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn published(&self) -> usize {
-        self.published.load(Ordering::Relaxed)
-    }
-}
-
-impl wacore::socket::FrameTap for SentFrameTap {
-    fn enabled(&self) -> bool {
-        self.enabled()
-    }
-
-    fn publish(&self, plaintext: bytes::Bytes) {
-        self.publish(plaintext);
-    }
-}
-
 /// Filter for matching incoming stanzas (nodes) by tag and attributes.
 ///
 /// Used with [`Client::wait_for_node`] to wait for specific stanzas.
@@ -2992,8 +2901,9 @@ pub struct Client {
     enc_decrypt_failed_forwarding: AtomicUsize,
 
     /// Gate and publisher for `Event::SentFrame`. Behind an `Arc` because the
-    /// noise sender task reads it; see [`SentFrameTap`].
-    pub(crate) sent_frame_tap: Arc<SentFrameTap>,
+    /// noise sender task reads it; see
+    /// [`SentFrameTap`](wacore::socket::SentFrameTap).
+    pub(crate) sent_frame_tap: Arc<wacore::socket::SentFrameTap>,
 
     /// Stanza interceptors, behind the same copy-on-write snapshot the event
     /// bus uses: reading one costs a refcount bump, so the read loop allocates

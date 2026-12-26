@@ -1,4 +1,6 @@
-use crate::download::{DownloadUtils, MediaIv, MediaMacKey, MediaType};
+use crate::download::{
+    DownloadUtils, FileEncSha256, FileSha256, MediaIv, MediaKey, MediaMacKey, MediaType,
+};
 use crate::libsignal::crypto::{CryptographicHash, CryptographicMac};
 use aes::Aes256;
 use aes::cipher::{Block, BlockModeEncrypt, KeyIvInit};
@@ -64,21 +66,47 @@ const SIDECAR_OVERLAP: usize = 16;
 
 pub struct EncryptedMedia {
     pub data_to_upload: Vec<u8>,
-    pub media_key: [u8; 32],
-    pub file_sha256: [u8; 32],
-    pub file_enc_sha256: [u8; 32],
+    pub media_key: MediaKey,
+    pub file_sha256: FileSha256,
+    pub file_enc_sha256: FileEncSha256,
     /// Per-64-KiB HMAC table for progressive playback/seek (audio/video only).
     pub streaming_sidecar: Option<Vec<u8>>,
 }
 
 pub struct EncryptedMediaInfo {
-    pub media_key: [u8; 32],
-    pub file_sha256: [u8; 32],
-    pub file_enc_sha256: [u8; 32],
+    pub media_key: MediaKey,
+    pub file_sha256: FileSha256,
+    pub file_enc_sha256: FileEncSha256,
     pub file_length: u64,
     /// Per-64-KiB HMAC table for progressive playback/seek (audio/video only).
     pub streaming_sidecar: Option<Vec<u8>>,
 }
+
+// The typed trio is layout-identical to the three `[u8; 32]` fields it
+// replaced, on every target: compare against the raw-array layout instead
+// of hard-coding sizes that depend on pointer width and `u64` alignment.
+const _: () = {
+    #[allow(dead_code)]
+    struct RawEncryptedMedia {
+        _data_to_upload: Vec<u8>,
+        _media_key: [u8; 32],
+        _file_sha256: [u8; 32],
+        _file_enc_sha256: [u8; 32],
+        _streaming_sidecar: Option<Vec<u8>>,
+    }
+    #[allow(dead_code)]
+    struct RawEncryptedMediaInfo {
+        _media_key: [u8; 32],
+        _file_sha256: [u8; 32],
+        _file_enc_sha256: [u8; 32],
+        _file_length: u64,
+        _streaming_sidecar: Option<Vec<u8>>,
+    }
+    assert!(size_of::<EncryptedMedia>() == size_of::<RawEncryptedMedia>());
+    assert!(align_of::<EncryptedMedia>() == align_of::<RawEncryptedMedia>());
+    assert!(size_of::<EncryptedMediaInfo>() == size_of::<RawEncryptedMediaInfo>());
+    assert!(align_of::<EncryptedMediaInfo>() == align_of::<RawEncryptedMediaInfo>());
+};
 
 /// Chunk-based AES-256-CBC media encryptor.
 ///
@@ -114,7 +142,7 @@ pub struct MediaEncryptor {
     /// only so a streaming encrypt allocates it once for the whole file rather
     /// than once per chunk.
     scratch: Vec<u8>,
-    media_key: [u8; 32],
+    media_key: MediaKey,
     file_length: u64,
     /// Present when a streaming sidecar is being accumulated over the ciphertext.
     sidecar: Option<SidecarAccumulator>,
@@ -133,13 +161,13 @@ impl MediaEncryptor {
     ) -> Result<Self, MediaEncryptionError> {
         let mut media_key = [0u8; 32];
         rng().fill(&mut media_key);
-        Self::with_key_and_sidecar(media_key, media_type, sidecar)
+        Self::with_key_and_sidecar(MediaKey::from_bytes(media_key), media_type, sidecar)
     }
 
     /// Initialize with a caller-supplied key (no streaming sidecar). The key must
     /// be 32 cryptographically random bytes; reusing keys breaks confidentiality.
     pub fn with_key(
-        media_key: [u8; 32],
+        media_key: MediaKey,
         media_type: MediaType,
     ) -> Result<Self, MediaEncryptionError> {
         Self::with_key_and_sidecar(media_key, media_type, false)
@@ -148,11 +176,11 @@ impl MediaEncryptor {
     /// Initialize with a caller-supplied key, optionally accumulating a streaming
     /// sidecar (one truncated HMAC per 64 KiB of ciphertext, for audio/video).
     pub fn with_key_and_sidecar(
-        media_key: [u8; 32],
+        media_key: MediaKey,
         media_type: MediaType,
         sidecar: bool,
     ) -> Result<Self, MediaEncryptionError> {
-        let keys = DownloadUtils::get_media_keys(&media_key, media_type)?;
+        let keys = DownloadUtils::get_media_keys(media_key.as_bytes(), media_type)?;
         let mut hmac = CryptographicMac::new("HmacSha256", keys.mac_key.as_bytes())?;
         hmac.update(keys.iv.as_bytes());
 
@@ -353,8 +381,8 @@ impl MediaEncryptor {
         };
         Ok(EncryptedMediaInfo {
             media_key: self.media_key,
-            file_sha256: self.sha256_plain.finalize_sha256_array()?,
-            file_enc_sha256: self.sha256_enc.finalize_sha256_array()?,
+            file_sha256: FileSha256::from_bytes(self.sha256_plain.finalize_sha256_array()?),
+            file_enc_sha256: FileEncSha256::from_bytes(self.sha256_enc.finalize_sha256_array()?),
             file_length: self.file_length,
             streaming_sidecar,
         })
@@ -605,7 +633,7 @@ pub fn encrypt_media_streaming_with_key<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     media_type: MediaType,
-    media_key: Option<&[u8; 32]>,
+    media_key: Option<&MediaKey>,
     sidecar: Option<bool>,
 ) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
     let want_sidecar = sidecar.unwrap_or_else(|| media_type_uses_sidecar(media_type));
@@ -639,7 +667,7 @@ pub fn encrypt_media(
 pub fn encrypt_media_with_key(
     plaintext: &[u8],
     media_type: MediaType,
-    media_key: Option<&[u8; 32]>,
+    media_key: Option<&MediaKey>,
 ) -> Result<EncryptedMedia, MediaEncryptionError> {
     encrypt_media_with_key_and_sidecar(plaintext, media_type, media_key, None)
 }
@@ -649,7 +677,7 @@ pub fn encrypt_media_with_key(
 pub fn encrypt_media_with_key_and_sidecar(
     plaintext: &[u8],
     media_type: MediaType,
-    media_key: Option<&[u8; 32]>,
+    media_key: Option<&MediaKey>,
     sidecar: Option<bool>,
 ) -> Result<EncryptedMedia, MediaEncryptionError> {
     encrypt_buffered(Cow::Borrowed(plaintext), media_type, media_key, sidecar)
@@ -661,7 +689,7 @@ pub fn encrypt_media_with_key_and_sidecar(
 pub fn encrypt_media_owned(
     plaintext: Vec<u8>,
     media_type: MediaType,
-    media_key: Option<&[u8; 32]>,
+    media_key: Option<&MediaKey>,
     sidecar: Option<bool>,
 ) -> Result<EncryptedMedia, MediaEncryptionError> {
     encrypt_buffered(Cow::Owned(plaintext), media_type, media_key, sidecar)
@@ -670,7 +698,7 @@ pub fn encrypt_media_owned(
 fn encrypt_buffered(
     plaintext: Cow<'_, [u8]>,
     media_type: MediaType,
-    media_key: Option<&[u8; 32]>,
+    media_key: Option<&MediaKey>,
     sidecar: Option<bool>,
 ) -> Result<EncryptedMedia, MediaEncryptionError> {
     let want_sidecar = sidecar.unwrap_or_else(|| media_type_uses_sidecar(media_type));
@@ -725,7 +753,7 @@ mod tests {
 
     #[test]
     fn owned_media_matches_borrowed_and_reuses_sized_buffer() {
-        let key = [7; 32];
+        let key = MediaKey::from_bytes([7; 32]);
         for len in [0, 1, 15, 16, 17, 127, 128, 129, 65_519, 65_520, 131_075] {
             let plaintext = payload(len, 3);
             for (media_type, sidecar) in [
@@ -815,7 +843,7 @@ mod tests {
         let enc = encrypt_media(msg, MediaType::Image).expect("encrypt");
         let plain = DownloadUtils::decrypt_stream(
             Cursor::new(enc.data_to_upload),
-            &enc.media_key,
+            enc.media_key.as_bytes(),
             MediaType::Image,
         )
         .expect("decrypt");
@@ -837,7 +865,7 @@ mod tests {
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Image,
         )
         .expect("decrypt");
@@ -860,18 +888,21 @@ mod tests {
             h.update(&msg);
             h.finalize_sha256_array().unwrap()
         };
-        assert_eq!(info.file_sha256, expected_sha256);
+        assert_eq!(info.file_sha256, FileSha256::from_bytes(expected_sha256));
 
         let actual_enc_sha256 = {
             let mut h = CryptographicHash::new("SHA-256").unwrap();
             h.update(&encrypted);
             h.finalize_sha256_array().unwrap()
         };
-        assert_eq!(info.file_enc_sha256, actual_enc_sha256);
+        assert_eq!(
+            info.file_enc_sha256,
+            FileEncSha256::from_bytes(actual_enc_sha256)
+        );
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Video,
         )
         .expect("decrypt");
@@ -893,7 +924,7 @@ mod tests {
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Document,
         )
         .expect("decrypt");
@@ -915,7 +946,7 @@ mod tests {
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Audio,
         )
         .expect("decrypt");
@@ -937,7 +968,7 @@ mod tests {
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(all_encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Image,
         )
         .expect("decrypt");
@@ -959,7 +990,7 @@ mod tests {
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(all_encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Document,
         )
         .expect("decrypt");
@@ -979,7 +1010,7 @@ mod tests {
 
         let decrypted = DownloadUtils::decrypt_stream(
             Cursor::new(all_encrypted),
-            &info.media_key,
+            info.media_key.as_bytes(),
             MediaType::Video,
         )
         .expect("decrypt");
@@ -1065,7 +1096,7 @@ mod tests {
             Cursor::new(data.as_slice()),
             &mut writer,
             MediaType::Image,
-            Some(&[0x6Bu8; 32]),
+            Some(&MediaKey::from_bytes([0x6Bu8; 32])),
             None,
         )
         .unwrap();
@@ -1088,7 +1119,7 @@ mod tests {
         // behind whatever the *next* destination receives, and no concatenation
         // of the destinations could reproduce the stream. The cuts straddle a
         // flush so each writer call ends mid-run, where a tail would be held.
-        let key = [0x5Du8; 32];
+        let key = MediaKey::from_bytes([0x5Du8; 32]);
         let data = payload(3 * WRITE_FLUSH + 777, 0x3E);
         let cuts = [WRITE_FLUSH + 300, 2 * WRITE_FLUSH + 91, 3 * WRITE_FLUSH + 5];
 
@@ -1115,7 +1146,8 @@ mod tests {
         );
 
         let plain =
-            DownloadUtils::decrypt_stream(Cursor::new(&blob), &key, MediaType::Document).unwrap();
+            DownloadUtils::decrypt_stream(Cursor::new(&blob), key.as_bytes(), MediaType::Document)
+                .unwrap();
         assert_eq!(plain, data, "the blob must still decrypt");
     }
 
@@ -1123,7 +1155,7 @@ mod tests {
     fn streaming_and_buffered_are_byte_identical() {
         // Same key + same media type must produce identical ciphertext, hashes,
         // and sidecar across the buffered and streaming paths.
-        let key = [7u8; 32];
+        let key = MediaKey::from_bytes([7u8; 32]);
         for &len in &[0usize, 1, 15, 16, 17, 8192 * 3 + 5, 200_000] {
             let data = payload(len, len as u8);
             let buffered =
@@ -1164,8 +1196,8 @@ mod tests {
     fn sidecar_matches_naive_reference() {
         // Cross every 64 KiB boundary: just below, exactly at, and just above
         // one and two windows of *ciphertext*.
-        let key = [0x33u8; 32];
-        let keys = sidecar_keys(&key, MediaType::Audio);
+        let key = MediaKey::from_bytes([0x33u8; 32]);
+        let keys = sidecar_keys(key.as_bytes(), MediaType::Audio);
         for &len in &[
             0usize,
             10,
@@ -1199,8 +1231,8 @@ mod tests {
     #[test]
     fn sidecar_first_entry_is_hmac_of_first_window() {
         // Direct, hand-rolled check: the IV, then the first 64 KiB of ciphertext.
-        let key = [0x91u8; 32];
-        let (iv, mac_key) = sidecar_keys(&key, MediaType::Video);
+        let key = MediaKey::from_bytes([0x91u8; 32]);
+        let (iv, mac_key) = sidecar_keys(key.as_bytes(), MediaType::Video);
         let data = payload(3 * SIDECAR_CHUNK, 0x11);
         let enc =
             encrypt_media_with_key_and_sidecar(&data, MediaType::Video, Some(&key), None).unwrap();
@@ -1221,15 +1253,16 @@ mod tests {
     #[test]
     fn sidecar_matches_whatsapp_android_upload() {
         let plaintext = include_bytes!("testdata/sidecar_video.mp4");
-        let key: [u8; 32] =
+        let key = MediaKey::from_bytes(
             hex::decode("d1d39eebc97518074a7264e257ddc35198566974a46bc44005ed969cf521ad02")
                 .unwrap()
                 .try_into()
-                .unwrap();
+                .unwrap(),
+        );
         let enc = encrypt_media_with_key_and_sidecar(plaintext, MediaType::Video, Some(&key), None)
             .unwrap();
         assert_eq!(
-            hex::encode(enc.file_enc_sha256),
+            hex::encode(enc.file_enc_sha256.as_bytes()),
             "1c14854d0ba34453698e36b4bab4a640c48946eca9227f4cdbadfbbef76a8d9f"
         );
         assert_eq!(
@@ -1241,14 +1274,18 @@ mod tests {
     #[test]
     fn sidecar_independent_of_input_chunking() {
         // Feeding the encryptor in odd-sized pieces must not change the sidecar.
-        let key = [0x44u8; 32];
+        let key = MediaKey::from_bytes([0x44u8; 32]);
         let data = payload(2 * SIDECAR_CHUNK + 123, 0x77);
 
         let oneshot =
             encrypt_media_with_key_and_sidecar(&data, MediaType::Video, Some(&key), None).unwrap();
 
-        let mut enc =
-            MediaEncryptor::with_key_and_sidecar([0x44u8; 32], MediaType::Video, true).unwrap();
+        let mut enc = MediaEncryptor::with_key_and_sidecar(
+            MediaKey::from_bytes([0x44u8; 32]),
+            MediaType::Video,
+            true,
+        )
+        .unwrap();
         let mut blob = Vec::new();
         for chunk in data.chunks(7) {
             enc.update(chunk, &mut blob);
@@ -1261,7 +1298,7 @@ mod tests {
 
     #[test]
     fn sidecar_only_for_audio_and_video_by_default() {
-        let key = [1u8; 32];
+        let key = MediaKey::from_bytes([1u8; 32]);
         for mt in [
             MediaType::Audio,
             MediaType::Ptt,
@@ -1285,7 +1322,7 @@ mod tests {
 
     #[test]
     fn sidecar_override_forces_and_inhibits() {
-        let key = [2u8; 32];
+        let key = MediaKey::from_bytes([2u8; 32]);
         // Force a sidecar on an image.
         let forced = encrypt_media_with_key_and_sidecar(
             &payload(1000, 2),

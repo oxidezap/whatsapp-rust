@@ -238,9 +238,9 @@ fn allocation_failure_is_a_terminal_error() {
     for declared in [BLOB_BYTES as u64, 16 * 1024] {
         let params = DownloadParams::encrypted(
             "/synthetic-allocation-failure",
-            &encrypted.media_key,
-            &encrypted.file_sha256,
-            &encrypted.file_enc_sha256,
+            encrypted.media_key.as_bytes(),
+            encrypted.file_sha256.as_bytes(),
+            encrypted.file_enc_sha256.as_bytes(),
             declared,
             MediaType::AppState,
         )
