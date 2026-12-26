@@ -28,12 +28,14 @@ impl Client {
                     break;
                 }
                 let notified = std::pin::pin!(rt_timeout(&*self.runtime, remaining, listener));
-                match select(request.as_mut(), notified).await {
-                    Either::Left((schedule, _)) => {
+                // Deadline first: at expiry the request must not get one
+                // more poll that could start fanout the caller gave up on.
+                match select(notified, request.as_mut()).await {
+                    Either::Right((schedule, _)) => {
                         return AppStateKeyRequestProgress::Scheduled(schedule);
                     }
-                    Either::Right((Err(_), _)) => break,
-                    Either::Right((Ok(()), _)) => {}
+                    Either::Left((Err(_), _)) => break,
+                    Either::Left((Ok(()), _)) => {}
                 }
 
                 listener = self.initial_keys_synced_notifier.listen();
@@ -57,9 +59,9 @@ impl Client {
                     remaining,
                     futures::future::pending::<()>(),
                 ));
-                let (ready, schedule) = match select(lookup, expiry).await {
-                    Either::Left((outcome, _)) => outcome,
-                    Either::Right(_) => break,
+                let (ready, schedule) = match select(expiry, lookup).await {
+                    Either::Left(_) => break,
+                    Either::Right((outcome, _)) => outcome,
                 };
                 if ready {
                     return AppStateKeyRequestProgress::KeysReady;
@@ -75,15 +77,14 @@ impl Client {
             AppStateKeyRequestProgress::TimedOut
         }
     }
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::{SqliteDatabase, SqliteDatabaseConfig, traits::AppSyncStore};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     #[tokio::test]
@@ -128,7 +129,6 @@ mod tests {
             .expect("key lookup blocked behind the parked request");
         assert!(matches!(progress, AppStateKeyRequestProgress::KeysReady));
     }
-
 
     #[tokio::test]
     async fn key_lookup_deadline_drops_a_request_holding_the_write_permit() {
