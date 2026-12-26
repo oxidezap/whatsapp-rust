@@ -798,24 +798,8 @@ fn test_large_group_with_mixed_device_availability() {
     println!("✅ Large group with 7 available, 3 unavailable devices");
 }
 
-/// Test case: Cloud API / HOSTED device without pre-key
-///
-/// # Context: What are HOSTED devices?
-///
-/// HOSTED devices (Cloud API / Meta Business API) are WhatsApp Business accounts
-/// that use Meta's server-side infrastructure instead of traditional E2EE.
-///
-/// ## Identification:
-/// - Device ID 99 (`:99`) on any server
-/// - Server `@hosted` or `@hosted.lid`
-///
-/// ## Behavior:
-/// - They do NOT have Signal protocol prekey bundles
-/// - For 1:1 chats: included in device list, but prekey fetch fails gracefully
-/// - For groups: proactively filtered out before SKDM distribution
-///
-/// This test verifies that when a hosted device is included in the device list
-/// (which would happen for 1:1 chats), the missing prekey is handled gracefully.
+/// HOSTED (Cloud API, `:99`/`@hosted`) devices have no prekey bundles:
+/// 1:1 fetch fails gracefully, groups filter them before SKDM.
 #[test]
 fn test_cloud_api_device_without_prekey() {
     let regular_device: Jid = "1234567890:0@s.whatsapp.net"
@@ -7407,6 +7391,7 @@ mod local_identity_change_on_send {
                 nodes,
                 None,
                 false,
+                crate::client::context::SessionLockGuard::none(),
             )
             .await
             .expect("fan-out into the caller's buffer")
@@ -7509,6 +7494,7 @@ mod local_identity_change_on_send {
                 &mut nodes,
                 None,
                 false,
+                crate::client::context::SessionLockGuard::none(),
             )
             .await
             .expect("one bad device must not abort the fan-out");
@@ -7716,6 +7702,7 @@ mod local_identity_change_on_send {
                         devices: &devices,
                         pre_encoded: None,
                         pq_fanout: false,
+                        session_guard: crate::client::context::SessionLockGuard::none(),
                     },
                 )
                 .await;
@@ -7804,6 +7791,7 @@ mod local_identity_change_on_send {
                     devices: &devices,
                     pre_encoded: None,
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
             .await
@@ -8039,6 +8027,7 @@ mod local_identity_change_on_send {
                     devices: &devices,
                     pre_encoded: Some(&pre_encoded_bytes),
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
             )
@@ -8122,6 +8111,7 @@ mod local_identity_change_on_send {
                     devices: &solo_devices,
                     pre_encoded: None,
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
             )
@@ -8175,6 +8165,7 @@ mod local_identity_change_on_send {
                     devices: &devices,
                     pre_encoded: None,
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
             )
@@ -8245,6 +8236,7 @@ mod local_identity_change_on_send {
                     devices: &solo_devices,
                     pre_encoded: Some(&pre_encoded_bytes),
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
             )
@@ -8321,6 +8313,7 @@ mod local_identity_change_on_send {
                     devices,
                     pre_encoded: None,
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
             .await
@@ -8400,6 +8393,7 @@ mod local_identity_change_on_send {
                     devices: &devices,
                     pre_encoded: None,
                     pq_fanout: false,
+                    session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
             .await;

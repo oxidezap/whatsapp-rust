@@ -19,8 +19,13 @@ impl SendContextResolver for Client {
         &self,
         jid: &Jid,
         bundle: &PreKeyBundle,
+        guard: &wacore::client::context::SessionLockGuard,
     ) -> Result<(), SendContextError> {
-        let anchor = self.companion_account_identity(jid).await;
+        let account = wacore::types::jid::adv_account_jid(jid);
+        let anchor = match guard.anchor_alias(&account) {
+            Some(alias) => self.companion_anchor_identity(jid, alias).await,
+            None => self.companion_account_identity(jid).await,
+        };
         self.check_prekey_account_identity(jid, bundle, anchor)
             .await
             .map_err(SendContextError::host)
@@ -117,11 +122,11 @@ impl SendContextResolver for Client {
         // write lands while the locks are being taken.
         loop {
             let generation = self.lid_pn_cache.mutation_generation();
-            let keys = self.build_session_lock_keys(device_jids).await;
+            let (keys, anchors) = self.session_lock_keys_and_anchors(device_jids).await;
             let guards = self.session_guards_for(&keys).await;
             if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
             {
-                return SessionLockGuard::hold(Box::new(guards));
+                return SessionLockGuard::hold_with_anchors(Box::new(guards), anchors);
             }
             drop(guards);
             crate::lid_pn_cache::yield_once().await;

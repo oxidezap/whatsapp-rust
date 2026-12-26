@@ -1405,8 +1405,8 @@ impl Client {
                 continue;
             }
 
-            // Only a reciprocal pair upgrades; a stale forward row is another account's.
-            if let Some(lid_user) = self.lid_pn_cache.reciprocal_lid(&jid.user).await {
+            // Try to resolve PN to LID from cache
+            if let Some(lid_user) = self.lid_pn_cache.get_current_lid(&jid.user).await {
                 resolved.push(Jid::lid_device(lid_user, jid.device));
             } else {
                 // No cached mapping — use original JID. Mapping will be learned
@@ -1433,7 +1433,7 @@ impl Client {
             Server::Hosted => Server::HostedLid,
             _ => return target.clone(),
         };
-        match self.lid_pn_cache.reciprocal_lid(&target.user).await {
+        match self.lid_pn_cache.get_current_lid(&target.user).await {
             Some(lid_user) => Jid {
                 user: lid_user,
                 server: lid_server,
@@ -1487,7 +1487,14 @@ impl Client {
     /// accounts simply never hold LID 1:1 chats.
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
-            return self.resolve_encryption_jid(to).await.into_non_ad();
+            let resolved = self.resolve_encryption_jid(to).await;
+            if resolved.server.is_pn_family()
+                && let Ok(Some(entry)) = self.get_lid_pn_entry(to).await
+            {
+                // Retired caller phone: durable pair names the stable LID.
+                return Jid::lid(&*entry.lid);
+            }
+            return resolved.into_non_ad();
         }
         let bare = to.to_non_ad();
         if bare.is_lid() {
@@ -2383,26 +2390,10 @@ impl Client {
         }
     }
 
-    /// The phone number a `refresh_lid` flag should be resolved under, or
-    /// `None` when there is nothing to refresh.
-    ///
-    /// A refresh is addressed by phone number because that is the side of the
-    /// pair the server resolves from: asking about a LID we already suspect is
-    /// wrong would look the answer up under the very key in doubt. WA Web does
-    /// the same, mapping the peer through `toPn` first and dropping the refresh
-    /// when no mapping exists to map through -- a peer we have never resolved
-    /// has nothing stale to correct.
-    ///
-    /// Both families are accepted for the same reason the message learn path
-    /// accepts them: a hosted peer derives its Signal address from this cache
-    /// too, so its mapping goes stale in exactly the same way.
-    ///
-    /// The PN-side namespace is carried, not flattened to `@s.whatsapp.net`.
-    /// The cache is keyed by bare user and does not care -- `resolve_encryption_jid`
-    /// looks a hosted target up under the same key -- but `validate_user_jid`
-    /// admits `Hosted` and `Pn` as separate servers and `pn_jid` accepts only
-    /// those two, so usync treats them as distinct identities and the query has
-    /// to name the one the peer actually arrived under.
+    /// Phone number a `refresh_lid` resolves under, or `None`: the server
+    /// resolves from the PN side (WA Web `toPn`), and an unmapped peer has
+    /// nothing stale to correct. PN namespace is carried, not flattened:
+    /// usync treats `Hosted`/`Pn` as distinct identities.
     async fn refresh_lid_target(&self, peer: &Jid) -> Option<Jid> {
         use wacore_binary::Server;
         let bare = peer.to_non_ad();

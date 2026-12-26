@@ -232,6 +232,8 @@ pub struct DmStanzaRequest<'a> {
     /// for a 1:1 chat with PQ 1:1 messaging on; the host creates the PQ
     /// sessions before the fan-out.
     pub pq_fanout: bool,
+    /// Anchor bindings for the caller's DM session locks.
+    pub session_guard: crate::client::context::SessionLockGuard,
 }
 
 pub fn prepare_dm_stanza(
@@ -302,6 +304,7 @@ async fn prepare_dm_stanza_inner(
         devices: resolved_devices,
         pre_encoded,
         pq_fanout,
+        session_guard,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -437,6 +440,7 @@ async fn prepare_dm_stanza_inner(
             &mut participant_nodes,
             recipient_addresses,
             pq_fanout,
+            session_guard.clone(),
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -476,6 +480,7 @@ async fn prepare_dm_stanza_inner(
             &mut participant_nodes,
             own_addresses,
             pq_fanout,
+            session_guard,
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -562,16 +567,10 @@ pub enum SessionPreflightError {
     Restore(#[source] crate::libsignal::protocol::SignalProtocolError),
 }
 
-/// Returns true if `message_encrypt` on `signal_address` would produce
-/// a pkmsg (no session yet, or session with un-acked pre-key still
-/// pending). Used before `message_encrypt` to fail-fast when `account`
-/// is None — pkmsg without `<device-identity>` reproduces the linked
-/// device deadlock.
-///
-/// `SessionStore::load_session` is take-semantics in production
-/// (`SessionAdapter` → `SignalStoreCache::get_session` marks the slot
-/// `CheckedOut`); the checkout guard keeps cancellation from hiding it from
-/// the subsequent `message_encrypt`.
+/// True if encrypting would produce a pkmsg (no session, or un-acked
+/// pre-key pending); fail-fast when `account` is None, since pkmsg
+/// without `<device-identity>` deadlocks linked devices. The checkout
+/// guard keeps take-semantics loading from hiding the session.
 pub async fn pkmsg_would_be_emitted<S>(
     session_store: &mut S,
     signal_address: &ProtocolAddress,

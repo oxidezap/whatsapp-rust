@@ -1956,7 +1956,7 @@ impl Client {
             }
             // A stale alias key predating the fetch drops only this
             // implicit account; a mid-fetch change/explicit primary fails.
-            let alias = self.reciprocal_identity_alias(jid).await;
+            let alias = self.device_list_identity_alias(jid).await;
             let users = [
                 jid.user.as_str(),
                 alias.as_ref().map_or("", |a| a.user.as_str()),

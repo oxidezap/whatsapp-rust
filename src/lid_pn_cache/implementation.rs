@@ -320,9 +320,14 @@ impl<'a> LidPnMutationGuard<'a> {
         }
     }
     pub(crate) fn mark_write(&self) {
-        // Seqlock: odd while a direction write is in flight, even once it
-        // is visible, so optimistic readers can exclude active writers.
+        // Seqlock: odd while direction rows are in flight, even once
+        // visible, so optimistic readers can exclude active writers.
         if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.generation.fetch_add(2, Ordering::AcqRel);
+        }
+    }
+    pub(crate) fn mark_visible(&self) {
+        if self.dirty.swap(false, Ordering::AcqRel) {
             self.generation.fetch_add(2, Ordering::AcqRel);
         }
     }
@@ -502,8 +507,7 @@ impl LidPnCache {
     pub(crate) fn mapping_generation(&self) -> u64 {
         self.identity_continuity.write_generation()
     }
-    /// Direction-write generation, bumped on guard drop after the write
-    /// is visible; validates a pair read before the guard was taken.
+    /// Direction-write seqlock: odd while rows land, even once visible.
     pub(crate) fn mutation_generation(&self) -> u64 {
         u64::from(self.startup_and_generation.load(Ordering::Acquire) >> 1)
     }
@@ -725,13 +729,8 @@ impl LidPnCache {
         }
     }
 
-    /// Whether the learn fast path can skip re-recording `phone <-> lid`: the
-    /// pair is durably persisted AND resolvable in BOTH cache directions.
-    /// Requiring both directions means skipping never leaves the reverse
-    /// (LID -> PN) lookup cold under a configured eviction; that lookup
-    /// (`get_phone_number`, e.g. in PN->LID session migration) has no backend
-    /// fallback. All checks compare in place over the Arc-shared values, no
-    /// payload clone.
+    /// Skip re-recording only when durably persisted AND resolvable both
+    /// ways, so the reverse lookup (no backend fallback) never goes cold.
     pub(crate) async fn can_skip_relearn(&self, phone: &str, lid: &str) -> bool {
         let (persisted, pending) = match &self.persisted {
             Some(cache) => {
@@ -1049,6 +1048,7 @@ impl LidPnCache {
         {
             topology.record([&*entry.lid, &*entry.phone_number]);
         }
+        guard.mark_visible();
     }
 
     /// Resolve the contact a `<devices>` `<update hash>` refers to.

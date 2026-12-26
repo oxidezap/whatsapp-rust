@@ -21,22 +21,11 @@ enum OrderBy {
     Phone,
 }
 
-/// Order `order` in place, `le` deciding whether the first index sorts at or
-/// before the second.
-///
-/// A hand-written bottom-up merge sort, not `sort_unstable_by`. pdqsort
-/// monomorphizes into thirteen specialized routines per (element type,
-/// comparator type) — `sort13_optimal`, `sort9_optimal`, `ipnsort`, two
-/// partition variants, a heapsort fallback and more — which a symbol-level
-/// diff of `wacore`'s release object measured at **15.6 KiB of `.text` for
-/// this single call site**, half of the crate's whole growth. Nothing here is
-/// hot enough to buy that: it runs once per group-metadata fetch and once per
-/// membership notification, over at most a few thousand `u32`s.
-///
-/// The comparator is a trait object rather than a generic parameter so this
-/// routine exists exactly once however many orderings are added later — the
-/// property the previous spelling had to get by funnelling every caller
-/// through one closure, now a guarantee of the signature.
+/// Order `order` in place by `le`. Hand-written merge sort, not
+/// `sort_unstable_by`: pdqsort monomorphization measured 15.6 KiB of
+/// `.text` for this call site, and nothing here is hot (once per group
+/// fetch/notification, a few thousand `u32`s). The trait-object comparator
+/// keeps exactly one copy however many orderings are added.
 fn merge_sort_indices(order: &mut Vec<u32>, le: &dyn Fn(u32, u32) -> bool) {
     let n = order.len();
     if n < 2 {
@@ -209,16 +198,9 @@ pub struct GroupRoutingInfo {
     /// predates the field, so the answer is unknown and callers must re-query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_community_announce: Option<bool>,
-    /// LID→PN mappings, sorted by the LID user part, looked up by binary
-    /// search. Used for device queries, since LID usync requests may not work
-    /// reliably.
-    ///
-    /// A sorted slice rather than a `HashMap`: a 1024-member group needs 2048
-    /// hashbrown buckets, so roughly half the map's bytes were empty slots,
-    /// and the entries are read far more often than they are written (member
-    /// changes arrive on notifications; lookups run once per participant per
-    /// send). Serialized as the `lid_to_pn_map` object the previous layout
-    /// wrote, so the persisted `group_metadata` blob is unchanged.
+    /// LID→PN mappings sorted by LID user, binary-searched. A sorted slice,
+    /// not a `HashMap` (half a 1024-member map's buckets were empty slots);
+    /// serialized as the same `lid_to_pn_map` object as before.
     #[serde(rename = "lid_to_pn_map", serialize_with = "serialize_lid_pn")]
     lid_pn: Box<[LidPnPair]>,
     /// Reverse index: indices into `lid_pn` ordered by the PN user part.
@@ -517,17 +499,18 @@ impl crate::stats::HeapSize for GroupRoutingInfo {
     }
 }
 
-/// Opaque RAII holder for the per-device pairwise session locks a
-/// [`SendContextResolver`] acquires around the group SKDM fan-out. Wacore holds it
-/// across the fan-out. Clones share ownership, so locks release only after the
-/// last running chunk drops its guard, including after cancellation. The concrete guard type lives in the
-/// platform crate, since the per-address lock cache is not part of the portable core.
+/// Opaque RAII holder for per-device session locks held across a fan-out;
+/// clones share ownership, releasing after the last chunk drops.
+pub type AnchorBindings = Vec<(Jid, Option<Jid>)>;
 #[must_use = "the session locks release the moment this guard is dropped"]
 #[derive(Clone)]
-pub struct SessionLockGuard(
+pub struct SessionLockGuard {
     // Held purely for its `Drop` (releases the locks); never read.
-    #[allow(dead_code)] Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
-);
+    #[allow(dead_code)]
+    holder: Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
+    /// Account -> alias locked with it; validation binds to that alias.
+    anchors: Arc<[(Jid, Option<Jid>)]>,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -553,14 +536,37 @@ impl SendContextError {
 }
 
 impl SessionLockGuard {
-    /// No locks held. Only use when the caller serializes pairwise session access.
-    pub fn none() -> Self {
-        Self(None)
+    fn new(
+        holder: Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
+        anchors: AnchorBindings,
+    ) -> Self {
+        Self {
+            holder,
+            anchors: anchors.into(),
+        }
     }
-
-    /// Hold `guards` until this value is dropped.
+    /// No locks held; caller serializes pairwise session access itself.
+    pub fn none() -> Self {
+        Self::new(None, Vec::new())
+    }
     pub fn hold(guards: Box<dyn crate::sync_marker::MaybeSendSync>) -> Self {
-        Self(Some(guards.into()))
+        Self::hold_with_anchors(guards, Vec::new())
+    }
+    pub fn hold_with_anchors(
+        guards: Box<dyn crate::sync_marker::MaybeSendSync>,
+        anchors: AnchorBindings,
+    ) -> Self {
+        Self::new(Some(guards.into()), anchors)
+    }
+    pub fn with_anchors(anchors: AnchorBindings) -> Self {
+        Self::new(None, anchors)
+    }
+    /// Alias locked for `account`: outer `None` unbound, inner the alias.
+    pub fn anchor_alias(&self, account: &Jid) -> Option<Option<&Jid>> {
+        self.anchors
+            .iter()
+            .find(|(b, _)| b == account)
+            .map(|(_, a)| a.as_ref())
     }
 }
 
@@ -593,6 +599,7 @@ pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
         &self,
         _jid: &Jid,
         _bundle: &PreKeyBundle,
+        _guard: &SessionLockGuard,
     ) -> Result<(), SendContextError> {
         Ok(())
     }
@@ -644,17 +651,10 @@ pub trait SendContextResolver: crate::sync_marker::MaybeSendSync {
         let _ = (reason, count);
     }
 
-    /// Acquire the per-device pairwise session locks for the SKDM fan-out targets,
-    /// in the same deadlock-free order the DM send path uses, so a group send and a
-    /// concurrent DM (or another group send) sharing a device can't advance that
-    /// device's pairwise ratchet at once and drop a chain step. The `sender_key_lock`
-    /// only serializes the sender-key chain, not these pairwise sessions.
-    ///
-    /// Use the same canonical addresses and lock set as direct sends, deduplicate
-    /// targets, and acquire them in a stable order. The returned guard must own
-    /// the locks until dropped, including when the send is cancelled. Returning
-    /// [`SessionLockGuard::none`] requires caller-enforced serialization of all
-    /// overlapping pairwise session operations.
+    /// Acquire per-device session locks for SKDM targets in the DM path's
+    /// deadlock-free order, with the same canonical lock set. The guard
+    /// owns them until dropped (cancellation included); `none` requires
+    /// caller-enforced serialization of overlapping pairwise operations.
     async fn lock_device_sessions(&self, device_jids: &[Jid]) -> SessionLockGuard;
 }
 

@@ -687,6 +687,7 @@ pub async fn encrypt_for_devices_into(
     participant_nodes: &mut Vec<Node>,
     signal_addresses: Option<&[Jid]>,
     pq_fanout: bool,
+    session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<EncryptFanoutSummary, SessionSetupError> {
     let plan = ensure_sessions_for_devices_scoped(
         runtime,
@@ -697,7 +698,7 @@ pub async fn encrypt_for_devices_into(
             Some(addresses) => SessionSignalAddressing::Parallel(addresses),
             None => SessionSignalAddressing::Lookup,
         },
-        crate::client::context::SessionLockGuard::none(),
+        session_guard,
         pq_fanout,
     )
     .await?;
@@ -1337,7 +1338,9 @@ async fn ensure_sessions_for_devices_scoped(
         // against that account, never the wire identity's current mapping.
         for jid in &jids_for_fetch {
             if let Some(bundle) = prekey_bundles.get(jid)
-                && let Err(error) = resolver.validate_prekey_account_identity(jid, bundle).await
+                && let Err(error) = resolver
+                    .validate_prekey_account_identity(jid, bundle, &session_guard)
+                    .await
             {
                 log::warn!(
                     "Discarding stale prekey bundle for {}: {error}",

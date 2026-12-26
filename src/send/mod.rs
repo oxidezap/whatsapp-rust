@@ -449,21 +449,9 @@ fn ensure_self_in_group(
     }
 }
 
-/// Whether a loaded `skdm_warm_memo` entry still describes this send, and if
-/// not, which term ruled it out.
-///
-/// Its own function so the check has exactly one definition. The tests that
-/// pin the memo's behaviour need the same predicate, and a second copy of it
-/// would keep answering "valid" if a fifth term were ever added here — the
-/// tests would pass while every send missed the memo, with nothing reporting
-/// it. Pure comparison over an already-loaded tuple, so it adds nothing to the
-/// send path.
-///
-/// The terms are checked in the same order the original `&&` chain
-/// short-circuited them, and the answer names the FIRST one that failed rather
-/// than "some term failed": with four terms, an aggregate miss count cannot
-/// tell a cascading device-set change from an in-place cold flip, and those
-/// two have opposite implications.
+/// Whether a loaded `skdm_warm_memo` entry still describes this send, and
+/// if not, the FIRST term that ruled it out (terms in original `&&` order).
+/// One definition shared with the tests that pin memo behaviour.
 pub(crate) fn skdm_memo_entry_stale_term(
     memo: &crate::client::SkdmWarmMemoEntry,
     devices: &std::sync::Arc<wacore::send::ResolvedGroupDevices>,
@@ -782,6 +770,12 @@ fn poll_send_pipeline<F: Future<Output = Result<Option<RecipientFanout>, SendErr
 ) -> std::task::Poll<F::Output> {
     future.poll(cx)
 }
+
+type LockKeys = (Vec<Jid>, wacore::client::context::AnchorBindings);
+type DmGuards = (
+    Vec<async_lock::MutexGuardArc<()>>,
+    wacore::client::context::SessionLockGuard,
+);
 
 /// Sort/deduplicate session lock keys into the one acquisition order;
 /// every `session_guards_for` caller passes keys that went through here.
@@ -1607,25 +1601,11 @@ pub(crate) struct DmDeltaResend<'a> {
 pub struct SendResult {
     pub message_id: crate::MessageId,
     pub to: Jid,
-    /// The message this send encoded, exactly as the pipeline handed it to
-    /// the encoder: after every change the send applied on the caller's
-    /// behalf ([`SendOptions::ephemeral_expiration`], forward preparation) and
-    /// including the whole of what this crate built for an edit, a revoke, a
-    /// pin, a poll or a status.
-    ///
-    /// Not a copy of the wire bytes: when the message carries no
-    /// `message_context_info` of its own, the plaintext the recipient decrypts
-    /// additionally carries the reporting-token context (a `message_secret`
-    /// and its version) the pipeline splices onto the encoding, and the copy
-    /// for our own devices is wrapped in a `DeviceSentMessage`. Both are
-    /// delivery metadata rather than content; reporting them here would cost a
-    /// decode of the plaintext we just encoded, so a caller that needs the
-    /// exact wire form reads it from the echo the account's other devices
-    /// receive.
-    ///
-    /// Shared rather than owned so that a host publishing the send to several
-    /// consumers hands out the pointer, the same shape an inbound
-    /// message arrives in, and so that cloning the result stays cheap.
+    /// The message as handed to the encoder, after caller-behalf changes
+    /// (ephemeral, forward, edit/revoke/pin/poll/status construction). Not
+    /// wire bytes: reporting-token context and the own-device
+    /// `DeviceSentMessage` wrap are delivery metadata spliced later.
+    /// Shared so publishing to several consumers stays a pointer hand-out.
     pub message: std::sync::Arc<wa::Message>,
     /// For a DM, what the recipient half of the fan-out actually encrypted for.
     /// `None` for every other send shape: a group, a status, a peer sync and a
@@ -1788,28 +1768,11 @@ enum BizCategory<'a> {
     SendLocation,
 }
 
-/// Pick the `<biz>` shape for a native-flow message from its first button.
-///
-/// The payment family and `send_location` keep a literal flow name. A location
-/// request sent as `mixed` is acked and never delivered; as `send_location`
-/// with `v="2"` it renders on Android. Every other name routes through
-/// `mixed`, because live probes (issue #1132: fifteen sends from a
-/// Business account to a consumer handset) found that every one of the named
-/// nested shapes is refused — `cta_url`, `call_permission_request` and
-/// `payment_info` with a 473, `open_webview` and `galaxy_message` with a 405 —
-/// while `mixed` delivered on all ten of its attempts. Leading an otherwise
-/// byte-identical message with a `quick_reply` re-classified it to `mixed` and
-/// it went through, so the name is the only variable.
-///
-/// The name is very likely not the whole story, and the rest is worth a live
-/// probe before anyone reinstates the named form. The WA Web bundle
-/// (`WAWebSendMsgFanout.createFanoutMsgStanza`) builds a `<biz>` in exactly one
-/// of three mutually exclusive shapes, and our nested form matches none of
-/// them: it merges the privacy attrs with the nested child, stamps a `v="9"` on
-/// `<native_flow>` that WA Web never emits (all three of its builders pass
-/// `name` alone), and adds a `<quality_control>` child that appears in the
-/// bundle only in the INCOMING parser. `mixed` may simply be the one name the
-/// server does not validate strictly enough to notice.
+/// Pick the `<biz>` shape from the first button. Payment/`send_location`
+/// keep literal names (location as `mixed` is acked, never delivered);
+/// every other name routes `mixed`: live probes (#1132) found named nested
+/// shapes refused (473/405) while `mixed` delivered 10/10, and our nested
+/// form matches none of WA Web's three `<biz>` shapes anyway.
 fn classify_button(button_name: &str) -> BizCategory<'_> {
     match button_name {
         // Untouched by the collapse: #1132 probed only `payment_info` of the
@@ -4355,7 +4318,7 @@ impl Client {
             ),
         };
         let mut prepared = {
-            let mut guards = self.dm_session_guards(addressing).await;
+            let (mut guards, anchor_guard) = self.dm_session_guards(addressing).await;
             if pq_fanout {
                 // After every classic lock, as in the 1:1 send.
                 guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
@@ -4383,6 +4346,7 @@ impl Client {
                     devices: &devices,
                     pre_encoded: None,
                     pq_fanout,
+                    session_guard: anchor_guard,
                 },
             )
             .await?
@@ -6527,7 +6491,7 @@ impl Client {
                     None
                 };
 
-            let mut session_guards = self.dm_session_guards(addressing).await;
+            let (mut session_guards, anchor_guard) = self.dm_session_guards(addressing).await;
             if pq_fanout {
                 // PQ sessions are locked after every classic one; no path
                 // holds a PQ lock while it waits for a classic lock.
@@ -6551,6 +6515,7 @@ impl Client {
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
                 pq_fanout,
+                session_guard: anchor_guard,
             };
             let prepared = Box::pin(wacore::send::prepare_dm_stanza_with_recipient_plaintext(
                 &*self.runtime,
@@ -6715,7 +6680,7 @@ impl Client {
         };
         self.ensure_e2e_sessions_resolved(addressing.encryption())
             .await?;
-        let session_guards = self.dm_session_guards(addressing).await;
+        let (session_guards, anchor_guard) = self.dm_session_guards(addressing).await;
 
         let shared_content = message
             .message_context_info
@@ -6740,6 +6705,7 @@ impl Client {
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
                 pq_fanout: false,
+                session_guard: anchor_guard,
             },
         )
         .await
@@ -6952,23 +6918,37 @@ impl Client {
 
     /// Sorted, deduplicated session lock keys (deadlock-free order).
     pub(crate) async fn build_session_lock_keys(&self, device_jids: &[Jid]) -> Vec<Jid> {
+        self.session_lock_keys_and_anchors(device_jids).await.0
+    }
+
+    pub(crate) async fn session_lock_keys_and_anchors(&self, device_jids: &[Jid]) -> LockKeys {
         let keys = self.resolve_encryption_jids(device_jids).await;
-        self.selected_lock_keys(keys).await
+        self.selected_lock_keys_and_anchors(keys).await
     }
 
     /// Lock keys for already-selected encryption addresses, preserved
     /// as-is: re-resolving could upgrade a PN address whose session the
     /// send still uses, dropping its lock. Alias primaries are added.
-    async fn selected_lock_keys(&self, mut keys: Vec<Jid>) -> Vec<Jid> {
+    async fn selected_lock_keys(&self, keys: Vec<Jid>) -> Vec<Jid> {
+        self.selected_lock_keys_and_anchors(keys).await.0
+    }
+
+    async fn selected_lock_keys_and_anchors(&self, mut keys: Vec<Jid>) -> LockKeys {
         let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
+        let mut anchors = Vec::new();
         for companion in &companions {
             let account = wacore::types::jid::adv_account_jid(companion);
-            if let Some(alias) = self.reciprocal_identity_alias(&account).await {
-                keys.push(alias);
+            if anchors.iter().any(|(bound, _)| *bound == account) {
+                continue;
             }
+            let alias = self.reciprocal_identity_alias(&account).await;
+            if let Some(alias) = &alias {
+                keys.push(alias.clone());
+            }
+            anchors.push((account, alias));
         }
         sort_session_lock_keys(&mut keys);
-        keys
+        (keys, anchors)
     }
 
     async fn dm_signal_addressing(&self, encryption: Vec<Jid>) -> wacore::send::DmSignalAddressing {
@@ -6978,21 +6958,28 @@ impl Client {
 
     /// Guards for memoized DM addressing, re-expanding alias primaries
     /// live so a later-learned mapping fences its PN slot.
-    async fn dm_session_guards(
+    async fn dm_session_guards(&self, addressing: &wacore::send::DmSignalAddressing) -> DmGuards {
+        self.lock_selected_addresses(addressing.encryption(), addressing.lock_keys())
+            .await
+    }
+
+    pub(crate) async fn lock_selected_addresses(
         &self,
-        addressing: &wacore::send::DmSignalAddressing,
-    ) -> Vec<async_lock::MutexGuardArc<()>> {
+        addresses: &[Jid],
+        extra: &[Jid],
+    ) -> DmGuards {
         loop {
             let generation = self.lid_pn_cache.mutation_generation();
-            let mut keys = self
-                .selected_lock_keys(addressing.encryption().to_vec())
+            let (mut keys, anchors) = self
+                .selected_lock_keys_and_anchors(addresses.to_vec())
                 .await;
-            keys.extend(addressing.lock_keys().iter().cloned());
+            keys.extend(extra.iter().cloned());
             sort_session_lock_keys(&mut keys);
             let guards = self.session_guards_for(&keys).await;
             if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
             {
-                return guards;
+                let bound = wacore::client::context::SessionLockGuard::with_anchors(anchors);
+                return (guards, bound);
             }
             drop(guards);
             crate::lid_pn_cache::yield_once().await;
