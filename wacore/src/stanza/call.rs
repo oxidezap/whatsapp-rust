@@ -202,8 +202,11 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_recipient(recipient)
         .maybe_timestamp(timestamp)
         .offline(offline)
-        .call_ended(call_ended)
-        .maybe_terminate_reason(terminate_reason)
+        .offer_state(if call_ended {
+            crate::types::call::OfferState::Ended { terminate_reason }
+        } else {
+            crate::types::call::OfferState::Live
+        })
         .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
@@ -2720,9 +2723,9 @@ mod tests {
                 .attr("is_call_ended", "1")
                 .attr("terminate_reason", "accepted_elsewhere"),
         );
-        assert!(ended.call_ended);
+        assert!(ended.is_call_ended());
         assert_eq!(
-            ended.terminate_reason.as_deref(),
+            ended.terminate_reason(),
             Some("accepted_elsewhere")
         );
 
@@ -2736,18 +2739,18 @@ mod tests {
                     .build()]),
         );
         assert_eq!(
-            hinted.terminate_reason.as_deref(),
+            hinted.terminate_reason(),
             Some("rejected_elsewhere")
         );
 
         let reasonless = parse(offer_builder_base().attr("is_call_ended", "1"));
-        assert!(reasonless.call_ended);
-        assert_eq!(reasonless.terminate_reason, None);
+        assert!(reasonless.is_call_ended());
+        assert_eq!(reasonless.terminate_reason(), None);
 
         // A live offer carries no terminate reason, whatever attrs it happens to bear.
         let live = parse(offer_builder_base().attr("terminate_reason", "accepted_elsewhere"));
-        assert!(!live.call_ended);
-        assert_eq!(live.terminate_reason, None);
+        assert!(!live.is_call_ended());
+        assert_eq!(live.terminate_reason(), None);
     }
 
     #[test]

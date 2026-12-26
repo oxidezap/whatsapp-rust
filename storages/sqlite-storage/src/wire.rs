@@ -141,8 +141,8 @@ pub(crate) fn encode_hash_state(s: &HashState) -> Vec<u8> {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        mac_mismatch_fatal: s.mac_mismatch_fatal,
-        bootstrapped: s.bootstrapped,
+        mac_mismatch_fatal: s.mac_trust.is_mismatch_fatal(),
+        bootstrapped: s.bootstrap.is_complete(),
     }
     .encode_to_vec()
 }
@@ -158,8 +158,16 @@ pub(crate) fn decode_hash_state(bytes: &[u8]) -> Result<HashState, StoreError> {
         version: w.version,
         hash,
         index_value_map: w.index_value_map.into_iter().collect(),
-        mac_mismatch_fatal: w.mac_mismatch_fatal,
-        bootstrapped: w.bootstrapped,
+        mac_trust: if w.mac_mismatch_fatal {
+            wacore::appstate::hash::MacTrust::MismatchFatal
+        } else {
+            wacore::appstate::hash::MacTrust::Trusted
+        },
+        bootstrap: if w.bootstrapped {
+            wacore::appstate::hash::CollectionBootstrap::Complete
+        } else {
+            wacore::appstate::hash::CollectionBootstrap::Pending
+        },
     })
 }
 
@@ -248,15 +256,15 @@ mod tests {
             version: 42,
             hash,
             index_value_map: index_value_map.clone(),
-            mac_mismatch_fatal: true,
-            bootstrapped: true,
+            mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
         };
         let decoded = decode_hash_state(&encode_hash_state(&state)).unwrap();
         assert_eq!(decoded.version, 42);
         assert_eq!(decoded.hash, hash);
         assert_eq!(decoded.index_value_map, index_value_map);
         assert!(
-            decoded.mac_mismatch_fatal,
+            decoded.mac_trust.is_mismatch_fatal(),
             "a latched collection must stay latched across restarts, or the \
              divergence is re-detected on every patch forever"
         );
@@ -269,7 +277,7 @@ mod tests {
         assert_eq!(decoded.version, 0);
         assert_eq!(decoded.hash, [0u8; 128]);
         assert!(decoded.index_value_map.is_empty());
-        assert!(!decoded.mac_mismatch_fatal);
+        assert!(!decoded.mac_trust.is_mismatch_fatal());
     }
 
     /// Rows written before `mac_mismatch_fatal` existed omit field 4 entirely;
@@ -285,9 +293,9 @@ mod tests {
         .encode_to_vec();
         let decoded = decode_hash_state(&bytes).expect("an old row must still decode");
         assert_eq!(decoded.version, 9);
-        assert!(!decoded.mac_mismatch_fatal);
+        assert!(!decoded.mac_trust.is_mismatch_fatal());
         assert!(
-            !decoded.bootstrapped,
+            !decoded.bootstrap.is_complete(),
             "a row written before the flag existed has not recorded a completed \
              bootstrap, so it must read as one that has not"
         );

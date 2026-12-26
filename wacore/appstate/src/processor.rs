@@ -262,7 +262,7 @@ pub struct PatchProcessingResult {
 /// * `snapshot` - The snapshot to process
 /// * `initial_state` - The initial hash state (will be mutated in place)
 /// * `get_keys` - Callback to get expanded keys for a key ID
-/// * `validate_macs` - Whether to validate MACs during processing
+/// * `mac_validation` - Whether to validate MACs during processing
 /// * `collection_name` - The collection name (for MAC validation)
 ///
 /// # Returns
@@ -271,7 +271,7 @@ pub fn process_snapshot<F>(
     snapshot: &wa::SyncdSnapshot,
     initial_state: &mut HashState,
     get_keys: F,
-    validate_macs: bool,
+    mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<ProcessedSnapshot, AppStateError>
 where
@@ -286,7 +286,7 @@ where
         &snapshot.records,
         initial_state,
         get_keys,
-        validate_macs,
+        mac_validation,
         collection_name,
     )
 }
@@ -295,7 +295,7 @@ pub fn process_snapshot_view<F>(
     snapshot: &wa::SyncdSnapshotView<'_>,
     initial_state: &mut HashState,
     get_keys: F,
-    validate_macs: bool,
+    mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<ProcessedSnapshot, AppStateError>
 where
@@ -310,7 +310,7 @@ where
         &snapshot.records,
         initial_state,
         get_keys,
-        validate_macs,
+        mac_validation,
         collection_name,
     )
 }
@@ -421,7 +421,7 @@ fn process_snapshot_parts<F>(
     records: &[impl SnapshotRecord],
     initial_state: &mut HashState,
     mut get_keys: F,
-    validate_macs: bool,
+    mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<ProcessedSnapshot, AppStateError>
 where
@@ -445,7 +445,7 @@ where
         },
         initial_state,
         &mut get_keys,
-        validate_macs,
+        mac_validation,
         collection_name,
     )
 }
@@ -456,7 +456,7 @@ fn process_folded_snapshot(
     snapshot: FoldedSnapshot<'_, '_>,
     initial_state: &mut HashState,
     get_keys: &mut SnapshotKeyLookup<'_>,
-    validate_macs: bool,
+    mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<ProcessedSnapshot, AppStateError> {
     let SnapshotHeader {
@@ -504,7 +504,7 @@ fn process_folded_snapshot(
     // mismatch, so a missing mac must not silently accept unverified records. It
     // answers its own variant, though: the two failures need different fixes and
     // reaching the log as one string cost a production investigation.
-    if validate_macs {
+    if mac_validation.is_enabled() {
         let (Some(mac_expected), Some(key_id)) = (mac, snapshot_key_id) else {
             warn!(
                 target: "AppState",
@@ -620,7 +620,7 @@ fn process_folded_snapshot(
             parts,
             &keys,
             key_id,
-            validate_macs,
+            mac_validation,
         )?;
 
         mutation_macs.push(AppStateMutationMAC {
@@ -662,7 +662,7 @@ fn process_folded_snapshot(
 /// * `state` - The current hash state (will be mutated in place)
 /// * `get_keys` - Callback to get expanded keys for a key ID
 /// * `get_prev_value_mac` - Callback to get previous value MAC for an index MAC
-/// * `validate_macs` - Whether to validate MACs during processing
+/// * `mac_validation` - Whether to validate MACs during processing
 /// * `collection_name` - The collection name (for MAC validation)
 ///
 /// # Returns
@@ -672,7 +672,7 @@ pub fn process_patch<F, G>(
     state: &mut HashState,
     mut get_keys: F,
     mut get_prev_value_mac: G,
-    validate_macs: bool,
+    mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<PatchProcessingResult, AppStateError>
 where
@@ -711,7 +711,7 @@ where
     }
 
     // Reject missing authentication material before changing the caller's state.
-    if validate_macs {
+    if mac_validation.is_enabled() {
         patch
             .key_id
             .id
@@ -783,7 +783,7 @@ where
     );
 
     // Validate MACs if requested
-    if validate_macs && let Some(key_id) = patch.key_id.id.as_ref() {
+    if mac_validation.is_enabled() && let Some(key_id) = patch.key_id.id.as_ref() {
         let keys = get_keys(key_id)?;
         let verdict = validate_patch_macs(
             patch,
@@ -793,7 +793,7 @@ where
             had_no_prior_state,
             hash_update_result.has_missing_remove,
         )?;
-        if verdict.snapshot_mac_diverged && !state.mac_mismatch_fatal {
+        if verdict.snapshot_mac_diverged && !state.mac_trust.is_mismatch_fatal() {
             log::warn!(
                 target: "AppState",
                 "Collection {collection_name} ltHash diverged at v{}: the patch is authentic \
@@ -801,7 +801,7 @@ where
                  skipping the aggregate comparison from here, as WA Web does.",
                 state.version
             );
-            state.mac_mismatch_fatal = true;
+            state.mac_trust = crate::hash::MacTrust::MismatchFatal;
         }
     }
 
@@ -809,7 +809,7 @@ where
     // is fatal in WA Web (validateNoSameIndexForMultipleMutations -> SyncdFatalError),
     // and the cryptographic patch/snapshot MACs above don't catch it (a duplicate-index
     // patch still MACs correctly). Runs only on the validated inbound path.
-    if validate_macs {
+    if mac_validation.is_enabled() {
         detect_duplicate_index_in_patch(&patch.mutations)?;
     }
 
@@ -843,7 +843,7 @@ where
                 .ok_or(AppStateError::MissingKeyId)?;
             let keys = get_keys(key_id)?;
 
-            let (mutation, macs) = decoder.decode(op, &m.record, &keys, key_id, validate_macs)?;
+            let (mutation, macs) = decoder.decode(op, &m.record, &keys, key_id, mac_validation)?;
 
             match op {
                 wa::syncd_mutation::SyncdOperation::SET => {
@@ -1002,7 +1002,7 @@ pub fn validate_patch_macs(
     }
 
     // Already known to be diverged: WA Web short-circuits before recomputing.
-    if state.mac_mismatch_fatal {
+    if state.mac_trust.is_mismatch_fatal() {
         return Ok(PatchMacVerdict {
             snapshot_mac_diverged: false,
         });
@@ -1782,8 +1782,8 @@ mod tests {
             version,
             hash: [hash; 128],
             index_value_map: HashMap::new(),
-            mac_mismatch_fatal: false,
-            bootstrapped: false,
+            mac_trust: crate::hash::MacTrust::Trusted,
+            bootstrap: crate::hash::CollectionBootstrap::Pending,
         }
     }
 
@@ -1829,7 +1829,7 @@ mod tests {
         };
         patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 3));
         let mut state = state_at(3, 3);
-        state.mac_mismatch_fatal = true;
+        state.mac_trust = crate::hash::MacTrust::MismatchFatal;
 
         let verdict = validate_patch_macs(&patch, &state, &keys, "regular", false, false)
             .expect("a latched collection must not re-raise the mismatch");
@@ -1856,7 +1856,7 @@ mod tests {
             proto
         };
         let mut state = state_at(2, 5);
-        state.mac_mismatch_fatal = true;
+        state.mac_trust = crate::hash::MacTrust::MismatchFatal;
 
         let err = validate_patch_macs(&patch, &state, &keys, "regular", false, true)
             .expect_err("neither latching nor hasMissingRemove is a patchMAC bypass");
@@ -1968,7 +1968,7 @@ mod tests {
     fn latched_non_genesis_patch_still_requires_macs() {
         let keys = expand_app_state_keys(&[7u8; 32]);
         let mut state = state_at(2, 3);
-        state.mac_mismatch_fatal = true;
+        state.mac_trust = crate::hash::MacTrust::MismatchFatal;
         let mut patch = wa::SyncdPatch::default();
         patch.version = waproto::protobuf::MessageField::some({
             let mut v = wa::SyncdVersion::default();
@@ -2054,7 +2054,7 @@ mod tests {
         assert_eq!(result.mutations.len(), 1);
         assert_eq!(result.state.version, 6);
         assert!(
-            result.state.mac_mismatch_fatal,
+            result.state.mac_trust.is_mismatch_fatal(),
             "the divergence must be latched so it is not re-detected every patch"
         );
     }

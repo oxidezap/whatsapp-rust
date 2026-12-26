@@ -362,7 +362,7 @@ pub(crate) async fn ingest_stanza_observed(
                 call.action.call_creator(),
                 call.action.call_id(),
                 stale_offer_enc_bytes(nr),
-                stale_notice_outcome(call.call_ended, call.terminate_reason.as_deref()),
+                stale_notice_outcome(&call.offer_state),
             )
             .is_some_and(|key| !host.call_state().claim_stale_offer_notice(key));
         // Stale offer or offline-replayed offer_notice: the call is dead (no relay, not
@@ -375,15 +375,15 @@ pub(crate) async fn ingest_stanza_observed(
             let from = call.from.clone();
             let call_id = call.action.call_id().to_string();
             out.notices
-                .push(match elsewhere_outcome(call.terminate_reason.as_deref()) {
-                    Some(outcome) if call.call_ended => CallNotice::EndedElsewhere(
+                .push(match elsewhere_outcome(call.terminate_reason()) {
+                    Some(outcome) if call.is_call_ended() => CallNotice::EndedElsewhere(
                         CallEndedElsewhere::new(from, call_id, timestamp, outcome),
                     ),
                     _ => CallNotice::Missed(MissedCall::new(
                         from,
                         call_id,
                         timestamp,
-                        if call.call_ended {
+                        if call.is_call_ended() {
                             MissedReason::Ended
                         } else {
                             MissedReason::Offline

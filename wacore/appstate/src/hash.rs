@@ -30,8 +30,13 @@ pub struct HashState {
     /// Unlike WA Web, which merges the flag forward forever, a snapshot resets it:
     /// a snapshot rebuilds the ltHash from scratch, so the new baseline deserves
     /// to be trusted again.
-    #[serde(default)]
-    pub mac_mismatch_fatal: bool,
+    #[serde(
+        default,
+        rename = "mac_mismatch_fatal",
+        serialize_with = "mac_trust_serde::serialize",
+        deserialize_with = "mac_trust_serde::deserialize"
+    )]
+    pub mac_trust: MacTrust,
     /// Whether a bootstrap reached its terminal page.
     ///
     /// Set only when the run that persisted this state was not still paging, so
@@ -48,8 +53,84 @@ pub struct HashState {
     /// older build -- which wrote version 0 for an interrupted bootstrap too --
     /// decodes to false and bootstraps once more rather than asking for patches
     /// its empty ltHash can never accept.
-    #[serde(default)]
-    pub bootstrapped: bool,
+    #[serde(
+        default,
+        rename = "bootstrapped",
+        serialize_with = "bootstrap_serde::serialize",
+        deserialize_with = "bootstrap_serde::deserialize"
+    )]
+    pub bootstrap: CollectionBootstrap,
+}
+
+/// Whether a collection's bootstrap reached its terminal page. Serializes
+/// as the historical `bootstrapped` boolean so stored rows decode unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollectionBootstrap {
+    #[default]
+    Pending,
+    Complete,
+}
+
+impl CollectionBootstrap {
+    #[inline]
+    pub fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+/// Whether the collection's aggregate ltHash still agrees with its peers.
+/// Serializes as the historical `mac_mismatch_fatal` boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacTrust {
+    #[default]
+    Trusted,
+    MismatchFatal,
+}
+
+impl MacTrust {
+    #[inline]
+    pub fn is_mismatch_fatal(self) -> bool {
+        matches!(self, Self::MismatchFatal)
+    }
+}
+
+mod bootstrap_serde {
+    use super::CollectionBootstrap;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &CollectionBootstrap,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(value.is_complete())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<CollectionBootstrap, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            CollectionBootstrap::Complete
+        } else {
+            CollectionBootstrap::Pending
+        })
+    }
+}
+
+mod mac_trust_serde {
+    use super::MacTrust;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &MacTrust, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(value.is_mismatch_fatal())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MacTrust, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            MacTrust::MismatchFatal
+        } else {
+            MacTrust::Trusted
+        })
+    }
 }
 
 impl Default for HashState {
@@ -58,8 +139,8 @@ impl Default for HashState {
             version: 0,
             hash: [0; 128],
             index_value_map: HashMap::new(),
-            mac_mismatch_fatal: false,
-            bootstrapped: false,
+            mac_trust: MacTrust::Trusted,
+            bootstrap: CollectionBootstrap::Pending,
         }
     }
 }
@@ -99,17 +180,17 @@ impl HashState {
     /// This is the question `return_snapshot` answers: a version past zero proves
     /// a baseline was established, since patches only apply over one. Only
     /// version zero is ambiguous -- never synced and synced-but-empty are
-    /// byte-identical there -- and that is the case [`HashState::bootstrapped`]
+    /// byte-identical there -- and that is the case [`HashState::bootstrap`]
     /// decides. Asking for the flag alone would make every account re-download a
     /// snapshot per collection on upgrade, for something the version already
     /// answers.
     ///
     /// It is deliberately *not* the question to ask before building an outgoing
     /// patch. A run that persisted page five of sixty and then stopped has a
-    /// baseline and is still behind the head; [`HashState::bootstrapped`] is what
+    /// baseline and is still behind the head; [`HashState::bootstrap`] is what
     /// says a bootstrap actually finished.
     pub fn has_baseline(&self) -> bool {
-        self.bootstrapped || self.version > 0
+        self.bootstrap.is_complete() || self.version > 0
     }
 }
 
@@ -1142,7 +1223,7 @@ mod tests {
             "page five established a baseline, so patches apply over it"
         );
         assert!(
-            !partial.bootstrapped,
+            !partial.bootstrap.is_complete(),
             "but the run never reached its terminal page"
         );
     }
@@ -1167,7 +1248,7 @@ mod tests {
     fn at_version_zero_only_the_flag_separates_never_synced_from_empty() {
         let never = HashState::default();
         let empty_but_synced = HashState {
-            bootstrapped: true,
+            bootstrap: crate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         assert_eq!(never.version, empty_but_synced.version);

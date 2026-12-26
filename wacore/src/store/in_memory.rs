@@ -1716,7 +1716,7 @@ fn apply_in_memory_label_commit(
     }
     proj.sync_state = Some((
         state.version,
-        state.bootstrapped && !state.mac_mismatch_fatal,
+        state.bootstrap.is_complete() && !state.mac_trust.is_mismatch_fatal(),
     ));
 }
 
@@ -5878,7 +5878,7 @@ mod tests {
                 HashState {
                     version: 1,
                     hash: [1; 128],
-                    bootstrapped: true,
+                    bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],
@@ -5910,7 +5910,7 @@ mod tests {
         let state = || HashState {
             version: 1,
             hash: [1; 128],
-            bootstrapped: true,
+            bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
 
@@ -6000,7 +6000,7 @@ mod tests {
                 HashState {
                     version: 1,
                     hash: [1; 128],
-                    bootstrapped: true,
+                    bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],
@@ -6474,7 +6474,7 @@ mod tests {
                 HashState {
                     version: 1,
                     hash: [1; 128],
-                    bootstrapped: true,
+                    bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],

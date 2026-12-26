@@ -107,8 +107,9 @@ pub struct GroupNotification {
     pub participant_country_code: Option<String>,
     /// Timestamp (from `t` attribute, unix seconds)
     pub timestamp: u64,
-    /// Whether the group uses LID addressing mode (from `addressing_mode="lid"`)
-    pub is_lid_addressing_mode: bool,
+    /// The group's addressing mode (from `addressing_mode`); absent or
+    /// unrecognized values read as phone-number addressing, as before.
+    pub addressing_mode: crate::types::message::AddressingMode,
     /// Whether at least one participant identity was omitted by the server.
     pub has_incomplete_participant_information: bool,
     /// One or more actions in this notification
@@ -687,10 +688,10 @@ impl GroupNotification {
             .optional_string("participant_country_code")
             .map(|value| value.into_owned());
         let timestamp = attrs.optional_u64("t").unwrap_or(0);
-        let is_lid_addressing_mode = node
+        let addressing_mode = node
             .get_attr("addressing_mode")
-            .map(|v| v.as_str())
-            .is_some_and(|s| s == "lid");
+            .and_then(|v| crate::types::message::AddressingMode::try_from(&*v).ok())
+            .unwrap_or_default();
 
         let mut has_incomplete_participant_information = false;
         let actions = node
@@ -718,7 +719,7 @@ impl GroupNotification {
             participant_username,
             participant_country_code,
             timestamp,
-            is_lid_addressing_mode,
+            addressing_mode,
             has_incomplete_participant_information,
             actions,
         })

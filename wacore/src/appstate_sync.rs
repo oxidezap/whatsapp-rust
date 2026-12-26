@@ -869,14 +869,29 @@ fn download_external_blobs(
     download: &BlobDownloadFn<'_>,
 ) -> Result<(), AppStatePreparationError> {
     validate_patch_list_metadata(pl)?;
-    decode_external_blobs(pl, download, true)
+    decode_external_blobs(pl, download, BlobValidation::Validate)
+}
+
+/// Whether a patch is the last page of its patch list, so applying it
+/// completes the collection bootstrap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchPagePosition {
+    More,
+    Final,
+}
+
+/// Whether external-blob decoding also runs the mutation validation pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlobValidation {
+    Validate,
+    Skip,
 }
 
 #[inline(never)]
 fn decode_external_blobs(
     pl: &mut PatchList,
     download: &BlobDownloadFn<'_>,
-    validate: bool,
+    validation: BlobValidation,
 ) -> Result<(), AppStatePreparationError> {
     let name = pl.name;
     let collection = name.as_str();
@@ -896,7 +911,7 @@ fn decode_external_blobs(
             })
         })?;
         let snapshot = PatchSnapshot::Downloaded(snapshot);
-        if validate {
+        if validation == BlobValidation::Validate {
             validate_snapshot_for_processing(collection, &snapshot)?;
         }
         pl.snapshot = Some(snapshot);
@@ -924,7 +939,7 @@ fn decode_external_blobs(
                         source,
                     })
                 })?;
-            if validate {
+            if validation == BlobValidation::Validate {
                 for mutation in &ext_mutations.mutations {
                     crate::appstate::validation::validate_mutation(collection, mutation)?;
                 }
@@ -939,7 +954,7 @@ fn decode_external_blobs(
             patch.external_mutations = waproto::protobuf::MessageField::none();
         }
     }
-    if validate {
+    if validation == BlobValidation::Validate {
         crate::appstate::validation::validate_no_duplicate_patch_version(
             pl.patches.iter().filter_map(|patch| patch.version.version),
         )?;
@@ -1952,11 +1967,11 @@ impl AppStateProcessor {
         let state = HashState {
             version,
             hash,
-            bootstrapped: true,
+            bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
             // The snapshot that could not be validated is the reason we
             // are here; the collection the primary just handed over is
             // not in that state.
-            mac_mismatch_fatal: false,
+            mac_trust: crate::appstate::hash::MacTrust::Trusted,
             ..Default::default()
         };
         let directory = self
@@ -2048,10 +2063,10 @@ impl AppStateProcessor {
         &self,
         pl: PatchList,
         download: &BlobDownloadFn<'_>,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let prepared = self.prepare_patch_list(pl, download).await;
-        self.process_prepared_patch_list(prepared, validate_macs)
+        self.process_prepared_patch_list(prepared, mac_validation)
             .await
     }
 
@@ -2131,7 +2146,7 @@ impl AppStateProcessor {
                         ExternalBlobError::download(AppStateSyncError::ExternalBlobNotResolved)
                     })
             };
-            let error = decode_external_blobs(&mut pl, &resolver, true).err();
+            let error = decode_external_blobs(&mut pl, &resolver, BlobValidation::Validate).err();
             PreparedPatchList { list: pl, error }
         })
         .await
@@ -2140,9 +2155,9 @@ impl AppStateProcessor {
     pub async fn process_prepared_patch_list(
         &self,
         prepared: PreparedPatchList,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
-        self.process_prepared_patch_list_tracking_baseline(prepared, validate_macs, None)
+        self.process_prepared_patch_list_tracking_baseline(prepared, mac_validation, None)
             .await
     }
 
@@ -2151,7 +2166,7 @@ impl AppStateProcessor {
     pub async fn process_prepared_patch_list_tracking_baseline(
         &self,
         prepared: PreparedPatchList,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
         baseline_established: Option<&mut bool>,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList { list, error } = prepared;
@@ -2168,7 +2183,7 @@ impl AppStateProcessor {
         }
         Box::pin(self.process_patch_list_tracking_baseline(
             list,
-            validate_macs,
+            mac_validation,
             baseline_established,
         ))
         .await
@@ -2185,13 +2200,13 @@ impl AppStateProcessor {
         &self,
         patch_lists: Vec<PatchList>,
         download: &BlobDownloadFn<'_>,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> Result<Vec<(Vec<Mutation>, HashState, PatchList)>, AppStateProcessingError> {
         let mut results = Vec::with_capacity(patch_lists.len());
 
         for pl in patch_lists {
             match self
-                .process_one_patch_list(pl, download, validate_macs)
+                .process_one_patch_list(pl, download, mac_validation)
                 .await
             {
                 Ok(result) => results.push(result),
@@ -2215,17 +2230,17 @@ impl AppStateProcessor {
         &self,
         pl: PatchList,
         download: &BlobDownloadFn<'_>,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let prepared = self.prepare_patch_list(pl, download).await;
-        self.process_one_prepared_patch_list(prepared, validate_macs)
+        self.process_one_prepared_patch_list(prepared, mac_validation)
             .await
     }
 
     pub async fn process_one_prepared_patch_list(
         &self,
         prepared: PreparedPatchList,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList {
             list: mut pl,
@@ -2265,7 +2280,7 @@ impl AppStateProcessor {
             return Ok((Vec::new(), state, pl));
         }
 
-        Box::pin(self.process_patch_list_tracking_baseline(pl, validate_macs, None)).await
+        Box::pin(self.process_patch_list_tracking_baseline(pl, mac_validation, None)).await
     }
 
     /// Process one patch list whose external blobs have already been inlined.
@@ -2276,18 +2291,18 @@ impl AppStateProcessor {
     pub fn process_patch_list(
         &self,
         pl: PatchList,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> impl Future<Output = Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError>> + '_
     {
         // An async wrapper would retain another PatchList across the await.
-        self.process_patch_list_tracking_baseline(pl, validate_macs, None)
+        self.process_patch_list_tracking_baseline(pl, mac_validation, None)
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_list", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
     async fn process_patch_list_tracking_baseline(
         &self,
         mut pl: PatchList,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
         mut baseline_established: Option<&mut bool>,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
@@ -2321,7 +2336,7 @@ impl AppStateProcessor {
         });
         // A discarded snapshot alone carries no progress for an unfinished replay.
         if !snapshot_fresh && pl.snapshot.is_some() && pl.patches.is_empty() {
-            if !state.bootstrapped && !pl.has_more_patches && pl.error.is_none() {
+            if !state.bootstrap.is_complete() && !pl.has_more_patches && pl.error.is_none() {
                 pl.error = Some(CollectionSyncError::Retry {
                     code: 0,
                     text: "stale snapshot left bootstrap incomplete".into(),
@@ -2342,7 +2357,7 @@ impl AppStateProcessor {
                 &mut pl,
                 keys_map.clone(),
                 &mut progress,
-                validate_macs,
+                mac_validation,
             ))
             .await?;
             if let Some(established) = baseline_established.as_deref_mut() {
@@ -2398,14 +2413,18 @@ impl AppStateProcessor {
         let patch_count = patches.len();
         let mut processed_patches = Vec::with_capacity(patch_count);
         for (idx, patch) in patches.into_iter().enumerate() {
-            let final_page = !pl.has_more_patches && idx + 1 == patch_count;
+            let page = if !pl.has_more_patches && idx + 1 == patch_count {
+                PatchPagePosition::Final
+            } else {
+                PatchPagePosition::More
+            };
             match Box::pin(self.apply_patch_list_patch(
                 patch,
                 collection_name,
                 keys_map.clone(),
                 &mut progress,
-                validate_macs,
-                final_page,
+                mac_validation,
+                page,
             ))
             .await
             {
@@ -2430,7 +2449,9 @@ impl AppStateProcessor {
 
         // Handle case where we only have a snapshot and no patches
         if pl.patches.is_empty() && pl.snapshot.is_some() {
-            progress.state.bootstrapped |= !pl.has_more_patches;
+            if !pl.has_more_patches {
+                progress.state.bootstrap = crate::appstate::hash::CollectionBootstrap::Complete;
+            }
             if let Err(error) = self
                 .backend
                 .set_version_with_labels(
@@ -2450,7 +2471,7 @@ impl AppStateProcessor {
         } else if pl.patches.is_empty()
             && !pl.has_more_patches
             && pl.snapshot_ref.is_none()
-            && !progress.state.bootstrapped
+            && !progress.state.bootstrap.is_complete()
             && pl.error.is_none()
         {
             // The server answered with nothing to apply and nothing still to
@@ -2480,7 +2501,7 @@ impl AppStateProcessor {
             // A collection already marked is skipped: every sync of a quiet one
             // ends here, and has nothing to record.
             let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
-            progress.state.bootstrapped = true;
+            progress.state.bootstrap = crate::appstate::hash::CollectionBootstrap::Complete;
             let directory = if empty_genesis {
                 self.persist_mutation_effects(
                     true,
@@ -2617,7 +2638,7 @@ impl AppStateProcessor {
         pl: &mut PatchList,
         keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
-        validate_macs: bool,
+        mac_validation: crate::appstate::MacValidation,
     ) -> Result<(), AppStateProcessingError> {
         let collection_name = pl.name.as_str();
         let collection_name_owned = collection_name.to_string();
@@ -2630,7 +2651,7 @@ impl AppStateProcessor {
             preparation::prepare_snapshot(
                 snapshot,
                 &keys_map,
-                validate_macs,
+                mac_validation,
                 &collection_name_owned,
             )
         })
@@ -2654,7 +2675,9 @@ impl AppStateProcessor {
         };
         // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
         // otherwise the last trailing patch commits completeness after all patches land.
-        progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
+        if !pl.has_more_patches && pl.patches.is_empty() {
+            progress.state.bootstrap = crate::appstate::hash::CollectionBootstrap::Complete;
+        }
         let directory = self
             .persist_mutation_effects(
                 true,
@@ -2698,8 +2721,8 @@ impl AppStateProcessor {
         collection_name: &str,
         keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
-        validate_macs: bool,
-        final_page: bool,
+        mac_validation: crate::appstate::MacValidation,
+        page: PatchPagePosition,
     ) -> Result<wa::SyncdPatch, AppStateProcessingError> {
         let need_db_lookup = collect_unique_index_macs(&patch.mutations);
 
@@ -2725,9 +2748,8 @@ impl AppStateProcessor {
                 state_clone,
                 &keys,
                 &db_prev,
-                validate_macs,
+                mac_validation,
                 &coll,
-                false,
             )
         })
         .await;
@@ -2735,7 +2757,7 @@ impl AppStateProcessor {
             Ok(prepared) => prepared,
             Err(error) => return Err(AppStateSyncError::AppState(error).into()),
         };
-        if final_page {
+        if page == PatchPagePosition::Final {
             prepared.mark_bootstrapped();
         }
         let label_ops = if collection_name == WAPatchName::Regular.as_str() {
@@ -2798,7 +2820,7 @@ impl AppStateProcessor {
         // Check the original metadata before inlining can erase conflicting
         // inline mutations. Owned runtime callers use blocking preparation.
         validate_patch_list_metadata(pl)?;
-        decode_external_blobs(pl, download, false)?;
+        decode_external_blobs(pl, download, BlobValidation::Skip)?;
         Ok(self.get_missing_key_ids(pl).await?)
     }
 }
@@ -3261,7 +3283,7 @@ mod future_layout_tests {
             );
             size_of_val(&future)
         };
-        let list = size_of_val(&processor.process_patch_list(pl, true));
+        let list = size_of_val(&processor.process_patch_list(pl, crate::appstate::MacValidation::Enabled));
         assert!(size_of::<PatchListProgress>() <= 512);
         assert!(
             snapshot <= 2048 && patch <= 2048 && list <= 2048,
@@ -3465,7 +3487,7 @@ mod prepared_validation_tests {
         );
         assert!(
             processor
-                .process_prepared_patch_list(prepared, false)
+                .process_prepared_patch_list(prepared, crate::appstate::MacValidation::Disabled)
                 .await
                 .is_err()
         );
@@ -3487,7 +3509,7 @@ mod prepared_validation_tests {
                 .prepare_patch_list(list(snapshot.clone()), &|_| panic!("inline"))
                 .await;
             let error = processor
-                .process_prepared_patch_list(prepared, true)
+                .process_prepared_patch_list(prepared, crate::appstate::MacValidation::Enabled)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -3506,7 +3528,7 @@ mod prepared_validation_tests {
                 .prepare_patch_list(list(snapshot), &|_| panic!("inline"))
                 .await;
             let error = processor
-                .process_one_prepared_patch_list(prepared, true)
+                .process_one_prepared_patch_list(prepared, crate::appstate::MacValidation::Enabled)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -3540,7 +3562,7 @@ mod prepared_validation_tests {
             .prepare_metadata_validated_patch_list(validated, &|_| panic!("invalid metadata"))
             .await;
         let error = processor
-            .process_prepared_patch_list(prepared, true)
+            .process_prepared_patch_list(prepared, crate::appstate::MacValidation::Enabled)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3591,7 +3613,7 @@ mod prepared_validation_tests {
             .await;
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
         let error = processor
-            .process_prepared_patch_list(prepared, true)
+            .process_prepared_patch_list(prepared, crate::appstate::MacValidation::Enabled)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3631,7 +3653,7 @@ mod prepared_validation_tests {
             .await;
         assert_eq!(downloads.load(Ordering::SeqCst), 2);
         let error = processor
-            .process_prepared_patch_list(prepared, true)
+            .process_prepared_patch_list(prepared, crate::appstate::MacValidation::Enabled)
             .await
             .unwrap_err();
         assert_eq!(

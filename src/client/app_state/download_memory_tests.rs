@@ -157,7 +157,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
                 HashState {
                     version: 42,
                     hash: [7; 128],
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -717,7 +717,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
             HashState {
                 version: 3,
                 hash: [7; 128],
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )
@@ -923,7 +923,7 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
             HashState {
                 version: 3,
                 hash: [7; 128],
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )

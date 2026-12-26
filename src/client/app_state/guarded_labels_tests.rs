@@ -218,7 +218,7 @@ async fn guarded_label_rebuild_retired_while_waiting_leaves_the_baseline_intact(
         .unwrap()
         .unwrap();
     assert_eq!(baseline.version, 7);
-    assert!(baseline.bootstrapped);
+    assert!(baseline.bootstrap.is_complete());
     assert!(transport.sent().is_empty());
     assert!(replacement.sent().is_empty());
 }
@@ -382,7 +382,7 @@ async fn guarded_send_waiting_for_assignments_releases_send_lock_on_shutdown() {
     // next begin_operation must wait on that lease witness.
     let state = wacore::appstate::hash::HashState {
         version: 8,
-        bootstrapped: true,
+        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
         ..Default::default()
     };
     let mut prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
@@ -554,7 +554,7 @@ async fn guarded_label_retries_conflict_on_same_connection() {
                         "regular",
                         wacore::appstate::hash::HashState {
                             version: 8,
-                            bootstrapped: true,
+                            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                             ..Default::default()
                         },
                     )
@@ -784,7 +784,7 @@ async fn guarded_label_write_reports_synced_only_after_projection_advances() {
             "regular",
             wacore::appstate::hash::HashState {
                 version: 7,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
             Some(wacore::types::labels::LabelCommit {
@@ -853,7 +853,7 @@ async fn guarded_label_write_does_not_report_synced_for_old_view() {
             "regular",
             wacore::appstate::hash::HashState {
                 version: 7,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
             Some(wacore::types::labels::LabelCommit {

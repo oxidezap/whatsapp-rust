@@ -21,6 +21,7 @@ use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::{schemas, schemas_unlisted};
 use wacore::types::events::{
+    AppStateSyncOrigin,
     Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange, LabelSublistUpdate,
     MessageLabelAssociationUpdate,
 };
@@ -35,22 +36,22 @@ use waproto::whatsapp as wa;
 pub(crate) fn dispatch_label_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_label_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
+    dispatch_label_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_label_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     if m.index
         .first()
         .is_some_and(|kind| kind == schemas::LABEL_SUBLIST.name)
     {
-        return dispatch_sublist_mutation(event_bus, m, event_full_sync);
+        return dispatch_sublist_mutation(event_bus, m, sync_origin);
     }
     if m.operation != wa::syncd_mutation::SyncdOperation::Set || m.index.is_empty() {
         return AppStateDispatchOutcome::Unclaimed;
@@ -84,7 +85,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 ));
                 AppStateDispatchOutcome::Event("LabelEditUpdate")
@@ -114,7 +115,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 ));
                 AppStateDispatchOutcome::Event("MessageLabelAssociationUpdate")
@@ -136,7 +137,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
                         .timestamp(time)
                         .maybe_action_timestamp(action_timestamp)
                         .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
+                        .sync_origin(sync_origin)
                         .build(),
                 ));
                 AppStateDispatchOutcome::Event("LabelAssociationUpdate")
@@ -151,7 +152,7 @@ pub(crate) fn dispatch_label_mutation_outcome_with_clock(
 fn dispatch_sublist_mutation(
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     // WAWebLabelSublistSync keys an upsert/removal by predefinedId + chatJid.
     // Use the signed integer namespace of LabelEditAction.predefinedId, not
@@ -190,7 +191,7 @@ fn dispatch_sublist_mutation(
             .chat_jid(chat_jid)
             .change(change)
             .maybe_action_timestamp(action_timestamp)
-            .from_full_sync(event_full_sync)
+            .sync_origin(sync_origin)
             .build(),
     ));
     AppStateDispatchOutcome::Event("LabelSublistUpdate")
@@ -907,7 +908,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_label_mutation_outcome(&bus, &m.clone(), false);
+        let outcome = dispatch_label_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -951,7 +952,7 @@ mod tests {
                     ] {
                         mutation.operation = operation;
                         assert_eq!(
-                            dispatch_label_mutation_outcome(&bus, &mutation, full_sync),
+                            dispatch_label_mutation_outcome(&bus, &mutation, AppStateSyncOrigin::from_full_sync(full_sync)),
                             AppStateDispatchOutcome::Event("LabelSublistUpdate")
                         );
                     }
@@ -967,7 +968,7 @@ mod tests {
                             update.action_timestamp,
                             raw_timestamp.and_then(wacore::time::from_millis)
                         );
-                        assert_eq!(update.from_full_sync, full_sync);
+                        assert_eq!(update.sync_origin.is_full_sync(), full_sync);
                         assert_eq!(
                             update.change,
                             if index == 0 {
@@ -1127,7 +1128,7 @@ mod tests {
                     let rec = Arc::new(Recorder::default());
                     bus.subscribe_handler(rec.clone()).detach();
                     let before = wacore::time::now_utc();
-                    let outcome = dispatch_label_mutation_outcome(&bus, &mutation, from_full_sync);
+                    let outcome = dispatch_label_mutation_outcome(&bus, &mutation, AppStateSyncOrigin::from_full_sync(from_full_sync));
                     let after = wacore::time::now_utc();
                     let events = rec.events.lock().unwrap();
                     assert_eq!(events.len(), 1, "{kind} {raw:?}");
@@ -1135,19 +1136,19 @@ mod tests {
                         Event::LabelEditUpdate(u) => (
                             "LabelEditUpdate",
                             u.timestamp,
-                            u.from_full_sync,
+                            u.sync_origin.is_full_sync(),
                             serde_json::to_value(u).unwrap(),
                         ),
                         Event::LabelAssociationUpdate(u) => (
                             "LabelAssociationUpdate",
                             u.timestamp,
-                            u.from_full_sync,
+                            u.sync_origin.is_full_sync(),
                             serde_json::to_value(u).unwrap(),
                         ),
                         Event::MessageLabelAssociationUpdate(u) => (
                             "MessageLabelAssociationUpdate",
                             u.timestamp,
-                            u.from_full_sync,
+                            u.sync_origin.is_full_sync(),
                             serde_json::to_value(u).unwrap(),
                         ),
                         other => panic!("unexpected event: {other:?}"),
@@ -1825,7 +1826,7 @@ mod tests {
                 wacore::appstate::hash::HashState {
                     version: 3,
                     hash: [1; 128],
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 Some(wacore::types::labels::LabelCommit {

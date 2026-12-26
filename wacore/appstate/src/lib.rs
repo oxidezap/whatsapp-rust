@@ -10,7 +10,7 @@ pub mod schemas;
 pub mod schemas_unlisted;
 
 pub use decode::{
-    Mutation, collect_key_id_refs_from_patch_list, collect_key_ids_from_patch_list, decode_record,
+    MacValidation, Mutation, collect_key_id_refs_from_patch_list, collect_key_ids_from_patch_list, decode_record,
 };
 pub use encode::encode_record;
 pub use errors::*;

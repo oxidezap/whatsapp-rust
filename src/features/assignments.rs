@@ -12,7 +12,7 @@ use wa::syncd_mutation::SyncdOperation;
 use wacore::appstate::schemas;
 use wacore::store::error::{Result as StoreResult, StoreError};
 pub use wacore::types::events::BusinessAgent;
-use wacore::types::events::{ChatAssignmentUpdate, DeviceAgentUpdate, Event};
+use wacore::types::events::{AppStateSyncOrigin, ChatAssignmentUpdate, DeviceAgentUpdate, Event};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -2385,13 +2385,13 @@ impl ChatAssignments<'_> {
         // Phase 2: emit synchronously. No awaits remain in this phase, so
         // cancellation cannot land halfway through the announcements.
         for jid in chat_clears {
-            self.emit_chat(jid, None, true);
+            self.emit_chat(jid, None, AppStateSyncOrigin::FullSync);
         }
         for id in agent_removals {
             self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
                 DeviceAgentUpdate::builder()
                     .agent_id(id)
-                    .from_full_sync(true)
+                    .sync_origin(AppStateSyncOrigin::FullSync)
                     .build(),
             ));
         }
@@ -2452,7 +2452,7 @@ impl ChatAssignments<'_> {
     pub(crate) async fn dispatch(
         &self,
         m: &Mutation,
-        full: bool,
+        sync_origin: AppStateSyncOrigin,
         ctx: Option<(u64, u32, u32)>,
     ) -> AppStateDispatchOutcome {
         if m.index[0] == schemas::CHAT_ASSIGNMENT.name && m.operation == SyncdOperation::Remove {
@@ -2500,7 +2500,7 @@ impl ChatAssignments<'_> {
             .apply(
                 &mut current.directory,
                 change,
-                Some(full),
+                Some(sync_origin),
                 committed_alternate,
             )
             .await;
@@ -2546,12 +2546,12 @@ impl ChatAssignments<'_> {
         outcome
     }
 
-    fn emit_chat(&self, jid: Jid, id: Option<String>, full: bool) {
+    fn emit_chat(&self, jid: Jid, id: Option<String>, sync_origin: AppStateSyncOrigin) {
         self.0.core.event_bus.dispatch(Event::ChatAssignmentUpdate(
             ChatAssignmentUpdate::builder()
                 .chat_jid(jid)
                 .maybe_agent_id(id)
-                .from_full_sync(full)
+                .sync_origin(sync_origin)
                 .build(),
         ));
     }
@@ -2561,7 +2561,7 @@ impl ChatAssignments<'_> {
         &self,
         d: &mut Directory,
         change: Change,
-        emit: Option<bool>,
+        emit: Option<AppStateSyncOrigin>,
         committed_alternate: Option<CommittedAlternate>,
     ) -> (AppStateDispatchOutcome, Option<ChatTouch>, bool) {
         match change {
@@ -2579,12 +2579,12 @@ impl ChatAssignments<'_> {
                     }
                 }
                 let mut rank_changed = false;
-                if let Some(full) = emit {
+                if let Some(sync_origin) = emit {
                     self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
                         DeviceAgentUpdate::builder()
                             .agent_id(id.clone())
                             .maybe_agent(d.agent(&id).map(|a| self.describe(&id, a)))
-                            .from_full_sync(full)
+                            .sync_origin(sync_origin)
                             .build(),
                     ));
                     if new {
@@ -2626,7 +2626,7 @@ impl ChatAssignments<'_> {
                                 rank_changed |=
                                     d.refresh_announced_owner(key, &id, verified.as_deref());
                             }
-                            self.emit_chat(chat, Some(id.clone()), full);
+                            self.emit_chat(chat, Some(id.clone()), sync_origin);
                         }
                     }
                 }
@@ -2737,8 +2737,8 @@ impl ChatAssignments<'_> {
                     // does, even when the owner is unchanged.
                     rank_changed = d.refresh_announced_owner(&key, owner, verified_alt.as_deref());
                 }
-                if let Some(full) = emit {
-                    self.emit_chat(chat, id, full);
+                if let Some(sync_origin) = emit {
+                    self.emit_chat(chat, id, sync_origin);
                 }
                 (
                     AppStateDispatchOutcome::Event("ChatAssignmentUpdate"),
@@ -2849,7 +2849,7 @@ mod tests {
         let state = wacore::appstate::hash::HashState {
             version,
             hash,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = client
@@ -2872,7 +2872,7 @@ mod tests {
             client
                 .dispatch_app_state_mutation(
                     m,
-                    replace,
+                    AppStateSyncOrigin::from_full_sync(replace),
                     (schemas::WAPatchName::Regular, version, n + 1, total),
                 )
                 .await;
@@ -3224,7 +3224,7 @@ mod tests {
             let state = wacore::appstate::hash::HashState {
                 version: 1,
                 hash: [1; 128],
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             commit_prepared(
@@ -3685,7 +3685,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -4752,7 +4752,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -4824,7 +4824,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5239,7 +5239,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5314,7 +5314,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5371,7 +5371,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let unrelated = || Mutation {
@@ -5452,7 +5452,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut malformed = chat(lid, None);
@@ -5510,7 +5510,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5617,7 +5617,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5708,7 +5708,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5765,7 +5765,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5833,7 +5833,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5910,7 +5910,7 @@ mod tests {
         let patch_clear = vec![chat(lid2, None)];
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5924,7 +5924,7 @@ mod tests {
         api.confirm_business_commit(2, 4).await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -5936,7 +5936,7 @@ mod tests {
         api.confirm_business_commit(3, 5).await;
         let state4 = wacore::appstate::hash::HashState {
             version: 4,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -6029,7 +6029,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -6041,7 +6041,7 @@ mod tests {
         api.confirm_business_commit(2, 1).await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let failed = api
@@ -6123,7 +6123,7 @@ mod tests {
         let _ = (unrelated(), unrelated());
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -6191,7 +6191,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -6217,7 +6217,7 @@ mod tests {
             .unwrap();
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         assert!(
@@ -6337,7 +6337,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -6362,7 +6362,7 @@ mod tests {
         let op2 = api2.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared2 = api2
@@ -6875,7 +6875,7 @@ mod tests {
                 &wacore::appstate::hash::HashState {
                     version: 999,
                     hash: [7u8; 128],
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -6929,7 +6929,7 @@ mod tests {
                     &wacore::appstate::hash::HashState {
                         version: 2,
                         hash: [9u8; 128],
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                 )
@@ -7132,7 +7132,7 @@ mod tests {
             let _operation = api.begin_operation().await;
             let state = wacore::appstate::hash::HashState {
                 version,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             let prepared = api
@@ -7177,7 +7177,7 @@ mod tests {
             let _operation = api.begin_operation().await;
             let state = wacore::appstate::hash::HashState {
                 version: version + 1,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             let prepared = api
@@ -7247,7 +7247,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -7277,7 +7277,7 @@ mod tests {
         // the commit lands durably but reports an error.
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let bytes = api
@@ -7310,7 +7310,7 @@ mod tests {
                 false,
                 &wacore::appstate::hash::HashState {
                     version: 3,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -7337,7 +7337,7 @@ mod tests {
         // reconciles the live view before anything serves from it.
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -7417,7 +7417,7 @@ mod tests {
         flag.store(true, Ordering::SeqCst);
         let state = wacore::appstate::hash::HashState {
             version: 99,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let bytes = api
@@ -7479,7 +7479,7 @@ mod tests {
             .map_or(1, |s| s.version + 1);
         let state = wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -7541,7 +7541,7 @@ mod tests {
         };
         let state = wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -7590,7 +7590,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 5,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -7605,7 +7605,7 @@ mod tests {
                 false,
                 &wacore::appstate::hash::HashState {
                     version: 6,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -7639,7 +7639,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_a = api.prepare(&[], true, &state2).await.unwrap().unwrap();
@@ -7648,7 +7648,7 @@ mod tests {
         // A newer snapshot prepares before the delayed A publication lands.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_b = api
@@ -7713,7 +7713,7 @@ mod tests {
             error: None,
         };
         let processor = client.get_app_state_processor().clone();
-        let result = processor.process_patch_list(list, false).await;
+        let result = processor.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await;
         assert!(result.is_err());
         // No manual reconcile or prepare ran in between.
         assert!(
@@ -7737,7 +7737,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -7780,7 +7780,7 @@ mod tests {
         let second = "second@s.whatsapp.net";
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Client 1: seed, then page 1 of a replacement snapshot (only
@@ -7916,7 +7916,7 @@ mod tests {
                         })
                         .count(),
                     got.iter().all(|e| {
-                        !matches!(&**e, Event::DeviceAgentUpdate(a) if !a.from_full_sync)
+                        !matches!(&**e, Event::DeviceAgentUpdate(a) if !a.sync_origin.is_full_sync())
                     }),
                 )
             };
@@ -7978,7 +7978,7 @@ mod tests {
         let peer = "peer@s.whatsapp.net";
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Client 1: seed, complete replacement 1 (removing b) and finish
@@ -8222,7 +8222,7 @@ mod tests {
         let backend = client.persistence_manager.backend();
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
@@ -8283,7 +8283,7 @@ mod tests {
         let backend = client.persistence_manager.backend();
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Snapshot removes the chat assignment; publish but do not finish.
@@ -8379,7 +8379,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8433,7 +8433,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8494,7 +8494,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -8511,7 +8511,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8555,7 +8555,7 @@ mod tests {
         );
         let state = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8575,7 +8575,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
@@ -8611,7 +8611,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8633,7 +8633,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
@@ -8673,7 +8673,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -8774,7 +8774,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9020,7 +9020,7 @@ mod tests {
         let garbage = b"{\"agents\":".to_vec();
         let state1 = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         backend
@@ -9035,7 +9035,7 @@ mod tests {
             .unwrap();
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         // Incremental preparation still needs the old directory.
@@ -9111,7 +9111,7 @@ mod tests {
         // Empty genesis over a fresh malformed blob also recovers.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         backend
@@ -9153,7 +9153,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9253,7 +9253,7 @@ mod tests {
         // Final snapshot D contains only agent d, no chat assignment.
         let state4 = wacore::appstate::hash::HashState {
             version: 4,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let op_d = api.begin_operation().await;
@@ -9311,7 +9311,7 @@ mod tests {
         let publish_only = |version: u64, id: &'static str| {
             let state = wacore::appstate::hash::HashState {
                 version,
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
             let api = &api;
@@ -9387,7 +9387,7 @@ mod tests {
         let op1 = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9418,7 +9418,7 @@ mod tests {
         let op2 = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9510,7 +9510,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let _prepared = api
@@ -9586,7 +9586,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut remove_c = agent("c", None, false);
@@ -9621,7 +9621,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared2 = api
@@ -9726,7 +9726,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut remove_c = agent("c", None, false);
@@ -9757,7 +9757,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared2 = api
@@ -9787,7 +9787,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 9,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -9823,7 +9823,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 10,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -9876,7 +9876,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9955,7 +9955,7 @@ mod tests {
         let op1 = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -9985,7 +9985,7 @@ mod tests {
         let op2 = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10091,7 +10091,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10169,7 +10169,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10267,7 +10267,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10307,7 +10307,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10358,7 +10358,7 @@ mod tests {
         let op = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -10382,7 +10382,7 @@ mod tests {
         let op2 = api2.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api2
@@ -10419,7 +10419,7 @@ mod tests {
         .await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_a = api
@@ -10451,7 +10451,7 @@ mod tests {
         // stays held by the prepared value.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared_b = api
@@ -10511,7 +10511,7 @@ mod tests {
         let a_operation = a.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = a
@@ -10531,7 +10531,7 @@ mod tests {
         let b_operation = b.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = b
@@ -10601,7 +10601,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
@@ -10786,7 +10786,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 2,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 wacore::store::traits::AppStateCommit::Version,
@@ -10863,7 +10863,7 @@ mod tests {
         let operation_a = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_a = api
@@ -10957,7 +10957,7 @@ mod tests {
         // B builds on the landed state.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_b = api
@@ -11062,7 +11062,7 @@ mod tests {
         let operation_a = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_a = api
@@ -11107,8 +11107,7 @@ mod tests {
                 )),
                 wacore::appstate::patch_decode::WAPatchName::CriticalBlock,
                 false,
-                false,
-                false,
+                wacore::types::events::AppStateDispatchProvenance::default(),
             )
             .await;
         // Lease intact: a competing writer still waits for A to land
@@ -11154,7 +11153,7 @@ mod tests {
         let operation_b = api.begin_operation().await;
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut prepared_b = api
@@ -11237,7 +11236,7 @@ mod tests {
         let operation = api.begin_operation().await;
         let state2 = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -11318,7 +11317,7 @@ mod tests {
         remove_b.action_value = None;
         let state = wacore::appstate::hash::HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -11475,7 +11474,7 @@ mod tests {
         let second = "second@s.whatsapp.net";
         let state = |version: u64| wacore::appstate::hash::HashState {
             version,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         {
@@ -11590,7 +11589,7 @@ mod tests {
                     "regular",
                     wacore::appstate::hash::HashState {
                         version,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                     wacore::store::traits::AppStateCommit::Version,

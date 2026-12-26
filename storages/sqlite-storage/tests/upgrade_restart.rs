@@ -261,8 +261,8 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
         let hash = store.get_version("regular").await.unwrap().unwrap();
         assert_eq!(hash.version, 7);
         assert_eq!(hash.hash, [0x22; 128]);
-        assert!(hash.mac_mismatch_fatal);
-        assert!(!hash.bootstrapped, "older rows must request bootstrap once");
+        assert!(hash.mac_trust.is_mismatch_fatal());
+        assert!(!hash.bootstrap.is_complete(), "older rows must request bootstrap once");
         assert_eq!(
             store
                 .get_sent_message(JID, "retry")

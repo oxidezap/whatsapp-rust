@@ -8,7 +8,7 @@ use super::{
 pub struct AppStateEventContext {
     pub timestamp: Timestamp,
     pub action_timestamp: Option<Timestamp>,
-    pub from_full_sync: bool,
+    pub sync_origin: super::AppStateSyncOrigin,
 }
 
 macro_rules! chat_action {
@@ -20,7 +20,7 @@ macro_rules! chat_action {
                 timestamp: self.timestamp,
                 action_timestamp: self.action_timestamp,
                 action,
-                from_full_sync: self.from_full_sync,
+                sync_origin: self.sync_origin,
             })
         }
     };
@@ -47,7 +47,7 @@ impl AppStateEventContext {
             chat_jid: jid,
             timestamp: self.timestamp,
             action_timestamp: self.action_timestamp,
-            from_full_sync: self.from_full_sync,
+            sync_origin: self.sync_origin,
             participant_jid,
             message_id,
             from_me,
@@ -66,7 +66,7 @@ impl AppStateEventContext {
             jid,
             timestamp: self.timestamp,
             action_timestamp: self.action_timestamp,
-            from_full_sync: self.from_full_sync,
+            sync_origin: self.sync_origin,
             delete_media,
             action,
         })
@@ -84,7 +84,7 @@ impl AppStateEventContext {
             jid,
             timestamp: self.timestamp,
             action_timestamp: self.action_timestamp,
-            from_full_sync: self.from_full_sync,
+            sync_origin: self.sync_origin,
             delete_starred,
             delete_media,
             action,
@@ -102,7 +102,7 @@ impl AppStateEventContext {
             jid,
             timestamp: self.timestamp,
             action_timestamp: self.action_timestamp,
-            from_full_sync: self.from_full_sync,
+            sync_origin: self.sync_origin,
             muted,
             action,
         })
@@ -121,7 +121,7 @@ impl AppStateEventContext {
             chat_jid: jid,
             timestamp: self.timestamp,
             action_timestamp: self.action_timestamp,
-            from_full_sync: self.from_full_sync,
+            sync_origin: self.sync_origin,
             participant_jid,
             message_id,
             from_me,

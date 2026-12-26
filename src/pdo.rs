@@ -5689,8 +5689,8 @@ mod tests {
                     wacore::appstate::hash::HashState {
                         version,
                         hash: [0x11; 128],
-                        bootstrapped: true,
-                        mac_mismatch_fatal: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
+                        mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
                         ..Default::default()
                     },
                 )
@@ -5920,7 +5920,7 @@ mod tests {
             let state = regular_low_state(&client).await;
             assert_eq!(state.version, 8, "the primary's version replaces ours");
             assert_eq!(state.hash, [0x5A; 128], "and so does its ltHash");
-            assert!(!state.mac_mismatch_fatal);
+            assert!(!state.mac_trust.is_mismatch_fatal());
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
                 Some(vec![0x5A; 32]),

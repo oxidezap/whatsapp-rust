@@ -3476,7 +3476,7 @@ impl SqliteStore {
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
         let version = state.version;
-        let complete = state.bootstrapped && !state.mac_mismatch_fatal;
+        let complete = state.bootstrap.is_complete() && !state.mac_trust.is_mismatch_fatal();
         let write = Arc::new(AppStateWrite {
             name: name.to_owned(),
             data: crate::wire::encode_hash_state(state),
@@ -7313,7 +7313,7 @@ mod tests {
                     "regular",
                     HashState {
                         version,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                     AppStateCommit::Version,
@@ -7407,7 +7407,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 AppStateCommit::Version,
@@ -7433,7 +7433,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 2,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 AppStateCommit::Version,

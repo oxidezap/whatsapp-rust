@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wacore::stanza::call::elsewhere_outcome;
-use wacore::types::call::{CallActionTag, ElsewhereOutcome};
+use wacore::types::call::{CallActionTag, ElsewhereOutcome, OfferState};
 use wacore_binary::{Jid, NodeRef};
 
 /// WA Web bounds its stale-offer fingerprint set at 1000 entries.
@@ -28,11 +28,11 @@ pub(crate) enum StaleNoticeOutcome {
 
 /// The outcome a stale delivery surfaces, mirroring the notice match in both
 /// stale branches.
-pub(crate) fn stale_notice_outcome(
-    call_ended: bool,
-    terminate_reason: Option<&str>,
-) -> StaleNoticeOutcome {
-    match (elsewhere_outcome(terminate_reason), call_ended) {
+pub(crate) fn stale_notice_outcome(offer_state: &OfferState) -> StaleNoticeOutcome {
+    match (
+        elsewhere_outcome(offer_state.terminate_reason()),
+        offer_state.is_ended(),
+    ) {
         (Some(ElsewhereOutcome::Accepted), true) => StaleNoticeOutcome::EndedElsewhereAccepted,
         (Some(ElsewhereOutcome::Rejected), true) => StaleNoticeOutcome::EndedElsewhereRejected,
         (_, true) => StaleNoticeOutcome::MissedEnded,

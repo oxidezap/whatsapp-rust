@@ -301,6 +301,57 @@ impl CallAction {
     }
 }
 
+/// Whether an `<offer>` is live or the server's record of a call that has
+/// already ended (`is_call_ended="1"`). WA Web routes an ended offer as
+/// stale and never rings it (`WAWebVoipIncomingOfferRoute`).
+///
+/// The terminate reason exists only on the ended form, so a live offer
+/// cannot carry one: `accepted_elsewhere`/`rejected_elsewhere` mean another
+/// of this account's devices dealt with the call, so ingress surfaces
+/// [`CallEndedElsewhere`] instead of a missed call -- the same outcome the
+/// live `<terminate reason=...>` form produces.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum OfferState {
+    #[default]
+    Live,
+    Ended {
+        /// The `<offer>`'s `terminate_reason`, or the one on its
+        /// `<terminate_hint>` child when present (WA Web's offer parser
+        /// reads the hint first). `None` when the server attached no reason.
+        terminate_reason: Option<String>,
+    },
+}
+
+impl OfferState {
+    #[inline]
+    pub fn is_ended(&self) -> bool {
+        matches!(self, Self::Ended { .. })
+    }
+
+    #[inline]
+    pub fn terminate_reason(&self) -> Option<&str> {
+        match self {
+            Self::Live => None,
+            Self::Ended { terminate_reason } => terminate_reason.as_deref(),
+        }
+    }
+}
+
+impl Serialize for OfferState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Self::Ended { terminate_reason } = self {
+            map.serialize_entry("call_ended", &true)?;
+            if let Some(reason) = terminate_reason {
+                map.serialize_entry("terminate_reason", reason)?;
+            }
+        }
+        map.end()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct IncomingCall {
@@ -327,20 +378,12 @@ pub struct IncomingCall {
     )]
     pub timestamp: Option<Timestamp>,
     pub offline: bool,
-    /// The `<offer>` carried `is_call_ended="1"`: the server's record of a call that has already
-    /// ended, not a live one. WA Web routes it as stale and never rings it
-    /// (`WAWebVoipIncomingOfferRoute`).
+    /// Whether this offer is live or already ended; see [`OfferState`].
+    /// Flattened so the JSON shape keeps the historical `call_ended` /
+    /// `terminate_reason` keys.
     #[builder(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub call_ended: bool,
-    /// Why the already-ended offer ended: the `<offer>`'s `terminate_reason`, or the one on its
-    /// `<terminate_hint>` child when present (WA Web's offer parser reads the hint first).
-    /// `accepted_elsewhere`/`rejected_elsewhere` mean another of this account's devices dealt
-    /// with the call, so ingress surfaces [`CallEndedElsewhere`] instead of a missed call --
-    /// the same outcome the live `<terminate reason=...>` form produces. `None` on a live
-    /// offer and when the server attached no reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminate_reason: Option<String>,
+    #[serde(flatten)]
+    pub offer_state: OfferState,
     /// Seconds the stanza waited in the server's offline queue: the `<call>`
     /// wrapper's `e` attribute. WA Web reads it as a time and names the parsed
     /// value `queuedMs` (`WAWebVoipCallOfferStanzaParser`); it is not a
@@ -500,6 +543,16 @@ pub enum ElsewhereOutcome {
 const STALE_OFFER_QUEUED_SECS: u64 = 30;
 
 impl IncomingCall {
+    /// Whether the server marked this offer already ended.
+    pub fn is_call_ended(&self) -> bool {
+        self.offer_state.is_ended()
+    }
+
+    /// Why an already-ended offer ended; `None` on a live offer.
+    pub fn terminate_reason(&self) -> Option<&str> {
+        self.offer_state.terminate_reason()
+    }
+
     /// Whether this offer sat in the offline queue too long to ring. This is
     /// the queued-time half of WA Web's freshness test; the server's
     /// `offline` flag alone does not decide it, so an offer replayed a few
@@ -513,7 +566,7 @@ impl IncomingCall {
     /// `is_call_ended`, or it waited too long in the offline queue
     /// ([`Self::queued_too_long`]).
     pub fn is_stale_offer(&self) -> bool {
-        self.call_ended || self.queued_too_long()
+        self.offer_state.is_ended() || self.queued_too_long()
     }
 
     /// Attach the exact ringing generation to a dispatched offer.

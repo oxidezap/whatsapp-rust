@@ -190,10 +190,7 @@ async fn handle_signal_only(
                         call.action.call_creator(),
                         call.action.call_id(),
                         pending_offers::stale_offer_enc_bytes(nr),
-                        pending_offers::stale_notice_outcome(
-                            call.call_ended,
-                            call.terminate_reason.as_deref(),
-                        ),
+                        pending_offers::stale_notice_outcome(&call.offer_state),
                     )
                     .is_some_and(|key| !client.pending_call_offers.claim_stale_offer_notice(key));
                 // The call is dead. Don't ack or ring it; surface a non-ringing outcome so a
@@ -203,15 +200,15 @@ async fn handle_signal_only(
                 if !duplicate && let Some(timestamp) = call.timestamp {
                     let from = call.from.clone();
                     let call_id = call.action.call_id().to_string();
-                    let event = match elsewhere_outcome(call.terminate_reason.as_deref()) {
-                        Some(outcome) if call.call_ended => Event::CallEndedElsewhere(
+                    let event = match elsewhere_outcome(call.terminate_reason()) {
+                        Some(outcome) if call.is_call_ended() => Event::CallEndedElsewhere(
                             CallEndedElsewhere::new(from, call_id, timestamp, outcome),
                         ),
                         _ => Event::MissedCall(MissedCall::new(
                             from,
                             call_id,
                             timestamp,
-                            if call.call_ended {
+                            if call.is_call_ended() {
                                 MissedReason::Ended
                             } else {
                                 MissedReason::Offline

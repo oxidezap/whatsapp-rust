@@ -86,7 +86,7 @@ fn modify_action<'a>(
     info: &GroupRoutingInfo,
     old: &wacore_binary::Jid,
     new_participant: &'a GroupParticipantInfo,
-    is_lid_addressing_mode: bool,
+    addressing_mode: AddressingMode,
     author_pn: Option<&wacore_binary::Jid>,
 ) -> Option<ModifyAction<'a>> {
     let snapshot_is_lid = info.addressing_mode == AddressingMode::Lid;
@@ -127,7 +127,7 @@ fn modify_action<'a>(
     } else {
         None
     };
-    if !(snapshot_is_lid == is_lid_addressing_mode
+    if !(info.addressing_mode == addressing_mode
         && is_bare_user_jid(old)
         && is_bare_user_jid(&new_participant.jid)
         && in_snapshot_family(old)
@@ -1117,7 +1117,7 @@ pub(crate) async fn handle_group_notification(
                                 &info,
                                 old,
                                 new_participant,
-                                notification.is_lid_addressing_mode,
+                                notification.addressing_mode,
                                 notification.participant_pn.as_ref(),
                             ) {
                                 let (patched_info, evict) = match action {
@@ -1226,7 +1226,7 @@ pub(crate) async fn handle_group_notification(
                             is_last_action,
                         ))
                         .timestamp(timestamp)
-                        .is_lid_addressing_mode(notification.is_lid_addressing_mode)
+                        .addressing_mode(notification.addressing_mode)
                         .has_incomplete_participant_information(
                             notification.has_incomplete_participant_information,
                         )
@@ -1894,7 +1894,7 @@ mod tests {
 
         let state = HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut patch = waproto::whatsapp::SyncdPatch::default();
@@ -1970,7 +1970,7 @@ mod tests {
                     name.as_str(),
                     wacore::appstate::hash::HashState {
                         version: 1,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                 )
@@ -2555,7 +2555,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -2615,7 +2615,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -2930,7 +2930,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -3289,7 +3289,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )

@@ -48,7 +48,7 @@ pub enum AppStateResyncMode {
     /// # A snapshot replays; it does not reconcile
     ///
     /// The response carries what the collection holds *now*, and every record in
-    /// it is dispatched as a fresh mutation with `from_full_sync` set. Nothing is
+    /// it is dispatched as a fresh mutation with full-sync `sync_origin`. Nothing is
     /// dispatched for a record the server no longer has, because the snapshot
     /// does not mention it — so a mirror carrying a contact, label or mute that
     /// has since been deleted still carries it afterwards, and the collection is
@@ -266,8 +266,12 @@ impl Client {
                 collections,
                 scope,
                 BatchedSyncRequest {
-                    rebuild: mode == AppStateResyncMode::Snapshot,
-                    wait_for_holder: true,
+                    mode: if mode == AppStateResyncMode::Snapshot {
+                        wacore::sync_engine::app_state::BatchedSyncMode::Rebuild
+                    } else {
+                        wacore::sync_engine::app_state::BatchedSyncMode::Incremental
+                    },
+                    holder_wait: wacore::sync_engine::app_state::SyncHolderWait::WaitForHolder,
                 },
             )
             .await?;
@@ -390,7 +394,7 @@ mod tests {
             .set_version(
                 WAPatchName::Regular.as_str(),
                 HashState {
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )

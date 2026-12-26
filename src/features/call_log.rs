@@ -43,7 +43,7 @@
 use crate::appstate_sync::Mutation;
 use crate::client::{AppStateDispatchOutcome, fingerprint_id};
 use wacore::appstate::schemas;
-use wacore::types::events::{CallLogSync, Event};
+use wacore::types::events::{AppStateSyncOrigin, CallLogSync, Event};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -51,20 +51,20 @@ use waproto::whatsapp as wa;
 /// returning the [`crate::client::AppStateDispatchOutcome`] for the semantic
 /// per-mutation log line.
 ///
-/// `event_full_sync` is public event provenance (lands on
-/// `CallLogSync::from_full_sync`), never a logging level.
+/// `sync_origin` is public event provenance (lands on
+/// `CallLogSync::sync_origin`), never a logging level.
 #[cfg(test)]
 pub(crate) fn dispatch_call_log_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
     is_own_jid: impl FnOnce(&Jid) -> bool,
 ) -> AppStateDispatchOutcome {
     dispatch_call_log_mutation_outcome_with_clock(
         wacore::time::now_utc,
         event_bus,
         m,
-        event_full_sync,
+        sync_origin,
         is_own_jid,
     )
 }
@@ -73,7 +73,7 @@ pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
     is_own_jid: impl FnOnce(&Jid) -> bool,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set
@@ -126,7 +126,7 @@ pub(crate) fn dispatch_call_log_mutation_outcome_with_clock(
             .from_me(from_me)
             .timestamp(timestamp)
             .record(Box::new(record))
-            .from_full_sync(event_full_sync)
+            .sync_origin(sync_origin)
             .build(),
     ));
 
@@ -192,21 +192,21 @@ mod tests {
 
     fn dispatch(
         mutation: &Mutation,
-        full_sync: bool,
+        sync_origin: AppStateSyncOrigin,
     ) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
-        dispatch_as(mutation, full_sync, is_own)
+        dispatch_as(mutation, sync_origin, is_own)
     }
 
     fn dispatch_as(
         mutation: &Mutation,
-        full_sync: bool,
+        sync_origin: AppStateSyncOrigin,
         is_own_jid: impl FnOnce(&Jid) -> bool,
     ) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
         let bus = CoreEventBus::new();
         let recorder = Arc::new(Recorder::default());
         bus.subscribe_handler(recorder.clone()).detach();
         let outcome =
-            dispatch_call_log_mutation_outcome(&bus, &mutation.clone(), full_sync, is_own_jid);
+            dispatch_call_log_mutation_outcome(&bus, &mutation.clone(), sync_origin, is_own_jid);
         let events = recorder.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(update.record.call_id.as_deref(), Some("call-42"));
         assert_eq!(update.record.duration, Some(91));
         assert_eq!(update.record.is_video, Some(true));
-        assert!(update.from_full_sync);
+        assert!(update.sync_origin.is_full_sync());
     }
 
     /// The index is the only place the call's own identity is guaranteed to be:
@@ -398,7 +398,7 @@ mod tests {
             index: vec!["setting_pushName".into()],
             action_value: Some(wa::SyncActionValue::default()),
         };
-        let (outcome, events) = dispatch(&mutation, false);
+        let (outcome, events) = dispatch(&mutation, AppStateSyncOrigin::Incremental);
 
         assert_eq!(outcome, AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());

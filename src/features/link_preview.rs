@@ -1074,10 +1074,14 @@ impl Client {
                 scope,
                 crate::client::BatchedSyncPlan {
                     request: crate::client::BatchedSyncRequest {
-                        rebuild: !snapshot_pending,
-                        wait_for_holder: true,
+                        mode: if snapshot_pending {
+                            crate::client::BatchedSyncMode::Incremental
+                        } else {
+                            crate::client::BatchedSyncMode::Rebuild
+                        },
+                        holder_wait: crate::client::SyncHolderWait::WaitForHolder,
                     },
-                    skip_rebuild_if_link_preview_settled: true,
+                    rebuild_skip: crate::client::RebuildSkipPolicy::IfLinkPreviewSettled,
                 },
             )
             .await;
@@ -2984,7 +2988,7 @@ mod tests {
                     "regular",
                     wacore::appstate::hash::HashState {
                         version,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                 )

@@ -485,7 +485,7 @@ async fn seed(p: Arc<Probe>) -> Arc<Probe> {
     let proc = processor(p.clone());
     let first = patch(&proc, vec![mutation(OLD, false, 1)]).await;
     let (mutations, state, _) = proc
-        .process_patch_list(list(vec![first]), true)
+        .process_patch_list(list(vec![first]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     assert_eq!(state.version, 1);
@@ -504,14 +504,14 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
         let reference = seeded().await;
         let reference_proc = processor(reference);
         reference_proc
-            .process_patch_list(list(vec![second.clone()]), true)
+            .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap();
         let third = patch(&reference_proc, vec![mutation(NEW, false, 3)]).await;
 
         p.fail_write.store(fail_at, Ordering::SeqCst);
         let err = proc
-            .process_patch_list(list(vec![second.clone()]), true)
+            .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap_err();
         assert!(
@@ -542,13 +542,13 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
         drop(proc);
         p.fail_write.store(0, Ordering::SeqCst);
         let restarted = processor(p.clone());
-        let replay = restarted.process_patch_list(list(vec![second]), true).await;
+        let replay = restarted.process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled).await;
         if fail_at == 1 {
             let (mutations, state, _) = replay.unwrap();
             assert_eq!(mutations.len(), 2);
             assert_eq!(state.version, 2);
             restarted
-                .process_patch_list(list(vec![third]), true)
+                .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap();
         } else {
@@ -556,7 +556,7 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
             // The current processor formats AppStateError into anyhow at this boundary.
             assert_eq!(err.to_string(), "patch version mismatch: expected 3, got 2");
             let (mutations, advanced, _) = restarted
-                .process_patch_list(list(vec![third.clone()]), true)
+                .process_patch_list(list(vec![third.clone()]), wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap();
             assert_eq!(
@@ -565,14 +565,14 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
                 "failed patch's two mutations were never returned"
             );
             assert!(
-                advanced.mac_mismatch_fatal,
+                advanced.mac_trust.is_mismatch_fatal(),
                 "partial MAC persistence caused aggregate divergence"
             );
             let (_, consistent, _) = reference_proc
-                .process_patch_list(list(vec![third]), true)
+                .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
                 .await
                 .unwrap();
-            assert!(!consistent.mac_mismatch_fatal);
+            assert!(!consistent.mac_trust.is_mismatch_fatal());
             assert_ne!(advanced.hash, consistent.hash);
             eprintln!(
                 "failed write {fail_at}: cursor={}, replay refused; valid next patch accepted with divergent aggregate hash",
@@ -590,14 +590,14 @@ async fn legacy_commit_failure_preserves_earlier_result_but_persisted_cursor_can
     let reference = seeded().await;
     let reference_proc = processor(reference);
     reference_proc
-        .process_patch_list(list(vec![second.clone()]), true)
+        .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     let third = patch(&reference_proc, vec![mutation(NEW, false, 3)]).await;
     // Second patch writes version/delete/add. Third writes version then fails adding MACs.
     p.fail_write.store(5, Ordering::SeqCst);
     let err = proc
-        .process_patch_list(list(vec![second, third]), true)
+        .process_patch_list(list(vec![second, third]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap_err();
     let AppStateProcessingErrorKind::CommittedMutations(committed) = err.into_kind() else {
@@ -675,7 +675,7 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
         p.fail_write.store(fail_at, Ordering::SeqCst);
         let error = proc
-            .process_patch_list(list(vec![second.clone()]), true)
+            .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -701,12 +701,12 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         p.fail_write.store(0, Ordering::SeqCst);
         let restarted = processor(p.clone());
         let (mutations, state, _) = restarted
-            .process_patch_list(list(vec![second]), true)
+            .process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap();
         assert_eq!(mutations.len(), 2);
         assert_eq!(state.version, 2);
-        assert!(!state.mac_mismatch_fatal);
+        assert!(!state.mac_trust.is_mismatch_fatal());
         assert!(
             p.get_mutation_mac("regular", &index_mac(OLD))
                 .await
@@ -721,11 +721,11 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         );
         let third = patch(&restarted, vec![mutation(NEW, false, 3)]).await;
         let (_, state, _) = restarted
-            .process_patch_list(list(vec![third]), true)
+            .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
             .await
             .unwrap();
         assert_eq!(state.version, 3);
-        assert!(!state.mac_mismatch_fatal);
+        assert!(!state.mac_trust.is_mismatch_fatal());
     }
 }
 
@@ -736,13 +736,13 @@ async fn atomic_commit_error_reports_exactly_the_persisted_partial_result() {
     let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
     let reference = processor(seeded().await);
     reference
-        .process_patch_list(list(vec![second.clone()]), true)
+        .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     let third = patch(&reference, vec![mutation(NEW, false, 3)]).await;
     p.fail_write.store(5, Ordering::SeqCst);
     let error = proc
-        .process_patch_list(list(vec![second, third.clone()]), true)
+        .process_patch_list(list(vec![second, third.clone()]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap_err();
     let AppStateProcessingErrorKind::CommittedMutations(committed) = error.into_kind() else {
@@ -762,12 +762,12 @@ async fn atomic_commit_error_reports_exactly_the_persisted_partial_result() {
     drop(proc);
     p.fail_write.store(0, Ordering::SeqCst);
     let (mutations, state, _) = processor(p)
-        .process_patch_list(list(vec![third]), true)
+        .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     assert_eq!(mutations.len(), 1);
     assert_eq!(state.version, 3);
-    assert!(!state.mac_mismatch_fatal);
+    assert!(!state.mac_trust.is_mismatch_fatal());
 }
 
 /// Atomicity prevents torn MAC state; it cannot promise delivery after a later
@@ -779,7 +779,7 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
     p.fail_after_commit.store(true, Ordering::SeqCst);
     let error = proc
-        .process_patch_list(list(vec![second.clone()]), true)
+        .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap_err();
     assert!(!matches!(
@@ -807,7 +807,7 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     p.fail_after_commit.store(false, Ordering::SeqCst);
     let restarted = processor(p);
     let error = restarted
-        .process_patch_list(list(vec![second]), true)
+        .process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap_err();
     assert_eq!(
@@ -816,11 +816,11 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     );
     let third = patch(&restarted, vec![mutation(NEW, false, 3)]).await;
     let (_, state, _) = restarted
-        .process_patch_list(list(vec![third]), true)
+        .process_patch_list(list(vec![third]), wacore::appstate::MacValidation::Enabled)
         .await
         .unwrap();
     assert!(
-        !state.mac_mismatch_fatal,
+        !state.mac_trust.is_mismatch_fatal(),
         "the complete MAC set survived the error"
     );
 }
