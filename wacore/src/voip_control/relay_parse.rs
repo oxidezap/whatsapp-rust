@@ -2,7 +2,7 @@
 //! indexed tokens, te2 endpoints) and select outbound relay candidates.
 //!
 //! wacrg spec: relay-candidates (REL-01), stun-relay (REL-02).
-use crate::types::byte_roles::{HbhKey, RelayKey, RelayToken, VoipAuthToken};
+use crate::types::byte_roles::{HbhKey, RelayKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use base64::prelude::*;
 use std::collections::HashMap;

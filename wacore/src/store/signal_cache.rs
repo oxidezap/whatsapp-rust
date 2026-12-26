@@ -3151,7 +3151,7 @@ impl SignalStoreCache {
         // One anchor per address per batch, aliases included: a second
         // entry claiming an address with a different key would make the
         // batch's last row win over the first entry's verdict.
-        let mut claimed: Vec<(&str, [u8; 32])> = Vec::new();
+        let mut claimed: Vec<(&str, crate::types::byte_roles::IdentityKeyBytes)> = Vec::new();
         for (index, write) in writes.iter().enumerate() {
             if write.addresses().any(|address| {
                 claimed
@@ -3168,7 +3168,7 @@ impl SignalStoreCache {
                 previous
                     .iter()
                     .find(|(known, _)| known.as_ref() == address.as_str())
-                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key))
+                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key.as_bytes()))
             });
             if matches && write.epoch_unchanged(&self.identity_continuity) {
                 for address in write.addresses() {
@@ -3206,13 +3206,13 @@ impl SignalStoreCache {
             }
             for &index in &live {
                 let write = &writes[index];
-                state.put_dedup(write.address.as_str(), &write.key);
+                state.put_dedup(write.address.as_str(), write.key.as_bytes());
             }
             let rows: Vec<(Arc<str>, [u8; 32])> = live
                 .iter()
                 .map(|&index| {
                     let write = &writes[index];
-                    (Arc::from(write.address.as_str()), write.key)
+                    (Arc::from(write.address.as_str()), write.key.into_bytes())
                 })
                 .collect();
             attempted.extend_from_slice(&live);
