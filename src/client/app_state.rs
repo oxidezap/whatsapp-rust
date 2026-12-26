@@ -7272,16 +7272,9 @@ impl Client {
             }
 
             let schedule = {
-                let mut request =
-                    std::pin::pin!(self.request_missing_keys_with_dedup(&missing, retry_after));
+                let request = self.request_missing_keys_with_dedup(&missing, retry_after);
                 match self
-                    .await_app_state_key_request(
-                        &*backend,
-                        &missing,
-                        deadline,
-                        listener,
-                        request.as_mut(),
-                    )
+                    .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
                     .await
                 {
                     AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
@@ -7326,34 +7319,45 @@ impl Client {
     where
         F: Future<Output = AppStateKeyRequestSchedule>,
     {
-        futures::pin_mut!(request);
-        loop {
-            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
-            if remaining.is_zero() {
-                return if app_state_keys_available(backend, missing).await {
-                    AppStateKeyRequestProgress::KeysReady
-                } else {
-                    AppStateKeyRequestProgress::TimedOut
-                };
-            }
+        use futures::future::{Either, select};
 
-            let notified = rt_timeout(&*self.runtime, remaining, listener);
-            futures::pin_mut!(notified);
-            match futures::future::select(request.as_mut(), notified.as_mut()).await {
-                futures::future::Either::Left((schedule, _)) => {
+        // The request can hold or be queued for the same store permit as the
+        // key lookup. Keep polling it during the lookup and drop it before
+        // the final check at the deadline.
+        {
+            let mut request = std::pin::pin!(request);
+            loop {
+                let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
+                if remaining.is_zero() {
+                    break;
+                }
+                let notified = std::pin::pin!(rt_timeout(&*self.runtime, remaining, listener));
+                match select(request.as_mut(), notified).await {
+                    Either::Left((schedule, _)) => {
+                        return AppStateKeyRequestProgress::Scheduled(schedule);
+                    }
+                    Either::Right((Err(_), _)) => break,
+                    Either::Right((Ok(()), _)) => {}
+                }
+
+                listener = self.initial_keys_synced_notifier.listen();
+                let check = std::pin::pin!(app_state_keys_available(backend, missing));
+                let (ready, schedule) = match select(check, request.as_mut()).await {
+                    Either::Left((ready, _)) => (ready, None),
+                    Either::Right((schedule, check)) => (check.await, Some(schedule)),
+                };
+                if ready {
+                    return AppStateKeyRequestProgress::KeysReady;
+                }
+                if let Some(schedule) = schedule {
                     return AppStateKeyRequestProgress::Scheduled(schedule);
                 }
-                futures::future::Either::Right((notification, _)) => {
-                    let next_listener = self.initial_keys_synced_notifier.listen();
-                    if app_state_keys_available(backend, missing).await {
-                        return AppStateKeyRequestProgress::KeysReady;
-                    }
-                    if notification.is_err() {
-                        return AppStateKeyRequestProgress::TimedOut;
-                    }
-                    listener = next_listener;
-                }
             }
+        }
+        if app_state_keys_available(backend, missing).await {
+            AppStateKeyRequestProgress::KeysReady
+        } else {
+            AppStateKeyRequestProgress::TimedOut
         }
     }
 
@@ -11146,6 +11150,51 @@ mod tests {
             )
             .await;
 
+        assert!(matches!(progress, AppStateKeyRequestProgress::KeysReady));
+    }
+
+    #[tokio::test]
+    async fn key_notification_keeps_polling_a_request_holding_the_write_permit() {
+        use crate::store::{SqliteDatabase, SqliteDatabaseConfig, traits::AppSyncStore};
+
+        let client = crate::test_utils::create_test_client_with_name("appstate_permit").await;
+        let notifier = client.initial_keys_synced_notifier.clone();
+        let config = SqliteDatabaseConfig::default().with_commit_barrier(Arc::new(move || {
+            // Wake the key check while the write still needs a poll to release its permit.
+            notifier.notify(usize::MAX);
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+        }));
+        let uri = "file:appstate-permit?mode=memory&cache=shared";
+        let database = SqliteDatabase::open(uri, config).await.unwrap();
+        let backend = database.create_device().await.unwrap();
+        let key_id = vec![1, 2, 3, 4];
+        let request = async {
+            backend
+                .set_sync_key(
+                    &key_id,
+                    crate::store::traits::AppStateSyncKey {
+                        key_data: vec![7; 32],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            std::future::pending::<AppStateKeyRequestSchedule>().await
+        };
+
+        let wait = client.await_app_state_key_request(
+            &backend,
+            std::slice::from_ref(&key_id),
+            client.runtime.monotonic_time() + Duration::from_secs(10),
+            client.initial_keys_synced_notifier.listen(),
+            request,
+        );
+        let progress = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("key lookup blocked behind the parked request");
         assert!(matches!(progress, AppStateKeyRequestProgress::KeysReady));
     }
 
