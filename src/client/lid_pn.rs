@@ -1121,6 +1121,7 @@ impl Client {
                     .filter(|row| row.phone_number != *phone)
                     .map(|row| row.updated_at),
                 pn_row
+                    .as_ref()
                     .filter(|row| row.lid != *lid && !lid_confirms)
                     .map(|row| row.updated_at),
             ]
@@ -1148,6 +1149,25 @@ impl Client {
                         && self.lid_pn_cache.get_phone_number(lid).await.as_deref()
                             == Some(phone.as_str());
                 if !authoritative {
+                    // Heal the cache toward durable evidence so the
+                    // next send addresses the current mapping.
+                    if let Some(row) = pn_row.filter(|row| row.lid != *lid)
+                        && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
+                    {
+                        drop(client.spawn_owned_lid_pn_learning(
+                            vec![(row.lid, phone.clone())],
+                            LearningSource::Usync,
+                            MappingLearningMode {
+                                single: true,
+                                migrate_in_worker: true,
+                                repair_existing_tokens: true,
+                                in_hook: false,
+                                resume_only: false,
+                            },
+                            None,
+                            None,
+                        ));
+                    }
                     return Ok(PersistedMappingBatch::default());
                 }
             }
