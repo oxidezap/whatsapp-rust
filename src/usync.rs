@@ -72,6 +72,7 @@ impl Drop for RetainedCleanupRestore {
     }
 }
 
+mod account_identity;
 #[cfg(test)]
 #[path = "usync/hosted_recovery_tests.rs"]
 mod hosted_recovery_tests;
@@ -4570,25 +4571,31 @@ impl Client {
                 }
             }
         }
+        // `device_list_account_identity` over the staged rows: the LID key wins
+        // for a pair already known. A pair this response is the first to propose
+        // must still agree, so it cannot attach another account's key.
+        let account_identity = |accounts: &StagedAccounts, user: &Jid| {
+            let own = staged_identity(accounts, user);
+            let alias = alias_for(user);
+            let other = alias.and_then(|alias| staged_identity(accounts, alias));
+            let known = alias.is_some_and(|alias| {
+                staged_mapping(&current, user) == Some(alias)
+                    && staged_mapping(&current, alias) == Some(user)
+            });
+            let conflict = !known && own.is_some() && other.is_some() && own != other;
+            (account_identity::lid_slot_first(user, own, other), conflict)
+        };
         for (user, prepared) in identities.prepared {
             let user = user.with_device(0);
             let PreparedAccountIdentity::Trusted(expected) = prepared else {
                 accounts.reject(&user);
                 continue;
             };
-            let primary = staged_identity(&accounts, &user);
-            let mut live = primary;
-            if let Some(alias) = alias_for(&user) {
-                if alias_for(alias) != Some(&user) {
-                    accounts.reject(&user);
-                }
-                let other = staged_identity(&accounts, alias);
-                if primary.is_some() && other.is_some() && primary != other {
-                    accounts.reject(&user);
-                }
-                live = primary.or(other);
+            if alias_for(&user).is_some_and(|alias| alias_for(alias) != Some(&user)) {
+                accounts.reject(&user);
             }
-            if live != Some(*expected) {
+            let (live, conflict) = account_identity(&accounts, &user);
+            if conflict || live != Some(*expected) {
                 accounts.reject(&user);
             }
         }
@@ -4746,9 +4753,8 @@ impl Client {
             let verified_result = if hosted {
                 wacore::adv::verify_hosted_key_index_list_typed(bytes)
             } else {
-                let primary = staged_identity(&accounts, &user);
-                let other = alias_for(&user).and_then(|alias| staged_identity(&accounts, alias));
-                if primary.is_some() && other.is_some() && primary != other {
+                let (live, conflict) = account_identity(&accounts, &user);
+                if conflict {
                     accounts.reject(&user);
                 }
                 let key = identities
@@ -4756,7 +4762,7 @@ impl Client {
                     .filter(|recovered| recovered.user == list.user)
                     .map(|recovered| recovered.identity)
                     .or_else(|| accounts.row(&list.user).and_then(|row| row.prepared))
-                    .or(primary.or(other));
+                    .or(live);
                 key.and_then(|key| {
                     wacore::adv::verify_key_index_list_typed(bytes, &key)
                         .map(|verified| (verified, key))
@@ -5315,35 +5321,6 @@ impl Client {
             }
         }
         Err(DeviceSyncErrorKind::AccountAliasesChangedDuringLockAcquisition.into())
-    }
-
-    /// The account's trusted primary. WA Web resolves a phone-number wid to its
-    /// current LID before addressing the identity store
-    /// (`WAWebSignalAddress.toString`), so once the pair is known the LID slot is
-    /// the only one it reads. A phone-number key left behind by a reinstall is
-    /// not evidence against it; it counts only while the LID slot is empty.
-    /// Only a known reciprocal alias can carry the primary across namespaces.
-    /// Callers hold the mapping mutation guard through the live reads and
-    /// publication or cold CAS/ACK. That same guard excludes companion bootstrap
-    /// without reacquiring session locks its caller may already own.
-    pub(crate) async fn device_list_account_identity(
-        &self,
-        user: &Jid,
-    ) -> Result<Option<[u8; 32]>, DeviceListIdentityError> {
-        let primary = self.cached_adv_account_identity(user).await?;
-        let Some(alias) = self.device_list_identity_alias(user).await else {
-            return Ok(primary);
-        };
-        if self.device_list_identity_alias(&alias).await.as_ref() != Some(&user.with_device(0)) {
-            return Err(DeviceListIdentityConflict::Alias.into());
-        }
-        let other = self.cached_adv_account_identity(&alias).await?;
-        let (lid, pn) = if user.is_lid() {
-            (primary, other)
-        } else {
-            (other, primary)
-        };
-        Ok(lid.or(pn))
     }
 
     /// First-contact writes share publication's fence, but never reacquire
@@ -6474,11 +6451,12 @@ impl Client {
                             }),
                         user: &user_list.user,
                         identity,
-                        previous_identity: identities
-                            .iter()
-                            .filter_map(|(_, previous)| *previous)
-                            .find(|previous| *previous != identity)
-                            .or(previous_identity),
+                        previous_identity: account_identity::replaced_identity(
+                            &user_list.user,
+                            &identities,
+                            identity,
+                        )
+                        .or(previous_identity),
                         identities,
                         reset_primary_session: !hosted,
                         previous_record: if changed {

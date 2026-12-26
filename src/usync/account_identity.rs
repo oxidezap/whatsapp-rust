@@ -1,0 +1,60 @@
+//! Which stored key is an account's trusted primary.
+
+use super::*;
+use wacore::libsignal::protocol::ProtocolAddress;
+
+/// The LID slot's key, or the phone-number one while that slot is empty. `own`
+/// is the key stored under `user` and `alias` the one under its counterpart.
+pub(super) fn lid_slot_first(
+    user: &Jid,
+    own: Option<[u8; 32]>,
+    alias: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    if user.is_lid() {
+        own.or(alias)
+    } else {
+        alias.or(own)
+    }
+}
+
+/// The key `identity` replaces, LID slot first so the report does not depend on
+/// how the reply addressed the account. `slots` holds `user`'s then its alias'.
+pub(super) fn replaced_identity(
+    user: &Jid,
+    slots: &[(ProtocolAddress, Option<[u8; 32]>)],
+    identity: [u8; 32],
+) -> Option<[u8; 32]> {
+    let replaced = |index: usize| {
+        slots
+            .get(index)
+            .and_then(|(_, previous)| *previous)
+            .filter(|previous| *previous != identity)
+    };
+    lid_slot_first(user, replaced(0), replaced(1))
+}
+
+impl Client {
+    /// The account's trusted primary. WA Web resolves a phone-number wid to its
+    /// current LID before addressing the identity store
+    /// (`WAWebSignalAddress.toString`), so once the pair is known the LID slot is
+    /// the only one it reads. A phone-number key left behind by a reinstall is
+    /// not evidence against it; it counts only while the LID slot is empty.
+    /// Only a known reciprocal alias can carry the primary across namespaces.
+    /// Callers hold the mapping mutation guard through the live reads and
+    /// publication or cold CAS/ACK. That same guard excludes companion bootstrap
+    /// without reacquiring session locks its caller may already own.
+    pub(crate) async fn device_list_account_identity(
+        &self,
+        user: &Jid,
+    ) -> Result<Option<[u8; 32]>, DeviceListIdentityError> {
+        let primary = self.cached_adv_account_identity(user).await?;
+        let Some(alias) = self.device_list_identity_alias(user).await else {
+            return Ok(primary);
+        };
+        if self.device_list_identity_alias(&alias).await.as_ref() != Some(&user.with_device(0)) {
+            return Err(DeviceListIdentityConflict::Alias.into());
+        }
+        let other = self.cached_adv_account_identity(&alias).await?;
+        Ok(lid_slot_first(user, primary, other))
+    }
+}
