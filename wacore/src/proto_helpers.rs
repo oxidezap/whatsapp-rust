@@ -1141,7 +1141,7 @@ mod tests {
         let preview = LinkPreview::builder()
             .url("https://example.com/a")
             .title("Title")
-            .jpeg_thumbnail(vec![0xFF, 0xD8])
+            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![0xFF, 0xD8]))
             .preview_type(LinkPreviewType::Video)
             .build();
         let msg = wa::Message::text_with_link_preview("see https://example.com/a", Some(preview));

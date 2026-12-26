@@ -53,7 +53,7 @@ fn decode_err(e: waproto::protobuf::DecodeError) -> StoreError {
 impl From<&CachedNoiseCert> for NoiseCert {
     fn from(c: &CachedNoiseCert) -> Self {
         Self {
-            key: c.key.to_vec(),
+            key: c.key.as_bytes().to_vec(),
             not_before: c.not_before,
             not_after: c.not_after,
         }
@@ -62,9 +62,7 @@ impl From<&CachedNoiseCert> for NoiseCert {
 
 fn noise_cert_from_wire(w: NoiseCert) -> Result<CachedNoiseCert, StoreError> {
     let got = w.key.len();
-    let key: [u8; NOISE_KEY_LEN] = w
-        .key
-        .try_into()
+    let key = wacore::types::byte_roles::NoiseCertKey::try_from(w.key.as_slice())
         .map_err(|_| bad_len("noise_cert.key", NOISE_KEY_LEN, got))?;
     Ok(CachedNoiseCert {
         key,
@@ -103,8 +101,8 @@ pub(crate) fn decode_server_cert_chain(bytes: &[u8]) -> Result<CachedServerCertC
 
 pub(crate) fn encode_app_state_sync_key(k: &AppStateSyncKey) -> Vec<u8> {
     AppStateSyncKeyWire {
-        key_data: k.key_data.clone(),
-        fingerprint: k.fingerprint.clone(),
+        key_data: k.key_data.as_slice().to_vec(),
+        fingerprint: k.fingerprint.as_slice().to_vec(),
         timestamp: k.timestamp,
     }
     .encode_to_vec()
@@ -124,8 +122,8 @@ pub(crate) fn decode_app_state_sync_key(bytes: &[u8]) -> Result<AppStateSyncKey,
         ));
     }
     Ok(AppStateSyncKey {
-        key_data: w.key_data,
-        fingerprint: w.fingerprint,
+        key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(w.key_data),
+        fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(w.fingerprint),
         timestamp: w.timestamp,
     })
 }

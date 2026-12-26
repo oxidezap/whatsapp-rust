@@ -30,7 +30,7 @@
 //! All three implement [`PasskeyAuthenticator`]; the default build ships only the
 //! generic [`CallbackAuthenticator`] (host provides the assertion) so no platform
 //! dependency leaks into headless/library builds.
-use wacore::types::byte_roles::{CredentialId, PasskeyChallenge};
+use wacore::types::byte_roles::{CredentialId, PasskeyAssertionJson, PasskeyChallenge};
 
 pub mod flow;
 
@@ -96,7 +96,7 @@ pub struct AssertionRequest {
 pub struct Assertion {
     /// UTF-8 JSON for `<webauthn_assertion>`:
     /// `{id, rawId(b64url), type:"public-key", response:{clientDataJSON, authenticatorData, signature, userHandle}}`.
-    pub assertion_json: Vec<u8>,
+    pub assertion_json: PasskeyAssertionJson,
     /// Raw credential rawId bytes for `<credential_id>`.
     pub credential_id: CredentialId,
 }
@@ -104,7 +104,7 @@ pub struct Assertion {
 impl Assertion {
     /// Package the authenticator's assertion JSON and raw credential ID.
     /// This does not validate or sign the assertion.
-    pub fn new(assertion_json: Vec<u8>, credential_id: Vec<u8>) -> Self {
+    pub fn new(assertion_json: PasskeyAssertionJson, credential_id: CredentialId) -> Self {
         Self {
             assertion_json,
             credential_id,
@@ -146,11 +146,14 @@ impl std::fmt::Debug for PasskeyError {
 /// ```
 /// use whatsapp_rust::passkey::{Assertion, CallbackAuthenticator, parse_request_options};
 /// let request = parse_request_options(r#"{"challenge":"AQID"}"#).unwrap();
-/// assert_eq!(request.challenge, [1, 2, 3]);
+/// assert_eq!(request.challenge.as_slice(), [1, 2, 3]);
 /// let _host = CallbackAuthenticator::new(|request| {
 ///     Box::pin(async move {
 ///         // Replace these fixture bytes with the platform authenticator's result.
-///         Ok(Assertion::new(b"{}".to_vec(), request.challenge))
+///         Ok(Assertion::new(
+///             whatsapp_rust::PasskeyAssertionJson::from_vec(b"{}".to_vec()),
+///             whatsapp_rust::CredentialId::from_vec(vec![1]),
+///         ))
 ///     })
 /// });
 /// ```
@@ -319,7 +322,7 @@ mod tests {
         .to_string();
 
         let req = parse_request_options(&json).unwrap();
-        assert_eq!(req.challenge, challenge);
+        assert_eq!(req.challenge.as_slice(), challenge);
         assert_eq!(req.rp_id.as_deref(), Some("web.whatsapp.com"));
         assert_eq!(req.user_verification, UserVerification::Required);
         assert_eq!(req.timeout_ms, Some(60000));
@@ -429,13 +432,13 @@ mod tests {
         let auth = CallbackAuthenticator::new(|req: AssertionRequest| {
             Box::pin(async move {
                 Ok(Assertion::new(
-                    req.raw_options_json.into_bytes(),
-                    req.challenge,
+                    PasskeyAssertionJson::from_vec(req.raw_options_json.into_bytes()),
+                    CredentialId::from_vec(vec![9]),
                 ))
             })
         });
         let req = AssertionRequest {
-            challenge: vec![1, 2, 3],
+            challenge: PasskeyChallenge::from_vec(vec![1, 2, 3]),
             rp_id: Some("web.whatsapp.com".into()),
             allow_credentials: vec![],
             user_verification: UserVerification::Preferred,
@@ -443,7 +446,7 @@ mod tests {
             raw_options_json: "{}".into(),
         };
         let a = auth.get_assertion(&req).await.unwrap();
-        assert_eq!(a.credential_id, vec![1, 2, 3]);
-        assert_eq!(a.assertion_json, b"{}".to_vec());
+        assert_eq!(a.credential_id.as_slice(), [9]);
+        assert_eq!(a.assertion_json.as_slice(), b"{}");
     }
 }

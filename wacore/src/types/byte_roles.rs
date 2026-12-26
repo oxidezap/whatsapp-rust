@@ -598,6 +598,12 @@ vec_role!(
     redacted
 );
 
+vec_role!(
+    /// WebAuthn assertion JSON bytes for the `<webauthn_assertion>` node.
+    /// Distinct from the raw [`CredentialId`] carried beside it.
+    PasskeyAssertionJson, redacted
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
