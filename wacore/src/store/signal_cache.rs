@@ -61,7 +61,7 @@ type PreviousAnchors = Vec<(Arc<str>, Option<Arc<[u8]>>)>;
 pub struct BootstrapIdentityWrite {
     pub address: ProtocolAddress,
     pub alias: Option<ProtocolAddress>,
-    pub key: [u8; 32],
+    pub key: crate::types::byte_roles::IdentityKeyBytes,
     pub epoch: Option<u64>,
 }
 

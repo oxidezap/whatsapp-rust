@@ -85,7 +85,7 @@ pub struct KeyIndexInfo {
     pub timestamp: i64,
     /// Signed key index bytes (only present for add)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub signed_bytes: Option<Vec<u8>>,
+    pub signed_bytes: Option<crate::types::byte_roles::SignedKeyIndexBytes>,
 }
 
 impl ProtocolNode for KeyIndexInfo {
@@ -98,7 +98,7 @@ impl ProtocolNode for KeyIndexInfo {
     fn into_node(self) -> Node {
         let mut builder = NodeBuilder::new("key-index-list").attr("ts", self.timestamp);
         if let Some(bytes) = self.signed_bytes {
-            builder = builder.bytes(bytes);
+            builder = builder.bytes(bytes.into_vec());
         }
         builder.build()
     }
@@ -118,7 +118,7 @@ impl ProtocolNode for KeyIndexInfo {
         let timestamp = i64::try_from(ts_u64)
             .map_err(|_| DeviceNotificationError::KeyIndexTimestampOverflow(ts_u64))?;
         let signed_bytes = match node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => Some(b.to_vec()),
+            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => Some(crate::types::byte_roles::SignedKeyIndexBytes::from_vec(b.to_vec())),
             _ => None,
         };
         Ok(Self {

@@ -400,12 +400,10 @@ impl CallConfig {
         // base64 TEXT of <key> (relay_key_ascii), NOT its decoded bytes (relay.relay_key): the relay
         // HMACs against the ASCII key material, so decoding first fails the allocate (verified against
         // the WhatsApp client; raw decoded bytes were the original bug).
-        let integrity_key = VoipIntegrityKey::from_vec(
-            relay
-                .relay_key_ascii
-                .clone()
-                .ok_or(SetupError::NoIntegrityKey)?,
-        );
+        let integrity_key = relay
+            .relay_key_ascii
+            .clone()
+            .ok_or(SetupError::NoIntegrityKey)?;
 
         let our_ssrc = ssrc::derive_wasm_participant_ssrc(
             call_id,

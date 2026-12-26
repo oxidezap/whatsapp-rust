@@ -2,6 +2,7 @@
 use super::error::{Result, StoreError};
 use crate::types::byte_roles::{
     AdvSecretKey, CompanionInstallationId, EnvironmentHash, MobileIdentityHash,
+    MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext,
     SignedPreKeySignature,
 };
 use serde::{Deserialize, Serialize};
@@ -36,10 +37,10 @@ pub struct MobileSessionBinding {
     pub companion_installation: Option<CompanionInstallationId>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub companion_bootstrap_complete: bool,
-    pub registration_context: Vec<u8>,
-    pub registration_checkpoint: Option<Vec<u8>>,
+    pub registration_context: MobileRegistrationContext,
+    pub registration_checkpoint: Option<MobileRegistrationCheckpoint>,
     #[serde(default)]
-    pub primary_state: Option<Vec<u8>>,
+    pub primary_state: Option<MobilePrimaryState>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -177,7 +178,7 @@ impl MobileSessionBinding {
             role: StoredMobileRole::Companion,
             companion_installation: Some(installation),
             companion_bootstrap_complete: false,
-            registration_context: Vec::new(),
+            registration_context: MobileRegistrationContext::default(),
             registration_checkpoint: None,
             primary_state: None,
         };
@@ -189,8 +190,8 @@ impl MobileSessionBinding {
         environment_hash: EnvironmentHash,
         identity_hash: MobileIdentityHash,
         platform: StoredMobilePlatform,
-        registration_context: Vec<u8>,
-        registration_checkpoint: Option<Vec<u8>>,
+        registration_context: MobileRegistrationContext,
+        registration_checkpoint: Option<MobileRegistrationCheckpoint>,
     ) -> Result<Self> {
         let value = Self {
             schema_version: 1,
@@ -287,11 +288,13 @@ impl TryFrom<BindingWire> for MobileSessionBinding {
             role: v.role,
             companion_installation: v.companion_installation,
             companion_bootstrap_complete: v.companion_bootstrap_complete,
-            registration_context: std::mem::take(&mut *v.registration_context),
-            registration_checkpoint: v
-                .registration_checkpoint
-                .map(|mut bytes| std::mem::take(&mut *bytes)),
-            primary_state: v.primary_state.map(|mut bytes| std::mem::take(&mut *bytes)),
+            registration_context: MobileRegistrationContext::from_vec(std::mem::take(&mut *v.registration_context)),
+            registration_checkpoint: v.registration_checkpoint.map(|mut bytes| {
+                MobileRegistrationCheckpoint::from_vec(std::mem::take(&mut *bytes))
+            }),
+            primary_state: v
+                .primary_state
+                .map(|mut bytes| MobilePrimaryState::from_vec(std::mem::take(&mut *bytes))),
         };
         value.validate()?;
         Ok(value)
@@ -435,13 +438,13 @@ mod tests {
         assert_eq!(restored, binding);
         assert_eq!(restored.role, StoredMobileRole::Companion);
         let mut wrong = binding.clone();
-        wrong.registration_context.push(1);
+        wrong.registration_context.extend_from_slice(&[1]);
         assert!(wrong.validate().is_err());
         let mut wrong = binding.clone();
-        wrong.registration_checkpoint = Some(vec![1]);
+        wrong.registration_checkpoint = Some(MobileRegistrationCheckpoint::from_vec(vec![1]));
         assert!(wrong.validate().is_err());
         let mut wrong = binding;
-        wrong.primary_state = Some(vec![1]);
+        wrong.primary_state = Some(MobilePrimaryState::from_vec(vec![1]));
         assert!(wrong.validate().is_err());
     }
 

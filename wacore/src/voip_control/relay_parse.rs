@@ -61,10 +61,10 @@ pub struct RelayCandidate {
 pub struct RelayData {
     pub hbh_key: Option<HbhKey>,
     /// Raw `<hbh_key>` content (ASCII base64); used as the STUN MESSAGE-INTEGRITY key.
-    pub hbh_key_ascii: Option<Vec<u8>>,
+    pub hbh_key_ascii: Option<VoipIntegrityKey>,
     pub relay_key: Option<RelayKey>,
     /// Raw `<key>` content before base64 decode; the STUN MESSAGE-INTEGRITY key material.
-    pub relay_key_ascii: Option<Vec<u8>>,
+    pub relay_key_ascii: Option<VoipIntegrityKey>,
     pub warp_mi_tag_len: Option<u32>,
     pub uuid: Option<String>,
     pub self_pid: Option<u32>,
@@ -242,9 +242,9 @@ pub fn parse_relay_data(relay_node: &NodeRef<'_>) -> Option<RelayData> {
     let mut attrs = relay_node.attrs();
     Some(RelayData {
         hbh_key: hbh_key_bytes.as_deref().and_then(decode_hbh_key).map(HbhKey::from_vec),
-        hbh_key_ascii: hbh_key_bytes,
+        hbh_key_ascii: hbh_key_bytes.map(VoipIntegrityKey::from_vec),
         relay_key: key_bytes.as_deref().map(|bytes| RelayKey::from_vec(decode_relay_key_content(bytes))),
-        relay_key_ascii: key_bytes,
+        relay_key_ascii: key_bytes.map(VoipIntegrityKey::from_vec),
         warp_mi_tag_len,
         uuid: attrs.optional_string("uuid").map(|s| s.into_owned()),
         self_pid: attrs

@@ -403,8 +403,8 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(Self::pad_message_v2(recipient)),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
 
@@ -434,12 +434,14 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::encode_own_device_plaintext_with_mci_len(
-                content,
-                extra_context,
-                mci_field_len,
-                destination_jid,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(Self::pad_message_v2(recipient)),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(
+                Self::encode_own_device_plaintext_with_mci_len(
+                    content,
+                    extra_context,
+                    mci_field_len,
+                    destination_jid,
+                ),
             ),
         }
     }
@@ -477,8 +479,8 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(Self::pad_message_v2(recipient)),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
 
@@ -1213,10 +1215,10 @@ pub fn has_only_sender_key_distribution_top_level_fields(
 /// shared message content. See [`MessageUtils::encode_dm_plaintexts`].
 pub struct DmPlaintexts {
     /// Plaintext encrypted to the recipient's devices (the message itself).
-    pub recipient: Vec<u8>,
+    pub recipient: crate::types::byte_roles::RecipientPlaintext,
     /// Plaintext encrypted to our own other devices (the message wrapped in a
     /// DeviceSentMessage), equivalent to `encode_and_pad(wrap_device_sent(..))`.
-    pub own_devices: Vec<u8>,
+    pub own_devices: crate::types::byte_roles::OwnDevicesPlaintext,
 }
 
 // Protobuf field numbers spliced by `encode_dm_plaintexts`, sourced from the

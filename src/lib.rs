@@ -436,9 +436,9 @@ pub use wacore::types::byte_roles::{
     CallKey, CompanionInstallationId, CredentialId, DeviceIdentityBytes, EdgeRoutingInfo,
     EnvironmentHash, GroupEpochKey, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt, IdentityKeyBytes,
     JpegThumbnail, KyberPreKeySignature, KyberPublicKey, LidHash,
-    MobileIdentityHash, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
-    OneTimePreKeyPublicKey, PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash,
-    ProfilePictureBytes, RelayKey, RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes,
+    MobileIdentityHash, MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
+    OneTimePreKeyPublicKey, OwnDevicesPlaintext, PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash,
+    ProfilePictureBytes, RelayKey, RecipientPlaintext, RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes,
     SignedPreKeyPublicKey, SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey, SrtpSalt,
     StreamingSidecar, TcToken, VoipAuthToken, VoipIntegrityKey,
 };

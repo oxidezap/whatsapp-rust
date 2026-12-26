@@ -145,9 +145,9 @@ impl MediaSessionSpec {
         let auth_token = select_auth_token(&relay.auth_tokens, ep.auth_token_id);
         // Signed with the base64 TEXT of `<key>`, not its decoded bytes: the relay HMACs against the
         // ASCII key material.
-        let integrity_key = VoipIntegrityKey::from_vec(relay.relay_key_ascii.clone().ok_or_else(|| {
+        let integrity_key = relay.relay_key_ascii.clone().ok_or_else(|| {
             MediaSetupError::Relay("relay has no <key> (STUN integrity key)".into())
-        })?);
+        })?;
 
         let our_ssrc = super::ssrc::derive_wasm_participant_ssrc(
             &key.call_id,

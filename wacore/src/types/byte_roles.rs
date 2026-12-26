@@ -561,6 +561,38 @@ vec_role!(
     GroupEpochKey, redacted
 );
 
+
+vec_role!(
+    /// Mobile registration context blob, which may contain credentials.
+    /// Distinct from the checkpoint and primary-state blobs stored beside it
+    /// in the mobile session binding.
+    MobileRegistrationContext, redacted
+);
+
+vec_role!(
+    /// Mobile registration checkpoint blob. Distinct from
+    /// [`MobileRegistrationContext`] and [`MobilePrimaryState`].
+    MobileRegistrationCheckpoint, redacted
+);
+
+vec_role!(
+    /// Persisted mobile primary state blob. Distinct from
+    /// [`MobileRegistrationContext`] and [`MobileRegistrationCheckpoint`].
+    MobilePrimaryState, redacted
+);
+
+vec_role!(
+    /// Padded DM plaintext encrypted to the recipient's devices. Distinct
+    /// from [`OwnDevicesPlaintext`], built from the same encode beside it.
+    RecipientPlaintext, redacted
+);
+
+vec_role!(
+    /// Padded DM plaintext encrypted to our own other devices (the
+    /// DeviceSentMessage wrap). Distinct from [`RecipientPlaintext`].
+    OwnDevicesPlaintext, redacted
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
