@@ -52,6 +52,14 @@ impl Client {
                 },
             };
         }
+        // A cached pair learned no earlier than the durable row
+        // owns the phone number; the row does not supersede it.
+        if let (Some(entry), Some(row)) = (&cached, &by_pn)
+            && entry.lid.as_ref() != lid
+            && entry.created_at >= row.updated_at
+        {
+            return PairVerdict::Conflict;
+        }
         let cache_current = cached
             .as_ref()
             .is_some_and(|entry| entry.lid.as_ref() == lid)

@@ -6175,12 +6175,7 @@ impl Client {
                 self.ensure_cold_lid_scope_ref_current(&scope)?;
                 if let crate::client::PairVerdict::Superseded { lid: newer } = verdict {
                     let learn = self
-                        .add_lid_pn_mapping_scoped(
-                            &newer,
-                            &to.user,
-                            wacore::types::LearningSource::Usync,
-                            scope.to_owned(),
-                        )
+                        .adopt_durable_lid_pn_mapping_scoped(&newer, &to.user, scope.to_owned())
                         .fuse();
                     futures::pin_mut!(learn);
                     let outcome = futures::select_biased! {
