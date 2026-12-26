@@ -753,7 +753,10 @@ impl UserInfoSpec {
 
     /// Attach per-user trusted-contact tokens keyed by the query JID's non-ad
     /// string form (see [`UserInfoSpec::tc_tokens`]).
-    pub fn with_tc_tokens(mut self, tc_tokens: HashMap<String, crate::types::byte_roles::TcToken>) -> Self {
+    pub fn with_tc_tokens(
+        mut self,
+        tc_tokens: HashMap<String, crate::types::byte_roles::TcToken>,
+    ) -> Self {
         self.tc_tokens = tc_tokens;
         self
     }

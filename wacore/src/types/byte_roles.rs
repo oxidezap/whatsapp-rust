@@ -558,39 +558,44 @@ fixed_role!(
 vec_role!(
     /// Decrypted group-call epoch key (keygen v2), from which per-participant
     /// SRTP/SRTCP keys derive. Distinct from the 1:1 [`CallKey`].
-    GroupEpochKey, redacted
+    GroupEpochKey,
+    redacted
 );
-
 
 vec_role!(
     /// Mobile registration context blob, which may contain credentials.
     /// Distinct from the checkpoint and primary-state blobs stored beside it
     /// in the mobile session binding.
-    MobileRegistrationContext, redacted
+    MobileRegistrationContext,
+    redacted
 );
 
 vec_role!(
     /// Mobile registration checkpoint blob. Distinct from
     /// [`MobileRegistrationContext`] and [`MobilePrimaryState`].
-    MobileRegistrationCheckpoint, redacted
+    MobileRegistrationCheckpoint,
+    redacted
 );
 
 vec_role!(
     /// Persisted mobile primary state blob. Distinct from
     /// [`MobileRegistrationContext`] and [`MobileRegistrationCheckpoint`].
-    MobilePrimaryState, redacted
+    MobilePrimaryState,
+    redacted
 );
 
 vec_role!(
     /// Padded DM plaintext encrypted to the recipient's devices. Distinct
     /// from [`OwnDevicesPlaintext`], built from the same encode beside it.
-    RecipientPlaintext, redacted
+    RecipientPlaintext,
+    redacted
 );
 
 vec_role!(
     /// Padded DM plaintext encrypted to our own other devices (the
     /// DeviceSentMessage wrap). Distinct from [`RecipientPlaintext`].
-    OwnDevicesPlaintext, redacted
+    OwnDevicesPlaintext,
+    redacted
 );
 
 #[cfg(test)]

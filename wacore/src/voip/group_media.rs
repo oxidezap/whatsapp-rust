@@ -33,7 +33,11 @@ struct EpochKey(crate::types::byte_roles::GroupEpochKey);
 
 impl EpochKey {
     fn new(value: &[u8]) -> Option<Self> {
-        (value.len() == 32).then(|| Self(crate::types::byte_roles::GroupEpochKey::from_vec(value.to_vec())))
+        (value.len() == 32).then(|| {
+            Self(crate::types::byte_roles::GroupEpochKey::from_vec(
+                value.to_vec(),
+            ))
+        })
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -752,19 +756,26 @@ impl GroupMediaRegistry {
                 .get_mut(&participant_id)
                 .ok_or(GroupMediaError::Pipeline)?;
             if !receiver.audio.as_mut().is_some_and(|audio| {
-                audio.rekey_recv_from_raw_preserving_roc(epoch.as_group_epoch().into(), &receiver.participant_id)
+                audio.rekey_recv_from_raw_preserving_roc(
+                    epoch.as_group_epoch().into(),
+                    &receiver.participant_id,
+                )
             }) {
                 return Err(GroupMediaError::Pipeline);
             }
             if !receiver.app_data.as_mut().is_some_and(|app_data| {
-                app_data
-                    .rekey_recv_from_raw_preserving_roc(epoch.as_group_epoch().into(), &receiver.participant_id)
+                app_data.rekey_recv_from_raw_preserving_roc(
+                    epoch.as_group_epoch().into(),
+                    &receiver.participant_id,
+                )
             }) {
                 return Err(GroupMediaError::Pipeline);
             }
             if let Some(video) = receiver.video.as_mut()
-                && !video
-                    .rekey_recv_from_raw_preserving_roc(epoch.as_group_epoch().into(), &receiver.participant_id)
+                && !video.rekey_recv_from_raw_preserving_roc(
+                    epoch.as_group_epoch().into(),
+                    &receiver.participant_id,
+                )
             {
                 return Err(GroupMediaError::Pipeline);
             }

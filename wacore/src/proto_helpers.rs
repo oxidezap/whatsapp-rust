@@ -1191,7 +1191,9 @@ mod tests {
             .build();
         let preview = LinkPreview::builder()
             .url("https://example.com/a")
-            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![0xFF]))
+            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![
+                0xFF,
+            ]))
             .hq_thumbnail(complete)
             .build();
         let msg = wa::Message::text_with_link_preview("x https://example.com/a", Some(preview));
@@ -1215,7 +1217,9 @@ mod tests {
             .build();
         let preview = LinkPreview::builder()
             .url("https://example.com/a")
-            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![0xFF]))
+            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![
+                0xFF,
+            ]))
             .hq_thumbnail(incomplete)
             .hq_thumbnail_bytes(vec![9u8; 4])
             .build();

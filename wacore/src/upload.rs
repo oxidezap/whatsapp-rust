@@ -254,8 +254,9 @@ impl MediaEncryptor {
         let mut info = self.finish_hashes(&mac)?;
         if let Some(mut sidecar) = sidecar {
             sidecar.update(&mac);
-            info.streaming_sidecar =
-                Some(StreamingSidecar::from_vec(sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec()));
+            info.streaming_sidecar = Some(StreamingSidecar::from_vec(
+                sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec(),
+            ));
         }
         Ok(info)
     }

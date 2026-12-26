@@ -79,7 +79,9 @@ pub struct RelayData {
 // the sibling key structs already apply (E2eSrtpKeys, SrtpKeyingMaterial, CallConfig).
 impl core::fmt::Debug for RelayData {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        fn redact<T>(o: &Option<T>) -> Option<&'static str> { o.as_ref().map(|_| "[redacted]") }
+        fn redact<T>(o: &Option<T>) -> Option<&'static str> {
+            o.as_ref().map(|_| "[redacted]")
+        }
         f.debug_struct("RelayData")
             .field("hbh_key", &redact(&self.hbh_key))
             .field("hbh_key_ascii", &redact(&self.hbh_key_ascii))
@@ -241,9 +243,14 @@ pub fn parse_relay_data(relay_node: &NodeRef<'_>) -> Option<RelayData> {
 
     let mut attrs = relay_node.attrs();
     Some(RelayData {
-        hbh_key: hbh_key_bytes.as_deref().and_then(decode_hbh_key).map(HbhKey::from_vec),
+        hbh_key: hbh_key_bytes
+            .as_deref()
+            .and_then(decode_hbh_key)
+            .map(HbhKey::from_vec),
         hbh_key_ascii: hbh_key_bytes.map(VoipIntegrityKey::from_vec),
-        relay_key: key_bytes.as_deref().map(|bytes| RelayKey::from_vec(decode_relay_key_content(bytes))),
+        relay_key: key_bytes
+            .as_deref()
+            .map(|bytes| RelayKey::from_vec(decode_relay_key_content(bytes))),
         relay_key_ascii: key_bytes.map(VoipIntegrityKey::from_vec),
         warp_mi_tag_len,
         uuid: attrs.optional_string("uuid").map(|s| s.into_owned()),

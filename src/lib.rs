@@ -434,13 +434,14 @@ pub use wacore::telemetry;
 pub use wacore::types::byte_roles::{
     AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AudioWaveform, BusinessCertificateBytes,
     CallKey, CompanionInstallationId, CredentialId, DeviceIdentityBytes, EdgeRoutingInfo,
-    EnvironmentHash, GroupEpochKey, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt, IdentityKeyBytes,
-    JpegThumbnail, KyberPreKeySignature, KyberPublicKey, LidHash,
-    MobileIdentityHash, MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
-    OneTimePreKeyPublicKey, OwnDevicesPlaintext, PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash,
-    ProfilePictureBytes, RelayKey, RecipientPlaintext, RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes,
-    SignedPreKeyPublicKey, SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey, SrtpSalt,
-    StreamingSidecar, TcToken, VoipAuthToken, VoipIntegrityKey,
+    EnvironmentHash, GroupEpochKey, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt,
+    IdentityKeyBytes, JpegThumbnail, KyberPreKeySignature, KyberPublicKey, LidHash,
+    MobileIdentityHash, MobilePrimaryState, MobileRegistrationCheckpoint,
+    MobileRegistrationContext, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
+    OneTimePreKeyPublicKey, OwnDevicesPlaintext, PasskeyChallenge, PhoneHash, PollOptionHash,
+    PreKeyBundleHash, ProfilePictureBytes, RecipientPlaintext, RelayKey, RelayToken, ShortcakeIv,
+    SignalBaseKey, SignedKeyIndexBytes, SignedPreKeyPublicKey, SignedPreKeySignature, SrtpAuthKey,
+    SrtpCipherKey, SrtpSalt, StreamingSidecar, TcToken, VoipAuthToken, VoipIntegrityKey,
 };
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,

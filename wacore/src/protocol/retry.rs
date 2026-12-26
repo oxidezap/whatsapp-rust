@@ -437,10 +437,18 @@ pub fn build_retry_keys_node_with_kyber(
         NodeBuilder::new("identity")
             .bytes(identity_pub.public_key_bytes().to_vec())
             .build(),
-        OneTimePreKeyNode::new(prekey_id, crate::types::byte_roles::OneTimePreKeyPublicKey::from_bytes(*prekey_pub.public_key_bytes())).into_node(),
+        OneTimePreKeyNode::new(
+            prekey_id,
+            crate::types::byte_roles::OneTimePreKeyPublicKey::from_bytes(
+                *prekey_pub.public_key_bytes(),
+            ),
+        )
+        .into_node(),
         SignedPreKeyNode::new(
             signed_prekey_id,
-            crate::types::byte_roles::SignedPreKeyPublicKey::from_bytes(*signed_prekey_pub.public_key_bytes()),
+            crate::types::byte_roles::SignedPreKeyPublicKey::from_bytes(
+                *signed_prekey_pub.public_key_bytes(),
+            ),
             signed_prekey_signature,
         )
         .into_node(),
@@ -450,11 +458,11 @@ pub fn build_retry_keys_node_with_kyber(
             children
                 .into_iter()
                 .chain(kyber_pre_key.map(|kyber| kyber.to_node("pqkey")))
-                .chain(
-                    device_identity.map(|identity| {
-                        NodeBuilder::new("device-identity").bytes(identity.into_vec()).build()
-                    }),
-                ),
+                .chain(device_identity.map(|identity| {
+                    NodeBuilder::new("device-identity")
+                        .bytes(identity.into_vec())
+                        .build()
+                })),
         )
         .build()
 }

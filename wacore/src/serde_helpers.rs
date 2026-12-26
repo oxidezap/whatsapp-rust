@@ -109,9 +109,7 @@ impl<'de> Visitor<'de> for OptionalBytesVisitor {
     }
 }
 
-pub(crate) fn deserialize_optional_bytes<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_optional_bytes<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: From<Vec<u8>>,

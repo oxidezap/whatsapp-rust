@@ -612,10 +612,12 @@ impl Device {
             .private_key()
             .calculate_signature(&signed_pre_key.public_key.serialize(), &mut rng)
             .expect("signing with valid Ed25519 key should succeed");
-        let signed_pre_key_signature = SignedPreKeySignature::from_bytes(signature_box
-            .as_ref()
-            .try_into()
-            .expect("Ed25519 signature is always 64 bytes"));
+        let signed_pre_key_signature = SignedPreKeySignature::from_bytes(
+            signature_box
+                .as_ref()
+                .try_into()
+                .expect("Ed25519 signature is always 64 bytes"),
+        );
         let mut adv_secret_key = AdvSecretKey::from_bytes([0u8; 32]);
         rng.fill_bytes(adv_secret_key.as_mut_bytes());
 

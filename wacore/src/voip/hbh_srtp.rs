@@ -82,8 +82,12 @@ fn keying_from_crypto_key(crypto_key: &[u8]) -> SrtpKeyingMaterial {
         master_key: HbhMasterKey::from_bytes([0u8; 16]),
         master_salt: HbhMasterSalt::from_bytes([0u8; 14]),
     };
-    m.master_key.as_mut_bytes().copy_from_slice(&crypto_key[0..16]);
-    m.master_salt.as_mut_bytes().copy_from_slice(&crypto_key[16..HBH_KEY_LEN]);
+    m.master_key
+        .as_mut_bytes()
+        .copy_from_slice(&crypto_key[0..16]);
+    m.master_salt
+        .as_mut_bytes()
+        .copy_from_slice(&crypto_key[16..HBH_KEY_LEN]);
     m
 }
 
@@ -327,7 +331,10 @@ pub fn crypt_rtp_payload_in_place(
     packet_index: u64,
     payload: &mut [u8],
 ) {
-    let icm_key = aes_icm_key30(session.session_key.as_bytes(), session.session_salt.as_bytes());
+    let icm_key = aes_icm_key30(
+        session.session_key.as_bytes(),
+        session.session_salt.as_bytes(),
+    );
     let nonce = build_rtp_icm_nonce(ssrc, packet_index);
     aes_icm_crypt_in_place(&icm_key, &nonce, payload);
 }

@@ -288,13 +288,11 @@ impl PairUtils {
 
         let is_hosted_account = hmac_container.account_type == Some(ADVEncryptionType::HOSTED);
 
-        let mut mac =
-            <HmacSha256 as hmac::KeyInit>::new_from_slice(adv_secret_key.as_bytes()).map_err(|e| {
-                PairCryptoError {
-                    code: 500,
-                    text: "internal-error",
-                    source: PairCryptoCause::HmacInit(e),
-                }
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(adv_secret_key.as_bytes())
+            .map_err(|e| PairCryptoError {
+                code: 500,
+                text: "internal-error",
+                source: PairCryptoCause::HmacInit(e),
             })?;
         let details_bytes = hmac_container.details.as_deref().ok_or(PairCryptoError {
             code: 500,

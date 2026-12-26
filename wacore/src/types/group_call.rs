@@ -2,7 +2,7 @@
 //!
 //! Relay credentials and encrypted key payloads are intentionally excluded from
 //! serde output. They are runtime material, not part of the public event surface.
-use crate::types::byte_roles::{HbhKey, VoipIntegrityKey, RelayToken, VoipAuthToken};
+use crate::types::byte_roles::{HbhKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use core::mem::size_of;
 
@@ -229,8 +229,12 @@ impl GroupCallRelay {
     pub(crate) fn scrub(&mut self) {
         self.key.zeroize();
         self.hbh_key.zeroize();
-        for token in &mut self.tokens { token.zeroize(); }
-        for token in &mut self.auth_tokens { token.zeroize(); }
+        for token in &mut self.tokens {
+            token.zeroize();
+        }
+        for token in &mut self.auth_tokens {
+            token.zeroize();
+        }
     }
 }
 
@@ -248,8 +252,10 @@ impl crate::stats::HeapSize for GroupCallRelay {
             + self.participant_uuid.heap_bytes()
             + self.key.heap_bytes()
             + self.hbh_key.heap_bytes()
-            + self.tokens.capacity() * size_of::<RelayToken>() + self.tokens.iter().map(|t| t.capacity()).sum::<usize>()
-            + self.auth_tokens.capacity() * size_of::<VoipAuthToken>() + self.auth_tokens.iter().map(|t| t.capacity()).sum::<usize>()
+            + self.tokens.capacity() * size_of::<RelayToken>()
+            + self.tokens.iter().map(|t| t.capacity()).sum::<usize>()
+            + self.auth_tokens.capacity() * size_of::<VoipAuthToken>()
+            + self.auth_tokens.iter().map(|t| t.capacity()).sum::<usize>()
             + self.endpoints.capacity() * size_of::<GroupCallRelayEndpoint>()
             + self
                 .endpoints

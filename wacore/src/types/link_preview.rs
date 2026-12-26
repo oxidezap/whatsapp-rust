@@ -84,7 +84,7 @@ impl HqThumbnail {
 
 impl HeapSize for HqThumbnail {
     fn heap_bytes(&self) -> usize {
-option_heap_bytes(&self.direct_path)
+        option_heap_bytes(&self.direct_path)
     }
 }
 

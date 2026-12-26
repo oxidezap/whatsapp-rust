@@ -55,11 +55,14 @@ fn derive_session_keys_from_master(master: &[u8]) -> E2eSrtpKeys {
         salt: SrtpSalt::from_bytes([0u8; 14]),
         auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
-    keys.cipher_key.as_mut_bytes()
+    keys.cipher_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x00, 16));
-    keys.auth_key.as_mut_bytes()
+    keys.auth_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x01, 20));
-    keys.salt.as_mut_bytes()
+    keys.salt
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x02, 14));
     keys
 }
@@ -86,7 +89,10 @@ fn derive_e2e_keys_slice(call_key: &[u8], participant_lid: &str) -> Option<E2eSr
 /// The epoch is transaction-wide: callers derive local send keys with the
 /// local participant id and one receive key set per remote participant id.
 #[doc(hidden)]
-pub fn derive_e2e_keys_from_raw(raw_epoch: &GroupEpochKey, participant_lid: &str) -> Option<E2eSrtpKeys> {
+pub fn derive_e2e_keys_from_raw(
+    raw_epoch: &GroupEpochKey,
+    participant_lid: &str,
+) -> Option<E2eSrtpKeys> {
     derive_e2e_keys_slice(raw_epoch.as_slice(), participant_lid)
 }
 
@@ -128,7 +134,8 @@ pub fn crypt_payload_in_place(
     buffer: &mut [u8],
 ) {
     let iv = build_e2e_rtp_iv(keys.salt.as_bytes(), ssrc, roc, seq);
-    let mut cipher = AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
+    let mut cipher =
+        AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
     cipher.apply_keystream(buffer);
 }
 
@@ -179,18 +186,24 @@ fn derive_srtcp_keys_slice(call_key: &[u8], participant_lid: &str) -> Option<E2e
         salt: SrtpSalt::from_bytes([0u8; 14]),
         auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
-    keys.cipher_key.as_mut_bytes()
+    keys.cipher_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x03, 16));
-    keys.auth_key.as_mut_bytes()
+    keys.auth_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x04, 20));
-    keys.salt.as_mut_bytes()
+    keys.salt
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x05, 14));
     Some(keys)
 }
 
 /// SRTCP sibling of [`derive_e2e_keys_from_raw`], using the native RTCP labels.
 #[doc(hidden)]
-pub fn derive_srtcp_keys_from_raw(raw_epoch: &GroupEpochKey, participant_lid: &str) -> Option<E2eSrtpKeys> {
+pub fn derive_srtcp_keys_from_raw(
+    raw_epoch: &GroupEpochKey,
+    participant_lid: &str,
+) -> Option<E2eSrtpKeys> {
     derive_srtcp_keys_slice(raw_epoch.as_slice(), participant_lid)
 }
 
@@ -246,7 +259,8 @@ pub fn protect_srtcp(keys: &E2eSrtpKeys, sender_ssrc: u32, index: u32, rtcp: &[u
     );
     let mut out = Vec::with_capacity(rtcp.len() + 4 + SRTCP_AUTH_TAG_LEN);
     out.extend_from_slice(rtcp);
-    let mut cipher = AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
+    let mut cipher =
+        AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
     cipher.apply_keystream(&mut out[split..]);
     out.extend_from_slice(&(SRTCP_E_FLAG | index).to_be_bytes());
     let tag = hmac_sha1_20(keys.auth_key.as_bytes(), &out);
@@ -285,7 +299,8 @@ pub fn unprotect_srtcp(
             index >> 16,
             (index & 0xffff) as u16,
         );
-        let mut cipher = AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
+        let mut cipher =
+            AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
         cipher.apply_keystream(&mut out[RTCP_HEADER_LEN..]);
     }
     Some((out, index))
@@ -401,11 +416,14 @@ mod tests {
             salt: SrtpSalt::from_bytes([0u8; 14]),
             auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
         };
-        keys.cipher_key.as_mut_bytes()
+        keys.cipher_key
+            .as_mut_bytes()
             .copy_from_slice(&hexd(k, &["e2e_srtp", &format!("{who}_cipherKey")]));
-        keys.salt.as_mut_bytes()
+        keys.salt
+            .as_mut_bytes()
             .copy_from_slice(&hexd(k, &["e2e_srtp", &format!("{who}_salt")]));
-        keys.auth_key.as_mut_bytes()
+        keys.auth_key
+            .as_mut_bytes()
             .copy_from_slice(&hexd(k, &["e2e_srtp", &format!("{who}_authKey")]));
         keys
     }

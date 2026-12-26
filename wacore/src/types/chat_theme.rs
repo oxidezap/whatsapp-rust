@@ -361,7 +361,8 @@ impl ChatWallpaper {
                     .filter(|path| !path.trim().is_empty())?;
                 // Without the key material the image is undecryptable;
                 // surface no wallpaper rather than a broken reference.
-                let media_key = crate::download::MediaKey::try_from(proto.media_key.as_deref()?).ok()?;
+                let media_key =
+                    crate::download::MediaKey::try_from(proto.media_key.as_deref()?).ok()?;
                 let file_enc_sha256 =
                     crate::download::FileEncSha256::try_from(proto.file_enc_sha256.as_deref()?)
                         .ok()?;

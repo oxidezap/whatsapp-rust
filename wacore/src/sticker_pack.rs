@@ -352,7 +352,9 @@ impl Downloadable for StickerPackItem {
         self.media_key.as_ref().map(|key| key.as_bytes() as &[u8])
     }
     fn file_enc_sha256(&self) -> Option<&[u8]> {
-        self.enc_file_hash.as_ref().map(|hash| hash.as_bytes() as &[u8])
+        self.enc_file_hash
+            .as_ref()
+            .map(|hash| hash.as_bytes() as &[u8])
     }
     fn file_sha256(&self) -> Option<&[u8]> {
         self.file_hash.as_ref().map(|hash| hash.as_bytes() as &[u8])

@@ -98,7 +98,9 @@ impl PairDeviceSpec {
         if identity.device_identity.is_empty() || identity.device_identity.len() > 16384 {
             return Err(PrimaryLinkError::InvalidInput("signed companion identity"));
         }
-        waproto::codec::adv_signed_device_identity_hmac_decode(identity.device_identity.as_slice())?;
+        waproto::codec::adv_signed_device_identity_hmac_decode(
+            identity.device_identity.as_slice(),
+        )?;
         if client_props
             .as_ref()
             .is_some_and(|props| !matches!(props.try_encoded_len(), Ok(0..=16384)))
@@ -171,7 +173,10 @@ impl IqSpec for PairDeviceSpec {
             NodeBuilder::new("device-identity")
                 .bytes(self.identity.device_identity.clone().into_vec())
                 .build(),
-            key_index_node(self.identity.key_index_list.as_slice(), self.timestamp_seconds),
+            key_index_node(
+                self.identity.key_index_list.as_slice(),
+                self.timestamp_seconds,
+            ),
         ];
         if let Some(props) = &self.client_props {
             children.push(

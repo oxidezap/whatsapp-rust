@@ -520,7 +520,11 @@ impl PreKeyUtils {
         if let Some(kyber) = crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node)
             .or_else(|| crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(node))
         {
-            bundle = bundle.with_kyber_pre_key(kyber.id.into(), kyber.public.into_vec(), kyber.signature.as_bytes())?;
+            bundle = bundle.with_kyber_pre_key(
+                kyber.id.into(),
+                kyber.public.into_vec(),
+                kyber.signature.as_bytes(),
+            )?;
         }
 
         // Companion devices (device != 0) carry a <device-identity> that ADV-binds

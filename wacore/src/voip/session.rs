@@ -540,8 +540,12 @@ impl MediaPipeline {
             return None;
         }
         Some(Self {
-            send_keys: p.key_material.derive_e2e_keys( &format_e2e_srtp_participant_id(p.self_lid))?,
-            recv_keys: p.key_material.derive_e2e_keys( &format_e2e_srtp_participant_id(p.peer_lid))?,
+            send_keys: p
+                .key_material
+                .derive_e2e_keys(&format_e2e_srtp_participant_id(p.self_lid))?,
+            recv_keys: p
+                .key_material
+                .derive_e2e_keys(&format_e2e_srtp_participant_id(p.peer_lid))?,
             warp_mi_tag_len: p.warp_mi_tag_len,
             rtp: RtpStream::new(p.ssrc, p.samples_per_packet, false),
             send_roc: RocTracker::default(),
@@ -550,9 +554,9 @@ impl MediaPipeline {
             video_recv_streams: SrtpRecvStreams::default(),
             srtcp: SrtcpSender::new(p.key_material, p.self_lid, rtcp_cname, sender_config)?,
             audio_clock_anchor: None,
-            recv_srtcp_keys: p.key_material.derive_srtcp_keys(
-                &format_e2e_srtp_participant_id(p.peer_lid),
-            )?,
+            recv_srtcp_keys: p
+                .key_material
+                .derive_srtcp_keys(&format_e2e_srtp_participant_id(p.peer_lid))?,
             recv_srtcp_replay: SrtcpReplayState::default(),
         })
     }
@@ -667,7 +671,11 @@ impl MediaPipeline {
     /// Install a transaction-wide group epoch for outbound RTP and SRTCP.
     ///
     /// RTP sequence/timestamp/ROC and SRTCP index/CNAME/statistics are preserved.
-    pub fn rekey_send_from_raw(&mut self, raw_epoch: &crate::types::byte_roles::GroupEpochKey, self_lid: &str) -> bool {
+    pub fn rekey_send_from_raw(
+        &mut self,
+        raw_epoch: &crate::types::byte_roles::GroupEpochKey,
+        self_lid: &str,
+    ) -> bool {
         let Some(rekey) = Self::prepare_send_rekey(raw_epoch, self_lid) else {
             return false;
         };
@@ -675,7 +683,10 @@ impl MediaPipeline {
         true
     }
 
-    pub(crate) fn prepare_send_rekey(raw_epoch: &crate::types::byte_roles::GroupEpochKey, self_lid: &str) -> Option<SendRekey> {
+    pub(crate) fn prepare_send_rekey(
+        raw_epoch: &crate::types::byte_roles::GroupEpochKey,
+        self_lid: &str,
+    ) -> Option<SendRekey> {
         let participant_id = format_e2e_srtp_participant_id(self_lid);
         Some(SendRekey {
             rtp: derive_e2e_keys_from_raw(raw_epoch, &participant_id)?,
@@ -690,7 +701,11 @@ impl MediaPipeline {
 
     /// Install a transaction-wide group epoch for one peer without resetting
     /// its authenticated RTP ROC or SRTCP replay windows.
-    pub fn rekey_recv_from_raw_preserving_roc(&mut self, raw_epoch: &crate::types::byte_roles::GroupEpochKey, peer_lid: &str) -> bool {
+    pub fn rekey_recv_from_raw_preserving_roc(
+        &mut self,
+        raw_epoch: &crate::types::byte_roles::GroupEpochKey,
+        peer_lid: &str,
+    ) -> bool {
         let participant_id = format_e2e_srtp_participant_id(peer_lid);
         let Some(recv_keys) = derive_e2e_keys_from_raw(raw_epoch, &participant_id) else {
             return false;
@@ -838,7 +853,12 @@ fn protect_srtp_packet(
         roc,
         &mut packet[payload_start..],
     );
-    append_warp_mi_tag_in_place(send_keys.auth_key.as_bytes(), &mut packet, roc, warp_mi_tag_len);
+    append_warp_mi_tag_in_place(
+        send_keys.auth_key.as_bytes(),
+        &mut packet,
+        roc,
+        warp_mi_tag_len,
+    );
     packet
 }
 
@@ -1150,8 +1170,12 @@ impl VideoPipeline {
             return None;
         }
         Some(Self {
-            send_keys: p.key_material.derive_e2e_keys( &format_e2e_srtp_participant_id(p.self_lid))?,
-            recv_keys: p.key_material.derive_e2e_keys( &format_e2e_srtp_participant_id(p.peer_lid))?,
+            send_keys: p
+                .key_material
+                .derive_e2e_keys(&format_e2e_srtp_participant_id(p.self_lid))?,
+            recv_keys: p
+                .key_material
+                .derive_e2e_keys(&format_e2e_srtp_participant_id(p.peer_lid))?,
             warp_mi_tag_len: p.warp_mi_tag_len,
             rtp: VideoRtpStream::new(p.ssrc, p.ts_stride)?,
             send_roc: RocTracker::default(),
@@ -1326,7 +1350,11 @@ impl VideoPipeline {
     }
 
     /// Rotate outbound video RTP/SRTCP keys while preserving stream counters.
-    pub fn rekey_send_from_raw(&mut self, raw_epoch: &crate::types::byte_roles::GroupEpochKey, self_lid: &str) -> bool {
+    pub fn rekey_send_from_raw(
+        &mut self,
+        raw_epoch: &crate::types::byte_roles::GroupEpochKey,
+        self_lid: &str,
+    ) -> bool {
         let Some(rekey) = Self::prepare_send_rekey(raw_epoch, self_lid) else {
             return false;
         };
@@ -1334,7 +1362,10 @@ impl VideoPipeline {
         true
     }
 
-    pub(crate) fn prepare_send_rekey(raw_epoch: &crate::types::byte_roles::GroupEpochKey, self_lid: &str) -> Option<SendRekey> {
+    pub(crate) fn prepare_send_rekey(
+        raw_epoch: &crate::types::byte_roles::GroupEpochKey,
+        self_lid: &str,
+    ) -> Option<SendRekey> {
         let participant_id = format_e2e_srtp_participant_id(self_lid);
         Some(SendRekey {
             rtp: derive_e2e_keys_from_raw(raw_epoch, &participant_id)?,
@@ -1349,7 +1380,11 @@ impl VideoPipeline {
 
     /// Rotate inbound video keys while preserving the peer's RTP ROC and
     /// in-flight depacketization state.
-    pub fn rekey_recv_from_raw_preserving_roc(&mut self, raw_epoch: &crate::types::byte_roles::GroupEpochKey, peer_lid: &str) -> bool {
+    pub fn rekey_recv_from_raw_preserving_roc(
+        &mut self,
+        raw_epoch: &crate::types::byte_roles::GroupEpochKey,
+        peer_lid: &str,
+    ) -> bool {
         let Some(recv_keys) =
             derive_e2e_keys_from_raw(raw_epoch, &format_e2e_srtp_participant_id(peer_lid))
         else {

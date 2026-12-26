@@ -1,9 +1,8 @@
 //! Persistent role binding, retained even when mobile support is disabled.
 use super::error::{Result, StoreError};
 use crate::types::byte_roles::{
-    AdvSecretKey, CompanionInstallationId, EnvironmentHash, MobileIdentityHash,
-    MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext,
-    SignedPreKeySignature,
+    AdvSecretKey, CompanionInstallationId, EnvironmentHash, MobileIdentityHash, MobilePrimaryState,
+    MobileRegistrationCheckpoint, MobileRegistrationContext, SignedPreKeySignature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -288,7 +287,9 @@ impl TryFrom<BindingWire> for MobileSessionBinding {
             role: v.role,
             companion_installation: v.companion_installation,
             companion_bootstrap_complete: v.companion_bootstrap_complete,
-            registration_context: MobileRegistrationContext::from_vec(std::mem::take(&mut *v.registration_context)),
+            registration_context: MobileRegistrationContext::from_vec(std::mem::take(
+                &mut *v.registration_context,
+            )),
             registration_checkpoint: v.registration_checkpoint.map(|mut bytes| {
                 MobileRegistrationCheckpoint::from_vec(std::mem::take(&mut *bytes))
             }),

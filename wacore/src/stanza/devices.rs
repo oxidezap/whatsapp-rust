@@ -118,7 +118,9 @@ impl ProtocolNode for KeyIndexInfo {
         let timestamp = i64::try_from(ts_u64)
             .map_err(|_| DeviceNotificationError::KeyIndexTimestampOverflow(ts_u64))?;
         let signed_bytes = match node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => Some(crate::types::byte_roles::SignedKeyIndexBytes::from_vec(b.to_vec())),
+            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => Some(
+                crate::types::byte_roles::SignedKeyIndexBytes::from_vec(b.to_vec()),
+            ),
             _ => None,
         };
         Ok(Self {

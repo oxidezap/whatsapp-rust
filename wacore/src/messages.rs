@@ -403,7 +403,9 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(Self::pad_message_v2(recipient)),
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
             own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
@@ -434,7 +436,9 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(Self::pad_message_v2(recipient)),
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
             own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(
                 Self::encode_own_device_plaintext_with_mci_len(
                     content,
@@ -479,7 +483,9 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(Self::pad_message_v2(recipient)),
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
             own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
