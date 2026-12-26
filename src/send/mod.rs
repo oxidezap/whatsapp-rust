@@ -6187,12 +6187,12 @@ impl Client {
         let verdict = self.pair_verdict(&to.user, &lid).fuse();
         futures::pin_mut!(verdict);
         let verdict = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => {
                 return Err(error);
             }
             verdict = verdict.as_mut() => verdict,
         };
-        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        self.ensure_cold_lid_scope_ref_current(scope)?;
         if verdict == crate::client::PairVerdict::Unknown && !persisted {
             // An unvalidated storage-only pair must not
             // reach the wire; re-resolve from the server.
@@ -6204,7 +6204,7 @@ impl Client {
                 .fuse();
             futures::pin_mut!(learn);
             let outcome = futures::select_biased! {
-                error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                error = self.wait_cold_lid_scope_retired(scope).fuse() => {
                     return Err(error);
                 }
                 outcome = learn.as_mut() => outcome,
@@ -6221,7 +6221,7 @@ impl Client {
                     );
                 }
             }
-            self.ensure_cold_lid_scope_ref_current(&scope)?;
+            self.ensure_cold_lid_scope_ref_current(scope)?;
             // Adoption declined under the guard (a newer
             // learn landed, or a reread failed): the wire
             // must not keep the retired LID, so re-resolve
@@ -6229,12 +6229,12 @@ impl Client {
             let verdict = self.pair_verdict(&to.user, &newer).fuse();
             futures::pin_mut!(verdict);
             let verdict = futures::select_biased! {
-                error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                error = self.wait_cold_lid_scope_retired(scope).fuse() => {
                     return Err(error);
                 }
                 verdict = verdict.as_mut() => verdict,
             };
-            self.ensure_cold_lid_scope_ref_current(&scope)?;
+            self.ensure_cold_lid_scope_ref_current(scope)?;
             if verdict != crate::client::PairVerdict::Current {
                 return Ok(true);
             }
