@@ -827,6 +827,14 @@ impl LidPnCache {
         self.reciprocal_phone_number(lid).await
     }
 
+    /// [`Self::reciprocal_lid`] without host callbacks.
+    pub(crate) async fn reciprocal_lid_local(&self, phone: &str) -> Option<CompactString> {
+        if self.has_custom_store() {
+            return None;
+        }
+        self.reciprocal_lid(phone).await
+    }
+
     /// The LID for `phone` only when the pair is reciprocal in one snapshot.
     /// Mirror of [`Self::reciprocal_phone_number`].
     pub(crate) async fn reciprocal_lid(&self, phone: &str) -> Option<CompactString> {

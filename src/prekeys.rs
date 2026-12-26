@@ -2073,7 +2073,20 @@ impl Client {
                     // is read, never a host cache callback.
                     let bound = guard.and_then(|g| g.anchor_alias(&primary));
                     let alias = match bound {
-                        Some(Some(alias)) => Some(alias.clone()),
+                        // The bound alias anchors only while the pair
+                        // still resolves back locally; a mapping that
+                        // moved during the fetch retires that key.
+                        Some(Some(alias))
+                            if self
+                                .lid_pn_cache
+                                .reciprocal_phone_number_local(&primary.user)
+                                .await
+                                .as_deref()
+                                == Some(alias.user.as_str()) =>
+                        {
+                            Some(alias.clone())
+                        }
+                        Some(Some(_)) => None,
                         // Persistence re-resolves the alias through the
                         // mapping store; under the caller's locks a custom
                         // store callback must never run, and its epoch is

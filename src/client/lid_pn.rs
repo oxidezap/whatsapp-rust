@@ -2327,6 +2327,17 @@ impl Client {
         // `add` keeps a newer PN row over this one; return what the cache
         // now holds for the queried direction, not the row just read.
         let current = self.lid_pn_cache.get_entry(user, is_lid).await;
+        if let Some(current) = &current
+            && current.lid == entry.lid
+            && current.phone_number == entry.phone_number
+        {
+            // The row came from durable storage; marking it persisted
+            // keeps a later resume from rewriting it (and its
+            // `updated_at` ordering) as if it were newly learned.
+            self.lid_pn_cache
+                .mark_persisted(&current.phone_number, &current.lid)
+                .await;
+        }
         Ok(Some(current.unwrap_or(entry)))
     }
 

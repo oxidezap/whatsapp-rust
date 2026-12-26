@@ -6085,10 +6085,25 @@ impl Client {
         // addressing the LID slot ahead of it.
         let cached = match cached {
             Some(cached) => Some(cached),
-            None => match self.get_lid_pn_entry(to).await {
-                Ok(Some(entry)) => Some((entry.lid.as_ref().into(), false, true)),
-                _ => None,
-            },
+            None => {
+                let read = self.get_lid_pn_entry(to).fuse();
+                futures::pin_mut!(read);
+                let entry = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                        return Err(error);
+                    }
+                    entry = read.as_mut() => entry,
+                };
+                match entry {
+                    Ok(Some(entry)) => Some(
+                        self.lid_pn_cache
+                            .get_current_lid_and_persisted(&to.user)
+                            .await
+                            .unwrap_or((entry.lid.as_ref().into(), true, true)),
+                    ),
+                    _ => None,
+                }
+            }
         };
         self.ensure_cold_lid_scope_ref_current(&scope)?;
         match cached {

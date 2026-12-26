@@ -24,7 +24,22 @@ impl SendContextResolver for Client {
         // A primary bundle never reads the companion anchor; resolving
         // one would read mapping state under its session lock for nothing.
         let account = wacore::types::jid::adv_account_jid(jid);
-        let anchor = if jid.device == 0 {
+        // A bound alias anchors only while the pair still resolves back
+        // locally; a mapping that moved during the fetch retires it.
+        let bound_moved = match guard.anchor_alias(&account) {
+            Some(Some(alias)) if !self.lid_pn_cache.has_custom_store() => {
+                let current = if account.server.is_lid_family() {
+                    self.lid_pn_cache
+                        .reciprocal_phone_number_local(&account.user)
+                        .await
+                } else {
+                    self.lid_pn_cache.reciprocal_lid_local(&account.user).await
+                };
+                current.as_deref() != Some(alias.user.as_str())
+            }
+            _ => false,
+        };
+        let anchor = if jid.device == 0 || bound_moved {
             Ok(None)
         } else {
             match guard.anchor_alias(&account) {
