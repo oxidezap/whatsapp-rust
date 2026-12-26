@@ -7273,7 +7273,7 @@ impl Client {
 
             let schedule = {
                 let mut request =
-                    Box::pin(self.request_missing_keys_with_dedup(&missing, retry_after));
+                    std::pin::pin!(self.request_missing_keys_with_dedup(&missing, retry_after));
                 match self
                     .await_app_state_key_request(
                         &*backend,

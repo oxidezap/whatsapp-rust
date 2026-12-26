@@ -1767,7 +1767,8 @@ async fn durable_history_cancelled_blocking_replay_reserves_normal_capacity_unti
             1024 * 1024
         );
         client.offline_sync_completed.store(true, Ordering::Relaxed);
-        let mut startup = Box::pin(client.wait_for_startup_sync(std::time::Duration::from_secs(5)));
+        let mut startup =
+            std::pin::pin!(client.wait_for_startup_sync(std::time::Duration::from_secs(5)));
         assert!(futures::poll!(startup.as_mut()).is_pending());
         let before = hook.notifications.load(Ordering::SeqCst);
         assert_eq!(before, usize::from(parsing));
