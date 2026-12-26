@@ -3152,11 +3152,10 @@ impl Client {
         let mut identities = vec![(user.clone(), primary)];
         if let Some(alias) = &basis.publication_alias {
             let previous = self.cached_adv_account_identity(alias).await?;
-            let valid = if basis.observed_alias.is_none() {
-                previous.is_none() || previous == primary
-            } else {
-                primary.is_none() || previous.is_none() || primary == previous
-            };
+            // Recovery replaces both slots with a freshly signed primary, so two
+            // stored keys that disagree do not matter for a pair already known.
+            // A first response-supplied alias must not carry another key in.
+            let valid = basis.observed_alias.is_some() || previous.is_none() || previous == primary;
             if !valid {
                 return Err(DeviceSyncErrorKind::ConflictingPrimaryIdentitiesDuringRecovery.into());
             }
@@ -5318,8 +5317,12 @@ impl Client {
         Err(DeviceSyncErrorKind::AccountAliasesChangedDuringLockAcquisition.into())
     }
 
-    /// Only a known reciprocal alias can carry the same trusted primary across
-    /// migration. Never resolve a conflict by choosing one stored key over another.
+    /// The account's trusted primary. WA Web resolves a phone-number wid to its
+    /// current LID before addressing the identity store
+    /// (`WAWebSignalAddress.toString`), so once the pair is known the LID slot is
+    /// the only one it reads. A phone-number key left behind by a reinstall is
+    /// not evidence against it; it counts only while the LID slot is empty.
+    /// Only a known reciprocal alias can carry the primary across namespaces.
     /// Callers hold the mapping mutation guard through the live reads and
     /// publication or cold CAS/ACK. That same guard excludes companion bootstrap
     /// without reacquiring session locks its caller may already own.
@@ -5335,10 +5338,12 @@ impl Client {
             return Err(DeviceListIdentityConflict::Alias.into());
         }
         let other = self.cached_adv_account_identity(&alias).await?;
-        if primary.is_some() && other.is_some() && primary != other {
-            return Err(DeviceListIdentityConflict::Primary.into());
-        }
-        Ok(primary.or(other))
+        let (lid, pn) = if user.is_lid() {
+            (primary, other)
+        } else {
+            (other, primary)
+        };
+        Ok(lid.or(pn))
     }
 
     /// First-contact writes share publication's fence, but never reacquire

@@ -6803,6 +6803,54 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
     }
 }
 
+/// WA Web resolves a phone-number wid to its LID before addressing the
+/// identity store (`WAWebSignalAddress.toString`), so once the pair is known
+/// only the LID slot is read. A key left behind in the phone-number slot by a
+/// reinstall must not keep the account's new devices out.
+#[tokio::test]
+async fn stale_pn_identity_does_not_shadow_the_lid_identity() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    for addressed_by_lid in [false, true] {
+        for group in [false, true] {
+            let (client, transport) = create_iq_test_client().await;
+            let pn = Jid::pn("12025550199");
+            let lid = Jid::lid("100000000000199");
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::new(
+                    lid.user.as_str(),
+                    pn.user.as_str(),
+                    LearningSource::Usync,
+                ))
+                .await;
+            crate::test_utils::seed_adv_primary(&client, &lid).await;
+            client
+                .signal_cache
+                .put_identity(&pn.to_protocol_address(), &[42; 32])
+                .await;
+            let user = if addressed_by_lid { &lid } else { &pn };
+            let response = migration_response(user);
+            let users = [user.clone()];
+            let (mode, scope) = if group {
+                (DeviceListApplyMode::GroupRefresh, Some(users.as_slice()))
+            } else {
+                (DeviceListApplyMode::StrictRefresh, None)
+            };
+            let devices = client
+                .apply_device_list_response(&response, mode, None, scope)
+                .await
+                .unwrap_or_else(|error| panic!("lid={addressed_by_lid}, group={group}: {error:#}"))
+                .unwrap();
+            assert!(
+                devices.contains(&user.with_device(7)),
+                "lid={addressed_by_lid}, group={group}: {devices:?}"
+            );
+            assert!(transport.sent().is_empty(), "no recovery IQ is needed");
+            client.signal_shutdown_sync();
+        }
+    }
+}
+
 /// One member whose PN and LID primaries disagree must not block the fanout
 /// of a cache-preferred group send (it once muted a 962-member group).
 #[tokio::test]
@@ -6861,13 +6909,33 @@ async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
                 }
             })
         };
-        let iq = decode_sent_iq(&transport, 0).await;
-        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
-        answer_iq(&client, &id, &wire).await;
-        let result = tokio::time::timeout(Duration::from_secs(5), caller)
-            .await
-            .unwrap()
-            .unwrap();
+        // The LID key does not sign this list, so the contact goes through the
+        // ordinary recovery. The server refuses it: the peers must still land.
+        let refusal = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .children([NodeBuilder::new("error")
+                .attr("code", "400")
+                .attr("text", "bad-request")
+                .build()])
+            .build();
+        let server = async {
+            for sent in 0.. {
+                let iq = decode_sent_iq(&transport, sent).await;
+                let node = iq.get();
+                let id = node.attrs().optional_string("id").unwrap().into_owned();
+                let is_usync = node.get_optional_child("usync").is_some();
+                answer_iq(&client, &id, if is_usync { &wire } else { &refusal }).await;
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = caller => result,
+                () = server => unreachable!("the server loop never ends"),
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
         if group {
             let (devices, complete) = result.unwrap();
             assert!(!complete, "a partial fanout must not be memoized");
@@ -6875,8 +6943,8 @@ async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
             assert!(!devices.iter().any(|device| device.user == bad.user));
         } else {
             assert!(
-                crate::error::ErrorChainExt::sources(&result.unwrap_err())
-                    .any(|source| source.is::<DeviceListIdentityConflict>())
+                result.is_err(),
+                "a strict refresh reports the refused recovery"
             );
         }
         client.signal_shutdown_sync();
