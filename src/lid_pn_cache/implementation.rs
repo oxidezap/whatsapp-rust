@@ -812,6 +812,16 @@ impl LidPnCache {
         }
     }
 
+    /// [`Self::reciprocal_phone_number`] without host callbacks: a custom
+    /// store's `get` runs embedder code, so callers holding session locks
+    /// must not reach it; they get `None` and leave the companion unkeyed.
+    pub(crate) async fn reciprocal_phone_number_local(&self, lid: &str) -> Option<CompactString> {
+        if self.lid_to_entry.is_custom() || self.pn_to_entry.is_custom() {
+            return None;
+        }
+        self.reciprocal_phone_number(lid).await
+    }
+
     /// The LID for `phone` only when the pair is reciprocal in one snapshot.
     /// Mirror of [`Self::reciprocal_phone_number`].
     pub(crate) async fn reciprocal_lid(&self, phone: &str) -> Option<CompactString> {
