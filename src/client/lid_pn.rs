@@ -2341,21 +2341,28 @@ impl Client {
                 .await
                 .is_some_and(|reverse| reverse.phone_number == entry.phone_number)
         {
+            // A surviving PN roster row means the registry move never
+            // completed; restore pending instead of declaring the pair
+            // complete. A failed read leaves it pending too. Read the
+            // roster before marking persisted, so cancellation leaves
+            // the pair unpersisted and a later resume retries it.
+            let roster_unmoved =
+                !matches!(backend.get_devices(&current.phone_number).await, Ok(None));
             // The row came from durable storage; marking it persisted
             // keeps a later resume from rewriting it (and its
             // `updated_at` ordering) as if it were newly learned.
             self.lid_pn_cache
                 .mark_persisted(&current.phone_number, &current.lid)
                 .await;
-            // A surviving PN roster row means the registry move never
-            // completed; restore pending instead of declaring the pair
-            // complete. A failed read leaves it pending too.
-            if !matches!(backend.get_devices(&current.phone_number).await, Ok(None)) {
+            if roster_unmoved {
                 self.lid_pn_cache
                     .mark_registry_pending(&current.phone_number, &current.lid)
                     .await;
             }
         }
+        // The roster read awaited; return what the cache holds now, not
+        // a mapping that moved during it.
+        let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))
     }
 

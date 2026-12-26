@@ -2514,39 +2514,50 @@ impl Client {
         jids: &[Jid],
         guard: Option<&wacore::client::context::SessionLockGuard>,
     ) -> std::collections::HashMap<Jid, [u8; 32]> {
+        use futures::StreamExt;
         // Companions of one account share its anchor; read each account
-        // once. Empty LID slot stays cold: the primary joins the fetch so
-        // bootstrap fences publication; PN fallback rescues later. A
-        // failed slot read also stays cold, and under the caller's locks
-        // only the bound alias's slot is read.
-        let mut identities = std::collections::HashMap::new();
-        let mut accounts: Vec<(Jid, Option<[u8; 32]>)> = Vec::new();
+        // once, overlapped. Empty LID slot stays cold: the primary joins
+        // the fetch so bootstrap fences publication; PN fallback rescues
+        // later. A failed slot read also stays cold, and under the
+        // caller's locks only the bound alias's slot is read.
+        let mut companions: Vec<Jid> = Vec::new();
         for jid in jids.iter().filter(|j| j.device != 0) {
             let account = wacore::types::jid::adv_account_jid(jid);
-            let identity = match accounts.iter().find(|(a, _)| *a == account) {
-                Some((_, identity)) => *identity,
-                None => {
-                    let identity = if account.is_lid()
-                        && matches!(self.cached_adv_account_identity(jid).await, Ok(None))
-                    {
-                        None
-                    } else {
-                        match guard.and_then(|g| g.anchor_alias(&account)) {
-                            Some(alias) => self.companion_anchor_identity(jid, alias).await,
-                            None => self.companion_account_identity(jid).await,
-                        }
-                        .ok()
-                        .flatten()
-                    };
-                    accounts.push((account, identity));
-                    identity
-                }
-            };
-            if let Some(identity) = identity {
-                identities.insert(jid.clone(), identity);
+            if !companions
+                .iter()
+                .any(|c| wacore::types::jid::adv_account_jid(c) == account)
+            {
+                companions.push(jid.clone());
             }
         }
-        identities
+        let accounts: Vec<(Jid, [u8; 32])> = futures::stream::iter(companions)
+            .map(|jid| async move {
+                let account = wacore::types::jid::adv_account_jid(&jid);
+                if account.is_lid()
+                    && matches!(self.cached_adv_account_identity(&jid).await, Ok(None))
+                {
+                    return None;
+                }
+                let identity = match guard.and_then(|g| g.anchor_alias(&account)) {
+                    Some(alias) => self.companion_anchor_identity(&jid, alias).await,
+                    None => self.companion_account_identity(&jid).await,
+                };
+                identity.ok().flatten().map(|identity| (account, identity))
+            })
+            .buffer_unordered(16)
+            .filter_map(|entry| async move { entry })
+            .collect()
+            .await;
+        jids.iter()
+            .filter(|j| j.device != 0)
+            .filter_map(|jid| {
+                let account = wacore::types::jid::adv_account_jid(jid);
+                accounts
+                    .iter()
+                    .find(|(a, _)| *a == account)
+                    .map(|(_, identity)| (jid.clone(), *identity))
+            })
+            .collect()
     }
 
     /// Query the WhatsApp server for how many pre-keys it currently has for this device.

@@ -842,8 +842,8 @@ impl<'a> Signal<'a> {
         // Acquire per-device session locks before encrypting (matches DM
         // send path), keeping the anchor bindings so a companion left cold
         // by the ensure above validates against the locked alias.
-        let (session_guards, anchors) = self.client.lock_device_session_guards(&device_jids).await;
-        let session_guard = wacore::client::context::SessionLockGuard::with_anchors(anchors);
+        let (session_guards, session_guard) =
+            self.client.lock_device_session_guards(&device_jids).await;
 
         let plaintext = MessageUtils::encode_and_pad(message);
         let mediatype = wacore::send::media_type_from_message(message);

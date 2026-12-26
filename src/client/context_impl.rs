@@ -158,8 +158,8 @@ impl SendContextResolver for Client {
         }
         // Reuse the DM path's helpers so both lock the identical per-device
         // mutexes, with the anchor bindings validation reads back.
-        let (guards, anchors) = self.lock_device_session_guards(device_jids).await;
-        SessionLockGuard::hold_with_anchors(Box::new(guards), anchors)
+        let (guards, bound) = self.lock_device_session_guards(device_jids).await;
+        bound.holding(Box::new(guards))
     }
 }
 

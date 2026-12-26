@@ -6958,24 +6958,9 @@ impl Client {
     /// [`Self::session_lock_keys_and_anchors`] taken, retrying while a
     /// mapping write lands during acquisition so the anchor bindings name
     /// the aliases the held locks fence.
-    pub(crate) async fn lock_device_session_guards(
-        &self,
-        device_jids: &[Jid],
-    ) -> (
-        Vec<async_lock::MutexGuardArc<()>>,
-        wacore::client::context::AnchorBindings,
-    ) {
-        loop {
-            let generation = self.lid_pn_cache.mutation_generation();
-            let (keys, anchors) = self.session_lock_keys_and_anchors(device_jids).await;
-            let guards = self.session_guards_for(&keys).await;
-            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
-            {
-                return (guards, anchors);
-            }
-            drop(guards);
-            crate::lid_pn_cache::yield_once().await;
-        }
+    pub(crate) async fn lock_device_session_guards(&self, device_jids: &[Jid]) -> DmGuards {
+        let resolved = self.resolve_encryption_jids(device_jids).await;
+        self.lock_selected_addresses(&resolved, device_jids).await
     }
 
     /// Lock keys for already-selected encryption addresses, preserved

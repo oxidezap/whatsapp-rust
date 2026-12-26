@@ -565,6 +565,11 @@ impl SessionLockGuard {
     pub fn with_anchors(anchors: AnchorBindings) -> Self {
         Self::new(None, anchors)
     }
+    /// Attach the held session guards to these anchor bindings.
+    pub fn holding(mut self, guards: Box<dyn crate::sync_marker::MaybeSendSync>) -> Self {
+        self.holder = Some(guards.into());
+        self
+    }
     /// Alias locked for `account`: outer `None` unbound, inner the alias.
     pub fn anchor_alias(&self, account: &Jid) -> Option<Option<&Jid>> {
         self.anchors
