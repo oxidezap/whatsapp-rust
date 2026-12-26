@@ -2496,7 +2496,7 @@ mod tests {
             completion_admitted: AtomicBool::new(true),
         });
         let waker = Waker::from(probe.clone());
-        let mut listener = Box::pin(client.persistence_manager.save_notify.listen());
+        let mut listener = std::pin::pin!(client.persistence_manager.save_notify.listen());
         assert!(
             listener
                 .as_mut()
