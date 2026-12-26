@@ -512,7 +512,7 @@ pub struct SessionLockGuard {
     #[allow(dead_code)]
     holder: Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
     /// Account -> alias locked with it; validation binds to that alias.
-    anchors: Arc<[(Jid, Option<Jid>)]>,
+    anchors: Option<Arc<[(Jid, Option<Jid>)]>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -545,7 +545,7 @@ impl SessionLockGuard {
     ) -> Self {
         Self {
             holder,
-            anchors: anchors.into(),
+            anchors: (!anchors.is_empty()).then(|| anchors.into()),
         }
     }
     /// No locks held; caller serializes pairwise session access itself.
@@ -567,6 +567,7 @@ impl SessionLockGuard {
     /// Alias locked for `account`: outer `None` unbound, inner the alias.
     pub fn anchor_alias(&self, account: &Jid) -> Option<Option<&Jid>> {
         self.anchors
+            .as_deref()?
             .iter()
             .find(|(b, _)| b == account)
             .map(|(_, a)| a.as_ref())

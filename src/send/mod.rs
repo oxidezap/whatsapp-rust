@@ -6079,6 +6079,18 @@ impl Client {
             cached = read.as_mut() => cached,
         };
         self.ensure_cold_lid_scope_ref_current(&scope)?;
+        // A storage-only pair (cache eviction, retired caller number)
+        // hydrates here, under the send scope, so its discovery
+        // migration resumes scoped below instead of wire resolution
+        // addressing the LID slot ahead of it.
+        let cached = match cached {
+            Some(cached) => Some(cached),
+            None => match self.get_lid_pn_entry(to).await {
+                Ok(Some(entry)) => Some((entry.lid.as_ref().into(), false, true)),
+                _ => None,
+            },
+        };
+        self.ensure_cold_lid_scope_ref_current(&scope)?;
         match cached {
             None => {
                 return Ok(Some(
@@ -6356,7 +6368,7 @@ impl Client {
                 });
             }
 
-            let cold_lid_outcome = if to.is_pn() {
+            let cold_lid_outcome = if to.server.is_pn_family() {
                 self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
                     .await?
             } else {

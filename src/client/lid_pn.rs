@@ -1492,11 +1492,7 @@ impl Client {
                 && let Ok(Some(entry)) = self.get_lid_pn_entry(to).await
             {
                 // Retired caller phone: durable pair names the stable LID,
-                // in the caller's hosting namespace. Hydrating the pair
-                // here bypassed discovery migration, so move any PN
-                // session/identity before addressing the LID slot.
-                self.migrate_signal_sessions_on_lid_discovery(&entry.phone_number, &entry.lid)
-                    .await;
+                // in the caller's hosting namespace.
                 return Jid::new(
                     &*entry.lid,
                     wacore_binary::Server::Lid

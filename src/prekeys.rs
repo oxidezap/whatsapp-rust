@@ -2033,11 +2033,11 @@ impl Client {
         }
         // Re-fetch only companions still lacking an own-slot anchor: an
         // omitted one must not delay the batch; unreadable drops alone.
-        let mut anchors: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
+        let mut anchors: Vec<(Jid, [u8; 32])> = Vec::new();
         // Anchors rescued from an alias slot, per primary: remembering one
         // fills the LID slot, so sibling companions reuse it instead of
         // reading the now-filled slot as a reason to skip the re-fetch.
-        let mut rescued: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
+        let mut rescued: Vec<(Jid, [u8; 32])> = Vec::new();
         for companion in &cold_companions {
             if outcome.bundles.contains_key(companion) {
                 continue;
@@ -2046,13 +2046,14 @@ impl Client {
             if conflicted.contains(&primary) {
                 continue;
             }
-            let anchor = match recovered_identities
-                .get(&primary)
-                .or_else(|| rescued.get(&primary))
-            {
+            let anchor = match recovered_identities.get(&primary).or_else(|| {
+                rescued
+                    .iter()
+                    .find(|(account, _)| *account == primary)
+                    .map(|(_, key)| key)
+            }) {
                 Some(key) => Some(*key),
                 None if primary.is_lid()
-                    && !(guard.is_some() && self.lid_pn_cache.has_custom_store())
                     && matches!(self.cached_adv_account_identity(companion).await, Ok(None)) =>
                 {
                     // The alias may have been learned during this fetch,
@@ -2070,8 +2071,15 @@ impl Client {
                     // after the read must refuse the write. Under the
                     // caller's locks only the in-memory reciprocal pair
                     // is read, never a host cache callback.
-                    let alias = match guard.and_then(|g| g.anchor_alias(&primary)) {
+                    let bound = guard.and_then(|g| g.anchor_alias(&primary));
+                    let alias = match bound {
                         Some(Some(alias)) => Some(alias.clone()),
+                        // Persistence re-resolves the alias through the
+                        // mapping store; under the caller's locks a custom
+                        // store callback must never run, and its epoch is
+                        // unavailable anyway, so this companion stays
+                        // unkeyed this round.
+                        Some(None) if self.lid_pn_cache.has_custom_store() => None,
                         Some(None) => self
                             .lid_pn_cache
                             .reciprocal_phone_number_local(&primary.user)
@@ -2087,6 +2095,14 @@ impl Client {
                         .flatten()
                         .map(|key| (key, alias));
                     match found {
+                        // A bound alias validates the re-fetch against its
+                        // own slot under the held locks; remembering the
+                        // anchor in the LID slot is only needed when
+                        // validation will read that slot instead.
+                        Some((key, _)) if matches!(bound, Some(Some(_))) => {
+                            rescued.push((primary.clone(), key));
+                            Some(key)
+                        }
                         Some((key, alias)) => {
                             match self
                                 .persist_adv_bootstrap_identity_with_alias_in_epoch(
@@ -2095,7 +2111,7 @@ impl Client {
                                 .await
                             {
                                 Ok(true) => {
-                                    rescued.insert(primary.clone(), key);
+                                    rescued.push((primary.clone(), key));
                                     Some(key)
                                 }
                                 Ok(false) => None,
@@ -2115,12 +2131,14 @@ impl Client {
                 None => None,
             };
             if let Some(anchor) = anchor {
-                anchors.insert(companion.clone(), anchor);
+                anchors.push((companion.clone(), anchor));
             }
         }
         let mut missing_companions: Vec<Jid> = Vec::new();
         for companion in &cold_companions {
-            if anchors.contains_key(companion) && !missing_companions.contains(companion) {
+            if anchors.iter().any(|(device, _)| device == companion)
+                && !missing_companions.contains(companion)
+            {
                 missing_companions.push(companion.clone());
             }
         }
@@ -2131,7 +2149,7 @@ impl Client {
                 }
                 None => PreKeyFetchSpec::new(missing_companions.clone()),
             }
-            .with_account_identities(anchors)
+            .with_account_identities(anchors.into_iter().collect())
             .with_pq_support(pq_support);
             match self.execute(spec).await {
                 Ok(refetched) => {
