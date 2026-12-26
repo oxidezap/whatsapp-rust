@@ -6957,10 +6957,6 @@ impl Client {
     /// Lock keys for already-selected encryption addresses, preserved
     /// as-is: re-resolving could upgrade a PN address whose session the
     /// send still uses, dropping its lock. Alias primaries are added.
-    async fn selected_lock_keys(&self, keys: Vec<Jid>) -> Vec<Jid> {
-        self.selected_lock_keys_and_anchors(keys).await.0
-    }
-
     async fn selected_lock_keys_and_anchors(&self, mut keys: Vec<Jid>) -> LockKeys {
         let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
         let mut anchors = Vec::new();
@@ -6980,7 +6976,10 @@ impl Client {
     }
 
     async fn dm_signal_addressing(&self, encryption: Vec<Jid>) -> wacore::send::DmSignalAddressing {
-        let keys = self.selected_lock_keys(encryption.clone()).await;
+        let keys = self
+            .selected_lock_keys_and_anchors(encryption.clone())
+            .await
+            .0;
         wacore::send::DmSignalAddressing::new(encryption, keys)
     }
 

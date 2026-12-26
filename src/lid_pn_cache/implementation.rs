@@ -812,11 +812,16 @@ impl LidPnCache {
         }
     }
 
+    /// Whether mapping reads reach a host `CacheStore` callback.
+    pub(crate) fn has_custom_store(&self) -> bool {
+        self.lid_to_entry.is_custom() || self.pn_to_entry.is_custom()
+    }
+
     /// [`Self::reciprocal_phone_number`] without host callbacks: a custom
     /// store's `get` runs embedder code, so callers holding session locks
     /// must not reach it; they get `None` and leave the companion unkeyed.
     pub(crate) async fn reciprocal_phone_number_local(&self, lid: &str) -> Option<CompactString> {
-        if self.lid_to_entry.is_custom() || self.pn_to_entry.is_custom() {
+        if self.has_custom_store() {
             return None;
         }
         self.reciprocal_phone_number(lid).await

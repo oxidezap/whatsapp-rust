@@ -2031,16 +2031,135 @@ impl Client {
                         && wacore::types::jid::adv_account_jid(device) == *jid)
             });
         }
-        self.refetch_cold_companions(
-            &cold_companions,
-            &conflicted,
-            &recovered_identities,
-            guard,
-            refetch_reason,
-            pq_support,
-            &mut outcome,
-        )
-        .await;
+        // Re-fetch only companions still lacking an own-slot anchor: an
+        // omitted one must not delay the batch; unreadable drops alone.
+        let mut anchors: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
+        // Anchors rescued from an alias slot, per primary: remembering one
+        // fills the LID slot, so sibling companions reuse it instead of
+        // reading the now-filled slot as a reason to skip the re-fetch.
+        let mut rescued: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
+        for companion in &cold_companions {
+            if outcome.bundles.contains_key(companion) {
+                continue;
+            }
+            let primary = wacore::types::jid::adv_account_jid(companion);
+            if conflicted.contains(&primary) {
+                continue;
+            }
+            let anchor = match recovered_identities
+                .get(&primary)
+                .or_else(|| rescued.get(&primary))
+            {
+                Some(key) => Some(*key),
+                None if primary.is_lid()
+                    && !(guard.is_some() && self.lid_pn_cache.has_custom_store())
+                    && matches!(self.cached_adv_account_identity(companion).await, Ok(None)) =>
+                {
+                    // The alias may have been learned during this fetch,
+                    // after the caller's locks bound no alias for this
+                    // account. Remember the anchor in the LID slot first:
+                    // validation reads that locked slot, so a bundle
+                    // certified by the alias key is not dropped as
+                    // unanchored. The source alias rides along so the
+                    // write is refused if the mapping moved off it, and a
+                    // failed write only leaves this companion unkeyed.
+                    // Resolve the source alias first, then capture the
+                    // epoch before reading its key: learning the alias
+                    // during this fetch is the rescue's premise, not a
+                    // change to refuse, but a reset retiring the key
+                    // after the read must refuse the write. Under the
+                    // caller's locks only the in-memory reciprocal pair
+                    // is read, never a host cache callback.
+                    let alias = match guard.and_then(|g| g.anchor_alias(&primary)) {
+                        Some(Some(alias)) => Some(alias.clone()),
+                        Some(None) => self
+                            .lid_pn_cache
+                            .reciprocal_phone_number_local(&primary.user)
+                            .await
+                            .map(|pn| Jid::pn(&*pn)),
+                        None => self.reciprocal_identity_alias(&primary).await,
+                    };
+                    let epoch = self.signal_cache.identity_continuity.primary_snapshot();
+                    let found = self
+                        .companion_anchor_identity(companion, alias.as_ref())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|key| (key, alias));
+                    match found {
+                        Some((key, alias)) => {
+                            match self
+                                .persist_adv_bootstrap_identity_with_alias_in_epoch(
+                                    &primary, &key, epoch, alias, None,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    rescued.insert(primary.clone(), key);
+                                    Some(key)
+                                }
+                                Ok(false) => None,
+                                Err(error) => {
+                                    log::debug!(
+                                        "remembering the rescued anchor for {} failed: {error:?}; \
+                                     its companions stay unkeyed this round",
+                                        primary.observe()
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            if let Some(anchor) = anchor {
+                anchors.insert(companion.clone(), anchor);
+            }
+        }
+        let mut missing_companions: Vec<Jid> = Vec::new();
+        for companion in &cold_companions {
+            if anchors.contains_key(companion) && !missing_companions.contains(companion) {
+                missing_companions.push(companion.clone());
+            }
+        }
+        if !missing_companions.is_empty() {
+            let spec = match &refetch_reason {
+                Some(reason) => {
+                    PreKeyFetchSpec::with_reason(missing_companions.clone(), reason.clone())
+                }
+                None => PreKeyFetchSpec::new(missing_companions.clone()),
+            }
+            .with_account_identities(anchors)
+            .with_pq_support(pq_support);
+            match self.execute(spec).await {
+                Ok(refetched) => {
+                    for (jid, bundle) in refetched.bundles {
+                        if missing_companions.contains(&jid) {
+                            // A working bundle supersedes the stale refusal,
+                            // which would read as unregistered downstream.
+                            outcome.rejected.retain(|entry| entry.jid != jid);
+                            outcome.bundles.insert(jid, bundle);
+                        }
+                    }
+                    for rejected in refetched.rejected {
+                        if missing_companions.contains(&rejected.jid) {
+                            // The refetch verdict replaces the stale entry,
+                            // code included, for downstream handling.
+                            outcome.rejected.retain(|entry| entry.jid != rejected.jid);
+                            outcome.rejected.push(rejected);
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::debug!(
+                        "companion re-fetch after primary identity recovery failed: {error:?}; \
+                     those companions stay unkeyed this round"
+                    );
+                }
+            }
+        }
         // Keep the public fetch outcome scoped to the caller's requested devices.
         for (jid, previous) in primary_snapshots {
             if let Some(bundle) = outcome.bundles.get_mut(&jid) {
@@ -2354,155 +2473,6 @@ impl Client {
 
     /// Load each companion's account identity key for the prekey parser;
     /// missing primaries join the fetch request.
-    /// Re-fetch cold companions whose anchor was recovered or rescued
-    /// from an alias slot. Boxed out of the fetch state machine: this
-    /// cold path must not inflate every fetch future.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn refetch_cold_companions<'a>(
-        &'a self,
-        cold_companions: &'a [Jid],
-        conflicted: &'a [Jid],
-        recovered_identities: &'a std::collections::HashMap<Jid, [u8; 32]>,
-        guard: Option<&'a wacore::client::context::SessionLockGuard>,
-        refetch_reason: Option<PreKeyFetchReason>,
-        pq_support: bool,
-        outcome: &'a mut wacore::prekeys::PreKeyFetchOutcome,
-    ) -> wacore::runtime::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            // Re-fetch only companions still lacking an own-slot anchor: an
-            // omitted one must not delay the batch; unreadable drops alone.
-            let mut anchors: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
-            // Anchors rescued from an alias slot, per primary: remembering one
-            // fills the LID slot, so sibling companions reuse it instead of
-            // reading the now-filled slot as a reason to skip the re-fetch.
-            let mut rescued: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
-            for companion in cold_companions {
-                if outcome.bundles.contains_key(companion) {
-                    continue;
-                }
-                let primary = wacore::types::jid::adv_account_jid(companion);
-                if conflicted.contains(&primary) {
-                    continue;
-                }
-                let anchor = match recovered_identities
-                    .get(&primary)
-                    .or_else(|| rescued.get(&primary))
-                {
-                    Some(key) => Some(*key),
-                    None if primary.is_lid()
-                        && matches!(
-                            self.cached_adv_account_identity(companion).await,
-                            Ok(None)
-                        ) =>
-                    {
-                        // The alias may have been learned during this fetch,
-                        // after the caller's locks bound no alias for this
-                        // account. Remember the anchor in the LID slot first:
-                        // validation reads that locked slot, so a bundle
-                        // certified by the alias key is not dropped as
-                        // unanchored. The source alias rides along so the
-                        // write is refused if the mapping moved off it, and a
-                        // failed write only leaves this companion unkeyed.
-                        // Resolve the source alias first, then capture the
-                        // epoch before reading its key: learning the alias
-                        // during this fetch is the rescue's premise, not a
-                        // change to refuse, but a reset retiring the key
-                        // after the read must refuse the write. Under the
-                        // caller's locks only the in-memory reciprocal pair
-                        // is read, never a host cache callback.
-                        let alias = match guard.and_then(|g| g.anchor_alias(&primary)) {
-                            Some(Some(alias)) => Some(alias.clone()),
-                            Some(None) => self
-                                .lid_pn_cache
-                                .reciprocal_phone_number_local(&primary.user)
-                                .await
-                                .map(|pn| Jid::pn(&*pn)),
-                            None => self.reciprocal_identity_alias(&primary).await,
-                        };
-                        let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                        let found = self
-                            .companion_anchor_identity(companion, alias.as_ref())
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|key| (key, alias));
-                        match found {
-                            Some((key, alias)) => {
-                                match self
-                                    .persist_adv_bootstrap_identity_with_alias_in_epoch(
-                                        &primary, &key, epoch, alias, None,
-                                    )
-                                    .await
-                                {
-                                    Ok(true) => {
-                                        rescued.insert(primary.clone(), key);
-                                        Some(key)
-                                    }
-                                    Ok(false) => None,
-                                    Err(error) => {
-                                        log::debug!(
-                                            "remembering the rescued anchor for {} failed: {error:?}; \
-                                         its companions stay unkeyed this round",
-                                            primary.observe()
-                                        );
-                                        None
-                                    }
-                                }
-                            }
-                            None => None,
-                        }
-                    }
-                    None => None,
-                };
-                if let Some(anchor) = anchor {
-                    anchors.insert(companion.clone(), anchor);
-                }
-            }
-            let missing_companions: Vec<Jid> = cold_companions
-                .iter()
-                .filter(|companion| anchors.contains_key(*companion))
-                .cloned()
-                .collect();
-            if !missing_companions.is_empty() {
-                let spec = match &refetch_reason {
-                    Some(reason) => {
-                        PreKeyFetchSpec::with_reason(missing_companions.clone(), reason.clone())
-                    }
-                    None => PreKeyFetchSpec::new(missing_companions.clone()),
-                }
-                .with_account_identities(anchors)
-                .with_pq_support(pq_support);
-                match self.execute(spec).await {
-                    Ok(refetched) => {
-                        for (jid, bundle) in refetched.bundles {
-                            if missing_companions.contains(&jid) {
-                                // A working bundle supersedes the stale refusal,
-                                // which would read as unregistered downstream.
-                                outcome.rejected.retain(|entry| entry.jid != jid);
-                                outcome.bundles.insert(jid, bundle);
-                            }
-                        }
-                        for rejected in refetched.rejected {
-                            if missing_companions.contains(&rejected.jid) {
-                                // The refetch verdict replaces the stale entry,
-                                // code included, for downstream handling.
-                                outcome.rejected.retain(|entry| entry.jid != rejected.jid);
-                                outcome.rejected.push(rejected);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        log::debug!(
-                            "companion re-fetch after primary identity recovery failed: {error:?}; \
-                         those companions stay unkeyed this round"
-                        );
-                    }
-                }
-            }
-        })
-    }
-
     async fn collect_account_identities(
         &self,
         jids: &[Jid],
