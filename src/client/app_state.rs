@@ -21,7 +21,9 @@ use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
-use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
+use wacore::appstate_sync::{
+    AppStateMutationPersistence, AppStateProcessor, MetadataValidatedPatchList,
+};
 
 /// A batched sync plus the one decision only the link-preview
 /// backfill takes: with `rebuild`, recheck the bootstrap state after
@@ -487,10 +489,14 @@ fn external_blob_resolver(
     }
 }
 
-struct AppStateClientPersistence {
+pub(crate) struct AppStateClientPersistence {
     client: std::sync::Weak<Client>,
     persistence: Arc<PersistenceManager>,
 }
+
+/// The client's app-state processor: the mutation-persistence hook is the
+/// concrete client adapter, statically dispatched.
+pub(crate) type ClientAppStateProcessor = AppStateProcessor<AppStateClientPersistence>;
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -2602,7 +2608,7 @@ impl Client {
     }
 
     #[inline(never)]
-    pub(crate) fn get_app_state_processor(&self) -> &Arc<AppStateProcessor> {
+    pub(crate) fn get_app_state_processor(&self) -> &Arc<ClientAppStateProcessor> {
         self.app_state_processor.get_or_init(|| {
             debug!("Initializing AppStateProcessor for the first time.");
             Arc::new(

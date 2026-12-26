@@ -92,6 +92,11 @@ impl std::error::Error for SharedSendFailure {
 
 /// Per-frame ownership transferred to the socket job, not to its waiter.
 /// Implementations can release an unsent/failed reservation in `Drop`.
+///
+/// This trait object is the socket boundary: the job owns an observer whose
+/// concrete type lives in the shell above `wacore`. Shells with a finite
+/// internal observer set should carry a closed enum internally and coerce
+/// only here, as the SDK's `InternalSendObserver` does.
 pub trait SendObserver: crate::sync_marker::MaybeSendSync {
     /// Reject this frame before the writer consumes a nonce.
     fn should_discard(&self) -> bool {

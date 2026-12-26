@@ -98,7 +98,6 @@ use wacore_binary::builder::NodeBuilder;
 #[cfg(test)]
 use wacore_binary::{Attrs, NodeValue};
 
-use crate::appstate_sync::AppStateProcessor;
 use crate::handlers::chatstate::ChatStateEvent;
 use crate::jid_utils::server_jid;
 use crate::store::{commands::DeviceCommand, persistence_manager::PersistenceManager};
@@ -2492,7 +2491,7 @@ pub struct Client {
 
     /// Built on first app-state use and never replaced: reconnect clears the
     /// processor's key cache in place rather than swapping the processor.
-    pub(crate) app_state_processor: std::sync::OnceLock<Arc<AppStateProcessor>>,
+    pub(crate) app_state_processor: std::sync::OnceLock<Arc<app_state::ClientAppStateProcessor>>,
     pub(crate) app_state_key_requests: Mutex<HashMap<Vec<u8>, wacore::time::Instant>>,
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.

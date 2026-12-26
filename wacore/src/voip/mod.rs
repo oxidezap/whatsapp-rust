@@ -116,8 +116,8 @@ pub use transport::{
     RelayTransportErrorKind, RelayTransportEvent, RelayTransportFactory, RelayTransportProvider,
 };
 
-// Internal crypto/framing primitives (`crypt_payload`, `derive_e2e_keys`, `SframeSession`,
-// `SequentialTxIds`) are intentionally NOT re-exported here: a consumer composing its own SRTP
+// Internal crypto/framing primitives (`crypt_payload`, `derive_e2e_keys`, `SframeSession`)
+// are intentionally NOT re-exported here: a consumer composing its own SRTP
 // from these would silently produce a broken (or insecure) stack. They stay reachable only as
 // `#[doc(hidden)]` in their source modules so the in-tree benchmark crate can drive them.
 
@@ -264,5 +264,23 @@ mod fuzz_tests {
             });
             assert!(res.is_ok(), "relay parser panicked on garbage node");
         }
+    }
+}
+
+#[cfg(test)]
+mod tx_id_source_tests {
+    use super::engine::TxIdSource;
+
+    #[test]
+    fn sequential_ids_keep_the_counter_format() {
+        let mut source = TxIdSource::sequential();
+        assert_eq!(source.next_tx_id(), [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(source.next_tx_id(), [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn random_ids_come_from_the_host_function() {
+        let mut source = TxIdSource::random(|| [7; 12]);
+        assert_eq!(source.next_tx_id(), [7; 12]);
     }
 }

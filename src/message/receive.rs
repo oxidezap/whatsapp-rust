@@ -2323,14 +2323,7 @@ impl Client {
             let decrypt_res = {
                 adapter.session_store.2 = (info.source.is_from_me
                     && self.cache_config.msg_secret_policy.persists())
-                .then(|| {
-                    Arc::new(msg_secret::WasaReceiveCommit::new(
-                        &self,
-                        info,
-                        padding_version,
-                    ))
-                        as Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>
-                });
+                .then(|| Arc::new(WasaReceiveCommit::new(&self, info, padding_version)));
                 let decrypt_res = decrypt_session_message(
                     &mut parsed_message,
                     &signal_address,

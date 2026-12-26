@@ -59,11 +59,15 @@ impl Client {
     async fn send_plaintext_on_socket_accepted(
         &self,
         plaintext: bytes::Bytes,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
+        // The one trait-object coercion for internal observers: the socket
+        // job in `wacore` cannot name this crate's closed observer enum.
+        let observer = observer
+            .map(|observer| observer as Box<dyn wacore::socket::noise_socket::SendObserver>);
         // Account-bound admission is decided at queue insertion,
         // not in a separate poll: each poll rechecks the binding
         // inside the published-snapshot read guard (which fences
@@ -224,12 +228,17 @@ impl Client {
     pub(crate) async fn send_node_observed(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
     ) -> Result<(), ClientError> {
         let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
         let receiver = socket
-            .enqueue_send_observed(plaintext.into(), observer)
+            .enqueue_send_observed(
+                plaintext.into(),
+                observer.map(|observer| {
+                    observer as Box<dyn wacore::socket::noise_socket::SendObserver>
+                }),
+            )
             .await?;
         NoiseSocket::await_send(receiver).await?;
         Ok(())
@@ -240,7 +249,7 @@ impl Client {
     pub(crate) async fn send_node_observed_in_scope(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         generation: u64,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
@@ -255,7 +264,7 @@ impl Client {
     pub(crate) async fn send_node_observed_in_scope_accepted(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         generation: u64,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
@@ -274,7 +283,7 @@ impl Client {
     pub(crate) async fn send_node_on_socket_observed(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
         self.send_node_on_socket_observed_accepted(node, observer, socket, None, None)
@@ -284,7 +293,7 @@ impl Client {
     pub(crate) async fn send_node_on_socket_observed_accepted(
         &self,
         node: Node,
-        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        observer: Option<Box<crate::send_observer::InternalSendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,

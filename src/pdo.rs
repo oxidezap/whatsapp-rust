@@ -389,7 +389,7 @@ impl OnDemandHistoryRegistry {
 /// a single transition out of `ODHS_SENDING`, so an early answer already
 /// recorded is never overwritten. The client is held weakly, matching
 /// the socket job lifetime against the registry's own.
-struct OnDemandHistoryGuard {
+pub(crate) struct OnDemandHistoryGuard {
     client: std::sync::Weak<Client>,
     entry: Arc<OnDemandHistoryEntry>,
     socket: std::sync::Weak<crate::socket::NoiseSocket>,
@@ -589,7 +589,7 @@ type PdoGateUpdate<'a> = &'a mut (
             dyn FnMut(Option<&Arc<PdoRequestMemo>>) -> (Option<Arc<PdoRequestMemo>>, ()) + Send + 'a
         );
 
-struct PdoAttemptGuard(Arc<PdoRequestMemo>);
+pub(crate) struct PdoAttemptGuard(Arc<PdoRequestMemo>);
 
 impl Drop for PdoAttemptGuard {
     fn drop(&mut self) {
@@ -1264,7 +1264,9 @@ impl Client {
                 crate::send::SendPipelineOptions {
                     request_id: Some(&request_id),
                     peer: true,
-                    send_observer: Some(Box::new(attempt)),
+                    send_observer: Some(Box::new(
+                        crate::send_observer::InternalSendObserver::PdoAttempt(attempt),
+                    )),
                     ..Default::default()
                 },
             ));
@@ -1517,7 +1519,9 @@ impl Client {
                                         socket,
                                         shutdown: None,
                                     }),
-                                    send_observer: Some(Box::new(observer)),
+                                    send_observer: Some(Box::new(
+                                        crate::send_observer::InternalSendObserver::OnDemandHistory(observer),
+                                    )),
                                     ..Default::default()
                                 },
                             )

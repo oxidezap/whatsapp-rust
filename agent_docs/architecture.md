@@ -139,6 +139,33 @@ break implementers. Add defaults only when absence has an honest, safe meaning;
 never replace atomic persistence with sequential writes or silently accept an
 unsupported capability. Batch overrides inherit the owning method's contracts.
 
+## Dynamic dispatch boundaries
+
+Trait objects exist only where the implementer is not known at compile time
+or where erasure is the measured size win. Everything else is a closed enum
+or a generic parameter:
+
+- Host/plugin boundary (open by design): `Runtime`, `Transport` and its
+  factory, `HttpClient`, storage `Backend` and the Signal stores,
+  `EventHandler`, admission/durability hooks, plugin interceptors, and the
+  VoIP media/backend/codec ports. A host supplies these; the core cannot
+  enumerate them.
+- Measured erasure: `CloneableSessionStore`/`CloneableIdentityStore` in the
+  send fan-out keep the encrypt tree to a single instantiation instead of
+  one copy per concrete adapter set. `ReceivePlaintextCommit` stays erased
+  for the same reason: an associated type would force every erased store to
+  name the host commit type and monomorphize that tree per commit.
+- Closed internal sets: the SDK's send observers are the
+  `InternalSendObserver` enum, coerced to `dyn SendObserver` only at the
+  `wacore` socket job that cannot name the SDK's types; STUN transaction ids
+  are the `TxIdSource` enum (host RNG function or deterministic counter);
+  the app-state mutation-persistence hook is the `AppStateProcessor<P>`
+  generic parameter.
+
+Adding a `dyn` inside the SDK or core needs one of the first two reasons,
+named at the definition site. A finite internal set gets an enum; a single
+known implementer gets a generic or the concrete type.
+
 ## Session transitions and host completions
 
 `wacore::session_engine` owns lifecycle transitions, IQ exchange stages, retry
