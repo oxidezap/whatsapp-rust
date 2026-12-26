@@ -1110,9 +1110,12 @@ impl Client {
                 .flatten();
             // A LID row naming this phone confirms the pair; a PN row
             // naming another LID at a tied timestamp does not block it.
-            let lid_confirms = lid_row
-                .as_ref()
-                .is_some_and(|row| row.phone_number == *phone);
+            let lid_confirms = lid_row.as_ref().is_some_and(|row| {
+                row.phone_number == *phone
+                    && pn_row
+                        .as_ref()
+                        .is_none_or(|pn| pn.updated_at <= row.updated_at)
+            });
             let durable_conflict = [
                 lid_row
                     .filter(|row| row.phone_number != *phone)
