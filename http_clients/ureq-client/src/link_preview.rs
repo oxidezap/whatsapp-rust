@@ -1858,7 +1858,7 @@ mod tests {
                         Ok(LinkPreview::builder().url("https://example.com/").build())
                     }
                 });
-                let mut wait = Box::pin(DeadlineWait {
+                let mut wait = std::pin::pin!(DeadlineWait {
                     task,
                     deadline,
                     timer,
@@ -1973,7 +1973,8 @@ mod tests {
         use std::future::Future as _;
         let fetcher = UreqLinkPreviewFetcher::new();
         let options = FetchOptions::default();
-        let mut future = Box::pin(fetcher.generate_link_preview("https://example.com/", &options));
+        let mut future =
+            std::pin::pin!(fetcher.generate_link_preview("https://example.com/", &options));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let matched = matches!(

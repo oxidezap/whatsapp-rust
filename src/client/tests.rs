@@ -10965,8 +10965,8 @@ async fn quiescence_collectors_cannot_split_the_drain_pool() {
     *client.message_processing_semaphore.lock().unwrap() = MessagePermitSemaphore::drain(2);
     let first_stanza = client.acquire_message_processing_permit().await;
     let second_stanza = client.acquire_message_processing_permit().await;
-    let mut first = Box::pin(client.acquire_message_quiescence());
-    let mut second = Box::pin(client.acquire_message_quiescence());
+    let mut first = std::pin::pin!(client.acquire_message_quiescence());
+    let mut second = std::pin::pin!(client.acquire_message_quiescence());
     assert!(futures::poll!(first.as_mut()).is_pending());
     assert!(futures::poll!(second.as_mut()).is_pending());
     drop(first_stanza);
