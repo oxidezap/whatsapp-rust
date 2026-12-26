@@ -206,6 +206,27 @@ async fn companion_anchor_matches_the_key_that_verified_the_list() {
     assert!(trusted.is_some_and(|key| key != stale));
     assert_eq!(anchor(pn.with_device(7)).await, trusted);
     assert_eq!(anchor(lid.with_device(7)).await, trusted);
+    // A hosted LID companion anchors on the LID primary without reading the
+    // phone-number slot, even a malformed one.
+    client
+        .signal_cache
+        .put_identity(&pn.to_protocol_address(), &[42; 31])
+        .await;
+    let hosted: Jid = "100000000000199:99@hosted.lid".parse().unwrap();
+    assert_eq!(anchor(hosted).await, trusted);
+    client
+        .signal_cache
+        .put_identity(&pn.to_protocol_address(), &stale)
+        .await;
+    // An empty LID slot falls back to the reciprocal phone-number key, the
+    // fallback device-list verification itself uses, so a known companion
+    // fetched by its planned LID address is not dropped for want of a
+    // primary bundle.
+    client
+        .signal_cache
+        .delete_identity(&lid.to_protocol_address())
+        .await;
+    assert_eq!(anchor(lid.with_device(7)).await, Some(stale));
     client
         .signal_cache
         .delete_identity(&pn.to_protocol_address())
@@ -242,6 +263,11 @@ async fn companion_anchor_lock_covers_the_lid_slot() {
         .unwrap();
     assert_eq!(guards.0.len(), 2);
     assert!(guards.1.is_some(), "mapping held through the install");
+    assert_eq!(
+        guards.2,
+        Some(lid.clone()),
+        "anchor bound to the locked alias"
+    );
     assert!(
         client.lid_pn_cache.try_lock_mutation().is_none(),
         "mapping learning cannot move the account mid-install"
@@ -355,6 +381,11 @@ async fn companion_anchor_lock_skips_a_stale_forward_mapping() {
     .await
     .expect("the unrelated LID lock must not block the install");
     assert_eq!(guards.0.len(), 1, "only the PN primary is held");
+    assert_eq!(
+        client.resolve_encryption_jid(&old_pn.with_device(7)).await,
+        old_pn.with_device(7),
+        "a stale forward mapping must not upgrade to another account's LID"
+    );
     drop(guards);
     client.signal_shutdown_sync();
 }

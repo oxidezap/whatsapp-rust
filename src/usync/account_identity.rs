@@ -68,43 +68,40 @@ impl Client {
         matches!((own, other), (Ok(Some(own)), Ok(Some(other))) if own != other)
     }
 
-    /// Hold every slot [`Self::companion_account_identity`] may read, so the key
-    /// it returns cannot be replaced before the companion session is installed.
-    /// Same order as device-list publication: session locks, then the mapping
-    /// mutation guard, which a phone-number companion also holds through the
-    /// install so mapping learning cannot move the account to another LID
-    /// between the anchor check and committing the session. Only a reciprocal
-    /// alias can carry the anchor, so a stale forward mapping left by a number
-    /// change does not make the install wait on another account's lock; the
-    /// pair is rechecked once locked because a mapping can be learned while
-    /// waiting for the session locks.
+    /// Hold every slot the companion anchor may read, so the key it returns
+    /// cannot be replaced before the companion session is installed. Same
+    /// order as device-list publication: session locks, then the mapping
+    /// mutation guard, held through the install so mapping learning cannot
+    /// move the account to another alias between the anchor check and
+    /// committing the session. Only a reciprocal alias can carry the anchor,
+    /// so a stale forward mapping left by a number change does not make the
+    /// install wait on another account's lock. The mapping generation sampled
+    /// before reading the alias is rechecked under the guard instead of
+    /// rereading the alias there: a custom cache callback must never run
+    /// under the mutation lock it could try to learn a mapping through.
+    /// The returned alias binds the anchor check to the locked pair.
     pub(crate) async fn lock_companion_anchor<'a>(
         &'a self,
         jid: &Jid,
     ) -> (
         Vec<async_lock::MutexGuardArc<()>>,
         Option<crate::lid_pn_cache::LidPnMutationGuard<'a>>,
+        Option<Jid>,
     ) {
         if jid.device == 0 {
-            return (Vec::new(), None);
+            return (Vec::new(), None, None);
         }
         let account = wacore::types::jid::adv_account_jid(jid);
-        if account.is_lid() {
-            return (
-                self.session_guards_for(std::slice::from_ref(&account))
-                    .await,
-                None,
-            );
-        }
         loop {
+            let generation = self.lid_pn_cache.mapping_generation();
             let alias = self.reciprocal_identity_alias(&account).await;
             let mut slots = vec![account.clone()];
             slots.extend(alias.iter().map(wacore::types::jid::adv_account_jid));
             slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             let guards = self.session_guards_for(&slots).await;
             let mapping = self.lid_pn_cache.lock_mutation().await;
-            if self.reciprocal_identity_alias(&account).await == alias {
-                return (guards, Some(mapping));
+            if self.lid_pn_cache.mapping_generation() == generation {
+                return (guards, Some(mapping), alias);
             }
         }
     }
@@ -117,24 +114,57 @@ impl Client {
             .then_some(alias)
     }
 
-    /// The primary a companion's prekey bundle must be certified by: the one its
-    /// device list was verified against, even when the bundle is fetched under
-    /// the phone-number address. An empty slot stays a miss, so a cold companion
-    /// still bootstraps its primary behind any publication or reset in flight.
-    /// A pair that does not resolve both ways proves nothing about the other slot.
+    /// The primary a companion's prekey bundle must be certified by: the one
+    /// its device list was verified against, even when the bundle is fetched
+    /// under the other namespace's address. A pair that does not resolve both
+    /// ways proves nothing about the other slot. An empty LID slot falls back
+    /// to the reciprocal phone-number key, the same fallback device-list
+    /// verification uses while the identity predates the migration; an empty
+    /// phone-number slot stays a miss, so a cold companion still bootstraps
+    /// its primary behind any publication or reset in flight. A hosted LID
+    /// companion anchors on the ordinary LID primary like a LID one, without
+    /// reading the phone-number slot at all.
     pub(crate) async fn companion_account_identity(
         &self,
         jid: &Jid,
     ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+        let account = wacore::types::jid::adv_account_jid(jid);
         let own = self.cached_adv_account_identity(jid).await?;
-        if own.is_none() || jid.is_lid() {
+        if own.is_some() && account.is_lid() || own.is_none() && !account.is_lid() {
             return Ok(own);
         }
+        let alias = self.reciprocal_identity_alias(&account).await;
+        self.companion_anchor_identity(jid, alias.as_ref()).await
+    }
+
+    /// [`Self::companion_account_identity`] bound to the alias
+    /// [`Self::lock_companion_anchor`] locked, reading only identity slots:
+    /// no mapping-cache read runs under the mutation guard.
+    pub(crate) async fn companion_anchor_identity(
+        &self,
+        jid: &Jid,
+        alias: Option<&Jid>,
+    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
         let account = wacore::types::jid::adv_account_jid(jid);
-        match self.device_list_account_identity(&account).await {
-            Ok(identity) => Ok(identity),
-            Err(DeviceListIdentityError::Cached(error)) => Err(error),
-            Err(DeviceListIdentityError::Conflict(_)) => Ok(own),
+        let own = self.cached_adv_account_identity(jid).await?;
+        if account.is_lid() {
+            if own.is_some() {
+                return Ok(own);
+            }
+            return match alias {
+                Some(alias) => self.cached_adv_account_identity(alias).await,
+                None => Ok(None),
+            };
+        }
+        if own.is_none() {
+            return Ok(None);
+        }
+        match alias {
+            Some(alias) => {
+                let other = self.cached_adv_account_identity(alias).await?;
+                Ok(lid_slot_first(&account, own, other))
+            }
+            None => Ok(own),
         }
     }
 }

@@ -652,7 +652,7 @@ impl Client {
             // Signal address, and an already-matching device is its own.
             let wire = match (is_lid_mode, device.server) {
                 (true, server) if server.is_pn_family() => {
-                    match self.lid_pn_cache.get_current_lid(&device.user).await {
+                    match self.lid_pn_cache.reciprocal_lid(&device.user).await {
                         Some(lid) => Some(
                             Jid::lid(lid).with_device_hosting(device.device, device.is_hosted()),
                         ),

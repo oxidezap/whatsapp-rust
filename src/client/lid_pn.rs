@@ -1405,8 +1405,8 @@ impl Client {
                 continue;
             }
 
-            // Try to resolve PN to LID from cache
-            if let Some(lid_user) = self.lid_pn_cache.get_current_lid(&jid.user).await {
+            // Only a reciprocal pair upgrades; a stale forward row is another account's.
+            if let Some(lid_user) = self.lid_pn_cache.reciprocal_lid(&jid.user).await {
                 resolved.push(Jid::lid_device(lid_user, jid.device));
             } else {
                 // No cached mapping — use original JID. Mapping will be learned
@@ -1433,7 +1433,7 @@ impl Client {
             Server::Hosted => Server::HostedLid,
             _ => return target.clone(),
         };
-        match self.lid_pn_cache.get_current_lid(&target.user).await {
+        match self.lid_pn_cache.reciprocal_lid(&target.user).await {
             Some(lid_user) => Jid {
                 user: lid_user,
                 server: lid_server,

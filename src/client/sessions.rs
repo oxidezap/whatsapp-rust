@@ -354,12 +354,13 @@ pub(crate) enum SessionInstallMode {
 }
 
 impl Client {
-    /// Reject retained companion bundles authenticated by a retired primary.
-    /// The caller holds the primary session lock through the installation.
+    /// Reject retained companion bundles authenticated by a retired primary;
+    /// `anchor` is the caller-resolved companion primary, under its lock.
     pub(crate) async fn check_prekey_account_identity(
         &self,
         jid: &Jid,
         bundle: &PreKeyBundle,
+        anchor: Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError>,
     ) -> Result<(), SignalProtocolError> {
         if jid.device == 0
             && let Some(previous) = bundle.identity_snapshot()
@@ -377,10 +378,7 @@ impl Client {
         }
         if jid.device != 0
             && let Some(expected) = bundle.account_identity()
-            && self
-                .companion_account_identity(jid)
-                .await
-                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+            && anchor.map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
                 != Some(*expected.public_key().public_key_bytes())
         {
             return Err(SignalProtocolError::InvalidArgument(
@@ -448,7 +446,7 @@ impl Client {
             scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
         let _account_guards = if jid.device == 0 && scoped {
             let lock = self.session_lock_for(ordinary.as_str()).await;
-            (vec![lock.lock_arc().await], None)
+            (vec![lock.lock_arc().await], None, None)
         } else {
             self.lock_companion_anchor(jid).await
         };
@@ -482,7 +480,8 @@ impl Client {
             }
         }
 
-        self.check_prekey_account_identity(jid, bundle).await?;
+        let anchor = self.companion_anchor_identity(jid, _account_guards.2.as_ref()).await;
+        self.check_prekey_account_identity(jid, bundle, anchor).await?;
 
         let identity_change = process_prekey_bundle(
             signal_address,
