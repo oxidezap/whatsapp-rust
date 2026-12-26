@@ -127,8 +127,10 @@ async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
                 .build()])
             .build();
         let server = async {
-            for sent in 0.. {
+            let mut sent = 0;
+            loop {
                 let iq = decode_sent_iq(&transport, sent).await;
+                sent += 1;
                 let node = iq.get();
                 let id = node.attrs().optional_string("id").unwrap().into_owned();
                 let is_usync = node.get_optional_child("usync").is_some();
