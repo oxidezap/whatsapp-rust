@@ -251,7 +251,7 @@ fn allocation_failure_is_a_terminal_error() {
         });
         let downloader =
             MediaDownloader::with_default_hosts(http.clone(), Arc::new(ImmediateWorker));
-        let mut download = Box::pin(downloader.download(&params, DownloadLimits::default()));
+        let mut download = std::pin::pin!(downloader.download(&params, DownloadLimits::default()));
         let mut context = Context::from_waker(futures::task::noop_waker_ref());
         REFUSE_BLOB_ALLOCATION.store(true, Ordering::SeqCst);
         let result = download.as_mut().poll(&mut context);
