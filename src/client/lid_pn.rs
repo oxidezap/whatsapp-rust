@@ -1101,7 +1101,26 @@ impl Client {
                 .await
                 && row.phone_number != *phone
             {
-                return Ok(PersistedMappingBatch::default());
+                // An authoritative reciprocal remap whose write failed
+                // retries here; an observational pair does not.
+                let authoritative =
+                    self.lid_pn_cache
+                        .get_entry(phone, false)
+                        .await
+                        .is_some_and(|entry| {
+                            entry.lid.as_ref() == lid.as_str()
+                                && matches!(
+                                    entry.learning_source,
+                                    LearningSource::Usync
+                                        | LearningSource::RecipientLatestLid
+                                        | LearningSource::MigrationSyncLatest
+                                )
+                        })
+                        && self.lid_pn_cache.get_phone_number(lid).await.as_deref()
+                            == Some(phone.as_str());
+                if !authoritative {
+                    return Ok(PersistedMappingBatch::default());
+                }
             }
         }
         let mut token_repairs = Vec::new();
@@ -1232,7 +1251,7 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                updated_at: entry.created_at,
+                updated_at: entry.created_at.max(self.runtime.wall_time_secs()),
                 learning_source: entry.learning_source.as_str().to_string(),
             })
             .collect();
@@ -1244,6 +1263,11 @@ impl Client {
             .map(|(entry, _)| entry.clone())
             .collect();
         if writes.is_empty() {
+            for entry in &entries {
+                self.lid_pn_cache
+                    .mark_persisted(&entry.phone_number, &entry.lid)
+                    .await;
+            }
             return Ok(storage);
         }
         let backend = self.persistence_manager.backend();
@@ -1520,12 +1544,17 @@ impl Client {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
             if resolved.server.is_pn_family()
-                && let Ok(Some(entry)) = self.get_lid_pn_entry(to).await
+                && let Ok(Some(entry)) = self
+                    .persistence_manager
+                    .backend()
+                    .get_pn_mapping(&to.user)
+                    .await
             {
                 // Retired caller phone: durable pair names the stable LID,
-                // in the caller's hosting namespace.
+                // in the caller's hosting namespace. Read-only: cold
+                // resolution owns recording and migrating the pair.
                 return Jid::new(
-                    &*entry.lid,
+                    &entry.lid,
                     wacore_binary::Server::Lid
                         .with_hosting(resolved.server == wacore_binary::Server::Hosted),
                 );
@@ -2357,27 +2386,8 @@ impl Client {
         self.lid_pn_cache.add(&entry).await;
         // `add` keeps a newer PN row over this one; return what the cache
         // now holds for the queried direction, not the row just read.
-        let current = self.lid_pn_cache.get_entry(user, is_lid).await;
-        if let Some(current) = &current
-            && current.lid == entry.lid
-            && current.phone_number == entry.phone_number
-        {
-            // A surviving PN roster row means the registry move never
-            // completed; restore pending instead of declaring the pair
-            // complete. A failed read leaves it pending too. Read the
-            // roster before publishing state, so cancellation leaves
-            // the pair unpersisted and a later resume retries it.
-            let roster_unmoved =
-                !matches!(backend.get_devices(&current.phone_number).await, Ok(None));
-            // The row came from durable storage; publishing persisted
-            // (and pending, when owed) in one admission keeps a later
-            // resume from rewriting it or treating it as complete.
-            self.lid_pn_cache
-                .mark_hydrated(&current.phone_number, &current.lid, roster_unmoved)
-                .await;
-        }
-        // The roster read awaited; return what the cache holds now, not
-        // a mapping that moved during it.
+        // The pair stays unpersisted in cache, so a later resume runs
+        // its migration instead of treating hydration as completion.
         let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))
     }

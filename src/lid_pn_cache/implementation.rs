@@ -1178,62 +1178,6 @@ impl LidPnCache {
         }
     }
 
-    /// Publish a hydrated durable pair's state in one admission:
-    /// persisted, plus registry-pending when its PN roster row still
-    /// exists. No-op when the cached pair has moved on, so a remap
-    /// during hydration cannot overwrite the new pair's state.
-    pub(crate) async fn mark_hydrated(&self, phone: &Arc<str>, lid: &Arc<str>, pending: bool) {
-        // Host cache reads run before the mutation guard; the
-        // generation recheck under it proves the pair did not move.
-        let generation = self.mutation_generation();
-        let current = self
-            .pn_to_entry
-            .get(&**phone)
-            .await
-            .is_some_and(|entry| &entry.lid == lid)
-            && self
-                .lid_to_entry
-                .get(&**lid)
-                .await
-                .is_some_and(|entry| &entry.phone_number == phone);
-        if !current {
-            return;
-        }
-        // Discovery-migration debt is restored too: an absent PN
-        // roster proves only the registry move, not that Signal state
-        // moved. The resume migration is idempotent and clears it.
-        self.set_migration_pending(phone, lid, true).await;
-        let state = if pending {
-            PersistedPairState::RegistryPending
-        } else {
-            PersistedPairState::Persisted
-        };
-        let _guard = self.lock_mutation().await;
-        if !generation.is_multiple_of(2) || self.mutation_generation() != generation {
-            return;
-        }
-        if let Some(cache) = &self.persisted {
-            cache
-                .insert(
-                    Arc::clone(phone),
-                    PersistedValue {
-                        lid: Arc::clone(lid),
-                        state,
-                    },
-                )
-                .await;
-        } else if let Some(entry) = self.pn_to_entry.get(&**phone).await
-            && &entry.lid == lid
-        {
-            let mask = state.to_u8();
-            let _ = entry
-                .flags
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
-                    Some((flags & FLAG_MIGRATION_PENDING) | mask)
-                });
-        }
-    }
-
     pub(crate) async fn mark_persisted(&self, phone: &Arc<str>, lid: &Arc<str>) {
         if let Some(cache) = &self.persisted {
             // Re-persisting a pending pair keeps its pending status
