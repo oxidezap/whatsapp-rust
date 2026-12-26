@@ -2079,9 +2079,8 @@ impl Client {
                         Some(Some(alias))
                             if !self
                                 .lid_pn_cache
-                                .reciprocal_phone_number_local(&primary.user)
-                                .await
-                                .is_some_and(|current| current != alias.user.as_str()) =>
+                                .pair_moved_local(&primary.user, &alias.user)
+                                .await =>
                         {
                             Some(alias.clone())
                         }

@@ -827,12 +827,20 @@ impl LidPnCache {
         self.reciprocal_phone_number(lid).await
     }
 
-    /// [`Self::reciprocal_lid`] without host callbacks.
-    pub(crate) async fn reciprocal_lid_local(&self, phone: &str) -> Option<CompactString> {
+    /// Whether either local direction now names a different counterpart
+    /// for the pair. Eviction (`None`) is not movement; a custom store
+    /// cannot be read under session locks, so it reports no movement.
+    pub(crate) async fn pair_moved_local(&self, lid: &str, phone: &str) -> bool {
         if self.has_custom_store() {
-            return None;
+            return false;
         }
-        self.reciprocal_lid(phone).await
+        self.reciprocal_phone_number(lid)
+            .await
+            .is_some_and(|current| current != phone)
+            || self
+                .reciprocal_lid(phone)
+                .await
+                .is_some_and(|current| current != lid)
     }
 
     /// The LID for `phone` only when the pair is reciprocal in one snapshot.

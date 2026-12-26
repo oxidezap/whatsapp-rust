@@ -27,20 +27,22 @@ impl SendContextResolver for Client {
         // A bound alias anchors only while the pair still resolves back
         // locally; a mapping that moved during the fetch retires it.
         let bound_moved = match guard.anchor_alias(&account) {
-            Some(Some(alias)) if !self.lid_pn_cache.has_custom_store() => {
-                let current = if account.server.is_lid_family() {
-                    self.lid_pn_cache
-                        .reciprocal_phone_number_local(&account.user)
-                        .await
+            Some(Some(alias)) => {
+                let (lid, phone) = if account.server.is_lid_family() {
+                    (&account.user, &alias.user)
                 } else {
-                    self.lid_pn_cache.reciprocal_lid_local(&account.user).await
+                    (&alias.user, &account.user)
                 };
-                current.is_some_and(|current| current != alias.user.as_str())
+                self.lid_pn_cache.pair_moved_local(lid, phone).await
             }
             _ => false,
         };
-        let anchor = if jid.device == 0 || bound_moved {
+        let anchor = if jid.device == 0 {
             Ok(None)
+        } else if bound_moved {
+            // Only the alias fallback retires; a canonical own-slot key
+            // still anchors under its held lock.
+            self.companion_anchor_identity(jid, None).await
         } else {
             match guard.anchor_alias(&account) {
                 Some(alias) => self.companion_anchor_identity(jid, alias).await,
