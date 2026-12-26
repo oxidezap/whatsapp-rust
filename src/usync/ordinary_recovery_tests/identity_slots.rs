@@ -117,8 +117,8 @@ async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
                 }
             })
         };
-        // The LID key does not sign this list, so the contact goes through the
-        // ordinary recovery. The server refuses it: the peers must still land.
+        // The LID key does not sign this list. A direct refresh recovers the
+        // contact, here refused by the server; a group send must not wait on it.
         let refusal = NodeBuilder::new("iq")
             .attr("type", "error")
             .children([NodeBuilder::new("error")
@@ -149,6 +149,7 @@ async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
             assert!(!complete, "a partial fanout must not be memoized");
             assert!(devices.contains(&good.with_device(2)));
             assert!(!devices.iter().any(|device| device.user == bad.user));
+            assert_eq!(transport.sent().len(), 1, "no recovery IQ on a group send");
         } else {
             assert!(
                 result.is_err(),

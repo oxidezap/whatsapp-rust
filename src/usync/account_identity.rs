@@ -55,6 +55,18 @@ impl Client {
         Ok(lid_slot_first(user, primary, other))
     }
 
+    /// Whether both slots of the account hold a key and they disagree. A group
+    /// send does not wait on this contact's recovery: it keeps the previous
+    /// devices, and the refresh its retry receipt starts recovers it detached.
+    pub(super) async fn identity_slots_differ(&self, user: &Jid) -> bool {
+        let Some(alias) = self.device_list_identity_alias(user).await else {
+            return false;
+        };
+        let own = self.cached_adv_account_identity(user).await;
+        let other = self.cached_adv_account_identity(&alias).await;
+        matches!((own, other), (Ok(Some(own)), Ok(Some(other))) if own != other)
+    }
+
     /// The primary a companion's prekey bundle must be certified by: the one its
     /// device list was verified against, even when the bundle is fetched under
     /// the phone-number address. An empty slot stays a miss, so a cold companion
