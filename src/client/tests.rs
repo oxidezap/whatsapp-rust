@@ -2198,26 +2198,8 @@ async fn test_offline_message_increments_processed() {
     );
 }
 
-// ---------------------------------------------------------------
-// Server-initiated ping detection tests
-//
-// The WhatsApp server can send pings in two formats:
-//
-// 1. Child-element format (legacy/whatsmeow style):
-//    <iq type="get" from="s.whatsapp.net" id="...">
-//      <ping/>
-//    </iq>
-//
-// 2. xmlns-attribute format (real WhatsApp Web format):
-//    <iq from="s.whatsapp.net" t="..." type="get" xmlns="urn:xmpp:ping"/>
-//    This is a self-closing tag with NO child elements.
-//    Verified against captured WhatsApp Web JS (WAWebCommsHandleStanza):
-//      if (t.xmlns === "urn:xmpp:ping") return wap("iq", { type: "result", to: t.from });
-//
-// Both must be recognized and answered with a pong, otherwise the
-// server considers the client dead and stops responding to keepalive
-// pings — causing a timeout cascade and forced reconnect.
-// ---------------------------------------------------------------
+// Server pings: legacy child-element and WA Web xmlns-attribute formats
+// (WAWebCommsHandleStanza); both need a pong or keepalive times out.
 
 #[tokio::test]
 async fn test_handle_iq_ping_with_child_element() {
@@ -7738,6 +7720,7 @@ mod ensure_sessions_concurrency {
                     client.as_ref(),
                     companion,
                     outcome.bundles.get(companion).unwrap(),
+                    &wacore::client::context::SessionLockGuard::none(),
                 )
                 .await
                 .unwrap();
@@ -7823,6 +7806,7 @@ mod ensure_sessions_concurrency {
                 client.as_ref(),
                 companion,
                 outcome.bundles.get(companion).unwrap(),
+                &wacore::client::context::SessionLockGuard::none(),
             )
             .await
             .unwrap();

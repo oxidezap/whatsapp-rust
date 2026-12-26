@@ -473,9 +473,7 @@ impl Client {
         let devices = wacore::send::ResolvedDmDevices::new(delta, own_pn, snapshot.lid.as_ref());
         let addresses = self.resolve_encryption_jids(devices.devices()).await;
         self.ensure_e2e_sessions_resolved(&addresses).await?;
-        let mut keys = addresses.clone();
-        super::sort_session_lock_keys(&mut keys);
-        let guards = self.session_guards_for(&keys).await;
+        let (guards, anchor_guard) = self.lock_selected_addresses(&addresses, &[]).await;
         if !sent.identity.has_history(self) {
             return Ok(());
         }
@@ -544,6 +542,7 @@ impl Client {
                     &mut participants,
                     Some(&eligible_addresses),
                     false,
+                    anchor_guard.clone(),
                 )
                 .await?;
                 prekey |= summary.includes_prekey_message;

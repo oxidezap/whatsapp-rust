@@ -177,6 +177,8 @@ enum RecordOutcome {
 enum MigrationWork {
     None,
     RegistryOnly,
+    /// Already durable; only the migration is owed, no storage rewrite.
+    MigrationOnly,
     Full,
 }
 
@@ -588,7 +590,7 @@ impl Client {
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
         let storage = match self
-            .persist_lid_pn_batch_guarded(entries.clone(), false, guard)
+            .persist_lid_pn_batch_guarded(entries.clone(), &migration_work, false, guard)
             .await
         {
             Ok(storage) => storage,
@@ -794,7 +796,7 @@ impl Client {
                         .await
                         .is_some_and(|(current, _, pending)| current == lid && pending)
                     {
-                        MigrationWork::Full
+                        MigrationWork::MigrationOnly
                     } else {
                         MigrationWork::None
                     }
@@ -1071,10 +1073,84 @@ impl Client {
             let [(lid, phone)] = mappings.as_slice() else {
                 return Ok(PersistedMappingBatch::default());
             };
-            if self.lid_pn_cache.get_current_lid(phone).await.as_deref() != Some(lid.as_str())
-                || self.lid_pn_cache.get_phone_number(lid).await.as_deref() != Some(phone.as_str())
+            // A storage-only pair has neither direction cached yet;
+            // recording it is the resume. A direction naming a
+            // different counterpart means a newer mapping owns it.
+            if self
+                .lid_pn_cache
+                .get_current_lid(phone)
+                .await
+                .is_some_and(|current| current != lid.as_str())
+                || self
+                    .lid_pn_cache
+                    .get_phone_number(lid)
+                    .await
+                    .is_some_and(|current| current != phone.as_str())
             {
                 return Ok(PersistedMappingBatch::default());
+            }
+            // Durable evidence outranks an unpersisted cached pair: a
+            // stored row naming a newer number for this LID must not be
+            // overwritten by resuming an old pair, however it was
+            // cached. A failed remap write retries on its next live
+            // learn, not through a send's resume.
+            let lid_row = self
+                .persistence_manager
+                .backend()
+                .get_lid_mapping(lid)
+                .await
+                .ok()
+                .flatten();
+            let pn_row = self
+                .persistence_manager
+                .backend()
+                .get_pn_mapping(phone)
+                .await
+                .ok()
+                .flatten();
+            // A LID row naming this phone confirms the pair; a PN row
+            // naming another LID at a tied timestamp does not block it.
+            let lid_confirms = lid_row.as_ref().is_some_and(|row| {
+                row.phone_number == *phone
+                    && pn_row
+                        .as_ref()
+                        .is_none_or(|pn| pn.updated_at <= row.updated_at)
+            });
+            let durable_conflict = [
+                lid_row
+                    .filter(|row| row.phone_number != *phone)
+                    .map(|row| row.updated_at),
+                pn_row
+                    .as_ref()
+                    .filter(|row| row.lid != *lid && !lid_confirms)
+                    .map(|row| row.updated_at),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(durable_updated_at) = durable_conflict {
+                // An authoritative reciprocal remap learned no earlier
+                // than the durable row, whose write failed, retries
+                // here; an observational or delayed pair does not.
+                let authoritative =
+                    self.lid_pn_cache
+                        .get_entry(phone, false)
+                        .await
+                        .is_some_and(|entry| {
+                            entry.lid.as_ref() == lid.as_str()
+                                && entry.created_at >= durable_updated_at
+                                && matches!(
+                                    entry.learning_source,
+                                    LearningSource::Usync
+                                        | LearningSource::RecipientLatestLid
+                                        | LearningSource::MigrationSyncLatest
+                                )
+                        })
+                        && self.lid_pn_cache.get_phone_number(lid).await.as_deref()
+                            == Some(phone.as_str());
+                if !authoritative {
+                    return Ok(PersistedMappingBatch::default());
+                }
             }
         }
         let mut token_repairs = Vec::new();
@@ -1106,7 +1182,7 @@ impl Client {
             let _ = recorded.send(());
         }
         let storage = match self
-            .persist_lid_pn_batch_guarded(entries.clone(), mode.single, &guard)
+            .persist_lid_pn_batch_guarded(entries.clone(), &migration_work, mode.single, &guard)
             .await
         {
             Ok(storage) => storage,
@@ -1192,6 +1268,7 @@ impl Client {
     async fn persist_lid_pn_batch_guarded(
         &self,
         entries: Vec<LidPnEntry>,
+        migration_work: &[MigrationWork],
         single: bool,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
@@ -1204,28 +1281,41 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                updated_at: entry.created_at,
+                // Historical rows keep their ordering below live ones.
+                updated_at: if entry.created_at == 0 || is_stale_source(entry.learning_source) {
+                    entry.created_at
+                } else {
+                    entry.created_at.max(self.runtime.wall_time_secs())
+                },
                 learning_source: entry.learning_source.as_str().to_string(),
             })
             .collect();
 
-        if storage.is_empty() {
+        let writes: Vec<LidPnMappingEntry> = storage
+            .iter()
+            .zip(migration_work.iter())
+            .filter(|(_, work)| **work != MigrationWork::MigrationOnly)
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        if writes.is_empty() {
+            for entry in &entries {
+                self.lid_pn_cache
+                    .mark_persisted(&entry.phone_number, &entry.lid)
+                    .await;
+            }
             return Ok(storage);
         }
         let backend = self.persistence_manager.backend();
         if single {
-            if storage.len() != 1 {
+            if writes.len() != 1 {
                 return Err(MappingLearningError::InvalidSingleBatch);
             }
-            backend
-                .put_lid_mapping(&storage[0])
-                .await
-                .map_err(|error| {
-                    MappingLearningError::StoreSingle(MappingStoreError::new(error))
-                })?;
+            backend.put_lid_mapping(&writes[0]).await.map_err(|error| {
+                MappingLearningError::StoreSingle(MappingStoreError::new(error))
+            })?;
         } else {
             backend
-                .put_lid_mappings(&storage)
+                .put_lid_mappings(&writes)
                 .await
                 .map_err(|error| MappingLearningError::StoreBatch(MappingStoreError::new(error)))?;
         }
@@ -1487,7 +1577,32 @@ impl Client {
     /// accounts simply never hold LID 1:1 chats.
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
-            return self.resolve_encryption_jid(to).await.into_non_ad();
+            let resolved = self.resolve_encryption_jid(to).await;
+            if to.server.is_pn_family()
+                && let Ok(Some(entry)) = self
+                    .persistence_manager
+                    .backend()
+                    .get_pn_mapping(&to.user)
+                    .await
+                && (resolved.server.is_pn_family()
+                    || (entry.lid != resolved.user.as_str()
+                        && self
+                            .lid_pn_cache
+                            .get_entry(&to.user, false)
+                            .await
+                            .is_some_and(|cached| entry.updated_at > cached.created_at)))
+            {
+                // Retired caller phone, or durable evidence newer than
+                // the cached pair: address the durable LID, in the
+                // caller's hosting namespace. Read-only: cold
+                // resolution owns recording and migrating the pair.
+                return Jid::new(
+                    &entry.lid,
+                    wacore_binary::Server::Lid
+                        .with_hosting(to.server == wacore_binary::Server::Hosted),
+                );
+            }
+            return resolved.into_non_ad();
         }
         let bare = to.to_non_ad();
         if bare.is_lid() {
@@ -2288,13 +2403,7 @@ impl Client {
         user: &str,
         is_lid: bool,
     ) -> wacore::store::error::Result<Option<LidPnEntry>> {
-        let hit = if is_lid {
-            self.lid_pn_cache.get_entry_by_lid(user).await
-        } else {
-            self.lid_pn_cache.get_entry_by_phone(user).await
-        };
-
-        if let Some(entry) = hit {
+        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
         }
 
@@ -2309,9 +2418,21 @@ impl Client {
             return Ok(None);
         };
 
+        // A mapping learned while the backend read was in flight is newer
+        // than the row it returned; never hand the stale row back (a DM
+        // would address the retired LID) or let it overwrite the cache.
+        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
+            return Ok(Some(entry));
+        }
+
         let entry = mapping_to_entry(mapping);
         self.lid_pn_cache.add(&entry).await;
-        Ok(Some(entry))
+        // `add` keeps a newer PN row over this one; return what the cache
+        // now holds for the queried direction, not the row just read.
+        // The pair stays unpersisted in cache, so a later resume runs
+        // its migration instead of treating hydration as completion.
+        let current = self.lid_pn_cache.get_entry(user, is_lid).await;
+        Ok(Some(current.unwrap_or(entry)))
     }
 
     /// Whether two user JIDs identify the same account, ignoring device
@@ -2383,26 +2504,10 @@ impl Client {
         }
     }
 
-    /// The phone number a `refresh_lid` flag should be resolved under, or
-    /// `None` when there is nothing to refresh.
-    ///
-    /// A refresh is addressed by phone number because that is the side of the
-    /// pair the server resolves from: asking about a LID we already suspect is
-    /// wrong would look the answer up under the very key in doubt. WA Web does
-    /// the same, mapping the peer through `toPn` first and dropping the refresh
-    /// when no mapping exists to map through -- a peer we have never resolved
-    /// has nothing stale to correct.
-    ///
-    /// Both families are accepted for the same reason the message learn path
-    /// accepts them: a hosted peer derives its Signal address from this cache
-    /// too, so its mapping goes stale in exactly the same way.
-    ///
-    /// The PN-side namespace is carried, not flattened to `@s.whatsapp.net`.
-    /// The cache is keyed by bare user and does not care -- `resolve_encryption_jid`
-    /// looks a hosted target up under the same key -- but `validate_user_jid`
-    /// admits `Hosted` and `Pn` as separate servers and `pn_jid` accepts only
-    /// those two, so usync treats them as distinct identities and the query has
-    /// to name the one the peer actually arrived under.
+    /// Phone number a `refresh_lid` resolves under, or `None`: the server
+    /// resolves from the PN side (WA Web `toPn`), and an unmapped peer has
+    /// nothing stale to correct. PN namespace is carried, not flattened:
+    /// usync treats `Hosted`/`Pn` as distinct identities.
     async fn refresh_lid_target(&self, peer: &Jid) -> Option<Jid> {
         use wacore_binary::Server;
         let bare = peer.to_non_ad();
@@ -3286,7 +3391,7 @@ mod tests {
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
         assert_eq!(durable.entries.len(), 1);
-        assert_eq!(durable.migration_work, vec![MigrationWork::Full]);
+        assert_eq!(durable.migration_work, vec![MigrationWork::MigrationOnly]);
     }
 
     /// A transient type-read failure during registry migration must
@@ -4204,6 +4309,38 @@ mod tests {
             client.resolve_dm_wire_jid(&Jid::pn(pn)).await,
             Jid::lid(lid)
         );
+    }
+
+    /// A hosted recipient whose mapping is only in storage keeps the
+    /// hosted namespace on the LID wire address.
+    #[tokio::test]
+    async fn test_resolve_dm_wire_jid_hosted_storage_mapping_keeps_hosted_lid() {
+        let client: Arc<Client> = create_test_client().await;
+        let pn = "5511987650002";
+        let lid = "111000011112223";
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.to_string(),
+                phone_number: pn.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".to_string(),
+            })
+            .await
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetLidMigrated(true))
+            .await;
+
+        let hosted = Jid::new(pn, Server::Hosted);
+        assert_eq!(
+            client.resolve_dm_wire_jid(&hosted).await,
+            Jid::new(lid, Server::HostedLid)
+        );
+        client.signal_shutdown_sync();
     }
 
     #[tokio::test]

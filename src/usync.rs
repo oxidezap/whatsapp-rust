@@ -72,6 +72,7 @@ impl Drop for RetainedCleanupRestore {
     }
 }
 
+mod account_identity;
 #[cfg(test)]
 #[path = "usync/hosted_recovery_tests.rs"]
 mod hosted_recovery_tests;
@@ -2698,8 +2699,13 @@ impl Client {
                     return Err(wrap_server_refusal(error.into(), attempt, false));
                 }
             };
-            self.recover_group_adv_identities(&response, &mut recovery_budget, lease.clone())
-                .await;
+            self.recover_group_adv_identities(
+                &response,
+                &mut recovery_budget,
+                lease.clone(),
+                freshness,
+            )
+            .await;
             if let Some(devices) = self
                 .try_process_group_device_list_response_in_epoch(
                     &response,
@@ -2734,6 +2740,7 @@ impl Client {
         response: &DeviceListResponse,
         budget: &mut GroupAdvRecoveryBudget,
         lease: Option<FlightLeaseShare>,
+        freshness: crate::cache::Freshness,
     ) {
         for list in &response.device_lists {
             if list.devices.iter().any(|device| device.is_hosted) {
@@ -2742,7 +2749,7 @@ impl Client {
             let Some(bytes) = list.key_index_bytes.as_deref() else {
                 continue;
             };
-            let identity = {
+            let (identity, slots_differ) = {
                 let Ok((_sessions, _mapping)) = self
                     .device_list_identity_guards(
                         std::slice::from_ref(&list.user),
@@ -2756,9 +2763,10 @@ impl Client {
                 let Ok(Some(identity)) = self.device_list_account_identity(&list.user).await else {
                     continue;
                 };
-                identity
+                (identity, self.identity_slots_differ(&list.user).await)
             };
-            if wacore::adv::verify_key_index_list(bytes, &identity).is_some()
+            if (slots_differ && freshness == crate::cache::Freshness::CachePreferred)
+                || wacore::adv::verify_key_index_list(bytes, &identity).is_some()
                 || wacore::adv::decode_key_index_list(bytes).is_none()
             {
                 continue;
@@ -3152,11 +3160,10 @@ impl Client {
         let mut identities = vec![(user.clone(), primary)];
         if let Some(alias) = &basis.publication_alias {
             let previous = self.cached_adv_account_identity(alias).await?;
-            let valid = if basis.observed_alias.is_none() {
-                previous.is_none() || previous == primary
-            } else {
-                primary.is_none() || previous.is_none() || primary == previous
-            };
+            // Recovery replaces both slots with a freshly signed primary, so two
+            // stored keys that disagree do not matter for a pair already known.
+            // A first response-supplied alias must not carry another key in.
+            let valid = basis.observed_alias.is_some() || previous.is_none() || previous == primary;
             if !valid {
                 return Err(DeviceSyncErrorKind::ConflictingPrimaryIdentitiesDuringRecovery.into());
             }
@@ -4571,25 +4578,31 @@ impl Client {
                 }
             }
         }
+        // `device_list_account_identity` over the staged rows: the LID key wins
+        // for a pair already known. A pair this response is the first to propose
+        // must still agree, so it cannot attach another account's key.
+        let account_identity = |accounts: &StagedAccounts, user: &Jid| {
+            let own = staged_identity(accounts, user);
+            let alias = alias_for(user);
+            let other = alias.and_then(|alias| staged_identity(accounts, alias));
+            let known = alias.is_some_and(|alias| {
+                staged_mapping(&current, user) == Some(alias)
+                    && staged_mapping(&current, alias) == Some(user)
+            });
+            let conflict = !known && own.is_some() && other.is_some() && own != other;
+            (account_identity::lid_slot_first(user, own, other), conflict)
+        };
         for (user, prepared) in identities.prepared {
             let user = user.with_device(0);
             let PreparedAccountIdentity::Trusted(expected) = prepared else {
                 accounts.reject(&user);
                 continue;
             };
-            let primary = staged_identity(&accounts, &user);
-            let mut live = primary;
-            if let Some(alias) = alias_for(&user) {
-                if alias_for(alias) != Some(&user) {
-                    accounts.reject(&user);
-                }
-                let other = staged_identity(&accounts, alias);
-                if primary.is_some() && other.is_some() && primary != other {
-                    accounts.reject(&user);
-                }
-                live = primary.or(other);
+            if alias_for(&user).is_some_and(|alias| alias_for(alias) != Some(&user)) {
+                accounts.reject(&user);
             }
-            if live != Some(*expected) {
+            let (live, conflict) = account_identity(&accounts, &user);
+            if conflict || live != Some(*expected) {
                 accounts.reject(&user);
             }
         }
@@ -4747,9 +4760,8 @@ impl Client {
             let verified_result = if hosted {
                 wacore::adv::verify_hosted_key_index_list_typed(bytes)
             } else {
-                let primary = staged_identity(&accounts, &user);
-                let other = alias_for(&user).and_then(|alias| staged_identity(&accounts, alias));
-                if primary.is_some() && other.is_some() && primary != other {
+                let (live, conflict) = account_identity(&accounts, &user);
+                if conflict {
                     accounts.reject(&user);
                 }
                 let key = identities
@@ -4757,7 +4769,7 @@ impl Client {
                     .filter(|recovered| recovered.user == list.user)
                     .map(|recovered| recovered.identity)
                     .or_else(|| accounts.row(&list.user).and_then(|row| row.prepared))
-                    .or(primary.or(other));
+                    .or(live);
                 key.and_then(|key| {
                     wacore::adv::verify_key_index_list_typed(bytes, &key)
                         .map(|verified| (verified, key))
@@ -5316,29 +5328,6 @@ impl Client {
             }
         }
         Err(DeviceSyncErrorKind::AccountAliasesChangedDuringLockAcquisition.into())
-    }
-
-    /// Only a known reciprocal alias can carry the same trusted primary across
-    /// migration. Never resolve a conflict by choosing one stored key over another.
-    /// Callers hold the mapping mutation guard through the live reads and
-    /// publication or cold CAS/ACK. That same guard excludes companion bootstrap
-    /// without reacquiring session locks its caller may already own.
-    pub(crate) async fn device_list_account_identity(
-        &self,
-        user: &Jid,
-    ) -> Result<Option<[u8; 32]>, DeviceListIdentityError> {
-        let primary = self.cached_adv_account_identity(user).await?;
-        let Some(alias) = self.device_list_identity_alias(user).await else {
-            return Ok(primary);
-        };
-        if self.device_list_identity_alias(&alias).await.as_ref() != Some(&user.with_device(0)) {
-            return Err(DeviceListIdentityConflict::Alias.into());
-        }
-        let other = self.cached_adv_account_identity(&alias).await?;
-        if primary.is_some() && other.is_some() && primary != other {
-            return Err(DeviceListIdentityConflict::Primary.into());
-        }
-        Ok(primary.or(other))
     }
 
     /// First-contact writes share publication's fence, but never reacquire
@@ -6469,11 +6458,11 @@ impl Client {
                             }),
                         user: &user_list.user,
                         identity,
-                        previous_identity: identities
-                            .iter()
-                            .filter_map(|(_, previous)| *previous)
-                            .find(|previous| *previous != identity)
-                            .or(previous_identity),
+                        previous_identity: account_identity::replaced_identity(
+                            &user_list.user,
+                            &identities,
+                            identity,
+                        ),
                         identities,
                         reset_primary_session: !hosted,
                         previous_record: if changed {

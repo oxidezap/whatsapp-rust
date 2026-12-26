@@ -606,7 +606,42 @@ pub async fn encrypt_for_devices(
     hide_decrypt_fail: bool,
     mediatype: Option<&str>,
 ) -> Result<EncryptResult, SessionSetupError> {
-    let plan = ensure_sessions_for_devices(runtime, stores, resolver, devices).await?;
+    encrypt_for_devices_guarded(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        plaintext_to_encrypt,
+        hide_decrypt_fail,
+        mediatype,
+        crate::client::context::SessionLockGuard::none(),
+    )
+    .await
+}
+
+/// [`encrypt_for_devices`] bound to the caller's session locks: a cold
+/// companion's bundle is validated against the alias those locks fence,
+/// not whichever alias is current when the fetch returns.
+#[allow(clippy::too_many_arguments)]
+pub async fn encrypt_for_devices_guarded(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    devices: &[Jid],
+    plaintext_to_encrypt: &[u8],
+    hide_decrypt_fail: bool,
+    mediatype: Option<&str>,
+    session_guard: crate::client::context::SessionLockGuard,
+) -> Result<EncryptResult, SessionSetupError> {
+    let plan = ensure_sessions_for_devices_guarded(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        SessionSignalAddressing::Lookup,
+        session_guard,
+    )
+    .await?;
     let attempt = encrypt_for_devices_with_sessions_detailed(
         runtime,
         stores,
@@ -687,6 +722,7 @@ pub async fn encrypt_for_devices_into(
     participant_nodes: &mut Vec<Node>,
     signal_addresses: Option<&[Jid]>,
     pq_fanout: bool,
+    session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<EncryptFanoutSummary, SessionSetupError> {
     let plan = ensure_sessions_for_devices_scoped(
         runtime,
@@ -697,7 +733,7 @@ pub async fn encrypt_for_devices_into(
             Some(addresses) => SessionSignalAddressing::Parallel(addresses),
             None => SessionSignalAddressing::Lookup,
         },
-        crate::client::context::SessionLockGuard::none(),
+        session_guard,
         pq_fanout,
     )
     .await?;
@@ -1168,11 +1204,8 @@ async fn ensure_sessions_for_devices_scoped(
             continue;
         }
 
-        // No session found - need to fetch prekeys and create session. The
-        // fetch names the frozen address for a frozen device (below), so the
-        // bundle the server returns is that account's by construction; other
-        // devices fetch by their wire JID and normalize to LID for session
-        // creation.
+        // No session found - need to fetch prekeys and create session, naming
+        // the planned Signal address below (see `jids_for_fetch`).
         if let (Some(lid_jid), Some(lid_addr_idx)) = (
             lid_upgrades[idx].clone().map(Cow::into_owned),
             lid_addr_of[idx],
@@ -1198,16 +1231,15 @@ async fn ensure_sessions_for_devices_scoped(
         // Materialize the Jid slice for the resolver call. fetch_prekeys
         // wants &[Jid]; same per-device clone count as the previous Vec
         // model, just sourced from the indices.
-        // Fetch identities, parallel to `indices_needing_prekeys`: the frozen
-        // address where one is frozen, the wire device otherwise. Naming the
-        // wire PN for a frozen device would let a post-verification remap
-        // hand back another account's bundle to install under the frozen
-        // address; naming the frozen address binds the fetched key material,
-        // its account check and its installation to the verified account.
-        // The wire device stays the reported identity for drops/rejections.
+        // Fetch identities, parallel to `indices_needing_prekeys`: the planned
+        // Signal address (frozen or LID-upgraded where planning chose one, the
+        // wire device otherwise). Naming the wire PN would let a remap learned
+        // after planning hand back another account's bundle, certified against
+        // that account's key, to install under the planned LID. The wire device
+        // stays the reported identity for drops/rejections.
         let jids_for_fetch: Vec<Jid> = indices_needing_prekeys
             .iter()
-            .map(|&i| frozen_for(&devices[i]).unwrap_or(&devices[i]).clone())
+            .map(|&i| lid_upgrades[i].as_deref().unwrap_or(&devices[i]).clone())
             .collect();
         // Devices whose drop the fetch already counted, so the per-device
         // branch below does not report one drop twice: a rejection *is* the
@@ -1224,7 +1256,7 @@ async fn ensure_sessions_for_devices_scoped(
         // condemning the rest of the batch.
         let mut prekey_bundles =
             match resolver
-                .fetch_prekeys_for_identity_check(&jids_for_fetch)
+                .fetch_prekeys_for_identity_check_guarded(&jids_for_fetch, &session_guard)
                 .await
             {
                 Ok(outcome) => {
@@ -1337,11 +1369,13 @@ async fn ensure_sessions_for_devices_scoped(
 
         // Account locks owned by the host cover this recheck and every spawned
         // installation. A bundle authenticated before a rotation is discarded.
-        // `jid` is the fetch identity, so a frozen device's bundle is checked
-        // against the frozen account, never the wire identity.
+        // `jid` is the fetch identity, so a planned LID's bundle is checked
+        // against that account, never the wire identity's current mapping.
         for jid in &jids_for_fetch {
             if let Some(bundle) = prekey_bundles.get(jid)
-                && let Err(error) = resolver.validate_prekey_account_identity(jid, bundle).await
+                && let Err(error) = resolver
+                    .validate_prekey_account_identity(jid, bundle, &session_guard)
+                    .await
             {
                 log::warn!(
                     "Discarding stale prekey bundle for {}: {error}",

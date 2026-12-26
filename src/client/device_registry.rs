@@ -652,7 +652,7 @@ impl Client {
             // Signal address, and an already-matching device is its own.
             let wire = match (is_lid_mode, device.server) {
                 (true, server) if server.is_pn_family() => {
-                    match self.lid_pn_cache.get_current_lid(&device.user).await {
+                    match self.lid_pn_cache.reciprocal_lid(&device.user).await {
                         Some(lid) => Some(
                             Jid::lid(lid).with_device_hosting(device.device, device.is_hosted()),
                         ),
@@ -784,7 +784,7 @@ impl Client {
         // permanently degraded chat, so only a complete one is stored.
         if complete {
             let members = self
-                .dm_memo_members(recipient_bare, own_jid, own_lid, resolved.devices())
+                .dm_memo_members(to, recipient_bare, own_jid, own_lid, resolved.devices())
                 .await;
             self.dm_devices_memo
                 .insert(
@@ -836,6 +836,29 @@ impl Client {
                 warn!("device-list warmup for {} failed: {e:#}", to.observe());
             }
             recipient_cached = self.get_devices_from_registry(recipient_bare).await;
+        }
+        if recipient_cached.is_none()
+            && recipient_bare.server.is_lid_family()
+            && to.server.is_pn_family()
+            && let Some(devices) = self.get_devices_from_registry(to).await
+            && devices
+                .iter()
+                .all(|device| device.server.is_pn_family() && device.user == to.user)
+        {
+            // Roster still keyed by PN (migration pending): align its
+            // devices to the LID wire namespace.
+            recipient_cached = Some(
+                devices
+                    .into_iter()
+                    .map(|device| {
+                        if device.server.is_pn_family() {
+                            recipient_bare.with_device_hosting(device.device, device.is_hosted())
+                        } else {
+                            device
+                        }
+                    })
+                    .collect(),
+            );
         }
 
         let is_self_dm = crate::send::is_self_dm_recipient(recipient_bare, own_jid, own_lid);
@@ -889,7 +912,7 @@ impl Client {
         // a stanza that mixes PN and LID participants, so align own devices to LID
         // for a LID recipient (whatsmeow switches ownID to LID before fanout;
         // Server::Pn becomes Server::Lid, Server::Hosted becomes Server::HostedLid).
-        if recipient_bare.is_lid() {
+        if recipient_bare.server.is_lid_family() {
             let lid = own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
             for j in all_dm_jids.iter_mut() {
                 if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
@@ -913,6 +936,7 @@ impl Client {
     /// missing an identifier is what would serve stale.
     async fn dm_memo_members(
         &self,
+        to: &Jid,
         recipient_bare: &Jid,
         own_jid: &Jid,
         own_lid: Option<&Jid>,
@@ -926,10 +950,14 @@ impl Client {
         // have. The set is one fan-out's worth of devices, so a linear scan
         // over borrowed strs beats a hash set.
         let mut probed: Vec<&str> = Vec::with_capacity(devices.len() + 3);
-        for user in [recipient_bare.user.as_str(), own_jid.user.as_str()]
-            .into_iter()
-            .chain(own_lid.map(|lid| lid.user.as_str()))
-            .chain(devices.iter().map(|d| d.user.as_str()))
+        for user in [
+            to.user.as_str(),
+            recipient_bare.user.as_str(),
+            own_jid.user.as_str(),
+        ]
+        .into_iter()
+        .chain(own_lid.map(|lid| lid.user.as_str()))
+        .chain(devices.iter().map(|d| d.user.as_str()))
         {
             members.insert(user);
             if probed.contains(&user) {

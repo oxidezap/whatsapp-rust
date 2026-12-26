@@ -19,8 +19,45 @@ impl SendContextResolver for Client {
         &self,
         jid: &Jid,
         bundle: &PreKeyBundle,
+        guard: &wacore::client::context::SessionLockGuard,
     ) -> Result<(), SendContextError> {
-        self.check_prekey_account_identity(jid, bundle)
+        // A primary bundle never reads the companion anchor; resolving
+        // one would read mapping state under its session lock for nothing.
+        let account = wacore::types::jid::adv_account_jid(jid);
+        // A bound alias anchors only while the pair still resolves back
+        // locally; a mapping that moved during the fetch retires it.
+        let bound_moved = match guard.anchor_alias(&account) {
+            Some(Some(alias)) => {
+                let (lid, phone) = if account.server.is_lid_family() {
+                    (&account.user, &alias.user)
+                } else {
+                    (&alias.user, &account.user)
+                };
+                self.lid_pn_cache.pair_moved_local(lid, phone).await
+            }
+            _ => false,
+        };
+        let anchor = if jid.device == 0 {
+            Ok(None)
+        } else if bound_moved {
+            // Only the alias fallback retires; a canonical LID own-slot
+            // key still anchors under its held lock. A moved PN account's
+            // own slot is the stale one, so it anchors nothing.
+            if account.server.is_lid_family() {
+                self.companion_anchor_identity(jid, None).await
+            } else {
+                Ok(None)
+            }
+        } else {
+            match guard.anchor_alias(&account) {
+                Some(alias) => self.companion_anchor_identity(jid, alias).await,
+                // Planning drifted to an account the held locks do not
+                // fence; it anchors nothing this round.
+                None if guard.is_bound() => Ok(None),
+                None => self.companion_account_identity(jid).await,
+            }
+        };
+        self.check_prekey_account_identity(jid, bundle, anchor)
             .await
             .map_err(SendContextError::host)
     }
@@ -52,7 +89,19 @@ impl SendContextResolver for Client {
         &self,
         jids: &[Jid],
     ) -> Result<wacore::prekeys::PreKeyFetchOutcome, SendContextError> {
-        self.fetch_pre_keys(jids, Some(PreKeyFetchReason::Identity))
+        self.fetch_prekeys_for_identity_check_guarded(
+            jids,
+            &wacore::client::context::SessionLockGuard::none(),
+        )
+        .await
+    }
+
+    async fn fetch_prekeys_for_identity_check_guarded(
+        &self,
+        jids: &[Jid],
+        guard: &wacore::client::context::SessionLockGuard,
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, SendContextError> {
+        self.fetch_pre_keys_guarded(jids, Some(PreKeyFetchReason::Identity), guard)
             .await
             .map_err(|e| {
                 // Re-wrap server errors as wacore::ServerErrorCode so
@@ -80,7 +129,7 @@ impl SendContextResolver for Client {
     }
 
     async fn get_lid_for_phone(&self, phone_user: &str) -> Option<wacore_binary::CompactString> {
-        self.lid_pn_cache.get_current_lid(phone_user).await
+        self.lid_pn_cache.reciprocal_lid(phone_user).await
     }
 
     fn on_local_identity_change(&self, jid: &Jid) {
@@ -110,9 +159,10 @@ impl SendContextResolver for Client {
         if device_jids.is_empty() {
             return SessionLockGuard::none();
         }
-        // Reuse the DM path's helpers so both lock the identical per-device mutexes.
-        let keys = self.build_session_lock_keys(device_jids).await;
-        SessionLockGuard::hold(Box::new(self.session_guards_for(&keys).await))
+        // Reuse the DM path's helpers so both lock the identical per-device
+        // mutexes, with the anchor bindings validation reads back.
+        let (guards, bound) = self.lock_device_session_guards(device_jids).await;
+        bound.holding(Box::new(guards))
     }
 }
 

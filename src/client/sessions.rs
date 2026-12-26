@@ -354,12 +354,13 @@ pub(crate) enum SessionInstallMode {
 }
 
 impl Client {
-    /// Reject retained companion bundles authenticated by a retired primary.
-    /// The caller holds the primary session lock through the installation.
+    /// Reject retained companion bundles authenticated by a retired primary;
+    /// `anchor` is the caller-resolved companion primary, under its lock.
     pub(crate) async fn check_prekey_account_identity(
         &self,
         jid: &Jid,
         bundle: &PreKeyBundle,
+        anchor: Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError>,
     ) -> Result<(), SignalProtocolError> {
         if jid.device == 0
             && let Some(previous) = bundle.identity_snapshot()
@@ -377,10 +378,7 @@ impl Client {
         }
         if jid.device != 0
             && let Some(expected) = bundle.account_identity()
-            && self
-                .cached_adv_account_identity(jid)
-                .await
-                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+            && anchor.map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
                 != Some(*expected.public_key().public_key_bytes())
         {
             return Err(SignalProtocolError::InvalidArgument(
@@ -438,23 +436,19 @@ impl Client {
         mode: SessionInstallMode,
     ) -> Result<IdentityChange, SignalProtocolError> {
         // `check_prekey_account_identity` reads the account anchor, which
-        // recovery replaces under the ordinary primary lock. A companion takes
-        // that lock here; a primary installed at a scoped (PQ) address takes
+        // recovery replaces under the ordinary primary locks. A companion takes
+        // them here; a primary installed at a scoped (PQ) address takes
         // it too, before its own lock, as PQ locks always come after classic
         // ones.
         let ordinary = jid.to_protocol_address();
         let scoped = signal_address.as_str() != ordinary.as_str();
         let invalidate_classic =
             scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
-        let _account_guard = if jid.device == 0 && scoped {
-            Some(
-                self.session_lock_for(ordinary.as_str())
-                    .await
-                    .lock_arc()
-                    .await,
-            )
+        let _account_guards = if jid.device == 0 && scoped {
+            let lock = self.session_lock_for(ordinary.as_str()).await;
+            (vec![lock.lock_arc().await], None, None)
         } else {
-            self.lock_companion_account(jid).await
+            self.lock_companion_anchor(jid).await
         };
         let classic_guard = if scoped
             && jid.device != 0
@@ -486,7 +480,11 @@ impl Client {
             }
         }
 
-        self.check_prekey_account_identity(jid, bundle).await?;
+        let anchor = self
+            .companion_anchor_identity(jid, _account_guards.2.as_ref())
+            .await;
+        self.check_prekey_account_identity(jid, bundle, anchor)
+            .await?;
 
         let identity_change = process_prekey_bundle(
             signal_address,
