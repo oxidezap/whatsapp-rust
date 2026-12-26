@@ -1,0 +1,57 @@
+use super::*;
+
+#[test]
+fn encoded_opus_round_trips_without_a_core_codec() {
+    let cfg = config();
+    let mut engine =
+        CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
+    engine.start(0, 1_700_000_000_000);
+    let _ = drain(&mut engine);
+
+    let mut peer = MediaPipeline::new(&MediaPipelineParams {
+        call_key: &cfg.call_key,
+        self_lid: PEER_LID,
+        peer_lid: SELF_LID,
+        ssrc: cfg.ssrc,
+        samples_per_packet: AudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
+        warp_mi_tag_len: cfg.warp_mi_tag_len,
+    })
+    .expect("peer pipeline");
+    assert!(peer.set_audio_payload_type(AudioFormat::OPUS_16KHZ_60MS.rtp_payload_type));
+
+    let outbound = [0x08, 0x11, 0x22, 0x33];
+    engine.handle_input(1, Input::EncodedAudio(&outbound));
+    let protected = drain(&mut engine)
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Transmit(packet) => Some(packet),
+            _ => None,
+        })
+        .expect("protected audio");
+    let (header, recovered) = peer
+        .unprotect_audio(&protected)
+        .expect("peer decrypts outbound audio");
+    assert_eq!(header.payload_type, 120);
+    assert!(!header.marker);
+    assert_eq!(recovered, outbound);
+
+    let inbound = [0x08, 0x44, 0x55, 0x66];
+    let protected = peer.protect_audio(&inbound);
+    engine.handle_input(2, Input::RelayPacket(&protected));
+    let frame = drain(&mut engine)
+        .into_iter()
+        .find_map(|output| match output {
+            Output::EncodedAudio(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("encoded output");
+    assert_eq!(frame.data.as_ref(), inbound);
+    assert_eq!(frame.payload_type, 120);
+    assert_eq!(frame.codec, AudioCodec::Opus);
+    assert_eq!(frame.format, AudioFormat::OPUS_16KHZ_60MS);
+}
+
+// A source fixed to the escape keeps sending escape bytes after the call downgrades off it --
+// it is immutable by contract. Compared on the codec alone both formats read `Opus`, so the
+// guard passed and rewritten TOCs went to a peer that registered RFC Opus: the outbound half of
+// #1105, from a fix meant to cure it. The engine restores the byte the escape rewrote.

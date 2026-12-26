@@ -25,7 +25,7 @@ use crate::voip::demux::{RelayPacketKind, classify_relay_packet};
 use crate::voip::engine::{self, CallEngine, CallEvent, Input, KeyframeUrgency, Output};
 use crate::voip::event_delivery::{
     publish_engine_event, publish_reaction_event, queue_media_connected_event,
-    retry_media_connected_event, retry_reaction_events,
+    retain_current_reactions, retry_media_connected_event, retry_reaction_events,
 };
 use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
 use crate::voip::group_media::GroupMediaError;
@@ -1350,7 +1350,7 @@ async fn run_call_with_clock_and_wallclock(
                         let previous_epoch = eng.group_epoch_transaction();
                         let update_accepted = match eng.apply_group_update(now_ms(), &update) {
                             Ok(crate::voip::GroupRosterApply::Applied) => {
-                                undelivered_reactions.clear();
+                                retain_current_reactions(&mut undelivered_reactions, &update);
                                 let epoch_advanced = update.rekey_requested
                                     || eng.group_epoch_transaction() != previous_epoch;
                                 let mut dropped = purge_group_transition_media(

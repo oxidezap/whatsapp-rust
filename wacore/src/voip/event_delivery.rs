@@ -104,3 +104,16 @@ pub(crate) fn retry_reaction_events(
         pending.pop_front();
     }
 }
+
+pub(crate) fn retain_current_reactions(
+    pending: &mut VecDeque<CallEvent>,
+    update: &crate::types::group_call::GroupCallUpdate,
+) {
+    pending.retain(|held| {
+        matches!(held, CallEvent::Reaction { device, pid, .. }
+            if update.participants.iter()
+                .filter(|p| p.state.as_deref() != Some("disconnected"))
+                .flat_map(|p| &p.devices)
+                .any(|d| &d.jid == device && (pid.is_none() || d.pid == *pid)))
+    });
+}
