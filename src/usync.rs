@@ -4541,12 +4541,16 @@ impl Client {
         let initial_users: Vec<_> = accounts.rows.iter().map(|row| row.user.clone()).collect();
         for user in initial_users {
             if let Some(alias) = self.device_list_identity_alias(&user).await {
+                // Only a reciprocal alias enters `current`: a hosted
+                // sibling resolves to the plain account, whose alias
+                // need not point back, and downstream consumers must
+                // not treat that one-way edge as ownership.
                 if self.device_list_identity_alias(&alias).await.as_ref() == Some(&user) {
                     edges.push((user.clone(), alias.clone()));
                     current.insert(alias.clone(), user.clone());
+                    current.insert(user, alias.clone());
                 }
                 accounts.track(&alias);
-                current.insert(user, alias);
             }
         }
         for row in &mut accounts.rows {

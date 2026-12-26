@@ -18,7 +18,11 @@ use wacore::store::traits::{LidPnMappingEntry, SignalStore};
 use wacore_binary::Jid;
 
 use super::Client;
+
+mod pair_verdict;
+
 use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+pub(crate) use pair_verdict::PairVerdict;
 
 /// Failure while recording or persisting LID and phone-number mappings.
 #[derive(thiserror::Error)]
@@ -205,11 +209,23 @@ struct MappingLearningMode {
     /// Captured at spawn: the detached worker loses the inbound
     /// durability hook's poll-scoped context.
     in_hook: bool,
-    /// Resume-only repair of a cached pair: admission is
-    /// nonblocking and the pair must still be current and
-    /// reciprocal under the mutation guard, so a cached alias is
-    /// never replayed as a new observation over a newer mapping.
-    resume_only: bool,
+    kind: LearnKind,
+}
+
+/// What one owned learn may do with the pair it carries. The
+/// non-fresh kinds revalidate under the mutation guard, so a
+/// captured pair is never replayed over a newer mapping that
+/// landed between selection and admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LearnKind {
+    /// New observation from the server or a caller.
+    Fresh,
+    /// Repair of a cached pair: nonblocking admission, pair must
+    /// still be current and reciprocal.
+    ResumeCurrent,
+    /// Adoption of a durable pair a verdict selected: the durable
+    /// row must still name it and still outrank the cache.
+    AdoptDurable,
 }
 
 /// How one address-family sweep ended. `Finished` reached the last
@@ -508,7 +524,7 @@ impl Client {
                 migrate_in_worker: true,
                 repair_existing_tokens: false,
                 in_hook: false,
-                resume_only: false,
+                kind: LearnKind::Fresh,
             },
             Some(recorded),
             None,
@@ -555,7 +571,7 @@ impl Client {
                 migrate_in_worker: true,
                 repair_existing_tokens: false,
                 in_hook: false,
-                resume_only: false,
+                kind: LearnKind::Fresh,
             },
             Some(recorded),
             None,
@@ -878,7 +894,7 @@ impl Client {
                     migrate_in_worker,
                     repair_existing_tokens: migrate_in_worker,
                     in_hook: false,
-                    resume_only: false,
+                    kind: LearnKind::Fresh,
                 },
                 None,
                 None,
@@ -919,7 +935,43 @@ impl Client {
                     migrate_in_worker: true,
                     repair_existing_tokens: true,
                     in_hook: false,
-                    resume_only: false,
+                    kind: LearnKind::Fresh,
+                },
+                None,
+                Some(scope),
+            )
+            .await
+            .map_err(|_| ScopedLearnError::Learn(MappingLearningError::WorkerStopped))?
+            .map(|_| ())
+    }
+
+    /// Adopt a durable pair a precedence verdict selected. The
+    /// worker revalidates the durable row and its precedence under
+    /// the mutation guard, so a mapping learned after the verdict
+    /// is never overwritten by the captured selection.
+    pub(crate) async fn adopt_durable_lid_pn_mapping_scoped(
+        &self,
+        lid: &str,
+        phone_number: &str,
+        scope: crate::send::ColdLidScope,
+    ) -> Result<(), ScopedLearnError> {
+        let client =
+            self.self_weak
+                .get()
+                .and_then(|weak| weak.upgrade())
+                .ok_or(ScopedLearnError::Learn(
+                    MappingLearningError::ClientUnavailable,
+                ))?;
+        client
+            .spawn_owned_lid_pn_learning(
+                vec![(lid.to_owned(), phone_number.to_owned())],
+                LearningSource::Usync,
+                MappingLearningMode {
+                    single: true,
+                    migrate_in_worker: true,
+                    repair_existing_tokens: true,
+                    in_hook: false,
+                    kind: LearnKind::AdoptDurable,
                 },
                 None,
                 Some(scope),
@@ -959,7 +1011,7 @@ impl Client {
                     migrate_in_worker: true,
                     repair_existing_tokens: true,
                     in_hook: false,
-                    resume_only: true,
+                    kind: LearnKind::ResumeCurrent,
                 },
                 None,
                 Some(scope),
@@ -1019,7 +1071,7 @@ impl Client {
         )>,
         ScopedLearnError,
     > {
-        let mut guard = if mode.resume_only {
+        let mut guard = if mode.kind == LearnKind::ResumeCurrent {
             match self.lid_pn_cache.try_lock_mutation() {
                 Some(guard) => guard,
                 None => return Ok(None),
@@ -1042,7 +1094,7 @@ impl Client {
                         ownership = Some(own);
                         break;
                     }
-                    None if mode.resume_only => return Ok(None),
+                    None if mode.kind == LearnKind::ResumeCurrent => return Ok(None),
                     None => {
                         drop(guard);
                         drop(self.persistence_manager.lock_device_ownership().await);
@@ -1066,7 +1118,21 @@ impl Client {
         else {
             return Ok(PersistedMappingBatch::default());
         };
-        if mode.resume_only {
+        if mode.kind == LearnKind::AdoptDurable {
+            let [(lid, phone)] = mappings.as_slice() else {
+                return Ok(PersistedMappingBatch::default());
+            };
+            let verdict = self.pair_verdict(phone, lid).await;
+            let still_selected = match &verdict {
+                PairVerdict::Current => true,
+                PairVerdict::Superseded { lid: newer } => newer == lid,
+                _ => false,
+            };
+            if !still_selected {
+                return Ok(PersistedMappingBatch::default());
+            }
+        }
+        if mode.kind == LearnKind::ResumeCurrent {
             // Repair only the still-current reciprocal pair; a
             // newer mapping owns the phone number now and the send
             // resolves it normally.
@@ -1094,20 +1160,22 @@ impl Client {
             // overwritten by resuming an old pair, however it was
             // cached. A failed remap write retries on its next live
             // learn, not through a send's resume.
-            let lid_row = self
+            let Ok(lid_row) = self
                 .persistence_manager
                 .backend()
                 .get_lid_mapping(lid)
                 .await
-                .ok()
-                .flatten();
-            let pn_row = self
+            else {
+                return Ok(PersistedMappingBatch::default());
+            };
+            let Ok(pn_row) = self
                 .persistence_manager
                 .backend()
                 .get_pn_mapping(phone)
                 .await
-                .ok()
-                .flatten();
+            else {
+                return Ok(PersistedMappingBatch::default());
+            };
             // A LID row naming this phone confirms the pair; a PN row
             // naming another LID at a tied timestamp does not block it.
             let lid_confirms = lid_row.as_ref().is_some_and(|row| {
@@ -1578,28 +1646,20 @@ impl Client {
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
-            if to.server.is_pn_family()
+            if resolved.server.is_pn_family()
                 && let Ok(Some(entry)) = self
                     .persistence_manager
                     .backend()
                     .get_pn_mapping(&to.user)
                     .await
-                && (resolved.server.is_pn_family()
-                    || (entry.lid != resolved.user.as_str()
-                        && self
-                            .lid_pn_cache
-                            .get_entry(&to.user, false)
-                            .await
-                            .is_some_and(|cached| entry.updated_at > cached.created_at)))
             {
-                // Retired caller phone, or durable evidence newer than
-                // the cached pair: address the durable LID, in the
-                // caller's hosting namespace. Read-only: cold
-                // resolution owns recording and migrating the pair.
+                // Retired caller phone: durable pair names the stable
+                // LID, in the caller's hosting namespace. Read-only:
+                // cold resolution owns recording and migrating it.
                 return Jid::new(
                     &entry.lid,
                     wacore_binary::Server::Lid
-                        .with_hosting(to.server == wacore_binary::Server::Hosted),
+                        .with_hosting(resolved.server == wacore_binary::Server::Hosted),
                 );
             }
             return resolved.into_non_ad();
@@ -2273,12 +2333,17 @@ impl Client {
                 }
             }
 
+            // Discovery proves the standard pair only; the hosted
+            // sibling is a distinct namespace and never inherits
+            // that proof for a continuity-preserving identity move.
             let known_primary_alias = device_id == 0
                 && from.server.is_pn_family()
                 && to.server.is_lid_family()
-                && (discovery
-                    || (self
-                        .lid_pn_cache
+                && if discovery {
+                    from.server == wacore_binary::Server::Pn
+                        && to.server == wacore_binary::Server::Lid
+                } else {
+                    self.lid_pn_cache
                         .get_current_lid(&from.user)
                         .await
                         .as_deref()
@@ -2288,7 +2353,8 @@ impl Client {
                             .get_phone_number(&to.user)
                             .await
                             .as_deref()
-                            == Some(from.user.as_str())));
+                            == Some(from.user.as_str())
+                };
 
             // Identity uses LID-wins (the inverse of session). For the same
             // physical device the identity_key is stable across PN/LID, so
