@@ -311,11 +311,17 @@ mod tests {
         // The oldest device was evicted; the newest is still buffered.
         assert!(matches!(
             pending.front(),
-            Some(CallEvent::Reaction { device, .. }) if *device == device("200001")
+            Some(CallEvent::Reaction {
+                device: held_device,
+                ..
+            }) if *held_device == device("200001")
         ));
         assert!(matches!(
             pending.back(),
-            Some(CallEvent::Reaction { device, .. }) if *device == device("200064")
+            Some(CallEvent::Reaction {
+                device: held_device,
+                ..
+            }) if *held_device == device("200064")
         ));
     }
 }
