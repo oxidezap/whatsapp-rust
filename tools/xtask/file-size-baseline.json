@@ -265,7 +265,7 @@
     "wacore/src/voip/mlow/tables.generated.rs": 2158,
     "wacore/src/voip/rtcp.rs": 2758,
     "wacore/src/voip/rtp.rs": 1548,
-    "wacore/src/voip/session.rs": 1975,
+    "wacore/src/voip/session.rs": 1972,
     "wacore/src/voip/session/tests.rs": 2697,
     "wacore/src/voip/stun.rs": 1206,
     "wacore/src/voip_control/group.rs": 1889,

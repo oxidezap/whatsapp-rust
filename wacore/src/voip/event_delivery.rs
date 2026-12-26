@@ -105,9 +105,15 @@ pub(crate) fn retain_current_reactions(
 ) {
     pending.retain(|held| {
         matches!(held, CallEvent::Reaction { device, pid, .. }
-            if update.participants.iter()
-                .filter(|p| p.state.as_deref() != Some("disconnected"))
-                .flat_map(|p| &p.devices)
-                .any(|d| &d.jid == device && (pid.is_none() || d.pid.is_none() || d.pid == *pid)))
+        if update.participants.iter()
+            .any(|p| {
+                p.state.as_deref() != Some("disconnected")
+                    && p.devices.iter().any(|d| {
+                        &d.jid == device
+                            && (pid.is_none()
+                                || d.pid == *pid
+                                || (d.pid.is_none() && p.is_connected()))
+                    })
+            }))
     });
 }
