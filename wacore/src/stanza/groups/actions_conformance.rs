@@ -22,7 +22,7 @@ mod projection {
     }
     fn participant(p: &CreateParticipant, _history: bool) -> Value {
         let mut value = json!({
-            "displayName":p.display_name,"id":p.id.to_string(),"isSuperAdmin":p.is_super_admin,"isAdmin":p.is_admin,
+            "displayName":p.display_name,"id":p.id.to_string(),"isSuperAdmin":p.is_super_admin(),"isAdmin":p.is_admin(),
             "lid":p.lid.as_ref().map(ToString::to_string),"phoneNumber":p.phone_number.as_ref().map(ToString::to_string),"username":p.username,
         });
         {

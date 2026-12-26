@@ -23,6 +23,56 @@ use waproto::whatsapp::ADVEncryptionType;
 /// unrepresentable without a heap allocation or pointer indirection per row.
 pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
 
+/// Whether a stored prekey has been uploaded to the server yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreKeyUploadState {
+    Pending,
+    Uploaded,
+}
+
+impl PreKeyUploadState {
+    pub fn is_uploaded(self) -> bool {
+        self == Self::Uploaded
+    }
+
+    /// Boundary conversion for storage columns and upstream traits that
+    /// still spell this as a bool.
+    pub fn from_uploaded(uploaded: bool) -> Self {
+        if uploaded {
+            Self::Uploaded
+        } else {
+            Self::Pending
+        }
+    }
+}
+
+/// Whether a Kyber prekey survives use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KyberKeyKind {
+    /// Deleted after use.
+    OneTime,
+    /// Survives use; the fallback when no one-time key is available.
+    LastResort,
+}
+
+impl KyberKeyKind {
+    pub fn is_last_resort(self) -> bool {
+        self == Self::LastResort
+    }
+
+    /// Boundary conversion for storage columns and record generation,
+    /// which still spell this as a bool.
+    pub fn from_last_resort(last_resort: bool) -> Self {
+        if last_resort {
+            Self::LastResort
+        } else {
+            Self::OneTime
+        }
+    }
+}
+
 /// A stored Kyber (ML-KEM-1024) prekey of this device.
 ///
 /// `record` is a serialized `KyberPreKeyRecord`: the 64-byte decapsulation
@@ -34,9 +84,8 @@ pub struct KyberPreKeyRow {
     /// Below 2^24 - 1, the 3-byte wire limit.
     pub id: u32,
     pub record: Bytes,
-    /// Last-resort keys survive use; one-time keys are deleted after use.
-    pub last_resort: bool,
-    pub uploaded: bool,
+    pub kind: KyberKeyKind,
+    pub upload_state: PreKeyUploadState,
     /// Creation time in milliseconds. IDs wrap, so recency is ordered by this.
     pub created_at_ms: i64,
 }
@@ -45,8 +94,8 @@ impl std::fmt::Debug for KyberPreKeyRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KyberPreKeyRow")
             .field("id", &self.id)
-            .field("last_resort", &self.last_resort)
-            .field("uploaded", &self.uploaded)
+            .field("kind", &self.kind)
+            .field("upload_state", &self.upload_state)
             .field("created_at_ms", &self.created_at_ms)
             .finish_non_exhaustive()
     }
@@ -917,11 +966,16 @@ pub trait SignalStore: Send + Sync {
     // --- PreKey Operations ---
 
     /// Store a pre-key.
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: bool) -> Result<()>;
+    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: PreKeyUploadState)
+    -> Result<()>;
 
     /// Store multiple pre-keys in a single batch operation.
     /// Default implementation falls back to individual `store_prekey` calls.
-    async fn store_prekeys_batch(&self, keys: &[(u32, Bytes)], uploaded: bool) -> Result<()> {
+    async fn store_prekeys_batch(
+        &self,
+        keys: &[(u32, Bytes)],
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         for (id, record) in keys {
             self.store_prekey(*id, record, uploaded).await?;
         }
@@ -930,7 +984,11 @@ pub trait SignalStore: Send + Sync {
 
     /// Store a generated batch. Backends without packed storage use their
     /// existing batch write, including any atomicity guarantees it provides.
-    async fn store_packed_prekeys(&self, keys: PackedPreKeys, uploaded: bool) -> Result<()> {
+    async fn store_packed_prekeys(
+        &self,
+        keys: PackedPreKeys,
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         self.store_prekeys_batch(&keys.into_records(), uploaded)
             .await
     }
@@ -1054,15 +1112,15 @@ pub trait SignalStore: Send + Sync {
         Err(kyber_unsupported())
     }
 
-    /// The most recently created last-resort key whose `uploaded` flag
-    /// equals `uploaded`. An uploaded one is what a retry receipt carries; a
+    /// The most recently created last-resort key in `upload_state`. An
+    /// uploaded one is what a retry receipt carries; a
     /// not-uploaded one heads a SET whose outcome was unknown, which the
     /// client sends again. Ordered by creation time because IDs wrap.
     async fn load_latest_kyber_last_resort(
         &self,
-        uploaded: bool,
+        upload_state: PreKeyUploadState,
     ) -> Result<Option<KyberPreKeyRow>> {
-        let _ = uploaded;
+        let _ = upload_state;
         Ok(None)
     }
 

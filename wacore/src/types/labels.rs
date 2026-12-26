@@ -352,7 +352,9 @@ fn assemble_chat_labels_view(
     };
     heapsort_by(&mut memberships, cmp_chat_label_memberships);
 
-    let sync_state = if !hash_state.mac_mismatch_fatal && hash_state.bootstrapped && label_complete
+    let sync_state = if !hash_state.mac_trust.is_mismatch_fatal()
+        && hash_state.bootstrap.is_complete()
+        && label_complete
     {
         ChatLabelsSyncState::Synced {
             version: hash_state.version,
@@ -426,8 +428,8 @@ mod tests {
         let hash_state = crate::appstate::hash::HashState {
             version: 7,
             hash: [1; 128],
-            bootstrapped: true,
-            mac_mismatch_fatal: true,
+            bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
+            mac_trust: crate::appstate::hash::MacTrust::MismatchFatal,
             ..Default::default()
         };
         let view = build_chat_labels_view(
@@ -473,8 +475,8 @@ mod tests {
         let hash_state = crate::appstate::hash::HashState {
             version: 9,
             hash: [3; 128],
-            bootstrapped: true,
-            mac_mismatch_fatal: false,
+            bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
+            mac_trust: crate::appstate::hash::MacTrust::Trusted,
             ..Default::default()
         };
         let raw_labels = vec![

@@ -157,7 +157,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
                 HashState {
                     version: 42,
                     hash: [7; 128],
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -381,7 +381,11 @@ async fn oversized_declared_blob_fails_before_http_with_either_adapter() {
         let processor = client.get_app_state_processor();
         let resolve = external_blob_resolver(&blobs);
         let error = processor
-            .process_parsed_patch_list(list(reference), &resolve, true)
+            .process_parsed_patch_list(
+                list(reference),
+                &resolve,
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .expect_err("resource failure must reach the processor");
         assert!(error_sources(&error).any(|cause| matches!(
@@ -717,7 +721,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
             HashState {
                 version: 3,
                 hash: [7; 128],
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )
@@ -923,7 +927,7 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
             HashState {
                 version: 3,
                 hash: [7; 128],
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
         )

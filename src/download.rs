@@ -1806,8 +1806,10 @@ where
             wacore::download::MediaDecryptStream::new(
                 media_key,
                 media_type,
-                hashes.encrypted().is_some(),
-                hashes.plaintext().is_some(),
+                wacore::download::MediaHashChecks::for_expected(
+                    hashes.encrypted(),
+                    hashes.plaintext(),
+                ),
             )
             .map_err(DownloadRequestError::streamed)?,
         );

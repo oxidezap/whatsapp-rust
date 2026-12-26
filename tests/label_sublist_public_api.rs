@@ -1,5 +1,5 @@
 use whatsapp_rust::types::events::{
-    Event, EventInterest, EventKind, LabelSublistChange, LabelSublistUpdate,
+    AppStateSyncOrigin, Event, EventInterest, EventKind, LabelSublistChange, LabelSublistUpdate,
 };
 
 #[test]
@@ -8,7 +8,7 @@ fn sublist_event_is_extensible_constructible_and_selectable() {
         .predefined_id(11)
         .chat_jid("12025550111@s.whatsapp.net".parse().unwrap())
         .change(LabelSublistChange::Upsert { sub_list_id: 0 })
-        .from_full_sync(true)
+        .sync_origin(AppStateSyncOrigin::FullSync)
         .build();
     let LabelSublistUpdate {
         predefined_id,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wacore::store::error::StoreError;
 use wacore::store::traits::{
-    MsgSecretEntry, MsgSecretStore, ProtocolStore, SignalStore, TcTokenEntry,
+    MsgSecretEntry, MsgSecretStore, PreKeyUploadState, ProtocolStore, SignalStore, TcTokenEntry,
 };
 use whatsapp_rust_sqlite_storage::{
     CommitBarrierError, CommitBarrierHook, SqliteDatabase, SqliteDatabaseConfig, Synchronous,
@@ -218,9 +218,15 @@ async fn prekey_batch_preserves_duplicate_order_upload_flag_and_device_scope() {
         let db = fixture.open().await;
         for device in [1, 2] {
             let store = db.store(device);
-            store.store_prekeys_batch(&[], false).await.unwrap();
             store
-                .store_prekeys_batch(&[(1, Bytes::from_static(b"initial"))], false)
+                .store_prekeys_batch(&[], PreKeyUploadState::Pending)
+                .await
+                .unwrap();
+            store
+                .store_prekeys_batch(
+                    &[(1, Bytes::from_static(b"initial"))],
+                    PreKeyUploadState::Pending,
+                )
                 .await
                 .unwrap();
             let batch = [
@@ -228,10 +234,16 @@ async fn prekey_batch_preserves_duplicate_order_upload_flag_and_device_scope() {
                 (2, Bytes::new()),
                 (1, Bytes::from(vec![device as u8; 64])),
             ];
-            store.store_prekeys_batch(&batch, true).await.unwrap();
+            store
+                .store_prekeys_batch(&batch, PreKeyUploadState::Uploaded)
+                .await
+                .unwrap();
             assert_eq!(uploaded(&db, device).await, 2);
             store
-                .store_prekeys_batch(&[(2, Bytes::from_static(b"unuploaded"))], false)
+                .store_prekeys_batch(
+                    &[(2, Bytes::from_static(b"unuploaded"))],
+                    PreKeyUploadState::Pending,
+                )
                 .await
                 .unwrap();
             assert_eq!(uploaded(&db, device).await, 1);
@@ -263,7 +275,10 @@ async fn failed_secret_and_prekey_writes_roll_back_without_partial_changes() {
         .await
         .unwrap();
     store
-        .store_prekeys_batch(&[(1, Bytes::from_static(b"keep"))], false)
+        .store_prekeys_batch(
+            &[(1, Bytes::from_static(b"keep"))],
+            PreKeyUploadState::Pending,
+        )
         .await
         .unwrap();
     db.shared().run(|conn| {
@@ -292,7 +307,7 @@ async fn failed_secret_and_prekey_writes_roll_back_without_partial_changes() {
         store
             .store_prekeys_batch(
                 &[(1, Bytes::from_static(b"changed")), (2, Bytes::new())],
-                true
+                PreKeyUploadState::Uploaded
             )
             .await
             .is_err()
@@ -339,7 +354,7 @@ async fn commit_constraint_failure_rolls_back_hot_writes_and_connection_recovers
                     (1, Bytes::from_static(b"one")),
                     (2, Bytes::from_static(b"two")),
                 ],
-                true
+                PreKeyUploadState::Uploaded
             )
             .await
             .is_err()
@@ -361,7 +376,10 @@ async fn commit_constraint_failure_rolls_back_hot_writes_and_connection_recovers
         .await
         .unwrap();
     store
-        .store_prekeys_batch(&[(1, Bytes::from_static(b"one"))], true)
+        .store_prekeys_batch(
+            &[(1, Bytes::from_static(b"one"))],
+            PreKeyUploadState::Uploaded,
+        )
         .await
         .unwrap();
     assert_eq!(rows(&db, 1).await.len(), 1);
@@ -400,7 +418,10 @@ async fn optimized_writes_report_post_commit_barrier_failures() {
             .await
             .unwrap_err(),
         store
-            .store_prekeys_batch(&[(1, Bytes::from_static(b"key"))], true)
+            .store_prekeys_batch(
+                &[(1, Bytes::from_static(b"key"))],
+                PreKeyUploadState::Uploaded,
+            )
             .await
             .unwrap_err(),
     ];
@@ -424,7 +445,10 @@ async fn optimized_writes_report_post_commit_barrier_failures() {
         1
     );
     store
-        .store_prekeys_batch(&[(1, Bytes::from_static(b"key"))], true)
+        .store_prekeys_batch(
+            &[(1, Bytes::from_static(b"key"))],
+            PreKeyUploadState::Uploaded,
+        )
         .await
         .unwrap();
 }
@@ -464,7 +488,10 @@ async fn writes_wait_for_durability_and_cancelled_queued_operations_do_not_run()
         let task = tokio::spawn(async move {
             if prekeys {
                 writer
-                    .store_prekeys_batch(&[(1, Bytes::from_static(b"committed"))], true)
+                    .store_prekeys_batch(
+                        &[(1, Bytes::from_static(b"committed"))],
+                        PreKeyUploadState::Uploaded,
+                    )
                     .await
             } else {
                 writer
@@ -484,7 +511,10 @@ async fn writes_wait_for_durability_and_cancelled_queued_operations_do_not_run()
         let mut queued = Box::pin(async {
             if prekeys {
                 store
-                    .store_prekeys_batch(&[(2, Bytes::from_static(b"cancelled"))], true)
+                    .store_prekeys_batch(
+                        &[(2, Bytes::from_static(b"cancelled"))],
+                        PreKeyUploadState::Uploaded,
+                    )
                     .await
             } else {
                 store
@@ -564,7 +594,7 @@ async fn repeated_hot_writes_cache_one_statement_per_shape() {
                     (1, Bytes::from(vec![iteration; 64])),
                     (2, Bytes::from_static(b"second")),
                 ],
-                iteration != 0,
+                PreKeyUploadState::from_uploaded(iteration != 0),
             )
             .await
             .unwrap();

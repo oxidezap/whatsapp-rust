@@ -16,7 +16,7 @@ use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
 use crate::features::chat_actions::{IndexedSetClaim, claim_indexed_set_mutation};
 use wacore::appstate::schemas;
-use wacore::types::events::{Event, NoteEditUpdate};
+use wacore::types::events::{AppStateSyncOrigin, Event, NoteEditUpdate};
 
 /// Dispatch an inbound `note_edit` mutation synced from a linked device,
 /// returning the [`crate::client::AppStateDispatchOutcome`] for the semantic
@@ -25,16 +25,16 @@ use wacore::types::events::{Event, NoteEditUpdate};
 pub(crate) fn dispatch_note_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_note_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, event_full_sync)
+    dispatch_note_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_note_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     let (id, time, action_timestamp) = match claim_indexed_set_mutation(
         m,
@@ -62,7 +62,7 @@ pub(crate) fn dispatch_note_mutation_outcome_with_clock(
                 .timestamp(time)
                 .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
-                .from_full_sync(event_full_sync)
+                .sync_origin(sync_origin)
                 .build(),
         ));
         AppStateDispatchOutcome::Event("NoteEditUpdate")
@@ -99,7 +99,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_note_mutation_outcome(&bus, &m.clone(), false);
+        let outcome =
+            dispatch_note_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -161,7 +162,7 @@ mod tests {
                     Some(1000),
                     "the carried timestamp is preserved without a fallback"
                 );
-                assert!(!u.from_full_sync);
+                assert!(!u.sync_origin.is_full_sync());
                 assert_eq!(
                     u.action.chat_jid.as_deref(),
                     Some("15550000001@s.whatsapp.net")
@@ -200,9 +201,9 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        dispatch_note_mutation_outcome(&bus, &m.clone(), true);
+        dispatch_note_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
         match &*rec.events.lock().unwrap()[0] {
-            Event::NoteEditUpdate(u) => assert!(u.from_full_sync),
+            Event::NoteEditUpdate(u) => assert!(u.sync_origin.is_full_sync()),
             other => panic!("expected NoteEditUpdate, got {other:?}"),
         }
     }
@@ -249,7 +250,12 @@ mod tests {
             let bus = CoreEventBus::new();
             let rec = Arc::new(Recorder::default());
             bus.subscribe_handler(rec.clone()).detach();
-            let outcome = dispatch_note_mutation_outcome_with_clock(|| now, &bus, &m, false);
+            let outcome = dispatch_note_mutation_outcome_with_clock(
+                || now,
+                &bus,
+                &m,
+                AppStateSyncOrigin::Incremental,
+            );
             assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
             match &*rec.events.lock().unwrap()[0] {
                 Event::NoteEditUpdate(u) => {

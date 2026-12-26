@@ -75,8 +75,6 @@ pub struct CreateParticipant {
     pub id: Jid,
     pub display_name: Option<String>,
     pub role: GroupParticipantType,
-    pub is_super_admin: bool,
-    pub is_admin: bool,
     pub lid: Option<Jid>,
     pub phone_number: Option<Jid>,
     /// y() reads this unconditionally; only the missing-mapping diagnostic is gated.
@@ -85,6 +83,14 @@ pub struct CreateParticipant {
     pub group_history_sent_state: Option<GroupHistorySentState>,
 }
 impl CreateParticipant {
+    pub fn is_admin(&self) -> bool {
+        self.role.is_admin()
+    }
+
+    pub fn is_super_admin(&self) -> bool {
+        self.role.is_super_admin()
+    }
+
     /// The official post-join parser returns the internal numeric enum code,
     /// while the participant wire attribute carries the string enum spelling.
     pub fn history_sent_state_code(&self) -> Option<u8> {
@@ -260,11 +266,6 @@ pub(super) fn parse_participants(
             Ok(CreateParticipant {
                 id,
                 display_name,
-                is_super_admin: role == GroupParticipantType::SuperAdmin,
-                is_admin: matches!(
-                    role,
-                    GroupParticipantType::Admin | GroupParticipantType::SuperAdmin
-                ),
                 role,
                 lid,
                 phone_number,
@@ -494,8 +495,8 @@ mod tests {
             parsed.group_info.participants[0].username.as_deref(),
             Some("ungated")
         );
-        assert!(parsed.group_info.participants[1].is_admin);
-        assert!(parsed.group_info.participants[1].is_super_admin);
+        assert!(parsed.group_info.participants[1].is_admin());
+        assert!(parsed.group_info.participants[1].is_super_admin());
         assert!(!parsed.group_info.membership_approval_mode);
     }
     #[test]

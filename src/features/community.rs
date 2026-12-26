@@ -16,10 +16,11 @@ use crate::request::IqError;
 use thiserror::Error;
 use wacore::iq::groups::LinkedGroupJoinKind;
 use wacore::iq::groups::{
-    CommunityCreateIq, CommunityParticipatingIq, CommunityParticipatingOverviewIq,
-    DeleteCommunityIq, GetLinkedGroupsParticipantsIq, GroupCreateOptions, GroupDescription,
-    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup,
-    LinkSubgroupsIq, QueryLinkedGroupIq, SetAllowSubgroupSuggestionsIq, UnlinkSubgroupsIq,
+    CommunityCreateIq, CommunityCreateSettings, CommunityParticipatingIq,
+    CommunityParticipatingOverviewIq, DeleteCommunityIq, GetLinkedGroupsParticipantsIq,
+    GroupCreateOptions, GroupCreationKind, GroupDescription, GroupSubject, JoinGroupResult,
+    JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup, LinkSubgroupsIq, QueryLinkedGroupIq,
+    SetAllowSubgroupSuggestionsIq, UnlinkSubgroupsIq,
 };
 use wacore::iq::mex_operations::{fetch_all_subgroups, query_subgroup_participant_count};
 use wacore_binary::Jid;
@@ -84,13 +85,9 @@ pub enum CommunityConfigurationStep {
 pub struct CreateCommunityOptions {
     pub name: GroupSubject,
     pub description: Option<GroupDescription>,
-    /// Whether the community requires approval to join. Defaults to true,
+    /// Community settings. Defaults to closed with a general chat,
     /// matching the Web community creation action.
-    pub closed: bool,
-    /// Allow non-admin members to create subgroups.
-    pub allow_non_admin_sub_group_creation: bool,
-    /// Create a general chat subgroup alongside the community.
-    pub create_general_chat: bool,
+    pub settings: CommunityCreateSettings,
 }
 
 impl CreateCommunityOptions {
@@ -101,9 +98,11 @@ impl CreateCommunityOptions {
         Ok(Self {
             name,
             description: None,
-            closed: true,
-            allow_non_admin_sub_group_creation: false,
-            create_general_chat: true,
+            settings: CommunityCreateSettings::builder()
+                .closed(true)
+                .allow_non_admin_sub_group_creation(false)
+                .create_general_chat(true)
+                .build(),
         })
     }
 
@@ -202,10 +201,27 @@ pub struct CommunitySubgroup {
     pub creation: Option<u64>,
     /// Server-reported subgroup creator, when available.
     pub owner: Option<Jid>,
-    pub is_default_sub_group: bool,
-    pub is_general_chat: bool,
+    /// Which subgroup role this subgroup plays.
+    pub kind: SubgroupKind,
     /// Whether this subgroup is hidden from non-members in the community.
-    pub is_hidden_group: bool,
+    pub visibility: SubgroupVisibility,
+}
+
+impl CommunitySubgroup {
+    /// Whether this is the community's default announcement subgroup.
+    pub fn is_default_sub_group(&self) -> bool {
+        self.kind == SubgroupKind::Announcement
+    }
+
+    /// Whether this is the community's general chat subgroup.
+    pub fn is_general_chat(&self) -> bool {
+        self.kind == SubgroupKind::General
+    }
+
+    /// Whether this subgroup is hidden from non-members.
+    pub fn is_hidden_group(&self) -> bool {
+        self.visibility == SubgroupVisibility::Hidden
+    }
 }
 
 /// A server-reported failure for one subgroup in a batch operation.
@@ -273,12 +289,7 @@ impl<'a> Community<'a> {
         // Keep description configuration and its recoverable partial-success error.
         let group = self
             .client
-            .execute(CommunityCreateIq::new(
-                &options.name,
-                options.closed,
-                options.allow_non_admin_sub_group_creation,
-                options.create_general_chat,
-            ))
+            .execute(CommunityCreateIq::new(&options.name, options.settings))
             .await
             .map_err(GroupError::from)?;
         let mut metadata = GroupMetadata::from(group);
@@ -331,7 +342,9 @@ impl<'a> Community<'a> {
                 .map(GroupParticipantOptions::new)
                 .collect(),
         );
-        create_options.linked_parent = Some(options.parent_jid);
+        create_options.kind = GroupCreationKind::Subgroup {
+            parent: options.parent_jid,
+        };
         create_options.hidden_group = options.visibility == SubgroupVisibility::Hidden;
         let metadata = self
             .client
@@ -817,9 +830,21 @@ fn parse_subgroup_node(node: &serde_json::Value, is_default: bool) -> Option<Com
         participant_count,
         creation,
         owner,
-        is_default_sub_group: is_default,
-        is_general_chat: is_general_from_props,
-        is_hidden_group,
+        // The default announcement subgroup and the general chat are
+        // distinct roles; a node claiming both reads as the default,
+        // matching the hierarchy normalization precedence.
+        kind: if is_default {
+            SubgroupKind::Announcement
+        } else if is_general_from_props {
+            SubgroupKind::General
+        } else {
+            SubgroupKind::Regular
+        },
+        visibility: if is_hidden_group {
+            SubgroupVisibility::Hidden
+        } else {
+            SubgroupVisibility::Visible
+        },
     })
 }
 
@@ -993,9 +1018,9 @@ mod tests {
                 for general in [false, true] {
                     let (client, transport) = crate::test_utils::create_iq_test_client().await;
                     let mut options = CreateCommunityOptions::new("Fictitious community").unwrap();
-                    options.closed = closed;
-                    options.allow_non_admin_sub_group_creation = allow;
-                    options.create_general_chat = general;
+                    options.settings.closed = closed;
+                    options.settings.allow_non_admin_sub_group_creation = allow;
+                    options.settings.create_general_chat = general;
                     let task = {
                         let client = client.clone();
                         tokio::spawn(async move { client.community().create(options).await })
@@ -1076,9 +1101,9 @@ mod tests {
     #[test]
     fn community_options_validate_and_preserve_defaults() {
         let options = CreateCommunityOptions::new("Fictitious community").unwrap();
-        assert!(options.closed);
-        assert!(!options.allow_non_admin_sub_group_creation);
-        assert!(options.create_general_chat);
+        assert!(options.settings.closed);
+        assert!(!options.settings.allow_non_admin_sub_group_creation);
+        assert!(options.settings.create_general_chat);
         assert!(options.description.is_none());
         assert!(CreateCommunityOptions::new("a".repeat(101)).is_err());
         assert!(GroupDescription::new("a".repeat(2049)).is_err());
@@ -1480,9 +1505,9 @@ mod tests {
         assert_eq!(subgroup.creation, Some(1_700_000_012));
         assert_eq!(subgroup.participant_count, Some(42));
         assert_eq!(subgroup.owner, Some("100000000000002@lid".parse().unwrap()));
-        assert!(subgroup.is_general_chat);
-        assert!(subgroup.is_hidden_group);
-        assert!(!subgroup.is_default_sub_group);
+        assert_eq!(subgroup.kind, SubgroupKind::General);
+        assert_eq!(subgroup.visibility, SubgroupVisibility::Hidden);
+        assert!(!subgroup.is_default_sub_group());
     }
 
     #[test]
@@ -1501,9 +1526,9 @@ mod tests {
             subgroup.owner,
             Some("15550000003@s.whatsapp.net".parse().unwrap())
         );
-        assert!(!subgroup.is_general_chat);
-        assert!(!subgroup.is_hidden_group);
-        assert!(subgroup.is_default_sub_group);
+        assert!(!subgroup.is_general_chat());
+        assert_eq!(subgroup.visibility, SubgroupVisibility::Visible);
+        assert_eq!(subgroup.kind, SubgroupKind::Announcement);
     }
 
     #[test]
@@ -1515,7 +1540,7 @@ mod tests {
         });
 
         let subgroup = parse_subgroup_node(&node, false).expect("valid subgroup");
-        assert!(subgroup.is_hidden_group);
+        assert_eq!(subgroup.visibility, SubgroupVisibility::Hidden);
     }
 
     async fn answer_mex(
@@ -1656,7 +1681,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(only_default.len(), 1);
-        assert!(only_default[0].is_default_sub_group);
+        assert!(only_default[0].is_default_sub_group());
         assert_eq!(
             only_default[0].id,
             "120363000000000002@g.us".parse::<Jid>().unwrap()
@@ -1673,8 +1698,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(parsed.len(), 2);
-        assert!(parsed[0].is_default_sub_group);
-        assert!(!parsed[1].is_default_sub_group);
+        assert!(parsed[0].is_default_sub_group());
+        assert!(!parsed[1].is_default_sub_group());
         assert_eq!(
             parsed[1].id,
             "120363000000000003@g.us".parse::<Jid>().unwrap()

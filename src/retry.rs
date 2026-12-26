@@ -13136,7 +13136,7 @@ pub(crate) mod tests {
         ab_cache.begin_generation(1).await;
         ab_cache
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (
                         abprops::web::GROUP_HISTORY_SEND_DEFAULT_ON.code,
@@ -14178,7 +14178,7 @@ pub(crate) mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::PQ_KEYS_UPLOAD.code, "1".into()),
                     (web::PQ_1ON1_MESSAGE_ENABLED.code, "1".into()),

@@ -6,9 +6,7 @@
 //! let _ = CreateCommunityOptions {
 //!     name: GroupSubject::new("Fictitious community").unwrap(),
 //!     description: None,
-//!     closed: false,
-//!     allow_non_admin_sub_group_creation: false,
-//!     create_general_chat: true,
+//!     settings: whatsapp_rust::CommunityCreateSettings::default(),
 //! };
 //! ```
 //! Failures also permit future fields:
@@ -33,9 +31,9 @@ use whatsapp_rust::{
 pub fn options() -> Result<CreateCommunityOptions, Box<dyn std::error::Error>> {
     let mut options = CreateCommunityOptions::new("Fictitious community")?
         .with_description(GroupDescription::new("Requested description")?);
-    options.closed = true;
-    options.allow_non_admin_sub_group_creation = true;
-    options.create_general_chat = false;
+    options.settings.closed = true;
+    options.settings.allow_non_admin_sub_group_creation = true;
+    options.settings.create_general_chat = false;
     Ok(options)
 }
 
@@ -93,8 +91,8 @@ mod tests {
     #[test]
     fn validated_construction_and_defaults() {
         let defaults = CreateCommunityOptions::new("Fictitious community").unwrap();
-        assert!(defaults.create_general_chat);
-        assert!(defaults.closed);
+        assert!(defaults.settings.create_general_chat);
+        assert!(defaults.settings.closed);
         assert!(defaults.description.is_none());
         assert!(CreateCommunityOptions::new("a".repeat(101)).is_err());
         assert!(GroupDescription::new("a".repeat(2049)).is_err());

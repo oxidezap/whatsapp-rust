@@ -166,21 +166,35 @@ impl From<StackError> for RelayDisconnectReason {
 /// touches a socket, a clock or a task. That is what makes the retransmission timers of both DTLS
 /// and SCTP the driver's business rather than a library thread's, and what would let the whole
 /// stack move to the runtime-agnostic core later.
+/// Which end of the relay flow this stack is. The dialling end drives both
+/// handshakes -- DTLS first, then the SCTP association inside it; the
+/// accepting end has both handed to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayRole {
+    Initiator,
+    Acceptor,
+}
+
+/// Media-stack lifecycle. `Open` is what `Connected` means to the caller;
+/// `Stopped` ignores later input rather than re-reporting it, and is
+/// reachable from either earlier phase.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayPhase {
+    Handshaking,
+    Open,
+    Stopped,
+}
+
 struct RelayStack {
     remote: SocketAddr,
     dtls: DtlsEndpoint,
     sctp: SctpEndpoint,
-    /// Set on the dialling end. The client drives both handshakes -- DTLS first, then the SCTP
-    /// association inside it; the accepting end has both handed to it.
-    initiator: bool,
+    role: RelayRole,
     /// `None` until the association exists. SCTP only ever runs inside the secure channel.
     assoc: Option<(AssociationHandle, Association)>,
-    /// Set once the media stream is open, which is what `Connected` means to the caller.
-    open: bool,
+    phase: RelayPhase,
     /// Reassembled inbound messages, drained by the driver into relay events.
     inbound: VecDeque<Bytes>,
-    /// Set once the stack has stopped, so later input is ignored rather than re-reported.
-    stopped: bool,
 }
 
 impl RelayStack {
@@ -199,7 +213,7 @@ impl RelayStack {
             Arc::new(EndpointConfig::new()),
             None,
         );
-        Ok(Self::new(remote, dtls, sctp, true))
+        Ok(Self::new(remote, dtls, sctp, RelayRole::Initiator))
     }
 
     /// The accepting half, which the loopback relay in this module's tests runs. Only the roles
@@ -216,25 +230,28 @@ impl RelayStack {
                 sctp_transport_config(),
             ))),
         );
-        Ok(Self::new(remote, dtls, sctp, false))
+        Ok(Self::new(remote, dtls, sctp, RelayRole::Acceptor))
     }
 
-    fn new(remote: SocketAddr, dtls: DtlsEndpoint, sctp: SctpEndpoint, initiator: bool) -> Self {
+    fn new(remote: SocketAddr, dtls: DtlsEndpoint, sctp: SctpEndpoint, role: RelayRole) -> Self {
         Self {
             remote,
             dtls,
             sctp,
-            initiator,
+            role,
             assoc: None,
-            open: false,
+            phase: RelayPhase::Handshaking,
             inbound: VecDeque::new(),
-            stopped: false,
         }
     }
 
     /// Whether the media channel is open for traffic.
     fn is_open(&self) -> bool {
-        self.open
+        self.phase == RelayPhase::Open
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.phase == RelayPhase::Stopped
     }
 
     /// Whether media written to the open channel is still waiting for the relay to acknowledge it.
@@ -242,7 +259,7 @@ impl RelayStack {
     /// what is already in flight, so media still queued behind the congestion window would never
     /// leave.
     fn has_unacked_media(&mut self) -> bool {
-        self.open
+        self.is_open()
             && self.assoc.as_mut().is_some_and(|(_, assoc)| {
                 assoc
                     .stream(MEDIA_STREAM_ID)
@@ -253,7 +270,7 @@ impl RelayStack {
 
     /// Feed one datagram off the relay socket.
     fn handle_datagram(&mut self, now: Instant, data: &[u8]) -> Result<(), StackError> {
-        if self.stopped {
+        if self.is_stopped() {
             return Ok(());
         }
         let events = match self.dtls.read(now, self.remote, None, BytesMut::from(data)) {
@@ -265,11 +282,11 @@ impl RelayStack {
             // ones it needs, so a failure there is the handshake failing and there is nothing to
             // wait for.
             Err(rtc_shared::error::Error::ErrAlertFatalOrClose) => {
-                self.stopped = true;
+                self.phase = RelayPhase::Stopped;
                 return Err(StackError::PeerClosed("alert".to_owned()));
             }
             Err(e) if self.assoc.is_none() => {
-                self.stopped = true;
+                self.phase = RelayPhase::Stopped;
                 return Err(StackError::Failed(format!("dtls handshake: {e}")));
             }
             Err(e) => {
@@ -280,15 +297,14 @@ impl RelayStack {
 
         for event in events {
             match event {
-                DtlsEndpointEvent::HandshakeComplete if self.initiator => {
+                DtlsEndpointEvent::HandshakeComplete if self.role == RelayRole::Initiator => {
                     self.start_association(now)?;
                 }
                 DtlsEndpointEvent::ApplicationData(sctp_packet) => {
                     self.feed_association(now, sctp_packet.freeze());
                 }
                 DtlsEndpointEvent::PeerClosed => {
-                    self.stopped = true;
-                    self.open = false;
+                    self.phase = RelayPhase::Stopped;
                     return Err(StackError::PeerClosed("close_notify".to_owned()));
                 }
                 // The event set is non-exhaustive by design, and a variant this transport has never
@@ -301,7 +317,7 @@ impl RelayStack {
 
     /// Queue one media message. Fails only if the channel is not (or no longer) open.
     fn write_media(&mut self, now: Instant, data: &Bytes) -> Result<(), StackError> {
-        if !self.open {
+        if !self.is_open() {
             return Err(StackError::Failed("media channel is not open".to_owned()));
         }
         let Some((_, assoc)) = self.assoc.as_mut() else {
@@ -366,9 +382,8 @@ impl RelayStack {
             dtls,
             sctp,
             assoc,
-            open,
+            phase,
             inbound,
-            stopped,
             ..
         } = self;
         let Some((handle, association)) = assoc.as_mut() else {
@@ -396,11 +411,11 @@ impl RelayStack {
             }
         }
 
-        if connected {
+        if connected && *phase != RelayPhase::Stopped {
             open_media_stream(association)?;
-            *open = true;
+            *phase = RelayPhase::Open;
         }
-        if readable && *open {
+        if readable && *phase == RelayPhase::Open {
             drain_media_stream(association, inbound);
         }
 
@@ -419,8 +434,7 @@ impl RelayStack {
         }
 
         if let Some(e) = ended {
-            *stopped = true;
-            *open = false;
+            *phase = RelayPhase::Stopped;
             return Err(e);
         }
         Ok(())
@@ -444,7 +458,7 @@ impl RelayStack {
     /// deadline still pending inside it (SCTP's shutdown timer after [`Self::close`]) would never
     /// clear, and a driver waiting out a held goodbye would wake on it in a busy loop.
     fn poll_timeout(&self) -> Option<Instant> {
-        if self.stopped {
+        if self.is_stopped() {
             return None;
         }
         let dtls = self.dtls.poll_timeout(&self.remote);
@@ -458,13 +472,13 @@ impl RelayStack {
 
     /// Advance both state machines to `now`, firing whichever timers are due.
     fn handle_timeout(&mut self, now: Instant) -> Result<(), StackError> {
-        if self.stopped {
+        if self.is_stopped() {
             return Ok(());
         }
         // A DTLS timeout error means the handshake ran out of retransmissions, which nothing later
         // recovers from.
         if let Err(e) = self.dtls.handle_timeout(self.remote, now) {
-            self.stopped = true;
+            self.phase = RelayPhase::Stopped;
             return Err(StackError::Failed(format!("dtls handshake timeout: {e}")));
         }
         if let Some((_, assoc)) = self.assoc.as_mut() {
@@ -493,11 +507,10 @@ impl RelayStack {
     /// on its own consent-freshness timer, and a teardown that waits on a peer that may already be
     /// gone is a teardown that hangs.
     fn close(&mut self, now: Instant) {
-        if self.stopped {
+        if self.is_stopped() {
             return;
         }
-        self.stopped = true;
-        self.open = false;
+        self.phase = RelayPhase::Stopped;
         if let Some((_, assoc)) = self.assoc.as_mut() {
             let _ = assoc.shutdown();
         }

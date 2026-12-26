@@ -125,7 +125,7 @@ mod tests {
             record,
             &keys,
             key_id,
-            true, // validate MACs
+            crate::MacValidation::Enabled, // validate MACs
         )
         .expect("roundtrip decode should succeed");
 

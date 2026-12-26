@@ -1080,6 +1080,36 @@ fn same_media_host(left: &str, right: &str) -> bool {
     matches!((parse(left), parse(right)), (Some(left), Some(right)) if left == right)
 }
 
+/// Which SHA-256 checks a decrypt stream maintains while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MediaHashChecks {
+    None,
+    Encrypted,
+    Plaintext,
+    Both,
+}
+
+impl MediaHashChecks {
+    /// The checks needed for the expected hashes a caller will verify.
+    pub fn for_expected(encrypted: Option<&[u8]>, plaintext: Option<&[u8]>) -> Self {
+        match (encrypted.is_some(), plaintext.is_some()) {
+            (true, true) => Self::Both,
+            (true, false) => Self::Encrypted,
+            (false, true) => Self::Plaintext,
+            (false, false) => Self::None,
+        }
+    }
+
+    fn checks_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted | Self::Both)
+    }
+
+    fn checks_plaintext(self) -> bool {
+        matches!(self, Self::Plaintext | Self::Both)
+    }
+}
+
 /// Incremental authenticated media decryption for callers that schedule their own I/O.
 #[doc(hidden)]
 pub struct MediaDecryptStream {
@@ -1096,8 +1126,7 @@ impl MediaDecryptStream {
     pub fn new(
         media_key: &[u8],
         app_info: MediaType,
-        check_encrypted: bool,
-        check_plaintext: bool,
+        hash_checks: MediaHashChecks,
     ) -> Result<Self, MediaDecryptionError> {
         use aes::cipher::{KeyInit, KeyIvInit};
         use sha2::Digest;
@@ -1107,8 +1136,8 @@ impl MediaDecryptStream {
             .map_err(|_| MediaDecryptionError::HmacInit)?;
         hmac.update(keys.iv.as_bytes());
         Ok(Self {
-            encrypted_hasher: check_encrypted.then(Sha256::new),
-            plaintext_hasher: check_plaintext.then(Sha256::new),
+            encrypted_hasher: hash_checks.checks_encrypted().then(Sha256::new),
+            plaintext_hasher: hash_checks.checks_plaintext().then(Sha256::new),
             hmac,
             cbc: cbc::Decryptor::new(
                 &keys.cipher_key.into_bytes().into(),
@@ -1546,8 +1575,7 @@ impl DownloadUtils {
         let mut stream = MediaDecryptStream::new(
             media_key,
             app_info,
-            expected_enc_sha256.is_some(),
-            expected_sha256.is_some(),
+            MediaHashChecks::for_expected(expected_enc_sha256, expected_sha256),
         )?;
         loop {
             let n = reader.read(stream.input())?;
@@ -2519,8 +2547,7 @@ mod tests {
             let mut stream = MediaDecryptStream::new(
                 encrypted.media_key.as_bytes(),
                 MediaType::Image,
-                true,
-                true,
+                MediaHashChecks::Both,
             )
             .unwrap();
             for chunk in ciphertext.chunks(5003) {

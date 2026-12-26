@@ -451,10 +451,10 @@ pub fn generate(wa_version: &str) -> Result<String> {
             let super_admin = p["isSuperAdmin"]
                 .as_bool()
                 .context("missing participant super-admin")?;
-            compare(&mut out, "participant.is_admin", &admin.to_string(), name);
+            compare(&mut out, "participant.is_admin()", &admin.to_string(), name);
             compare(
                 &mut out,
-                "participant.is_super_admin",
+                "participant.is_super_admin()",
                 &super_admin.to_string(),
                 name,
             );

@@ -189,7 +189,11 @@ impl GroupNotification {
             participant_country_code: parsed.author_username_country_code,
             timestamp: u64::try_from(parsed.timestamp)
                 .map_err(|_| GroupParseError::NumericRange("t"))?,
-            is_lid_addressing_mode: parsed.is_lid_addressing_mode,
+            addressing_mode: if parsed.is_lid_addressing_mode {
+                crate::types::message::AddressingMode::Lid
+            } else {
+                crate::types::message::AddressingMode::Pn
+            },
             has_incomplete_participant_information: parsed.has_incomplete_participant_information,
             actions,
         })

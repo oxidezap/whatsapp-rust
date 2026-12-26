@@ -190,10 +190,7 @@ async fn handle_signal_only(
                         call.action.call_creator(),
                         call.action.call_id(),
                         pending_offers::stale_offer_enc_bytes(nr),
-                        pending_offers::stale_notice_outcome(
-                            call.call_ended,
-                            call.terminate_reason.as_deref(),
-                        ),
+                        pending_offers::stale_notice_outcome(&call.offer_state),
                     )
                     .is_some_and(|key| !client.pending_call_offers.claim_stale_offer_notice(key));
                 // The call is dead. Don't ack or ring it; surface a non-ringing outcome so a
@@ -203,15 +200,15 @@ async fn handle_signal_only(
                 if !duplicate && let Some(timestamp) = call.timestamp {
                     let from = call.from.clone();
                     let call_id = call.action.call_id().to_string();
-                    let event = match elsewhere_outcome(call.terminate_reason.as_deref()) {
-                        Some(outcome) if call.call_ended => Event::CallEndedElsewhere(
+                    let event = match elsewhere_outcome(call.terminate_reason()) {
+                        Some(outcome) if call.is_call_ended() => Event::CallEndedElsewhere(
                             CallEndedElsewhere::new(from, call_id, timestamp, outcome),
                         ),
                         _ => Event::MissedCall(MissedCall::new(
                             from,
                             call_id,
                             timestamp,
-                            if call.call_ended {
+                            if call.is_call_ended() {
                                 MissedReason::Ended
                             } else {
                                 MissedReason::Offline
@@ -1266,7 +1263,7 @@ mod tests {
             Jid::new("GROUP-CALL", Server::Call),
             creator.clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let update = GroupCallUpdate::builder()
             .call_id("GROUP-CALL".to_string())
@@ -1453,7 +1450,7 @@ mod tests {
             Jid::new("GROUP-CALL", Server::Call),
             creator.clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let mut peer = GroupCallParticipant::new(
             participant.clone(),
@@ -1523,7 +1520,7 @@ mod tests {
         assert!(
             registry
                 .snapshot("GROUP-CALL")
-                .is_some_and(|session| session.is_video),
+                .is_some_and(|session| session.is_video()),
             "participant signaling must not tear down the local group video plane"
         );
         assert!(
@@ -1609,7 +1606,7 @@ mod tests {
             Jid::new("GROUP-CALL", Server::Call),
             creator.clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let mut peer = GroupCallParticipant::new(
             participant.to_non_ad(),
@@ -2948,11 +2945,11 @@ mod tests {
     async fn the_deferred_orientation_goes_to_the_device_that_answered() {
         let client = make_sending_client().await;
         let (_event_rx, generation) = register_native_opus_call(&client, Vec::new());
-        assert!(
-            client
-                .call_registry()
-                .set_is_video("CALL-ID-0001", generation, true)
-        );
+        assert!(client.call_registry().set_media(
+            "CALL-ID-0001",
+            generation,
+            wacore::types::call::CallMedia::Video,
+        ));
         assert!(
             client
                 .call_registry()
@@ -3224,7 +3221,7 @@ mod tests {
             fake_caller_lid(),
             fake_caller_lid(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         let generation = registry.insert(session);
         let (event_tx, event_rx) = async_channel::unbounded::<CallEvent>();
         let (control_tx, _control_rx) = video_control_channel();
@@ -3435,7 +3432,12 @@ mod tests {
                 registry.video_states("CALL-ID-0001", generation),
                 Some((VideoState::Enabled, VideoState::Enabled))
             );
-            assert!(registry.snapshot("CALL-ID-0001").expect("session").is_video);
+            assert!(
+                registry
+                    .snapshot("CALL-ID-0001")
+                    .expect("session")
+                    .is_video()
+            );
             assert!(
                 std::iter::from_fn(|| control_rx.try_recv().ok())
                     .any(|control| control == VideoControl::Enable)
@@ -3618,7 +3620,12 @@ mod tests {
         assert!(event_rx.try_recv().is_err());
         assert_eq!(control_rx.try_recv(), Ok(VideoControl::Disable));
         assert!(control_rx.try_recv().is_err());
-        assert!(!registry.snapshot("CALL-ID-0001").expect("session").is_video);
+        assert!(
+            !registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video()
+        );
         assert!(global_rx.try_recv().is_err());
         assert!(registry.reserve_call_event("CALL-ID-0001").is_some());
     }
@@ -3696,7 +3703,7 @@ mod tests {
             !registry
                 .snapshot("CALL-ID-0001")
                 .expect("replacement")
-                .is_video
+                .is_video()
         );
         assert_eq!(replacement_teardowns.load(Ordering::SeqCst), 0);
         assert!(global_rx.try_recv().is_err());
@@ -3764,7 +3771,10 @@ mod tests {
             "an accept must enable our plane so the peer's video decodes"
         );
         assert!(
-            registry.snapshot("CALL-ID-0001").expect("session").is_video,
+            registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video(),
             "UpgradeAccept marks the call as video"
         );
         assert!(matches!(
@@ -3798,7 +3808,10 @@ mod tests {
         let mut cancelled = false;
         assert!(CallHandler.handle(client, node, &mut cancelled).await);
         assert!(
-            registry.snapshot("CALL-ID-0001").expect("session").is_video,
+            registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video(),
             "peer Stopped must preserve our enabled video direction"
         );
         let ctls: Vec<VideoControl> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
@@ -3846,7 +3859,10 @@ mod tests {
                 "state {state}: a refused upgrade must run the local video teardown"
             );
             assert!(
-                !registry.snapshot("CALL-ID-0001").expect("session").is_video,
+                !registry
+                    .snapshot("CALL-ID-0001")
+                    .expect("session")
+                    .is_video(),
                 "state {state}: a refused upgrade must clear the video flag"
             );
         }
@@ -3889,7 +3905,12 @@ mod tests {
         );
         assert!(cancelled, "a built typed ack suppresses the generic ack");
         assert_eq!(torn.load(Ordering::SeqCst), 1);
-        assert!(!registry.snapshot("CALL-ID-0001").expect("session").is_video);
+        assert!(
+            !registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video()
+        );
     }
 
     #[cfg(feature = "voip-control")]
@@ -3959,7 +3980,12 @@ mod tests {
                 .await
         );
         assert!(cancelled, "the typed ack must suppress the generic ack");
-        assert!(registry.snapshot("CALL-ID-0001").expect("session").is_video);
+        assert!(
+            registry
+                .snapshot("CALL-ID-0001")
+                .expect("session")
+                .is_video()
+        );
         assert!(matches!(
             ev_rx.try_recv(),
             Ok(CallEvent::PeerVideoStateChanged {

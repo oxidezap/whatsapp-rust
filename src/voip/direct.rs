@@ -25,6 +25,23 @@ pub struct DirectCallKeys {
     pub device_identity: Option<Vec<u8>>,
 }
 
+/// How thoroughly an offered identity is learned. A stale offline replay
+/// never rings, so it stays cache-only; anything answerable needs the
+/// durable mapping and its session migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityLearning {
+    CacheOnly,
+    Durable,
+}
+
+/// Whether the offer carried a caller username, which gates learning
+/// behind the phone-number privacy props.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerUsername {
+    Present,
+    Absent,
+}
+
 /// The host owns its live ratchets, key-store transactions, connection and response correlation.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -44,8 +61,8 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         &self,
         lid: &Jid,
         pn: &Jid,
-        cache_only: bool,
-        has_username: bool,
+        learning: IdentityLearning,
+        username: CallerUsername,
     ) -> Result<(), CallError>;
     fn is_connected(&self) -> bool;
     fn generate_request_id(&self) -> String;

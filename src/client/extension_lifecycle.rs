@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -167,16 +169,42 @@ pub trait ClientLifecycle: wacore::sync_marker::MaybeSendSync {
     }
 }
 
+/// Registration lifecycle: terminal is signaled once, and shutdown
+/// completion is reachable only through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistrationPhase {
+    Running,
+    Terminal,
+    ShutdownComplete,
+}
+
+impl RegistrationPhase {
+    fn from_word(word: u8) -> Self {
+        match word {
+            1 => Self::Terminal,
+            2 => Self::ShutdownComplete,
+            _ => Self::Running,
+        }
+    }
+
+    fn word(self) -> u8 {
+        match self {
+            Self::Running => 0,
+            Self::Terminal => 1,
+            Self::ShutdownComplete => 2,
+        }
+    }
+}
+
 pub(super) struct LifecycleRegistration {
     handler: Arc<dyn ClientLifecycle>,
     runtime: Arc<dyn Runtime>,
     ready_publication: std::sync::Mutex<()>,
     scopes: std::sync::Mutex<ScopeRegistry>,
     callback_queue: std::sync::Mutex<CallbackQueue>,
-    shutdown_complete: AtomicBool,
+    phase: AtomicU8,
     shutdown_notifier: ShutdownNotifier,
     callback_timeout: Duration,
-    terminal: AtomicBool,
     construction_transition: std::sync::Mutex<()>,
     construction_state: AtomicU8,
     construction_notifier: ShutdownNotifier,
@@ -321,14 +349,25 @@ impl LifecycleRegistration {
             ready_publication: std::sync::Mutex::new(()),
             scopes: std::sync::Mutex::new(ScopeRegistry::default()),
             callback_queue: std::sync::Mutex::new(CallbackQueue::default()),
-            shutdown_complete: AtomicBool::new(false),
+            phase: AtomicU8::new(RegistrationPhase::Running.word()),
             shutdown_notifier: ShutdownNotifier::new(),
             callback_timeout,
-            terminal: AtomicBool::new(false),
             construction_transition: std::sync::Mutex::new(()),
             construction_state: AtomicU8::new(CONSTRUCTION_INSTALLING),
             construction_notifier: ShutdownNotifier::new(),
         }
+    }
+
+    fn phase(&self) -> RegistrationPhase {
+        RegistrationPhase::from_word(self.phase.load(Ordering::Acquire))
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.phase() != RegistrationPhase::Running
+    }
+
+    fn is_shutdown_complete(&self) -> bool {
+        self.phase() == RegistrationPhase::ShutdownComplete
     }
 
     pub(super) async fn install(&self, client: Weak<Client>) -> Result<(), LifecycleError> {
@@ -381,7 +420,7 @@ impl LifecycleRegistration {
             .construction_transition
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.terminal.load(Ordering::Acquire) {
+        if self.is_terminal() {
             self.reject_construction();
             return false;
         }
@@ -408,13 +447,13 @@ impl LifecycleRegistration {
     pub(super) async fn wait_until_active(&self) -> bool {
         let activated = self.construction_notifier.subscribe();
         match self.construction_state.load(Ordering::Acquire) {
-            CONSTRUCTION_ACTIVE => return !self.terminal.load(Ordering::Acquire),
+            CONSTRUCTION_ACTIVE => return !self.is_terminal(),
             CONSTRUCTION_REJECTED => return false,
             _ => {}
         }
         wait_for_shutdown(&activated).await;
         self.construction_state.load(Ordering::Acquire) == CONSTRUCTION_ACTIVE
-            && !self.terminal.load(Ordering::Acquire)
+            && !self.is_terminal()
     }
 
     pub(super) fn begin_scope_if_current(
@@ -422,13 +461,13 @@ impl LifecycleRegistration {
         generation: u64,
         is_current: impl FnOnce() -> bool,
     ) -> bool {
-        if self.terminal.load(Ordering::Acquire) {
+        if self.is_terminal() {
             return false;
         }
 
         let scope = ConnectionScope::new(generation);
         let mut scopes = self.scopes();
-        if self.terminal.load(Ordering::Acquire) || !is_current() {
+        if self.is_terminal() || !is_current() {
             return false;
         }
         let replaced = scopes.active.replace(scope);
@@ -444,7 +483,7 @@ impl LifecycleRegistration {
     }
 
     pub(super) async fn ready(self: &Arc<Self>, generation: u64) -> bool {
-        if self.terminal.load(Ordering::Acquire) {
+        if self.is_terminal() {
             return false;
         }
         let (done_tx, done_rx) = async_channel::bounded(1);
@@ -476,7 +515,7 @@ impl LifecycleRegistration {
 
     pub(super) fn publish_ready(&self, generation: u64, publish: impl FnOnce()) -> bool {
         let _publication = self.ready_publication();
-        if self.terminal.load(Ordering::Acquire) {
+        if self.is_terminal() {
             return false;
         }
         let Some(scope) = self.scope_for(generation) else {
@@ -554,12 +593,12 @@ impl LifecycleRegistration {
     pub(super) async fn shutdown(self: &Arc<Self>) {
         self.request_shutdown();
 
-        if self.shutdown_complete.load(Ordering::Acquire) || callback_context_active(self) {
+        if self.is_shutdown_complete() || callback_context_active(self) {
             return;
         }
 
         let completed = self.shutdown_notifier.subscribe();
-        if self.shutdown_complete.load(Ordering::Acquire) {
+        if self.is_shutdown_complete() {
             return;
         }
         wait_for_shutdown(&completed).await;
@@ -587,7 +626,14 @@ impl LifecycleRegistration {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.reject_construction();
-            !self.terminal.swap(true, Ordering::AcqRel)
+            self.phase
+                .compare_exchange(
+                    RegistrationPhase::Running.word(),
+                    RegistrationPhase::Terminal.word(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
         };
         if ready_publication_active(self) {
             self.cancel_all_scopes()
@@ -608,7 +654,7 @@ impl LifecycleRegistration {
     fn enqueue_callback(self: &Arc<Self>, callback: LifecycleCallback) {
         let (should_spawn, dropped) = {
             let mut queue = self.callback_queue();
-            if queue.shutdown != QueueShutdown::Open || self.terminal.load(Ordering::Acquire) {
+            if queue.shutdown != QueueShutdown::Open || self.is_terminal() {
                 (false, vec![callback])
             } else {
                 let dropped = queue.push_with_pressure_policy(callback);
@@ -661,7 +707,10 @@ impl LifecycleRegistration {
                 LifecycleCallback::Shutdown => {
                     self.run_callback("shutdown", |handler| handler.shutdown())
                         .await;
-                    self.shutdown_complete.store(true, Ordering::Release);
+                    self.phase.store(
+                        RegistrationPhase::ShutdownComplete.word(),
+                        Ordering::Release,
+                    );
                     self.shutdown_notifier.notify();
                 }
             }
@@ -1363,7 +1412,7 @@ mod tests {
             registration.construction_state.load(Ordering::Acquire),
             CONSTRUCTION_ACTIVE
         );
-        assert!(registration.terminal.load(Ordering::Acquire));
+        assert!(registration.is_terminal());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2134,7 +2183,7 @@ mod tests {
         // the `scopes` lock the blocked close callback is holding. Once it is set,
         // shutdown provably cannot get past that lock until `release` is waited.
         crate::test_utils::poll_until("shutdown to reach the scope registry", || {
-            registration.terminal.load(Ordering::Acquire)
+            registration.is_terminal()
         })
         .await;
         assert!(!shutdown.is_finished());

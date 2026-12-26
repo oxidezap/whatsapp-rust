@@ -392,7 +392,7 @@ mod tests {
                 "critical_block",
                 wacore::appstate::hash::HashState {
                     version: 7,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )

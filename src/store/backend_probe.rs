@@ -120,8 +120,8 @@ macro_rules! forward_domains {
                 fn has_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<bool>;
                 fn has_signal_state_for_user<'s, 'a>(this: &'s Self, user: &'a str) -> Result<bool>;
                 fn get_signal_addresses_for_user<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Vec<Arc<str>>>;
-                fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: bool) -> Result<()>;
-                fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: bool) -> Result<()>;
+                fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: PreKeyUploadState) -> Result<()>;
+                fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: PreKeyUploadState) -> Result<()>;
                 fn load_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<Bytes>>;
                 fn load_prekeys_batch<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<Vec<(u32, Bytes)>>;
                 fn mark_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
@@ -141,7 +141,7 @@ macro_rules! forward_domains {
                 fn load_kyber_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<KyberPreKeyRow>>;
                 fn mark_kyber_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
                 fn remove_kyber_prekeys<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
-                fn load_latest_kyber_last_resort<'s>(this: &'s Self, uploaded: bool) -> Result<Option<KyberPreKeyRow>>;
+                fn load_latest_kyber_last_resort<'s>(this: &'s Self, uploaded: PreKeyUploadState) -> Result<Option<KyberPreKeyRow>>;
                 fn reserve_kyber_prekey_ids<'s>(this: &'s Self, count: u32) -> Result<u32>;
                 fn load_kyber_set_plan<'s>(this: &'s Self) -> Result<Option<wacore::store::traits::KyberSetPlan>>;
                 fn set_kyber_set_plan<'s>(this: &'s Self, plan: Option<wacore::store::traits::KyberSetPlan>) -> Result<()>;

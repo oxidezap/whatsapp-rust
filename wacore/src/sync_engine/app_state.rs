@@ -88,10 +88,35 @@ pub enum ReservationWait {
     TryOnce,
 }
 
+/// Whether a batched sync applies incrementally or stands each collection
+/// down and rebuilds it from a snapshot replay.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BatchedSyncMode {
+    #[default]
+    Incremental,
+    Rebuild,
+}
+
+impl BatchedSyncMode {
+    #[inline]
+    pub fn is_rebuild(self) -> bool {
+        matches!(self, Self::Rebuild)
+    }
+}
+
+/// Whether a batched sync waits out the current holder before reserving, or
+/// lets the reservation policy decide (bootstrap waits, background skips).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SyncHolderWait {
+    #[default]
+    Policy,
+    WaitForHolder,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BatchedSyncRequest {
-    pub rebuild: bool,
-    pub wait_for_holder: bool,
+    pub mode: BatchedSyncMode,
+    pub holder_wait: SyncHolderWait,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

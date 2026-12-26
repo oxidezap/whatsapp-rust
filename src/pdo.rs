@@ -522,17 +522,32 @@ async fn wait_on_demand_send_settled(
 
 /// The unrequested snapshot recoveries waiting behind the one being applied;
 /// why is on `SnapshotRecoveryState::unrequested`.
+/// Whether a drainer task is applying replies, and whether a reply was
+/// refused since it started. Overflow only exists while running: the
+/// drainer's exit consumes it to sync the collections again, and an
+/// abandoned drainer clears it with the queue.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RecoveryDrainer {
+    #[default]
+    Idle,
+    Running(RecoveryOverflow),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryOverflow {
+    Clean,
+    /// A reply was refused, so the collections it may have been for are
+    /// synced again once the drainer finishes.
+    Refused,
+}
+
 #[derive(Default)]
 pub(crate) struct UnrequestedRecoveryQueue {
-    /// Whether a drainer task is applying replies.
-    running: bool,
-    /// The replies that arrived while it was, in arrival order.
+    drainer: RecoveryDrainer,
+    /// The replies that arrived while it was running, in arrival order.
     queued: std::collections::VecDeque<QueuedRecoveryReply>,
     /// The wire bytes `queued` holds.
     queued_bytes: u64,
-    /// Whether a reply was refused since the drainer last finished, so the
-    /// collections it may have been for are synced again once it does.
-    overflowed: bool,
 }
 
 /// The unrequested recovery drainer's exit when it dies before its end.
@@ -2082,8 +2097,8 @@ impl Client {
                 compressed,
                 request_id: request_id.to_string(),
             };
-            if !queue.running {
-                queue.running = true;
+            if queue.drainer == RecoveryDrainer::Idle {
+                queue.drainer = RecoveryDrainer::Running(RecoveryOverflow::Clean);
                 let first = reply();
                 drop(queue);
                 // The exit guard exists before the task does, so a task dropped
@@ -2107,7 +2122,7 @@ impl Client {
                 // keeps that from losing a collection is `overflowed`: once the
                 // queue drains, every collection a recovery can be for is synced
                 // again, and one still stuck asks the primary again.
-                queue.overflowed = true;
+                queue.drainer = RecoveryDrainer::Running(RecoveryOverflow::Refused);
                 Some((queue.queued.len(), queue.queued_bytes))
             }
         };
@@ -2146,8 +2161,10 @@ impl Client {
                     // so a reply arriving now either was queued before this
                     // or starts a drainer of its own after it.
                     None => {
-                        queue.running = false;
-                        Err(std::mem::take(&mut queue.overflowed))
+                        let overflowed =
+                            queue.drainer == RecoveryDrainer::Running(RecoveryOverflow::Refused);
+                        queue.drainer = RecoveryDrainer::Idle;
+                        Err(overflowed)
                     }
                 }
             };
@@ -2171,8 +2188,7 @@ impl Client {
                 .unrequested
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            queue.running = false;
-            queue.overflowed = false;
+            queue.drainer = RecoveryDrainer::Idle;
             queue.queued_bytes = 0;
             std::mem::take(&mut queue.queued).len()
         };
@@ -4848,7 +4864,10 @@ mod tests {
             // registry default would coalesce the second call instead.
             client
                 .ab_props()
-                .apply_props(false, [(3882, "0".into())].into_iter())
+                .apply_props(
+                    wacore::store::ab_props::PropsUpdate::Full,
+                    [(3882, "0".into())].into_iter(),
+                )
                 .await;
             let first = client
                 .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
@@ -5689,8 +5708,8 @@ mod tests {
                     wacore::appstate::hash::HashState {
                         version,
                         hash: [0x11; 128],
-                        bootstrapped: true,
-                        mac_mismatch_fatal: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
+                        mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
                         ..Default::default()
                     },
                 )
@@ -5870,12 +5889,13 @@ mod tests {
         async fn wait_for_recoveries(client: &Arc<Client>) {
             crate::test_utils::poll_until("every recovery reply to finish", || {
                 Arc::strong_count(&client.snapshot_recovery().lock) == 1
-                    && !client
+                    && client
                         .snapshot_recovery()
                         .unrequested
                         .lock()
                         .unwrap()
-                        .running
+                        .drainer
+                        == super::super::RecoveryDrainer::Idle
             })
             .await;
         }
@@ -5920,7 +5940,7 @@ mod tests {
             let state = regular_low_state(&client).await;
             assert_eq!(state.version, 8, "the primary's version replaces ours");
             assert_eq!(state.hash, [0x5A; 128], "and so does its ltHash");
-            assert!(!state.mac_mismatch_fatal);
+            assert!(!state.mac_trust.is_mismatch_fatal());
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
                 Some(vec![0x5A; 32]),
@@ -6183,13 +6203,14 @@ mod tests {
                 queued.collection_snapshot.as_ref().unwrap().len() as u64,
                 "and holds none of its bytes"
             );
-            assert!(
+            assert_eq!(
                 client
                     .snapshot_recovery()
                     .unrequested
                     .lock()
                     .unwrap()
-                    .overflowed
+                    .drainer,
+                super::super::RecoveryDrainer::Running(super::super::RecoveryOverflow::Refused)
             );
             assert!(
                 !recoverable_collection_reserved(&client),
@@ -6199,13 +6220,14 @@ mod tests {
             drop(held);
             wait_for_recoveries(&client).await;
             assert_eq!(regular_low_state(&client).await.version, 9);
-            assert!(
-                !client
+            assert_eq!(
+                client
                     .snapshot_recovery()
                     .unrequested
                     .lock()
                     .unwrap()
-                    .overflowed
+                    .drainer,
+                super::super::RecoveryDrainer::Idle
             );
             assert_converges_once_connected(&client).await;
         }
@@ -6220,7 +6242,8 @@ mod tests {
             };
             {
                 let mut queue = client.snapshot_recovery().unrequested.lock().unwrap();
-                queue.running = true;
+                queue.drainer =
+                    super::super::RecoveryDrainer::Running(super::super::RecoveryOverflow::Clean);
                 queue.queued.push_back(reply("stranded"));
                 queue.queued_bytes = 16;
             }
@@ -6233,7 +6256,11 @@ mod tests {
             ));
             {
                 let queue = client.snapshot_recovery().unrequested.lock().unwrap();
-                assert!(!queue.running, "a later reply starts a drainer of its own");
+                assert_eq!(
+                    queue.drainer,
+                    super::super::RecoveryDrainer::Idle,
+                    "a later reply starts a drainer of its own"
+                );
                 assert!(queue.queued.is_empty());
                 assert_eq!(queue.queued_bytes, 0);
             }

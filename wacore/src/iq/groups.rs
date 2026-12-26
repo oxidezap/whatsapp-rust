@@ -324,6 +324,10 @@ impl ParticipantType {
     pub fn is_admin(&self) -> bool {
         matches!(self, ParticipantType::Admin | ParticipantType::SuperAdmin)
     }
+
+    pub fn is_super_admin(&self) -> bool {
+        *self == ParticipantType::SuperAdmin
+    }
 }
 
 impl TryFrom<Option<&str>> for ParticipantType {
@@ -399,6 +403,32 @@ impl GroupParticipantOptions {
 // than `None`, which bon spells only on a member marked `required` (its
 // `Option` shorthand hardcodes a `None` default). `with` restores the
 // bare-value setter that shorthand would otherwise have provided.
+/// Community-only creation settings, carried by
+/// [`GroupCreationKind::Community`] and by the community create IQ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
+#[non_exhaustive]
+pub struct CommunityCreateSettings {
+    /// Whether the community is closed (requires approval to join).
+    pub closed: bool,
+    /// Allow non-admin members to create subgroups.
+    pub allow_non_admin_sub_group_creation: bool,
+    /// Create a general chat subgroup alongside the community.
+    pub create_general_chat: bool,
+}
+
+/// What a group creation creates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroupCreationKind {
+    #[default]
+    Standalone,
+    /// A community (parent group). Emits `<parent/>` in the create stanza.
+    Community(CommunityCreateSettings),
+    /// A subgroup linked to a parent community at creation; the atomic
+    /// alternative to creating then linking.
+    Subgroup { parent: Jid },
+}
+
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(finish_fn = finish)]
 #[non_exhaustive]
@@ -415,25 +445,13 @@ pub struct GroupCreateOptions {
     pub membership_approval_mode: Option<MembershipApprovalMode>,
     #[builder(required, default = Some(0), with = |v: u32| Some(v))]
     pub ephemeral_expiration: Option<u32>,
-    /// Create as a community (parent group). Emits `<parent/>` in the create stanza.
+    /// What is being created: a standalone group, a community, or a subgroup
+    /// linked to a parent community. The community-only settings and the
+    /// linked parent exist only on the variants that use them, so the
+    /// mutually exclusive combinations are unrepresentable.
     #[builder(default)]
-    pub is_parent: bool,
-    /// Whether the community is closed (requires approval to join).
-    /// Only used when `is_parent` is true.
-    #[builder(default)]
-    pub closed: bool,
-    /// Allow non-admin members to create subgroups.
-    /// Only used when `is_parent` is true.
-    #[builder(default)]
-    pub allow_non_admin_sub_group_creation: bool,
-    /// Create a general chat subgroup alongside the community.
-    /// Only used when `is_parent` is true.
-    #[builder(default)]
-    pub create_general_chat: bool,
-    /// Parent community to link this subgroup to. Atomic alternative to
-    /// creating then linking; mutually exclusive with `is_parent`.
-    #[builder(into)]
-    pub linked_parent: Option<Jid>,
+    pub kind: GroupCreationKind,
+
     /// Whether this subgroup is hidden from the community's subgroup list.
     /// Visibility is fixed when the subgroup is created or linked; this is not
     /// a post-creation group property.
@@ -466,11 +484,7 @@ impl GroupCreateOptions {
             member_add_mode: Some(MemberAddMode::AllMemberAdd),
             membership_approval_mode: Some(MembershipApprovalMode::Off),
             ephemeral_expiration: Some(0),
-            is_parent: false,
-            closed: false,
-            allow_non_admin_sub_group_creation: false,
-            create_general_chat: false,
-            linked_parent: None,
+            kind: GroupCreationKind::Standalone,
             hidden_group: false,
             description: None,
         }
@@ -594,41 +608,31 @@ pub fn build_create_group_node(options: &GroupCreateOptions) -> Node {
     }
 
     // `<parent>` (this group IS a community) and `<linked_parent>` (this
-    // group is a subgroup of X) are mutually exclusive. When both are
-    // requested, `linked_parent` wins; it carries an explicit target.
-    debug_assert!(
-        options.linked_parent.is_none() || !options.is_parent,
-        "GroupCreateOptions: linked_parent and is_parent are mutually exclusive"
-    );
-    if let Some(parent_jid) = &options.linked_parent {
-        if options.is_parent {
-            log::warn!(
-                "GroupCreateOptions has both linked_parent={parent_jid} and is_parent=true \
-                 (closed={}, allow_non_admin_sub_group_creation={}, create_general_chat={}); \
-                 dropping parent-only flags",
-                options.closed,
-                options.allow_non_admin_sub_group_creation,
-                options.create_general_chat,
+    // group is a subgroup of X) are mutually exclusive on the wire; the
+    // creation kind makes that structural.
+    match &options.kind {
+        GroupCreationKind::Standalone => {}
+        GroupCreationKind::Subgroup { parent } => {
+            children.push(
+                NodeBuilder::new("linked_parent")
+                    .attr("jid", parent)
+                    .build(),
             );
         }
-        children.push(
-            NodeBuilder::new("linked_parent")
-                .attr("jid", parent_jid)
-                .build(),
-        );
-    } else if options.is_parent {
-        let mut parent_builder = NodeBuilder::new("parent");
-        if options.closed {
-            parent_builder =
-                parent_builder.attr("default_membership_approval_mode", "request_required");
-        }
-        children.push(parent_builder.build());
+        GroupCreationKind::Community(settings) => {
+            let mut parent_builder = NodeBuilder::new("parent");
+            if settings.closed {
+                parent_builder =
+                    parent_builder.attr("default_membership_approval_mode", "request_required");
+            }
+            children.push(parent_builder.build());
 
-        if options.allow_non_admin_sub_group_creation {
-            children.push(NodeBuilder::new("allow_non_admin_sub_group_creation").build());
-        }
-        if options.create_general_chat {
-            children.push(NodeBuilder::new("create_general_chat").build());
+            if settings.allow_non_admin_sub_group_creation {
+                children.push(NodeBuilder::new("allow_non_admin_sub_group_creation").build());
+            }
+            if settings.create_general_chat {
+                children.push(NodeBuilder::new("create_general_chat").build());
+            }
         }
     }
     if options.hidden_group {
@@ -2206,24 +2210,12 @@ fn parse_participating_response(
 #[derive(Debug, Clone)]
 pub struct CommunityCreateIq<'a> {
     subject: &'a GroupSubject,
-    closed: bool,
-    allow_non_admin_sub_group_creation: bool,
-    create_general_chat: bool,
+    settings: CommunityCreateSettings,
 }
 
 impl<'a> CommunityCreateIq<'a> {
-    pub fn new(
-        subject: &'a GroupSubject,
-        closed: bool,
-        allow_non_admin_sub_group_creation: bool,
-        create_general_chat: bool,
-    ) -> Self {
-        Self {
-            subject,
-            closed,
-            allow_non_admin_sub_group_creation,
-            create_general_chat,
-        }
+    pub fn new(subject: &'a GroupSubject, settings: CommunityCreateSettings) -> Self {
+        Self { subject, settings }
     }
 }
 
@@ -2235,9 +2227,14 @@ impl IqSpec for CommunityCreateIq<'_> {
         super::community_create::build_community_create(
             super::community_create::CommunityCreateRequest {
                 any_subject: self.subject.as_str(),
-                has_parent_group_default_membership_approval_mode: self.closed.then_some(()),
-                has_allow_non_admin_sub_group_creation: self.allow_non_admin_sub_group_creation,
-                has_create_general_chat: self.create_general_chat,
+                has_parent_group_default_membership_approval_mode: self
+                    .settings
+                    .closed
+                    .then_some(()),
+                has_allow_non_admin_sub_group_creation: self
+                    .settings
+                    .allow_non_admin_sub_group_creation,
+                has_create_general_chat: self.settings.create_general_chat,
             },
         )
     }
@@ -2246,8 +2243,9 @@ impl IqSpec for CommunityCreateIq<'_> {
         let mut info = parse_create_group_response(response)?;
         if info.parent_group_jid.is_none() {
             info.is_parent_group = true;
-            info.parent_membership_approval_required |= self.closed;
-            info.allow_non_admin_sub_group_creation |= self.allow_non_admin_sub_group_creation;
+            info.parent_membership_approval_required |= self.settings.closed;
+            info.allow_non_admin_sub_group_creation |=
+                self.settings.allow_non_admin_sub_group_creation;
         }
         Ok(info)
     }
@@ -2296,15 +2294,14 @@ impl IqSpec for GroupCreateIq {
 
         // Server may omit `<parent>` from a community-create reply; overlay
         // request flags so metadata hierarchy classifies without a follow-up query.
-        // A `linked_parent` (in request or response) means this is a subgroup,
-        // so don't promote it to parent even if `is_parent` was requested.
-        let is_linked_subgroup =
-            info.parent_group_jid.is_some() || self.options.linked_parent.is_some();
-        if self.options.is_parent && !is_linked_subgroup {
+        // A linked parent in the response means this is a subgroup, so don't
+        // promote it to parent even if a community was requested.
+        if let GroupCreationKind::Community(settings) = &self.options.kind
+            && info.parent_group_jid.is_none()
+        {
             info.is_parent_group = true;
-            info.parent_membership_approval_required |= self.options.closed;
-            info.allow_non_admin_sub_group_creation |=
-                self.options.allow_non_admin_sub_group_creation;
+            info.parent_membership_approval_required |= settings.closed;
+            info.allow_non_admin_sub_group_creation |= settings.allow_non_admin_sub_group_creation;
         }
         info.is_hidden_group |= self.options.hidden_group;
 
@@ -5357,7 +5354,9 @@ mod tests {
 
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let hidden = GroupCreateOptions {
-            linked_parent: Some(parent.clone()),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
             hidden_group: true,
             ..GroupCreateOptions::new("Hidden")
         };
@@ -6505,10 +6504,11 @@ mod tests {
     fn test_build_create_community_node() {
         let options = GroupCreateOptions {
             subject: "My Community".to_string(),
-            is_parent: true,
-            closed: true,
-            allow_non_admin_sub_group_creation: true,
-            create_general_chat: true,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                closed: true,
+                allow_non_admin_sub_group_creation: true,
+                create_general_chat: true,
+            }),
             ..GroupCreateOptions::new("My Community")
         };
 
@@ -6541,7 +6541,7 @@ mod tests {
     fn test_build_create_non_community_omits_parent() {
         let options = GroupCreateOptions {
             subject: "Regular Group".to_string(),
-            is_parent: false,
+            kind: GroupCreationKind::Standalone,
             ..GroupCreateOptions::new("Regular Group")
         };
 
@@ -7270,7 +7270,14 @@ mod tests {
             for closed in [false, true] {
                 for allow in [false, true] {
                     for general in [false, true] {
-                        let spec = CommunityCreateIq::new(&subject, closed, allow, general);
+                        let spec = CommunityCreateIq::new(
+                            &subject,
+                            CommunityCreateSettings {
+                                closed,
+                                allow_non_admin_sub_group_creation: allow,
+                                create_general_chat: general,
+                            },
+                        );
                         let iq = NodeBuilder::new("iq")
                             .children([NodeBuilder::new(tag)
                                 .attr("id", "120363000000000001")
@@ -7296,7 +7303,7 @@ mod tests {
     #[test]
     fn test_community_create_iq_success_keeps_server_parent_options() {
         let subject = GroupSubject::new("Community fixture").unwrap();
-        let spec = CommunityCreateIq::new(&subject, false, false, false);
+        let spec = CommunityCreateIq::new(&subject, CommunityCreateSettings::default());
         let iq = NodeBuilder::new("iq")
             .children([NodeBuilder::new("group")
                 .attr("id", "120363000000000001")
@@ -7318,7 +7325,14 @@ mod tests {
     #[test]
     fn test_community_create_iq_success_keeps_linked_subgroup_identity() {
         let subject = GroupSubject::new("Community fixture").unwrap();
-        let spec = CommunityCreateIq::new(&subject, true, true, true);
+        let spec = CommunityCreateIq::new(
+            &subject,
+            CommunityCreateSettings {
+                closed: true,
+                allow_non_admin_sub_group_creation: true,
+                create_general_chat: true,
+            },
+        );
         let parent = Jid::group("120363000000000001");
         let iq = NodeBuilder::new("iq")
             .children([NodeBuilder::new("group")
@@ -7342,9 +7356,11 @@ mod tests {
     fn test_group_create_iq_overlays_parent_flags() {
         let options = GroupCreateOptions {
             subject: "My Community".into(),
-            is_parent: true,
-            closed: true,
-            allow_non_admin_sub_group_creation: true,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                closed: true,
+                allow_non_admin_sub_group_creation: true,
+                create_general_chat: false,
+            }),
             ..GroupCreateOptions::new("My Community")
         };
         let spec = GroupCreateIq::new(options);
@@ -7364,15 +7380,18 @@ mod tests {
     }
 
     /// Overlay must not promote a `false` request flag to `true`.
-    /// With `is_parent = true` but `allow_non_admin_sub_group_creation = false`,
+    /// With a community kind but `allow_non_admin_sub_group_creation = false`,
     /// `is_parent_group` is restored from the request, but
     /// `allow_non_admin_sub_group_creation` stays `false`.
     #[test]
     fn test_group_create_iq_overlay_does_not_elevate_false_flag() {
         let options = GroupCreateOptions {
             subject: "Closed Community".into(),
-            is_parent: true,
-            allow_non_admin_sub_group_creation: false,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                closed: false,
+                allow_non_admin_sub_group_creation: false,
+                create_general_chat: false,
+            }),
             ..GroupCreateOptions::new("Closed Community")
         };
         let spec = GroupCreateIq::new(options);
@@ -7396,8 +7415,10 @@ mod tests {
     fn test_group_create_iq_overlay_preserves_server_true() {
         let options = GroupCreateOptions {
             subject: "Community".into(),
-            is_parent: true,
-            allow_non_admin_sub_group_creation: false,
+            kind: GroupCreationKind::Community(CommunityCreateSettings {
+                allow_non_admin_sub_group_creation: false,
+                ..CommunityCreateSettings::default()
+            }),
             ..GroupCreateOptions::new("Community")
         };
         let spec = GroupCreateIq::new(options);
@@ -7420,7 +7441,9 @@ mod tests {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let options = GroupCreateOptions {
             subject: "Subgroup".into(),
-            linked_parent: Some(parent.clone()),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
             ..GroupCreateOptions::new("Subgroup")
         };
         let iq = GroupCreateIq::new(options).build_iq();
@@ -7437,20 +7460,18 @@ mod tests {
         );
     }
 
+    /// A subgroup creation emits only `<linked_parent>`: the parent block and
+    /// community settings belong to the community variant, so the two shapes
+    /// cannot be combined in one request.
     #[test]
-    #[cfg_attr(debug_assertions, should_panic(expected = "mutually exclusive"))]
-    fn test_group_create_iq_linked_parent_excludes_parent_block() {
-        // Setting both is a programmer error: debug builds panic on the
-        // debug_assert; release builds silently emit only <linked_parent>.
+    fn test_group_create_iq_subgroup_emits_no_parent_block() {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let options = GroupCreateOptions {
-            subject: "Conflicting".into(),
-            is_parent: true,
-            closed: true,
-            allow_non_admin_sub_group_creation: true,
-            create_general_chat: true,
-            linked_parent: Some(parent.clone()),
-            ..GroupCreateOptions::new("Conflicting")
+            subject: "Subgroup".into(),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
+            ..GroupCreateOptions::new("Subgroup")
         };
         let iq = GroupCreateIq::new(options).build_iq();
         let Some(NodeContent::Nodes(nodes)) = &iq.content else {
@@ -7471,9 +7492,9 @@ mod tests {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let options = GroupCreateOptions {
             subject: "Subgroup".into(),
-            is_parent: true,
-            allow_non_admin_sub_group_creation: true,
-            linked_parent: Some(parent.clone()),
+            kind: GroupCreationKind::Subgroup {
+                parent: parent.clone(),
+            },
             ..GroupCreateOptions::new("Subgroup")
         };
         let spec = GroupCreateIq::new(options);
@@ -7547,8 +7568,6 @@ mod tests {
     fn test_group_create_iq_no_overlay_for_plain_group() {
         let options = GroupCreateOptions {
             subject: "Plain Group".into(),
-            is_parent: false,
-            allow_non_admin_sub_group_creation: false,
             ..GroupCreateOptions::new("Plain Group")
         };
         let spec = GroupCreateIq::new(options);

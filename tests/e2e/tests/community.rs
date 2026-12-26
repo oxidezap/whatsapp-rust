@@ -80,26 +80,30 @@ async fn test_community_create_with_general_chat() -> anyhow::Result<()> {
             .iter()
             .map(|s| format!(
                 "{} (default={}, general={})",
-                s.id, s.is_default_sub_group, s.is_general_chat
+                s.id,
+                s.is_default_sub_group(),
+                s.is_general_chat()
             ))
             .collect::<Vec<_>>()
     );
 
     // Verify default subgroup exists
     assert!(
-        subgroups.iter().any(|s| s.is_default_sub_group),
+        subgroups.iter().any(|s| s.is_default_sub_group()),
         "should have a default announcement subgroup"
     );
 
     // Verify general chat subgroup was created (create_general_chat: true)
     assert!(
-        subgroups.iter().any(|s| s.is_general_chat),
+        subgroups.iter().any(|s| s.is_general_chat()),
         "should have a general chat subgroup when create_general_chat is true, got: {:?}",
         subgroups
             .iter()
             .map(|s| format!(
                 "{} (default={}, general={})",
-                s.id, s.is_default_sub_group, s.is_general_chat
+                s.id,
+                s.is_default_sub_group(),
+                s.is_general_chat()
             ))
             .collect::<Vec<_>>()
     );
@@ -128,7 +132,7 @@ async fn test_community_get_subgroups() -> anyhow::Result<()> {
 
     // A newly created community should have an auto-created default subgroup
     assert!(
-        subgroups.iter().any(|s| s.is_default_sub_group),
+        subgroups.iter().any(|s| s.is_default_sub_group()),
         "should contain the default announcement subgroup"
     );
 
@@ -222,12 +226,12 @@ async fn test_community_hidden_subgroups_at_create_and_link() -> anyhow::Result<
     assert!(
         subgroups
             .iter()
-            .any(|subgroup| subgroup.id == hidden.metadata.id && subgroup.is_hidden_group)
+            .any(|subgroup| subgroup.id == hidden.metadata.id && subgroup.is_hidden_group())
     );
     assert!(
         subgroups
             .iter()
-            .any(|subgroup| subgroup.id == hidden_group.metadata.id && subgroup.is_hidden_group)
+            .any(|subgroup| subgroup.id == hidden_group.metadata.id && subgroup.is_hidden_group())
     );
 
     client.disconnect().await;

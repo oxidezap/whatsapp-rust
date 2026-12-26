@@ -537,11 +537,11 @@ impl Client {
                     self.as_ref(),
                     &eligible_targets,
                     plaintext,
-                    wacore::send::should_hide_decrypt_fail_for_send(edit.as_ref(), &message),
+                    wacore::send::decrypt_fail_visibility_for_send(edit.as_ref(), &message),
                     media,
                     &mut participants,
                     Some(&eligible_addresses),
-                    false,
+                    wacore::send::PqFanout::ClassicOnly,
                     anchor_guard.clone(),
                 )
                 .await?;
