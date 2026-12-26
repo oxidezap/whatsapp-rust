@@ -14,7 +14,7 @@
 //! // of chaining the thumbnail behind the zip's result — two CDN round-trips
 //! // collapse into one wall-clock. (`upload` takes `&self`, so concurrent calls
 //! // are fine.)
-//! let media_key: [u8; 32] = rand::random();
+//! let media_key = MediaKey::from_bytes(rand::random());
 //! let (zip_upload, thumb_upload) = futures::try_join!(
 //!     client.upload(zip_result.zip_bytes.clone(), MediaType::StickerPack,
 //!         UploadOptions::new().with_media_key(media_key)),
@@ -32,6 +32,7 @@
 //! - Cover: WebP, stored in ZIP as `{pack_id}.webp`
 //! - Thumbnail: JPEG, uploaded separately with the same `media_key`
 
+use crate::download::{FileEncSha256, FileSha256, MediaKey};
 use crate::webp;
 use crate::zip::ZipWriter;
 use sha2::{Digest, Sha256};
@@ -107,9 +108,9 @@ impl StickerPackMetadata {
 #[non_exhaustive]
 pub struct MediaUploadInfo {
     pub direct_path: String,
-    pub media_key: [u8; 32],
-    pub file_sha256: [u8; 32],
-    pub file_enc_sha256: [u8; 32],
+    pub media_key: MediaKey,
+    pub file_sha256: FileSha256,
+    pub file_enc_sha256: FileEncSha256,
     pub file_length: u64,
     pub media_key_timestamp: i64,
 }
@@ -117,9 +118,9 @@ pub struct MediaUploadInfo {
 impl MediaUploadInfo {
     pub fn new(
         direct_path: String,
-        media_key: [u8; 32],
-        file_sha256: [u8; 32],
-        file_enc_sha256: [u8; 32],
+        media_key: MediaKey,
+        file_sha256: FileSha256,
+        file_enc_sha256: FileEncSha256,
         file_length: u64,
         media_key_timestamp: i64,
     ) -> Self {
@@ -250,14 +251,14 @@ pub fn build_sticker_pack_message(
         proto.publisher = Some(metadata.publisher);
         proto.stickers = zip_result.stickers.clone();
         proto.file_length = Some(zip_upload.file_length);
-        proto.file_sha256 = Some(zip_upload.file_sha256.to_vec());
-        proto.file_enc_sha256 = Some(zip_upload.file_enc_sha256.to_vec());
-        proto.media_key = Some(zip_upload.media_key.to_vec());
+        proto.file_sha256 = Some(zip_upload.file_sha256.as_bytes().to_vec());
+        proto.file_enc_sha256 = Some(zip_upload.file_enc_sha256.as_bytes().to_vec());
+        proto.media_key = Some(zip_upload.media_key.as_bytes().to_vec());
         proto.direct_path = Some(zip_upload.direct_path.clone());
         proto.caption = metadata.caption;
         proto.pack_description = metadata.description;
-        proto.thumbnail_sha256 = Some(thumb_upload.file_sha256.to_vec());
-        proto.thumbnail_enc_sha256 = Some(thumb_upload.file_enc_sha256.to_vec());
+        proto.thumbnail_sha256 = Some(thumb_upload.file_sha256.as_bytes().to_vec());
+        proto.thumbnail_enc_sha256 = Some(thumb_upload.file_enc_sha256.as_bytes().to_vec());
         proto.thumbnail_direct_path = Some(thumb_upload.direct_path.clone());
         proto.sticker_pack_size = Some(zip_result.zip_bytes.len() as u64);
         proto.tray_icon_file_name = Some(zip_result.tray_icon_file_name.clone());
@@ -528,17 +529,17 @@ mod tests {
 
         let zip_upload = MediaUploadInfo::new(
             "/mms/sticker-pack/abc".into(),
-            [0u8; 32],
-            [1u8; 32],
-            [2u8; 32],
+            MediaKey::from_bytes([0u8; 32]),
+            FileSha256::from_bytes([1u8; 32]),
+            FileEncSha256::from_bytes([2u8; 32]),
             zip_result.zip_bytes.len() as u64,
             1234567890,
         );
         let thumb_upload = MediaUploadInfo::new(
             "/mms/thumbnail-sticker-pack/def".into(),
-            [0u8; 32],
-            [3u8; 32],
-            [4u8; 32],
+            MediaKey::from_bytes([0u8; 32]),
+            FileSha256::from_bytes([3u8; 32]),
+            FileEncSha256::from_bytes([4u8; 32]),
             1000,
             1234567890,
         );

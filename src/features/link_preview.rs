@@ -1596,9 +1596,9 @@ impl Client {
                 preview.hq_thumbnail = Some(
                     HqThumbnail::builder()
                         .direct_path(upload.direct_path)
-                        .thumb_hash(upload.file_sha256.to_vec())
-                        .enc_thumb_hash(upload.file_enc_sha256.to_vec())
-                        .media_key(upload.media_key.to_vec())
+                        .thumb_hash(upload.file_sha256.as_bytes().to_vec())
+                        .enc_thumb_hash(upload.file_enc_sha256.as_bytes().to_vec())
+                        .media_key(upload.media_key.as_bytes().to_vec())
                         .media_key_timestamp_ms(upload.media_key_timestamp.saturating_mul(1000))
                         .maybe_width(skeleton.as_ref().and_then(|s| s.width))
                         .maybe_height(skeleton.as_ref().and_then(|s| s.height))

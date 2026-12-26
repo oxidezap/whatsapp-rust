@@ -9,6 +9,7 @@ use futures::FutureExt;
 use futures::future::{Shared, WeakShared};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+pub use wacore::download::MediaKey;
 pub use wacore::media_retry::MediaRetryResult;
 use wacore::media_retry::{
     build_media_retry_receipt, encrypt_media_retry_receipt, parse_media_retry_notification,
@@ -132,7 +133,7 @@ impl From<wacore::store::error::StoreError> for MediaReuploadError {
 #[derive(Clone)]
 pub struct MediaReuploadRequest<'a> {
     pub target: MessageRef<'a>,
-    pub media_key: &'a [u8; 32],
+    pub media_key: &'a MediaKey,
 }
 
 impl std::fmt::Debug for MediaReuploadRequest<'_> {
@@ -150,7 +151,7 @@ struct ReuploadTarget {
     chat: Jid,
     participant: Option<Jid>,
     from_me: bool,
-    media_key: [u8; 32],
+    media_key: MediaKey,
 }
 
 type ReuploadFuture = BoxFuture<'static, Result<MediaRetryResult, MediaReuploadError>>;
@@ -293,7 +294,8 @@ impl<'a> MediaReupload<'a> {
         // Preserve the supplied sender; the Web job omits participant when its
         // message model has no sender (possible for an own-send reference).
         let participant = req.participant.as_ref();
-        let (ciphertext, iv) = encrypt_media_retry_receipt(&req.media_key, req.id.as_str())?;
+        let (ciphertext, iv) =
+            encrypt_media_retry_receipt(req.media_key.as_bytes(), req.id.as_str())?;
         let notification = self.client.wait_for_node(
             NodeFilter::tag(StanzaTag::Notification.as_str())
                 .attr("type", NotificationType::MediaRetry.as_str())
@@ -351,7 +353,10 @@ impl<'a> MediaReupload<'a> {
             .map_err(|_| MediaReuploadError::Cancelled {
                 phase: MediaReuploadPhase::Notification,
             })?;
-        Ok(parse_media_retry_notification(node.get(), &req.media_key)?)
+        Ok(parse_media_retry_notification(
+            node.get(),
+            req.media_key.as_bytes(),
+        )?)
     }
 
     /// Recover a batch, preserving input order and cardinality. Identical inputs

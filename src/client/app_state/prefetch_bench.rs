@@ -58,9 +58,9 @@ impl PrefetchHarness {
             .map(|index| {
                 let mut reference = wa::ExternalBlobReference::default();
                 reference.direct_path = Some(format!("/synthetic-probe-{index}"));
-                reference.media_key = Some(encrypted.media_key.to_vec());
-                reference.file_sha256 = Some(encrypted.file_sha256.to_vec());
-                reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+                reference.media_key = Some(encrypted.media_key.as_bytes().to_vec());
+                reference.file_sha256 = Some(encrypted.file_sha256.as_bytes().to_vec());
+                reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.as_bytes().to_vec());
                 reference.file_size_bytes = Some(size as u64);
                 PatchList {
                     name: WAPatchName::Regular,

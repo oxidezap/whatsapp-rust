@@ -281,9 +281,10 @@ async fn test_newsletter_send_media_message() -> anyhow::Result<()> {
             let mut proto_contract_fixture = wa::message::ImageMessage::default();
             proto_contract_fixture.url = Some(upload.url.clone());
             proto_contract_fixture.direct_path = Some(upload.direct_path.clone());
-            proto_contract_fixture.media_key = Some(upload.media_key.to_vec());
-            proto_contract_fixture.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto_contract_fixture.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            proto_contract_fixture.media_key = Some(upload.media_key.as_bytes().to_vec());
+            proto_contract_fixture.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+            proto_contract_fixture.file_enc_sha256 =
+                Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto_contract_fixture.file_length = Some(upload.file_length);
             proto_contract_fixture.mimetype = Some("image/jpeg".to_string());
             proto_contract_fixture.caption = Some("Newsletter image test".to_string());

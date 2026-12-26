@@ -134,7 +134,8 @@ pub use wacore::types::labels::{
 
 pub(crate) use media_reupload::MediaReuploadInFlight;
 pub use media_reupload::{
-    MediaRetryResult, MediaReupload, MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest,
+    MediaKey, MediaRetryResult, MediaReupload, MediaReuploadError, MediaReuploadPhase,
+    MediaReuploadRequest,
 };
 
 pub use message_edit::{

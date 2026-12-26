@@ -15,6 +15,8 @@
 //! ```
 
 use crate::upload::UploadResponse;
+#[cfg(test)]
+use wacore::download::{FileEncSha256, FileSha256, MediaKey};
 use waproto::whatsapp as wa;
 
 /// Optional image metadata. An empty configuration uses the default MIME type.
@@ -219,9 +221,9 @@ pub fn image_message(upload: UploadResponse, opts: ImageOptions) -> wa::Message 
             let mut proto = wa::message::ImageMessage::default();
             proto.url = Some(upload.url);
             proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            proto.media_key = Some(upload.media_key.as_bytes().to_vec());
+            proto.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+            proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
             proto.mimetype = Some(opts.mimetype.unwrap_or_else(|| "image/jpeg".to_string()));
@@ -246,9 +248,9 @@ pub fn video_message(upload: UploadResponse, opts: VideoOptions) -> wa::Message 
             let mut proto = wa::message::VideoMessage::default();
             proto.url = Some(upload.url);
             proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            proto.media_key = Some(upload.media_key.as_bytes().to_vec());
+            proto.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+            proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
             proto.streaming_sidecar = upload.streaming_sidecar;
@@ -275,9 +277,9 @@ pub fn document_message(upload: UploadResponse, opts: DocumentOptions) -> wa::Me
             let mut proto = wa::message::DocumentMessage::default();
             proto.url = Some(upload.url);
             proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            proto.media_key = Some(upload.media_key.as_bytes().to_vec());
+            proto.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+            proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
             proto.mimetype = Some(
@@ -308,9 +310,9 @@ pub fn audio_message(upload: UploadResponse, opts: AudioOptions) -> wa::Message 
             let mut proto = wa::message::AudioMessage::default();
             proto.url = Some(upload.url);
             proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+            proto.media_key = Some(upload.media_key.as_bytes().to_vec());
+            proto.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+            proto.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
             proto.file_length = Some(upload.file_length);
             proto.media_key_timestamp = Some(upload.media_key_timestamp);
             proto.streaming_sidecar = upload.streaming_sidecar;
@@ -339,9 +341,9 @@ mod tests {
         UploadResponse {
             url: "https://cdn/u".into(),
             direct_path: "/d".into(),
-            media_key: [1u8; 32],
-            file_enc_sha256: [2u8; 32],
-            file_sha256: [3u8; 32],
+            media_key: MediaKey::from_bytes([1u8; 32]),
+            file_enc_sha256: FileEncSha256::from_bytes([2u8; 32]),
+            file_sha256: FileSha256::from_bytes([3u8; 32]),
             file_length: 4096,
             media_key_timestamp: 1_700_000_000,
             streaming_sidecar: Some(vec![9, 9, 9]),
