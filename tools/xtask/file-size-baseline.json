@@ -93,7 +93,7 @@
     "src/plugins/mod.rs": 6822,
     "src/portable_cache/implementation.rs": 4609,
     "src/pq_signal.rs": 1849,
-    "src/prekeys.rs": 4609,
+    "src/prekeys.rs": 4612,
     "src/prekeys/adv_bootstrap_tests.rs": 3039,
     "src/receipt.rs": 5269,
     "src/request.rs": 1957,

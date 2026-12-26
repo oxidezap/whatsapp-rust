@@ -2103,6 +2103,9 @@ impl Client {
                             .reciprocal_phone_number_local(&primary.user)
                             .await
                             .map(|pn| Jid::pn(&*pn)),
+                        // Planning drifted outside the held bindings;
+                        // no live alias lookup under the session fence.
+                        None if guard.is_some_and(|g| g.is_bound()) => None,
                         None => self.reciprocal_identity_alias(&primary).await,
                     };
                     let epoch = self.signal_cache.identity_continuity.primary_snapshot();
