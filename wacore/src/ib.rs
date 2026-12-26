@@ -2,9 +2,7 @@
 //!
 //! Wire format: `<ib><unified_session id="..."/></ib>`
 
-use crate::protocol::{ProtocolNode, ProtocolNodeError};
-use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Node, NodeRef};
+use crate::protocol::{ProtocolNodeError, ProtocolNodeErrorFactory};
 
 /// Unified session telemetry node.
 ///
@@ -47,21 +45,16 @@ impl UnifiedSession {
 }
 
 /// IB stanza content types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "ib", error = "IbParseError")]
 pub enum IbContent {
+    #[child(name = "unified_session")]
     UnifiedSession(UnifiedSession),
 }
 
-impl IbContent {
-    pub fn into_node(self) -> Node {
-        match self {
-            IbContent::UnifiedSession(us) => us.into_node(),
-        }
-    }
-}
-
 /// IB (Information Broadcast) stanza container.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(transparent, error = "IbParseError")]
 pub struct IbStanza {
     pub content: IbContent,
 }
@@ -83,45 +76,20 @@ pub enum IbParseError {
     MissingContent,
 }
 
-impl ProtocolNode for IbStanza {
-    type Error = IbParseError;
-
-    fn tag(&self) -> &'static str {
-        "ib"
-    }
-
-    fn into_node(self) -> Node {
-        NodeBuilder::new("ib")
-            .children([self.content.into_node()])
-            .build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "ib" {
-            return Err(ProtocolNodeError::UnexpectedTag {
-                expected: "ib",
-                actual: node.tag.as_ref().to_owned(),
-            }
-            .into());
+impl ProtocolNodeErrorFactory for IbParseError {
+    fn from_node_error(_tag: &'static str, error: ProtocolNodeError) -> Self {
+        match error {
+            ProtocolNodeError::MissingChild { tag: "ib" } => Self::MissingContent,
+            other => Self::Node(other),
         }
-
-        if let Some(children) = node.children() {
-            for child in children {
-                if child.tag == "unified_session" {
-                    return Ok(Self::unified_session(UnifiedSession::try_from_node_ref(
-                        child,
-                    )?));
-                }
-            }
-        }
-
-        Err(IbParseError::MissingContent)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ProtocolNode;
+    use wacore_binary::builder::NodeBuilder;
 
     #[test]
     fn ib_parser_reports_missing_or_invalid_content() {

@@ -166,7 +166,6 @@
     "wacore/binary/src/node.rs": 1403,
     "wacore/binary/src/token_maps.generated.rs": 2298,
     "wacore/binary/src/zlib_pool.rs": 891,
-    "wacore/derive/src/lib.rs": 2343,
     "wacore/libsignal/benches/classic_fixture/mod.rs": 1380,
     "wacore/libsignal/src/core/keys.rs": 832,
     "wacore/libsignal/src/crypto.rs": 1182,

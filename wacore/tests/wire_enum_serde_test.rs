@@ -926,7 +926,11 @@ fn derived_protocol_node_reports_typed_parse_failures() {
     let overflow = NodeBuilder::new("fixture").attr("id", "4294967296").build();
     assert!(matches!(
         Fixture::try_from_node_ref(&overflow.as_node_ref()),
-        Err(ProtocolNodeError::AttributeOverflow { name: "id" })
+        Err(ProtocolNodeError::AttributeOverflow {
+            name: "id",
+            value: 4_294_967_296,
+            maximum: 4_294_967_295,
+        })
     ));
     let unknown = NodeBuilder::new("fixture")
         .attr("id", "1")
@@ -1072,7 +1076,11 @@ fn derived_protocol_node_validate_hook_and_numeric_defaults() {
     impl Bounded {
         fn check_bounds(&self) -> Result<(), ProtocolNodeError> {
             if self.count > 10 {
-                return Err(ProtocolNodeError::AttributeOverflow { name: "count" });
+                return Err(ProtocolNodeError::AttributeOverflow {
+                    name: "count",
+                    value: self.count,
+                    maximum: 10,
+                });
             }
             Ok(())
         }
@@ -1110,7 +1118,11 @@ fn derived_protocol_node_validate_hook_and_numeric_defaults() {
     let out_of_bounds = NodeBuilder::new("bounded").attr("count", "11").build();
     assert!(matches!(
         Bounded::try_from_node_ref(&out_of_bounds.as_node_ref()),
-        Err(ProtocolNodeError::AttributeOverflow { name: "count" })
+        Err(ProtocolNodeError::AttributeOverflow {
+            name: "count",
+            value: 11,
+            maximum: 10,
+        })
     ));
 
     // Validation is a parse rule. Building a node from a value the rule would

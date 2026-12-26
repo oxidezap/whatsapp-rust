@@ -9,7 +9,7 @@ pub struct Attributes {
     pub value: String,
 }
 
-#[derive(wacore::EmptyNode)]
+#[derive(wacore::ProtocolNode)]
 #[protocol(tag = "synthetic-empty")]
 pub struct Empty;
 
@@ -127,7 +127,11 @@ fn expansion_preserves_unknown_values_and_generated_tag_dispatch() {
         .build();
     assert!(matches!(
         Limits::try_from_node(&overflow_limits),
-        Err(wacore::protocol::ProtocolNodeError::AttributeOverflow { name: "c" })
+        Err(wacore::protocol::ProtocolNodeError::AttributeOverflow {
+            name: "c",
+            value: 4_294_967_296,
+            maximum: 4_294_967_295,
+        })
     ));
     let text: TextCode = serde_json::from_str("\"future-code\"").unwrap();
     assert_eq!(text, TextCode::Unknown("future-code".into()));
@@ -141,4 +145,183 @@ fn expansion_preserves_unknown_values_and_generated_tag_dispatch() {
         serialize_payload("synthetic".into()),
         serde_json::json!({"kind":"known","value":"synthetic"})
     );
+}
+
+const SYNTHETIC_MAX: u32 = 10;
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(attrs)]
+pub struct SyntheticDetails {
+    #[attr(name = "label", optional)]
+    pub label: Option<String>,
+    #[attr(name = "enabled", bool, strict, default = "true", skip_default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(
+    tag = "synthetic-root",
+    alias = "synthetic-alias",
+    const_attr(name = "version", value = "1", first)
+)]
+pub struct SyntheticRoot {
+    #[attr(name = "count", u32, bounded = "SYNTHETIC_MAX")]
+    pub count: Option<u32>,
+    #[attr(flatten)]
+    pub details: Option<Box<SyntheticDetails>>,
+    #[child(name = "flag", presence)]
+    pub flag: bool,
+    #[child(name = "flag", attr = "mode", equals = "on")]
+    pub flag_on: bool,
+    #[child(name = "item", attr = "id", u64, strict)]
+    pub item_id: Option<u64>,
+    #[child(name = "payload", bytes, len = 3)]
+    pub payload: Vec<u8>,
+    #[child(name = "tags", dynamic_tags)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-content")]
+pub struct SyntheticContent {
+    #[attr(name = "ts", i64)]
+    pub ts: i64,
+    #[content(bytes)]
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-entry")]
+pub struct SyntheticEntry {
+    #[attr(name = "id", u32, strict)]
+    pub id: u32,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-list", any_tag, error = "Infallible", empty_children)]
+pub struct SyntheticList {
+    #[child(name = "synthetic-entry", container = "list", lenient)]
+    pub entries: Vec<SyntheticEntry>,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-choice")]
+pub enum SyntheticChoice {
+    #[child(name = "synthetic-entry")]
+    Entry(SyntheticEntry),
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-disc")]
+pub struct SyntheticDiscEntry {
+    #[attr(name = "a", u32, strict)]
+    pub a: u32,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-disc")]
+pub enum SyntheticDiscriminated {
+    #[protocol(attr = "a")]
+    A(SyntheticDiscEntry),
+}
+
+#[test]
+fn expansion_covers_grouped_children_aliases_and_lenient_lists() {
+    use wacore_binary::builder::NodeBuilder;
+
+    let node = NodeBuilder::new("synthetic-alias")
+        .attr("count", "3")
+        .attr("label", "synthetic")
+        .attr("enabled", "false")
+        .children([
+            NodeBuilder::new("flag").attr("mode", "on").build(),
+            NodeBuilder::new("item").attr("id", "7").build(),
+            NodeBuilder::new("payload").bytes(vec![1, 2, 3]).build(),
+            NodeBuilder::new("tags")
+                .children([NodeBuilder::new("alpha").build()])
+                .build(),
+        ])
+        .build();
+    let parsed = SyntheticRoot::try_from_node(&node).unwrap();
+    assert_eq!(parsed.count, Some(3));
+    assert_eq!(
+        parsed.details.as_deref(),
+        Some(&SyntheticDetails {
+            label: Some("synthetic".into()),
+            enabled: false,
+        })
+    );
+    assert!(parsed.flag && parsed.flag_on);
+    assert_eq!(parsed.item_id, Some(7));
+    assert_eq!(parsed.payload, vec![1, 2, 3]);
+    assert_eq!(parsed.tags, vec!["alpha".to_string()]);
+    let emitted = parsed.into_node();
+    assert_eq!(emitted.tag, "synthetic-root");
+    assert_eq!(emitted.attrs().optional_string("version").as_deref(), Some("1"));
+
+    // A bounded attribute rejects above the bound with both numbers.
+    let over = NodeBuilder::new("synthetic-root").attr("count", "11").build();
+    assert!(matches!(
+        SyntheticRoot::try_from_node(&over),
+        Err(wacore::protocol::ProtocolNodeError::AttributeOverflow {
+            name: "count",
+            value: 11,
+            maximum: 10,
+        })
+    ));
+
+    let content = NodeBuilder::new("synthetic-content")
+        .attr("ts", "5")
+        .bytes(vec![9])
+        .build();
+    assert_eq!(
+        SyntheticContent::try_from_node(&content).unwrap(),
+        SyntheticContent {
+            ts: 5,
+            bytes: Some(vec![9]),
+        }
+    );
+
+    // Lenient lists skip malformed entries and cannot fail.
+    let list = NodeBuilder::new("iq")
+        .children([NodeBuilder::new("list")
+            .children([
+                NodeBuilder::new("synthetic-entry").attr("id", "1").build(),
+                NodeBuilder::new("synthetic-entry").attr("id", "bogus").build(),
+            ])
+            .build()])
+        .build();
+    assert_eq!(
+        SyntheticList::try_from_node(&list).unwrap().entries,
+        vec![SyntheticEntry { id: 1 }]
+    );
+
+    let choice = NodeBuilder::new("synthetic-choice")
+        .children([NodeBuilder::new("synthetic-entry").attr("id", "2").build()])
+        .build();
+    assert_eq!(
+        SyntheticChoice::try_from_node(&choice).unwrap(),
+        SyntheticChoice::Entry(SyntheticEntry { id: 2 })
+    );
+    let disc = NodeBuilder::new("synthetic-disc").attr("a", "4").build();
+    assert_eq!(
+        SyntheticDiscriminated::try_from_node(&disc).unwrap(),
+        SyntheticDiscriminated::A(SyntheticDiscEntry { a: 4 })
+    );
+    let neither = NodeBuilder::new("synthetic-disc").build();
+    assert!(matches!(
+        SyntheticDiscriminated::try_from_node(&neither),
+        Err(wacore::protocol::ProtocolNodeError::MissingVariant {
+            tag: "synthetic-disc",
+            ..
+        })
+    ));
+
+    let missing = NodeBuilder::new("synthetic-choice").build();
+    assert!(matches!(
+        SyntheticChoice::try_from_node(&missing),
+        Err(wacore::protocol::ProtocolNodeError::MissingChild {
+            tag: "synthetic-choice"
+        })
+    ));
 }
