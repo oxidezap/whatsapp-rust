@@ -1536,13 +1536,6 @@ pub enum ConnectError {
     Handshake(#[from] handshake::HandshakeError),
 }
 
-/// Failures of the background Signal maintenance surface: signed pre-key
-/// rotation ([`Client::rotate_signed_pre_key`]) and cache durability
-/// ([`Client::flush_pending_signal_state`]).
-///
-/// The split that matters to a caller is corruption versus everything else:
-/// [`Self::CorruptKey`] will keep failing until the stored material is
-/// replaced, while storage, IQ and drain failures are worth retrying.
 /// Whether work was spawned from inside an inbound durability hook. The
 /// detached worker loses the hook's poll-scoped marker, so the context is
 /// captured at spawn and carried explicitly.
@@ -1558,6 +1551,13 @@ impl HookContext {
     }
 }
 
+/// Failures of the background Signal maintenance surface: signed pre-key
+/// rotation ([`Client::rotate_signed_pre_key`]) and cache durability
+/// ([`Client::flush_pending_signal_state`]).
+///
+/// The split that matters to a caller is corruption versus everything else:
+/// [`Self::CorruptKey`] will keep failing until the stored material is
+/// replaced, while storage, IQ and drain failures are worth retrying.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SignalMaintenanceError {

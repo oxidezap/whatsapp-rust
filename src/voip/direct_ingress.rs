@@ -1271,8 +1271,8 @@ mod tests {
             Vec<(
                 Jid,
                 Jid,
-                super::direct::IdentityLearning,
-                super::direct::CallerUsername,
+                crate::voip::direct::IdentityLearning,
+                crate::voip::direct::CallerUsername,
             )>,
         >,
         receipt_gate: Mutex<Option<Gate>>,
@@ -1323,8 +1323,8 @@ mod tests {
             &self,
             lid: &Jid,
             pn: &Jid,
-            learning: super::direct::IdentityLearning,
-            username: super::direct::CallerUsername,
+            learning: crate::voip::direct::IdentityLearning,
+            username: crate::voip::direct::CallerUsername,
         ) -> Result<(), CallError> {
             let gate = self.learn_gate.lock().expect("gate").take();
             if let Some(gate) = gate {
@@ -1631,8 +1631,8 @@ mod tests {
     async fn only_a_stale_offline_offer_learns_identity_cache_only() {
         let phone = Jid::pn("15550000002");
         for (queued, learning) in [
-            ("3", super::direct::IdentityLearning::Durable),
-            ("45", super::direct::IdentityLearning::CacheOnly),
+            ("3", crate::voip::direct::IdentityLearning::Durable),
+            ("45", crate::voip::direct::IdentityLearning::CacheOnly),
         ] {
             let host = Host::new();
             let node = offline_offer(queued);
@@ -1646,7 +1646,7 @@ mod tests {
                     peer(),
                     phone.clone(),
                     learning,
-                    super::direct::CallerUsername::Absent
+                    crate::voip::direct::CallerUsername::Absent
                 )],
                 "e={queued}"
             );
@@ -1689,8 +1689,8 @@ mod tests {
             vec![(
                 peer(),
                 Jid::pn("15550000002"),
-                super::direct::IdentityLearning::Durable,
-                super::direct::CallerUsername::Absent
+                crate::voip::direct::IdentityLearning::Durable,
+                crate::voip::direct::CallerUsername::Absent
             )]
         );
     }
@@ -1810,8 +1810,8 @@ mod tests {
             vec![(
                 sender,
                 phone,
-                super::direct::IdentityLearning::Durable,
-                super::direct::CallerUsername::Present
+                crate::voip::direct::IdentityLearning::Durable,
+                crate::voip::direct::CallerUsername::Present
             )]
         );
         let accepted = stanza(

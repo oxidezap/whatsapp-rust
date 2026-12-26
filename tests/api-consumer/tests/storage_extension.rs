@@ -59,7 +59,7 @@ impl SignalStore for ExternalSignalStore {
         self.sessions.lock().unwrap().remove(address);
         Ok(())
     }
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: bool) -> Result<()> {
+    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: PreKeyUploadState) -> Result<()> {
         self.inner.store_prekey(id, record, uploaded).await
     }
     async fn load_prekey(&self, id: u32) -> Result<Option<Bytes>> {

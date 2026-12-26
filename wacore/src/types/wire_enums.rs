@@ -217,12 +217,3 @@ pub enum GroupParticipantType {
     Participant,
 }
 
-impl GroupParticipantType {
-    pub fn is_admin(self) -> bool {
-        matches!(self, Self::Admin | Self::SuperAdmin)
-    }
-
-    pub fn is_super_admin(self) -> bool {
-        self == Self::SuperAdmin
-    }
-}

@@ -226,12 +226,12 @@ async fn test_community_hidden_subgroups_at_create_and_link() -> anyhow::Result<
     assert!(
         subgroups
             .iter()
-            .any(|subgroup| subgroup.id == hidden.metadata.id && subgroup.is_hidden_group)
+            .any(|subgroup| subgroup.id == hidden.metadata.id && subgroup.is_hidden_group())
     );
     assert!(
         subgroups
             .iter()
-            .any(|subgroup| subgroup.id == hidden_group.metadata.id && subgroup.is_hidden_group)
+            .any(|subgroup| subgroup.id == hidden_group.metadata.id && subgroup.is_hidden_group())
     );
 
     client.disconnect().await;
