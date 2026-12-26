@@ -852,7 +852,7 @@ mod shutdown_tests {
         let signal = notifier.subscribe();
         assert!(!signal.is_fired());
 
-        let mut fut = Box::pin(wait_for_shutdown(&signal).fuse());
+        let mut fut = std::pin::pin!(wait_for_shutdown(&signal).fuse());
         let mut ctx = futures::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(fut.as_mut().poll_unpin(&mut ctx).is_pending());
     }
@@ -861,7 +861,7 @@ mod shutdown_tests {
     #[test]
     fn wait_for_shutdown_never_stays_pending() {
         let signal = ShutdownSignal::never();
-        let mut fut = Box::pin(wait_for_shutdown(&signal).fuse());
+        let mut fut = std::pin::pin!(wait_for_shutdown(&signal).fuse());
         let mut ctx = futures::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(fut.as_mut().poll_unpin(&mut ctx).is_pending());
     }
