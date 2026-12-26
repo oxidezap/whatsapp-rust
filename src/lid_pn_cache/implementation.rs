@@ -275,7 +275,9 @@ pub struct LidPnCache {
     // Startup writes break bootstrap ties; dropped after bootstrap, and
     // allocated only on the first live startup write.
     startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
-    startup_finished: AtomicBool,
+    /// Bit 0: startup finished. Bits 1..: direction-write seqlock,
+    /// packed here so the generation costs no retained bytes.
+    startup_and_generation: portable_atomic::AtomicU32,
     pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
@@ -283,8 +285,6 @@ pub struct LidPnCache {
     contact_hash_to_lid: TypedCache<u32, Arc<str>>,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
-    /// Direction-write seqlock; always available, unlike continuity.
-    mutation_generation: portable_atomic::AtomicU64,
 }
 
 /// What [`LidPnCache::memory_stats`] reports: one figure per internal map.
@@ -306,13 +306,13 @@ pub struct LidPnMemory {
 /// without rereading the cache under this lock.
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
-    generation: &'a portable_atomic::AtomicU64,
+    generation: &'a portable_atomic::AtomicU32,
     dirty: AtomicBool,
 }
 impl<'a> LidPnMutationGuard<'a> {
     fn new(
         guard: async_lock::MutexGuard<'a, ()>,
-        generation: &'a portable_atomic::AtomicU64,
+        generation: &'a portable_atomic::AtomicU32,
     ) -> Self {
         Self {
             _guard: guard,
@@ -324,14 +324,14 @@ impl<'a> LidPnMutationGuard<'a> {
         // Seqlock: odd while a direction write is in flight, even once it
         // is visible, so optimistic readers can exclude active writers.
         if !self.dirty.swap(true, Ordering::AcqRel) {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.generation.fetch_add(2, Ordering::AcqRel);
         }
     }
 }
 impl Drop for LidPnMutationGuard<'_> {
     fn drop(&mut self) {
         if self.dirty.load(Ordering::Acquire) {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.generation.fetch_add(2, Ordering::AcqRel);
         }
     }
 }
@@ -397,11 +397,10 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
                 pn_to_entry: TypedCache::from_store(s, NS_PN, config.timeout),
                 mutation: async_lock::Mutex::new(()),
-                mutation_generation: portable_atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
-                startup_finished: AtomicBool::new(false),
+                startup_and_generation: portable_atomic::AtomicU32::new(0),
                 identity_continuity,
                 // Always in-memory: tracks per-process persist state, never the
                 // mapping itself, so it must not go through the shared store.
@@ -413,11 +412,10 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_local(config.build_with_tti()),
                 pn_to_entry: TypedCache::from_local(config.build_with_tti()),
                 mutation: async_lock::Mutex::new(()),
-                mutation_generation: portable_atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
-                startup_finished: AtomicBool::new(false),
+                startup_and_generation: portable_atomic::AtomicU32::new(0),
                 identity_continuity,
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
@@ -446,7 +444,7 @@ impl LidPnCache {
     }
 
     fn take_startup_writes(&self) -> Option<StartupWrites> {
-        self.startup_finished.store(true, Ordering::Release);
+        self.startup_and_generation.fetch_or(1, Ordering::AcqRel);
         self.startup_writes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -462,7 +460,7 @@ impl LidPnCache {
         // A caller can pass the fast-path check before warm-up takes the maps.
         // Check under the lock before lazily creating them, or that late writer
         // would recreate provenance after bootstrap has already released it.
-        if !self.startup_finished.load(Ordering::Acquire) {
+        if !self.startup_finished() {
             record(writes.get_or_insert_default());
         }
     }
@@ -491,7 +489,7 @@ impl LidPnCache {
             Waiter(&self.mutation_waiters)
         };
         let guard = self.mutation.lock().await;
-        LidPnMutationGuard::new(guard, &self.mutation_generation)
+        LidPnMutationGuard::new(guard, &self.startup_and_generation)
     }
 
     #[cfg(test)]
@@ -508,18 +506,21 @@ impl LidPnCache {
     /// Direction-write generation, bumped on guard drop after the write
     /// is visible; validates a pair read before the guard was taken.
     pub(crate) fn mutation_generation(&self) -> u64 {
-        self.mutation_generation.load(Ordering::Acquire)
+        u64::from(self.startup_and_generation.load(Ordering::Acquire) >> 1)
+    }
+    fn startup_finished(&self) -> bool {
+        self.startup_and_generation.load(Ordering::Acquire) & 1 == 1
     }
 
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()
-            .map(|guard| LidPnMutationGuard::new(guard, &self.mutation_generation))
+            .map(|guard| LidPnMutationGuard::new(guard, &self.startup_and_generation))
     }
 
     #[cfg(test)]
     pub(crate) fn startup_finished_for_tests(&self) -> bool {
-        self.startup_finished.load(Ordering::Acquire)
+        self.startup_finished()
     }
 
     #[cfg(test)]
@@ -949,7 +950,7 @@ impl LidPnCache {
             )
         });
 
-        let track_startup = record_topology && !self.startup_finished.load(Ordering::Acquire);
+        let track_startup = record_topology && !self.startup_finished();
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
         if write_lid || should_update_pn {

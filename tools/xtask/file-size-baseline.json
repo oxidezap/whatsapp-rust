@@ -64,7 +64,7 @@
     "src/inbound_queue.rs": 1412,
     "src/keepalive.rs": 1187,
     "src/keepalive/tcp_e2e_tests.rs": 836,
-    "src/lid_pn_cache/implementation.rs": 2498,
+    "src/lid_pn_cache/implementation.rs": 2499,
     "src/mediaconn.rs": 1074,
     "src/message.rs": 996,
     "src/message/commit_batch.rs": 5576,
