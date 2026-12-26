@@ -11224,10 +11224,10 @@ mod tests {
         let client = crate::test_utils::create_test_client_with_name("appstate_deadline").await;
         let notifier = client.initial_keys_synced_notifier.clone();
         // Setup commits through the same barrier; arm the park only after it.
-        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = Arc::new(AtomicBool::new(false));
         let barrier_armed = armed.clone();
         let config = SqliteDatabaseConfig::default().with_commit_barrier(Arc::new(move || {
-            if !barrier_armed.load(std::sync::atomic::Ordering::SeqCst) {
+            if !barrier_armed.load(Ordering::SeqCst) {
                 return Box::pin(async { Ok(()) });
             }
             // Wake the key check, then park the write holding its permit:
@@ -11241,7 +11241,7 @@ mod tests {
         let uri = "file:appstate-deadline?mode=memory&cache=shared";
         let database = SqliteDatabase::open(uri, config).await.unwrap();
         let backend = database.create_device().await.unwrap();
-        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        armed.store(true, Ordering::SeqCst);
         let key_id = vec![1, 2, 3, 4];
         // Park an unrelated write: the requested key stays absent, so the
         // final check after the drop must report the timeout.
