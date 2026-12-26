@@ -4340,7 +4340,7 @@ mod tests {
         au.extend(vec![0x55; 30_000]);
         let engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
         let clock = rt.clock.clone();
-        let mut drive = Box::pin(run_call_with_clock(
+        let mut drive = std::pin::pin!(run_call_with_clock(
             rt.clone(),
             transport.clone(),
             relay_rx,
