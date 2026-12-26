@@ -275,8 +275,7 @@ pub struct LidPnCache {
     // Startup writes break bootstrap ties; dropped after bootstrap, and
     // allocated only on the first live startup write.
     startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
-    /// Bit 0: startup finished. Bits 1..: direction-write seqlock,
-    /// packed here so the generation costs no retained bytes.
+    /// Bit 0: startup finished; bits 1..: direction-write seqlock (no retained cost).
     startup_and_generation: portable_atomic::AtomicU32,
     pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.

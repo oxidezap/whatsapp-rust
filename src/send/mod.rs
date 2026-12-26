@@ -783,13 +783,10 @@ fn poll_send_pipeline<F: Future<Output = Result<Option<RecipientFanout>, SendErr
     future.poll(cx)
 }
 
-/// Sort and deduplicate session lock keys into the one acquisition order.
-/// INVARIANT: every caller of `session_guards_for` passes keys that went
-/// through here, which is what keeps two sends overlapping on a device from
-/// deadlocking; the DM memo stores the sorted result and serves it as is.
+/// Sort/deduplicate session lock keys into the one acquisition order;
+/// every `session_guards_for` caller passes keys that went through here.
 fn sort_session_lock_keys(keys: &mut Vec<Jid>) {
-    // The primary lock protects the certificate anchor while a companion
-    // bundle is fetched, checked and installed by the core fanout engine.
+    // The primary lock fences the anchor through fetch/check/install.
     let primaries: Vec<_> = keys
         .iter()
         .filter(|jid| jid.device != 0)
@@ -4339,9 +4336,7 @@ impl Client {
         } else {
             self.ensure_e2e_sessions_resolved(&encryption).await?;
         }
-        let mut keys = encryption.clone();
-        sort_session_lock_keys(&mut keys);
-        let built = wacore::send::DmSignalAddressing::new(encryption, keys);
+        let built = self.dm_signal_addressing(encryption).await;
         let local;
         let addressing = match devices.signal_addressing_or_init(built) {
             Ok(memoized) => memoized,
@@ -4360,7 +4355,7 @@ impl Client {
             ),
         };
         let mut prepared = {
-            let mut guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut guards = self.dm_session_guards(addressing).await;
             if pq_fanout {
                 // After every classic lock, as in the 1:1 send.
                 guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
@@ -6404,9 +6399,8 @@ impl Client {
                 None
             };
 
-            // The LID-vs-PN wire namespace is an account-level decision: the
-            // server 400-nacks LID-addressed DMs from accounts that are not
-            // 1:1-LID-migrated (issue #941).
+            // Wire namespace is account-level: unmigrated accounts get
+            // 400-nacks for LID-addressed DMs (issue #941).
             let recipient_bare = self.resolve_dm_wire_jid(to).await;
 
             let stanza_to = dm_stanza_to(&recipient_bare, to);
@@ -6417,9 +6411,8 @@ impl Client {
                 None
             };
 
-            // DM fanout, memoized per recipient: a warm repeat DM skips both
-            // registry lookups, the list rebuild and the phash. See
-            // `resolve_dm_devices_memoized` for its freshness contract.
+            // DM fanout memoized per recipient (see
+            // `resolve_dm_devices_memoized` for freshness).
             let dm_devices = self
                 .resolve_dm_devices_memoized(
                     to,
@@ -6430,9 +6423,8 @@ impl Client {
                 )
                 .await?;
 
-            // Status addons (reactions to status@broadcast) borrow this DM branch,
-            // but WA Web excludes hosted devices from status contexts (status_session_address
-            // returns None for @hosted and @hosted.lid).
+            // Status addons borrow this branch; WA Web excludes hosted
+            // devices from status contexts.
             let dm_devices =
                 if is_status_addon && dm_devices.devices().iter().any(|d| d.is_hosted()) {
                     let filtered: Vec<Jid> = dm_devices
@@ -6450,19 +6442,14 @@ impl Client {
                     dm_devices
                 };
 
-            // Resolved once per memo entry: the session pre-check, the lock
-            // keys and the encrypt fan-out all address the same devices. The
-            // list is built from `devices()` itself, so it is parallel by
-            // construction and the memo accepts it; a refusal still serves
-            // this send from the local value.
+            // Resolved once per memo entry, parallel to `devices()`; a
+            // memo refusal still serves this send from the local value.
             let resolved_here;
             let addressing = match dm_devices.signal_addressing() {
                 Some(addressing) => addressing,
                 None => {
                     let encryption = self.resolve_encryption_jids(dm_devices.devices()).await;
-                    let mut lock_keys = encryption.clone();
-                    sort_session_lock_keys(&mut lock_keys);
-                    let built = wacore::send::DmSignalAddressing::new(encryption, lock_keys);
+                    let built = self.dm_signal_addressing(encryption).await;
                     match dm_devices.signal_addressing_or_init(built) {
                         Ok(memoized) => memoized,
                         Err(refused) => {
@@ -6509,9 +6496,7 @@ impl Client {
                     return Err(SendError::RecipientNoLid(to.to_non_ad()));
                 }
             }
-            // WAWebSendMsgCreateFanoutStanza sends only 1:1 chat fan-outs in
-            // PQ sessions; status reactions borrow this branch and stay
-            // classic.
+            // Only 1:1 fan-outs use PQ sessions; status stays classic.
             let pq_fanout = !is_status_addon
                 && crate::pq_signal::pq_destination_allows(to, &stanza_to)
                 && self.pq_gates().await.one_to_one;
@@ -6552,7 +6537,7 @@ impl Client {
                     None
                 };
 
-            let mut session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut session_guards = self.dm_session_guards(addressing).await;
             if pq_fanout {
                 // PQ sessions are locked after every classic one; no path
                 // holds a PQ lock while it waits for a classic lock.
@@ -6728,9 +6713,7 @@ impl Client {
             Some(addressing) => addressing,
             None => {
                 let encryption = self.resolve_encryption_jids(dm_devices.devices()).await;
-                let mut lock_keys = encryption.clone();
-                sort_session_lock_keys(&mut lock_keys);
-                let built = wacore::send::DmSignalAddressing::new(encryption, lock_keys);
+                let built = self.dm_signal_addressing(encryption).await;
                 match dm_devices.signal_addressing_or_init(built) {
                     Ok(addressing) => addressing,
                     Err(refused) => {
@@ -6742,7 +6725,7 @@ impl Client {
         };
         self.ensure_e2e_sessions_resolved(addressing.encryption())
             .await?;
-        let session_guards = self.session_guards_for(addressing.lock_keys()).await;
+        let session_guards = self.dm_session_guards(addressing).await;
 
         let shared_content = message
             .message_context_info
@@ -6980,8 +6963,7 @@ impl Client {
     /// Sorted, deduplicated session lock keys (deadlock-free order).
     pub(crate) async fn build_session_lock_keys(&self, device_jids: &[Jid]) -> Vec<Jid> {
         let mut keys = self.resolve_encryption_jids(device_jids).await;
-        // A companion bundle can anchor on the reciprocal alias primary
-        // (empty LID slot borrowing the PN key), so fence that slot too.
+        // Fence the reciprocal alias primary a bundle may anchor on too.
         let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
         for companion in &companions {
             let account = wacore::types::jid::adv_account_jid(companion);
@@ -6991,6 +6973,32 @@ impl Client {
         }
         sort_session_lock_keys(&mut keys);
         keys
+    }
+
+    async fn dm_signal_addressing(&self, encryption: Vec<Jid>) -> wacore::send::DmSignalAddressing {
+        let keys = self.build_session_lock_keys(&encryption).await;
+        wacore::send::DmSignalAddressing::new(encryption, keys)
+    }
+
+    /// Guards for memoized DM addressing, re-expanding alias primaries
+    /// live so a later-learned mapping fences its PN slot.
+    async fn dm_session_guards(
+        &self,
+        addressing: &wacore::send::DmSignalAddressing,
+    ) -> Vec<async_lock::MutexGuardArc<()>> {
+        loop {
+            let generation = self.lid_pn_cache.mutation_generation();
+            let mut keys = self.build_session_lock_keys(addressing.encryption()).await;
+            keys.extend(addressing.lock_keys().iter().cloned());
+            sort_session_lock_keys(&mut keys);
+            let guards = self.session_guards_for(&keys).await;
+            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
+            {
+                return guards;
+            }
+            drop(guards);
+            crate::lid_pn_cache::yield_once().await;
+        }
     }
 
     pub(crate) async fn resolve_peer_recipient_pn(&self, chat: &Jid) -> Option<Jid> {
@@ -7005,8 +7013,7 @@ impl Client {
         {
             return own.pn.as_ref().map(Jid::to_non_ad);
         }
-        // PN aliases can outlive a phone change. Web resolves from the final
-        // LID's reverse mapping, never from the caller's original PN alias.
+        // Resolve from the final LID's reverse mapping, not a stale PN alias.
         match self.get_lid_pn_entry(chat).await {
             Ok(entry) => entry.map(|entry| Jid::pn(&*entry.phone_number)),
             Err(error) => {
@@ -7035,20 +7042,14 @@ impl Client {
         &self,
         jids: &[Jid],
     ) -> Vec<async_lock::MutexGuardArc<()>> {
-        // A duplicate key would have this loop await a lock it already holds,
-        // which is a silent self-deadlock rather than a panic: the send just
-        // never returns. Every caller goes through `build_session_lock_keys`,
-        // which sorts and dedups, so this only fires if a future path forgets
-        // to.
+        // A duplicate key would self-deadlock this loop silently.
         debug_assert!(
             jids.windows(2).all(|pair| pair[0] != pair[1]),
             "session lock keys must be deduped before acquisition, or the loop deadlocks on itself"
         );
 
         let mut guards = Vec::with_capacity(jids.len());
-        // A `ProtocolAddress` IS the "{name}.0" string the lock map is keyed by,
-        // and it holds it inline, so the whole loop names its keys without
-        // allocating a formatting buffer.
+        // Reusable inline address: no formatting buffer per key.
         let mut addr = wacore::types::jid::make_reusable_protocol_address();
         for jid in jids {
             jid.reset_protocol_address(&mut addr);
@@ -7058,9 +7059,7 @@ impl Client {
         guards
     }
 
-    /// The mutexes [`Self::session_guards_for`] would take, without taking
-    /// them. Only tests need this: production code always wants the guards, and
-    /// resolving handles it does not lock is what this commit removed.
+    /// The mutexes [`Self::session_guards_for`] would take (tests only).
     #[cfg(test)]
     pub(crate) async fn session_mutexes_for(
         &self,

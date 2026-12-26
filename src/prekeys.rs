@@ -1823,8 +1823,7 @@ impl Client {
         self.fetch_pre_keys_scoped(jids, reason, false).await
     }
 
-    /// [`Self::fetch_pre_keys`], also asking for Kyber prekeys when
-    /// `pq_support` is set, for bundles that may build PQXDH sessions.
+    /// [`Self::fetch_pre_keys`], plus Kyber prekeys when `pq_support`.
     pub(crate) async fn fetch_pre_keys_scoped(
         &self,
         jids: &[Jid],
@@ -1859,31 +1858,19 @@ impl Client {
             None => PreKeyFetchSpec::new(requested),
         };
 
-        // Pre-load each companion's account identity as the ADV
-        // `account_signature_key` fallback the server omits (WA Web parity).
+        // Pre-load companion account identities as ADV fallback (WA parity).
         let spec = spec
             .with_account_identities(account_identities)
             .with_pq_support(pq_support);
 
         let mut outcome = self.execute(spec).await?;
-        // A cold primary the batch explicitly refused leaves its companions
-        // unanchored: the parser needs a stored account key, and the server
-        // has refused the primary bundle since 2026-12-07. Recover the anchor
-        // the way cold bootstrap does (signed bundle, then the identity
-        // query) so those companions can still be keyed this send instead of
-        // waiting for a retry receipt to teach us the session. Only an
-        // explicit per-user refusal spends the extra round trips: a batch
-        // that simply answered without the primary keeps its prompt return.
-        // A refusal keeps the previous drop; any other failure is logged and
-        // also drops only that primary's companions, because the batch
-        // itself already succeeded for every other device.
+        // A refused cold primary leaves companions unanchored; recover its
+        // anchor as bootstrap does. Only explicit refusals spend round
+        // trips, and failure drops only that primary's companions.
         let missing_primaries: Vec<Jid> = bootstrap_primaries
             .iter()
             .filter(|primary| {
-                // Only verdict codes spend recovery round trips: throttling
-                // and server faults keep the prompt drop, exactly as the
-                // identity-query fallback in `query_adv_account_identity`
-                // already distinguishes them.
+                // Verdict codes only: throttling/faults keep the prompt drop.
                 !outcome.bundles.contains_key(*primary)
                     && outcome.rejected.iter().any(|entry| {
                         entry.jid.device == 0
@@ -1900,9 +1887,7 @@ impl Client {
             let recovered: Vec<(Jid, Result<QueriedAccountIdentity, AdvIdentityQueryError>)> =
                 futures::stream::iter(missing_primaries)
                     .map(|primary| async move {
-                        // The shared bootstrap permit bounds recovery across
-                        // concurrent sends, not just within this call; the
-                        // per-call buffer below only caps this call's fan-in.
+                        // The shared permit bounds recovery across sends.
                         let _query = self.adv_bootstrap().queries.acquire().await;
                         let result = self.query_account_identity_key(&primary, None, None).await;
                         (primary, result)
@@ -1914,15 +1899,7 @@ impl Client {
                 match result {
                     Ok(queried) => {
                         let key = queried.key;
-                        // A conflict with an already-stored alias is local
-                        // to this primary: its companions stay unkeyed this
-                        // round, but independent recipients in the batch
-                        // keep their bundles. The hard error stays reserved
-                        // for fetched bundles below, where the identity
-                        // changed under a bundle we were about to trust.
-                        // The queried alias travels with the key so the
-                        // mapping guard at persistence can reject a key
-                        // whose alias moved during the lookup.
+                        // Alias conflict is local; queried alias fences moves.
                         if !self
                             .persist_adv_bootstrap_identity_with_alias_in_epoch(
                                 &primary,
@@ -1959,38 +1936,68 @@ impl Client {
             &recovered_identities,
             authenticated_primary_identity,
         )?;
-        // Remember every cold account anchor before returning companions, even
-        // when device 0 was explicitly requested: fanout validates bundles
-        // before installing any primary session. The caller may already own
-        // session locks: the bootstrap fence excludes ADV publication without
-        // reacquiring sessions, and checks known reciprocal account aliases.
+        // Remember cold anchors first: fanout validates before installing
+        // any primary, and the fence excludes publication lock-free.
+        let mut conflicted = Vec::new();
         for jid in &bootstrap_primaries {
-            if let Some(bundle) = outcome.bundles.get(jid) {
-                let identity = bundle.identity_key()?;
-                if !self
-                    .persist_adv_bootstrap_identity_in_epoch(
-                        jid,
-                        identity.public_key().public_key_bytes(),
-                        bootstrap_epoch,
-                    )
-                    .await?
-                {
-                    return Err(PreKeyFetchError::PrimaryIdentityChanged);
-                }
+            let Some(bundle) = outcome.bundles.get(jid) else {
+                continue;
+            };
+            let identity = *bundle.identity_key()?;
+            if self
+                .persist_adv_bootstrap_identity_in_epoch(
+                    jid,
+                    identity.public_key().public_key_bytes(),
+                    bootstrap_epoch,
+                )
+                .await?
+            {
+                continue;
             }
+            // A stale alias key predating the fetch drops only this
+            // implicit account; a mid-fetch change/explicit primary fails.
+            let alias = self.reciprocal_identity_alias(jid).await;
+            let users = [
+                jid.user.as_str(),
+                alias.as_ref().map_or("", |a| a.user.as_str()),
+            ];
+            if jids.contains(jid)
+                || !self
+                    .signal_cache
+                    .identity_continuity
+                    .unchanged_primary_for(bootstrap_epoch, users)
+            {
+                return Err(PreKeyFetchError::PrimaryIdentityChanged);
+            }
+            conflicted.push(jid.clone());
+            outcome.bundles.retain(|device, _| {
+                device != jid
+                    && !(cold_companions.contains(device)
+                        && wacore::types::jid::adv_account_jid(device) == *jid)
+            });
         }
-        // Companions the parser dropped for want of an anchor get one
-        // re-fetch with the recovered or reciprocal-alias key as fallback.
-        // Best effort: a refused re-fetch leaves them dropped, as before.
+        // Re-fetch only companions still lacking an own-slot anchor: an
+        // omitted one must not delay the batch; unreadable drops alone.
         let mut anchors: std::collections::HashMap<Jid, [u8; 32]> = Default::default();
         for companion in &cold_companions {
             if outcome.bundles.contains_key(companion) {
                 continue;
             }
             let primary = wacore::types::jid::adv_account_jid(companion);
+            if conflicted.contains(&primary) {
+                continue;
+            }
             let anchor = match recovered_identities.get(&primary) {
                 Some(key) => Some(*key),
-                None => self.companion_account_identity(companion).await?,
+                None if primary.is_lid()
+                    && matches!(self.cached_adv_account_identity(companion).await, Ok(None)) =>
+                {
+                    self.companion_account_identity(companion)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
             };
             if let Some(anchor) = anchor {
                 anchors.insert(companion.clone(), anchor);
@@ -2010,20 +2017,16 @@ impl Client {
                 Ok(refetched) => {
                     for (jid, bundle) in refetched.bundles {
                         if missing_companions.contains(&jid) {
-                            // A working bundle supersedes the first batch's
-                            // refusal for this device; leaving the stale
-                            // rejection would read as unregistered downstream
-                            // and cost the user their cached device list.
+                            // A working bundle supersedes the stale refusal,
+                            // which would read as unregistered downstream.
                             outcome.rejected.retain(|entry| entry.jid != jid);
                             outcome.bundles.insert(jid, bundle);
                         }
                     }
                     for rejected in refetched.rejected {
                         if missing_companions.contains(&rejected.jid) {
-                            // The refetch verdict replaces the first batch's
-                            // for this device, code included: keeping the
-                            // stale entry would hide a 406 behind an earlier
-                            // 404 (or the reverse) from downstream handling.
+                            // The refetch verdict replaces the stale entry,
+                            // code included, for downstream handling.
                             outcome.rejected.retain(|entry| entry.jid != rejected.jid);
                             outcome.rejected.push(rejected);
                         }
@@ -2348,9 +2351,8 @@ impl Client {
             .map_err(|_| AdvBootstrapError::PersistenceWorkerStopped)?
     }
 
-    /// Load, for each companion JID, its account (device 0) identity key from the
-    /// store, keyed by the normalized companion JID so the prekey parser can use
-    /// it as the ADV account anchor. Missing primaries join the fetch request.
+    /// Load each companion's account identity key for the prekey parser;
+    /// missing primaries join the fetch request.
     async fn collect_account_identities(
         &self,
         jids: &[Jid],
@@ -2359,10 +2361,8 @@ impl Client {
         let companions: Vec<Jid> = jids.iter().filter(|j| j.device != 0).cloned().collect();
         futures::stream::iter(companions)
             .map(|jid| async move {
-                // An empty LID slot stays cold here even when the reciprocal
-                // PN key could anchor it: the primary must join the fetch so
-                // bootstrap persistence fences publication. The PN fallback
-                // only rescues companions the bootstrap left unanchored.
+                // Empty LID slot stays cold: the primary joins the fetch so
+                // bootstrap fences publication; PN fallback rescues later.
                 let account = wacore::types::jid::adv_account_jid(&jid);
                 if account.is_lid() && self.cached_adv_account_identity(&jid).await?.is_none() {
                     return Ok(None);
