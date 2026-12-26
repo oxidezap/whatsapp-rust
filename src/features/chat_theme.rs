@@ -119,9 +119,9 @@ impl<'a> ChatThemes<'a> {
             color_scheme_id.clone(),
             Some(ChatWallpaper::Custom {
                 direct_path: "pending-upload".into(),
-                media_key: vec![0; 32],
-                file_enc_sha256: vec![0; 32],
-                file_sha256: vec![0; 32],
+                media_key: wacore::download::MediaKey::default(),
+                file_enc_sha256: wacore::download::FileEncSha256::default(),
+                file_sha256: wacore::download::FileSha256::default(),
                 dim_level,
             }),
         )
@@ -134,9 +134,9 @@ impl<'a> ChatThemes<'a> {
             color_scheme_id,
             Some(ChatWallpaper::Custom {
                 direct_path: upload.direct_path,
-                media_key: upload.media_key.as_bytes().to_vec(),
-                file_enc_sha256: upload.file_enc_sha256.as_bytes().to_vec(),
-                file_sha256: upload.file_sha256.as_bytes().to_vec(),
+                media_key: upload.media_key,
+                file_enc_sha256: upload.file_enc_sha256,
+                file_sha256: upload.file_sha256,
                 dim_level,
             }),
         );

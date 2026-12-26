@@ -79,6 +79,32 @@ macro_rules! media_role32 {
                 Ok(Self(bytes.try_into()?))
             }
         }
+
+        impl TryFrom<Vec<u8>> for $name {
+            type Error = core::array::TryFromSliceError;
+
+            fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+                Self::try_from(bytes.as_slice())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self([0; 32])
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serde::Serialize::serialize(&self.0, serializer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Ok(Self(<[u8; 32] as serde::Deserialize>::deserialize(deserializer)?))
+            }
+        }
     };
 }
 

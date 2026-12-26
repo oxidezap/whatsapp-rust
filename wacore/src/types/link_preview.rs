@@ -62,9 +62,9 @@ impl LinkPreviewType {
 pub struct HqThumbnail {
     #[builder(into)]
     pub direct_path: Option<String>,
-    pub thumb_hash: Option<Vec<u8>>,
-    pub enc_thumb_hash: Option<Vec<u8>>,
-    pub media_key: Option<Vec<u8>>,
+    pub thumb_hash: Option<crate::download::FileSha256>,
+    pub enc_thumb_hash: Option<crate::download::FileEncSha256>,
+    pub media_key: Option<crate::download::MediaKey>,
     /// Message timestamps are milliseconds here, matching the wire field.
     pub media_key_timestamp_ms: Option<i64>,
     pub width: Option<u32>,
@@ -76,24 +76,15 @@ impl HqThumbnail {
         self.direct_path
             .as_deref()
             .is_some_and(|path| !path.is_empty())
-            && self
-                .thumb_hash
-                .as_deref()
-                .is_some_and(|hash| !hash.is_empty())
-            && self
-                .enc_thumb_hash
-                .as_deref()
-                .is_some_and(|hash| !hash.is_empty())
-            && self.media_key.as_deref().is_some_and(|key| !key.is_empty())
+            && self.thumb_hash.is_some()
+            && self.enc_thumb_hash.is_some()
+            && self.media_key.is_some()
     }
 }
 
 impl HeapSize for HqThumbnail {
     fn heap_bytes(&self) -> usize {
-        option_heap_bytes(&self.direct_path)
-            + option_heap_bytes(&self.thumb_hash)
-            + option_heap_bytes(&self.enc_thumb_hash)
-            + option_heap_bytes(&self.media_key)
+option_heap_bytes(&self.direct_path)
     }
 }
 

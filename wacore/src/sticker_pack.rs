@@ -297,17 +297,19 @@ pub fn sticker_pack_data_url(pack_id: &str, locale: &str) -> String {
 /// Base64-standard JSON string into bytes; absent/empty becomes `None`.
 /// The CDN encodes `media-key`/`file-hash`/`enc-file-hash` as base64 strings
 /// (matching Go's `[]byte` JSON unmarshalling in whatsmeow).
-fn de_b64_opt<'de, D>(d: D) -> Result<Option<Vec<u8>>, D::Error>
+fn de_b64_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: TryFrom<Vec<u8>>,
 {
     use base64::engine::{Engine, general_purpose::STANDARD};
     let raw = Option::<String>::deserialize(d)?;
     match raw {
-        Some(s) if !s.is_empty() => STANDARD
+        Some(s) if !s.is_empty() => Ok(STANDARD
             .decode(s)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+            .map_err(serde::de::Error::custom)?
+            .try_into()
+            .ok()),
         _ => Ok(None),
     }
 }
@@ -319,11 +321,11 @@ where
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StickerPackItem {
     #[serde(default, rename = "media-key", deserialize_with = "de_b64_opt")]
-    pub media_key: Option<Vec<u8>>,
+    pub media_key: Option<MediaKey>,
     #[serde(default, rename = "file-hash", deserialize_with = "de_b64_opt")]
-    pub file_hash: Option<Vec<u8>>,
+    pub file_hash: Option<FileSha256>,
     #[serde(default, rename = "enc-file-hash", deserialize_with = "de_b64_opt")]
-    pub enc_file_hash: Option<Vec<u8>>,
+    pub enc_file_hash: Option<FileEncSha256>,
     #[serde(default, rename = "direct-path")]
     pub direct_path: Option<String>,
     #[serde(default)]
@@ -347,13 +349,13 @@ impl Downloadable for StickerPackItem {
         self.direct_path.as_deref()
     }
     fn media_key(&self) -> Option<&[u8]> {
-        self.media_key.as_deref()
+        self.media_key.as_ref().map(|key| key.as_bytes() as &[u8])
     }
     fn file_enc_sha256(&self) -> Option<&[u8]> {
-        self.enc_file_hash.as_deref()
+        self.enc_file_hash.as_ref().map(|hash| hash.as_bytes() as &[u8])
     }
     fn file_sha256(&self) -> Option<&[u8]> {
-        self.file_hash.as_deref()
+        self.file_hash.as_ref().map(|hash| hash.as_bytes() as &[u8])
     }
     fn file_length(&self) -> Option<u64> {
         self.file_size

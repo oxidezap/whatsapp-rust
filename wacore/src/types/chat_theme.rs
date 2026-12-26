@@ -154,9 +154,9 @@ pub enum ChatWallpaper {
     Custom {
         direct_path: String,
         #[serde(skip)]
-        media_key: Vec<u8>,
-        file_enc_sha256: Vec<u8>,
-        file_sha256: Vec<u8>,
+        media_key: crate::download::MediaKey,
+        file_enc_sha256: crate::download::FileEncSha256,
+        file_sha256: crate::download::FileSha256,
         #[serde(skip_serializing_if = "Option::is_none")]
         dim_level: Option<f32>,
     },
@@ -244,31 +244,9 @@ impl ChatWallpaper {
             } if animated_wallpaper_id.trim().is_empty() => {
                 Err(ChatThemeValidationError::EmptyAnimatedWallpaperId)
             }
-            Self::Custom {
-                direct_path,
-                media_key,
-                file_enc_sha256,
-                file_sha256,
-                ..
-            } => {
+            Self::Custom { direct_path, .. } => {
                 if direct_path.trim().is_empty() {
                     return Err(ChatThemeValidationError::EmptyDirectPath);
-                }
-                // Media keys and SHA-256 digests are 32 bytes by
-                // construction (the upload path returns `[u8; 32]`); a
-                // different length can only be a caller bug, and the
-                // receiving client could not decrypt with it anyway.
-                for (field, value) in [
-                    ("media_key", media_key),
-                    ("file_enc_sha256", file_enc_sha256),
-                    ("file_sha256", file_sha256),
-                ] {
-                    if value.len() != 32 {
-                        return Err(ChatThemeValidationError::InvalidCustomImageFieldLength {
-                            field,
-                            len: value.len(),
-                        });
-                    }
                 }
                 Ok(())
             }
@@ -321,9 +299,9 @@ impl ChatWallpaper {
             } => {
                 let mut proto = wa::message::ChatCustomImageWallpaper::default();
                 proto.direct_path = Some(direct_path.clone());
-                proto.media_key = Some(media_key.clone());
-                proto.file_enc_sha256 = Some(file_enc_sha256.clone());
-                proto.file_sha256 = Some(file_sha256.clone());
+                proto.media_key = Some(media_key.as_bytes().to_vec());
+                proto.file_enc_sha256 = Some(file_enc_sha256.as_bytes().to_vec());
+                proto.file_sha256 = Some(file_sha256.as_bytes().to_vec());
                 proto.dim_level = *dim_level;
                 Wallpaper::CustomImage(Box::new(proto))
             }
@@ -383,12 +361,12 @@ impl ChatWallpaper {
                     .filter(|path| !path.trim().is_empty())?;
                 // Without the key material the image is undecryptable;
                 // surface no wallpaper rather than a broken reference.
-                let media_key = proto.media_key.clone().filter(|key| key.len() == 32)?;
-                let file_enc_sha256 = proto
-                    .file_enc_sha256
-                    .clone()
-                    .filter(|hash| hash.len() == 32)?;
-                let file_sha256 = proto.file_sha256.clone().filter(|hash| hash.len() == 32)?;
+                let media_key = crate::download::MediaKey::try_from(proto.media_key.as_deref()?).ok()?;
+                let file_enc_sha256 =
+                    crate::download::FileEncSha256::try_from(proto.file_enc_sha256.as_deref()?)
+                        .ok()?;
+                let file_sha256 =
+                    crate::download::FileSha256::try_from(proto.file_sha256.as_deref()?).ok()?;
                 Some(Self::Custom {
                     direct_path,
                     media_key,
@@ -443,8 +421,6 @@ pub enum ChatThemeValidationError {
     EmptyDirectPath,
     #[error("dim_level must be finite and within 0.0..=1.0, got {0}")]
     InvalidDimLevel(f32),
-    #[error("custom wallpaper {field} must be 32 bytes, got {len}")]
-    InvalidCustomImageFieldLength { field: &'static str, len: usize },
 }
 
 #[cfg(test)]
@@ -454,9 +430,9 @@ mod tests {
     fn custom() -> ChatWallpaper {
         ChatWallpaper::Custom {
             direct_path: "/v/t62.7118-24/example.enc".into(),
-            media_key: vec![1; 32],
-            file_enc_sha256: vec![2; 32],
-            file_sha256: vec![3; 32],
+            media_key: crate::download::MediaKey::from_bytes([1; 32]),
+            file_enc_sha256: crate::download::FileEncSha256::from_bytes([2; 32]),
+            file_sha256: crate::download::FileSha256::from_bytes([3; 32]),
             dim_level: Some(0.25),
         }
     }
@@ -519,15 +495,12 @@ mod tests {
             Err(ChatThemeValidationError::EmptyStockImageId)
         );
         let mut bad_custom = custom();
-        if let ChatWallpaper::Custom { media_key, .. } = &mut bad_custom {
-            media_key.truncate(31);
+        if let ChatWallpaper::Custom { direct_path, .. } = &mut bad_custom {
+            direct_path.clear();
         }
         assert!(matches!(
             ChatTheme::wallpaper(bad_custom).validate(),
-            Err(ChatThemeValidationError::InvalidCustomImageFieldLength {
-                field: "media_key",
-                len: 31
-            })
+            Err(ChatThemeValidationError::EmptyDirectPath)
         ));
     }
 

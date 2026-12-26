@@ -218,9 +218,9 @@ impl MessageBuilderExt for wa::Message {
             ext.do_not_play_inline = Some(true);
             if let Some(hq) = preview.hq_thumbnail.filter(|hq| hq.is_complete()) {
                 ext.thumbnail_direct_path = hq.direct_path;
-                ext.thumbnail_sha256 = hq.thumb_hash;
-                ext.thumbnail_enc_sha256 = hq.enc_thumb_hash;
-                ext.media_key = hq.media_key;
+                ext.thumbnail_sha256 = hq.thumb_hash.map(|hash| hash.as_bytes().to_vec());
+                ext.thumbnail_enc_sha256 = hq.enc_thumb_hash.map(|hash| hash.as_bytes().to_vec());
+                ext.media_key = hq.media_key.map(|key| key.as_bytes().to_vec());
                 ext.media_key_timestamp = hq.media_key_timestamp_ms;
                 ext.thumbnail_width = hq.width;
                 ext.thumbnail_height = hq.height;
@@ -1182,16 +1182,16 @@ mod tests {
 
         let complete = HqThumbnail::builder()
             .direct_path("/v/t62.1")
-            .thumb_hash(vec![1u8; 32])
-            .enc_thumb_hash(vec![2u8; 32])
-            .media_key(vec![3u8; 32])
+            .thumb_hash(crate::download::FileSha256::from_bytes([1u8; 32]))
+            .enc_thumb_hash(crate::download::FileEncSha256::from_bytes([2u8; 32]))
+            .media_key(crate::download::MediaKey::from_bytes([3u8; 32]))
             .media_key_timestamp_ms(1_700_000_000_000i64)
             .width(800u32)
             .height(600u32)
             .build();
         let preview = LinkPreview::builder()
             .url("https://example.com/a")
-            .jpeg_thumbnail(vec![0xFF])
+            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![0xFF]))
             .hq_thumbnail(complete)
             .build();
         let msg = wa::Message::text_with_link_preview("x https://example.com/a", Some(preview));
@@ -1211,11 +1211,11 @@ mod tests {
 
         let incomplete = HqThumbnail::builder()
             .direct_path("/v/t62.1")
-            .thumb_hash(vec![1u8; 32])
+            .thumb_hash(crate::download::FileSha256::from_bytes([1u8; 32]))
             .build();
         let preview = LinkPreview::builder()
             .url("https://example.com/a")
-            .jpeg_thumbnail(vec![0xFF])
+            .jpeg_thumbnail(crate::types::byte_roles::JpegThumbnail::from_vec(vec![0xFF]))
             .hq_thumbnail(incomplete)
             .hq_thumbnail_bytes(vec![9u8; 4])
             .build();
