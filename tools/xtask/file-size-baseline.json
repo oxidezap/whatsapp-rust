@@ -248,7 +248,7 @@
     "wacore/src/types/message.rs": 1317,
     "wacore/src/upload.rs": 1345,
     "wacore/src/voip/driver.rs": 5424,
-    "wacore/src/voip/engine.rs": 15750,
+    "wacore/src/voip/engine.rs": 15749,
     "wacore/src/voip/fec.rs": 1383,
     "wacore/src/voip/group_media.rs": 1003,
     "wacore/src/voip/h264.rs": 3421,
