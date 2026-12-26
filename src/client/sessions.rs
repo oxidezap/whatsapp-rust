@@ -480,8 +480,11 @@ impl Client {
             }
         }
 
-        let anchor = self.companion_anchor_identity(jid, _account_guards.2.as_ref()).await;
-        self.check_prekey_account_identity(jid, bundle, anchor).await?;
+        let anchor = self
+            .companion_anchor_identity(jid, _account_guards.2.as_ref())
+            .await;
+        self.check_prekey_account_identity(jid, bundle, anchor)
+            .await?;
 
         let identity_change = process_prekey_bundle(
             signal_address,
