@@ -2077,12 +2077,11 @@ impl Client {
                         // still resolves back locally; a mapping that
                         // moved during the fetch retires that key.
                         Some(Some(alias))
-                            if self
+                            if !self
                                 .lid_pn_cache
                                 .reciprocal_phone_number_local(&primary.user)
                                 .await
-                                .as_deref()
-                                == Some(alias.user.as_str()) =>
+                                .is_some_and(|current| current != alias.user.as_str()) =>
                         {
                             Some(alias.clone())
                         }

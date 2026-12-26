@@ -2330,6 +2330,16 @@ impl Client {
         if let Some(current) = &current
             && current.lid == entry.lid
             && current.phone_number == entry.phone_number
+            && self
+                .lid_pn_cache
+                .get_entry(&entry.phone_number, false)
+                .await
+                .is_some_and(|forward| forward.lid == entry.lid)
+            && self
+                .lid_pn_cache
+                .get_entry(&entry.lid, true)
+                .await
+                .is_some_and(|reverse| reverse.phone_number == entry.phone_number)
         {
             // The row came from durable storage; marking it persisted
             // keeps a later resume from rewriting it (and its

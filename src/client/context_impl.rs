@@ -35,7 +35,7 @@ impl SendContextResolver for Client {
                 } else {
                     self.lid_pn_cache.reciprocal_lid_local(&account.user).await
                 };
-                current.as_deref() != Some(alias.user.as_str())
+                current.is_some_and(|current| current != alias.user.as_str())
             }
             _ => false,
         };

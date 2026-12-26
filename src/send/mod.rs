@@ -6080,13 +6080,15 @@ impl Client {
         };
         self.ensure_cold_lid_scope_ref_current(&scope)?;
         // A storage-only pair (cache eviction, retired caller number)
-        // hydrates here, under the send scope, so its discovery
-        // migration resumes scoped below instead of wire resolution
-        // addressing the LID slot ahead of it.
+        // resumes here, under the send scope: the owned resume worker
+        // records, persists and migrates it, so wire resolution never
+        // addresses the LID slot ahead of discovery migration and a
+        // retired send cannot leave a half-written cache pair behind.
         let cached = match cached {
             Some(cached) => Some(cached),
             None => {
-                let read = self.get_lid_pn_entry(to).fuse();
+                let backend = self.persistence_manager.backend();
+                let read = backend.get_pn_mapping(&to.user).fuse();
                 futures::pin_mut!(read);
                 let entry = futures::select_biased! {
                     error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
@@ -6095,12 +6097,7 @@ impl Client {
                     entry = read.as_mut() => entry,
                 };
                 match entry {
-                    Ok(Some(entry)) => Some(
-                        self.lid_pn_cache
-                            .get_current_lid_and_persisted(&to.user)
-                            .await
-                            .unwrap_or((entry.lid.as_ref().into(), true, true)),
-                    ),
+                    Ok(Some(entry)) => Some((entry.lid.into(), false, true)),
                     _ => None,
                 }
             }
