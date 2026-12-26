@@ -434,8 +434,8 @@ pub use wacore::telemetry;
 pub use wacore::types::byte_roles::{
     AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AudioWaveform, BusinessCertificateBytes,
     CallKey, CompanionInstallationId, CredentialId, DeviceIdentityBytes, EdgeRoutingInfo,
-    EnvironmentHash, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt, IdentityKeyBytes,
-    JpegThumbnail, KeyIndexBytes, KyberPreKeySignature, KyberPublicKey, LidHash,
+    EnvironmentHash, GroupEpochKey, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt, IdentityKeyBytes,
+    JpegThumbnail, KyberPreKeySignature, KyberPublicKey, LidHash,
     MobileIdentityHash, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
     OneTimePreKeyPublicKey, PasskeyChallenge, PhoneHash, PollOptionHash, PreKeyBundleHash,
     ProfilePictureBytes, RelayKey, RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes,

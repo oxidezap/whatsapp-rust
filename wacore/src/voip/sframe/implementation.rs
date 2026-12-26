@@ -25,7 +25,7 @@ fn split_call_key(call_key: &CallKey) -> Option<(&[u8], &[u8])> {
     if call_key.len() != 32 {
         return None;
     }
-    Some((&call_key[0..16], &call_key[16..32]))
+    Some((&call_key.as_slice()[0..16], &call_key.as_slice()[16..32]))
 }
 
 /// Android appends the participant JID to the label: `e2e sframe key<id>`.

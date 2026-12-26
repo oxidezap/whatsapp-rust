@@ -180,7 +180,7 @@ fn parse_my_addons_message(
                 .get_children_by_tag("vote")
                 .map(|vote| {
                     vote.content_bytes()
-                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .and_then(|bytes| PollOptionHash::try_from(bytes).ok())
                         .ok_or(NewsletterParseError::InvalidVoteHash)
                 })
                 .collect::<Result<_, _>>()?;

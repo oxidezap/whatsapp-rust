@@ -376,7 +376,7 @@ impl ShortcakeUtils {
             .map_err(|_| ShortcakeError::Aead)?;
         Ok(EncryptedPairing {
             encrypted_payload,
-            iv,
+            iv: ShortcakeIv::from_bytes(iv),
         })
     }
 
@@ -385,7 +385,7 @@ impl ShortcakeUtils {
         waproto::codec::encrypted_pairing_request_to_vec(&{
             let mut proto = wa::EncryptedPairingRequest::default();
             proto.encrypted_payload = Some(enc.encrypted_payload.clone());
-            proto.iv = Some(enc.iv.to_vec());
+            proto.iv = Some(enc.iv.as_bytes().to_vec());
             proto
         })
     }

@@ -244,7 +244,7 @@ impl ProfilePictureSpec {
     }
 
     /// Include a tctoken in the profile picture IQ for privacy gating.
-    pub fn with_tc_token(mut self, token: Vec<u8>) -> Self {
+    pub fn with_tc_token(mut self, token: TcToken) -> Self {
         self.tc_token = Some(token);
         self
     }
@@ -307,7 +307,7 @@ impl IqSpec for ProfilePictureSpec {
 
             // tctoken is a child of <picture>, matching WhatsApp Web's mixin merge pattern
             if let Some(token) = &self.tc_token {
-                picture_builder = picture_builder.children([build_tc_token_node(token)]);
+                picture_builder = picture_builder.children([build_tc_token_node(token.as_slice())]);
             }
 
             let query = InfoQuery::get(
@@ -470,7 +470,7 @@ pub struct SetProfilePictureSpec {
 
 impl SetProfilePictureSpec {
     /// Set own profile picture. Panics if `image_data` is empty (use `remove_own` instead).
-    pub fn set_own(image_data: Vec<u8>) -> Self {
+    pub fn set_own(image_data: ProfilePictureBytes) -> Self {
         assert!(
             !image_data.is_empty(),
             "image_data cannot be empty; use remove_own() to delete"
@@ -491,7 +491,7 @@ impl SetProfilePictureSpec {
 
     /// Set or remove the own picture from caller-supplied bytes. Empty bytes mean
     /// remove, matching WAWebSendProfilePictureJob (`a ? wap("picture",..) : null`).
-    pub fn for_own(image_data: Vec<u8>) -> Self {
+    pub fn for_own(image_data: ProfilePictureBytes) -> Self {
         if image_data.is_empty() {
             Self::remove_own()
         } else {
@@ -500,7 +500,7 @@ impl SetProfilePictureSpec {
     }
 
     /// Set a group's profile picture. Panics if `image_data` is empty (use `remove_group` instead).
-    pub fn set_group(group_jid: &Jid, image_data: Vec<u8>) -> Self {
+    pub fn set_group(group_jid: &Jid, image_data: ProfilePictureBytes) -> Self {
         assert!(
             !image_data.is_empty(),
             "image_data cannot be empty; use remove_group() to delete"
@@ -521,7 +521,7 @@ impl SetProfilePictureSpec {
 
     /// Set or remove a group's picture from caller-supplied bytes. Empty bytes
     /// mean remove, mirroring [`Self::for_own`].
-    pub fn for_group(group_jid: &Jid, image_data: Vec<u8>) -> Self {
+    pub fn for_group(group_jid: &Jid, image_data: ProfilePictureBytes) -> Self {
         if image_data.is_empty() {
             Self::remove_group(group_jid)
         } else {
@@ -541,7 +541,7 @@ impl IqSpec for SetProfilePictureSpec {
             NodeContent::Nodes(vec![
                 NodeBuilder::new("picture")
                     .attr("type", "image")
-                    .bytes(data.clone())
+                    .bytes(data.clone().into_vec())
                     .build(),
             ])
         });

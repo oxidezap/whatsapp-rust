@@ -309,7 +309,7 @@ impl<'a> RegistrationRequestBuilder<'a> {
                 == device.identity_key.public_key.public_key_bytes()
             && identity.signed_prekey_public.as_slice()
                 == device.signed_pre_key.public_key.public_key_bytes()
-            && identity.signed_prekey_signature == &device.signed_pre_key_signature
+            && identity.signed_prekey_signature == device.signed_pre_key_signature.as_bytes()
     }
 
     /// Domain-separated, length-delimited immutable profile/material binding.

@@ -23,7 +23,7 @@ fn direct_reaction_uses_pt119_retransmits_receives_and_deduplicates() {
         })
         .expect("initial direct reaction packet");
     let mut receiver = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: &peer_lid,
         peer_lid: &self_lid,
         ssrc: 1,
@@ -51,7 +51,7 @@ fn direct_reaction_uses_pt119_retransmits_receives_and_deduplicates() {
     // Incoming direct reaction decodes, deduplicates retransmits, and supports removal.
     let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_lid);
     let mut sender = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: &peer_lid,
         peer_lid: &self_lid,
         ssrc: ssrc::derive_wasm_participant_ssrc(&call_id, &peer_id, ssrc::APP_DATA_SSRC_SLOT_WORD),
@@ -108,7 +108,7 @@ fn direct_reaction_uses_pt119_retransmits_receives_and_deduplicates() {
     assert!(engine.rekey_recv(companion_lid));
     let companion_id = ssrc::format_e2e_srtp_participant_id(companion_lid);
     let mut companion_sender = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: companion_lid,
         peer_lid: &self_lid,
         ssrc: ssrc::derive_wasm_participant_ssrc(
@@ -183,7 +183,7 @@ fn direct_reaction_state_carries_across_group_promotion() {
 
     let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_lid);
     let mut peer_sender = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &call_key,
+        key_material: (&call_key).into(),
         self_lid: &peer_lid,
         peer_lid: &self_lid,
         ssrc: ssrc::derive_wasm_participant_ssrc(&call_id, &peer_id, ssrc::APP_DATA_SSRC_SLOT_WORD),
@@ -252,7 +252,7 @@ fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
         })
         .expect("initial reaction packet");
     let mut receiver = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &epoch,
+        key_material: (&epoch).into(),
         self_lid: &peer_jid.to_string(),
         peer_lid: &self_jid.to_string(),
         ssrc: 1,
@@ -279,7 +279,7 @@ fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
 
     let peer_id = ssrc::format_e2e_srtp_participant_id(&peer_jid.to_string());
     let mut sender = MediaPipeline::new(&MediaPipelineParams {
-        call_key: &epoch,
+        key_material: (&epoch).into(),
         self_lid: &peer_jid.to_string(),
         peer_lid: &self_jid.to_string(),
         ssrc: ssrc::derive_wasm_participant_ssrc(

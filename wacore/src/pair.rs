@@ -289,7 +289,7 @@ impl PairUtils {
         let is_hosted_account = hmac_container.account_type == Some(ADVEncryptionType::HOSTED);
 
         let mut mac =
-            <HmacSha256 as hmac::KeyInit>::new_from_slice(adv_secret_key).map_err(|e| {
+            <HmacSha256 as hmac::KeyInit>::new_from_slice(adv_secret_key.as_bytes()).map_err(|e| {
                 PairCryptoError {
                     code: 500,
                     text: "internal-error",
@@ -468,7 +468,7 @@ impl PairUtils {
         let adv_key = &device_state.adv_secret_key;
         let identity_key = &device_state.identity_key;
 
-        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(adv_key)
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(adv_key.as_bytes())
             .map_err(MasterPairingError::HmacInit)?;
         mac.update(&ADV_PREFIX_ACCOUNT_SIGNATURE);
         mac.update(dut_identity_pub);

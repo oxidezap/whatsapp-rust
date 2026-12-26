@@ -79,11 +79,11 @@ impl core::fmt::Debug for LibsrtpSessionKeys {
 
 fn keying_from_crypto_key(crypto_key: &[u8]) -> SrtpKeyingMaterial {
     let mut m = SrtpKeyingMaterial {
-        master_key: [0u8; 16],
-        master_salt: [0u8; 14],
+        master_key: HbhMasterKey::from_bytes([0u8; 16]),
+        master_salt: HbhMasterSalt::from_bytes([0u8; 14]),
     };
-    m.master_key.copy_from_slice(&crypto_key[0..16]);
-    m.master_salt.copy_from_slice(&crypto_key[16..HBH_KEY_LEN]);
+    m.master_key.as_mut_bytes().copy_from_slice(&crypto_key[0..16]);
+    m.master_salt.as_mut_bytes().copy_from_slice(&crypto_key[16..HBH_KEY_LEN]);
     m
 }
 
@@ -97,8 +97,8 @@ fn derive_hbh_key_with_labels(
     if hbh_key.len() != HBH_KEY_LEN {
         return None;
     }
-    let salt_seed = &hbh_key[..HBH_SALT_SEED_LEN];
-    let key_seed = &hbh_key[HBH_SALT_SEED_LEN..];
+    let salt_seed = &hbh_key.as_slice()[..HBH_SALT_SEED_LEN];
+    let key_seed = &hbh_key.as_slice()[HBH_SALT_SEED_LEN..];
     let derived_salt = hkdf_sha256(&NULL_SALT_32, salt_seed, salt_label.as_bytes(), 32);
     Some(hkdf_sha256(
         &derived_salt,
@@ -202,27 +202,27 @@ fn derive_session_bytes(master_key: &[u8], master_salt: &[u8], label: u8, out: &
 /// libsrtp session-key expansion (labels 0x00 enc, 0x01 auth, 0x02 salt).
 pub fn expand_libsrtp_session_keys(keying: &SrtpKeyingMaterial) -> LibsrtpSessionKeys {
     let mut out = LibsrtpSessionKeys {
-        session_key: [0u8; 16],
-        session_salt: [0u8; 14],
-        auth_key: [0u8; 20],
+        session_key: SrtpCipherKey::from_bytes([0u8; 16]),
+        session_salt: SrtpSalt::from_bytes([0u8; 14]),
+        auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTP_ENCRYPTION,
-        &mut out.session_key,
+        out.session_key.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTP_SALT,
-        &mut out.session_salt,
+        out.session_salt.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTP_AUTH,
-        &mut out.auth_key,
+        out.auth_key.as_mut_bytes(),
     );
     out
 }
@@ -230,27 +230,27 @@ pub fn expand_libsrtp_session_keys(keying: &SrtpKeyingMaterial) -> LibsrtpSessio
 /// Expand a dedicated HBH-SRTCP master key through the RTCP labels used by libsrtp.
 pub fn expand_libsrtcp_session_keys(keying: &SrtpKeyingMaterial) -> LibsrtpSessionKeys {
     let mut out = LibsrtpSessionKeys {
-        session_key: [0u8; 16],
-        session_salt: [0u8; 14],
-        auth_key: [0u8; 20],
+        session_key: SrtpCipherKey::from_bytes([0u8; 16]),
+        session_salt: SrtpSalt::from_bytes([0u8; 14]),
+        auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTCP_ENCRYPTION,
-        &mut out.session_key,
+        out.session_key.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTCP_SALT,
-        &mut out.session_salt,
+        out.session_salt.as_mut_bytes(),
     );
     derive_session_bytes(
-        &keying.master_key,
-        &keying.master_salt,
+        keying.master_key.as_bytes(),
+        keying.master_salt.as_bytes(),
         LABEL_RTCP_AUTH,
-        &mut out.auth_key,
+        out.auth_key.as_mut_bytes(),
     );
     out
 }
@@ -327,7 +327,7 @@ pub fn crypt_rtp_payload_in_place(
     packet_index: u64,
     payload: &mut [u8],
 ) {
-    let icm_key = aes_icm_key30(&session.session_key, &session.session_salt);
+    let icm_key = aes_icm_key30(session.session_key.as_bytes(), session.session_salt.as_bytes());
     let nonce = build_rtp_icm_nonce(ssrc, packet_index);
     aes_icm_crypt_in_place(&icm_key, &nonce, payload);
 }

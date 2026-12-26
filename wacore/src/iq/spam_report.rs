@@ -48,7 +48,7 @@ impl SpamReportSpec {
     }
 
     /// Include the reported contact's tctoken in the spam report IQ.
-    pub fn with_tc_token(mut self, token: Vec<u8>) -> Self {
+    pub fn with_tc_token(mut self, token: TcToken) -> Self {
         self.tc_token = Some(token);
         self
     }
@@ -61,7 +61,7 @@ impl IqSpec for SpamReportSpec {
     fn build_iq(&self) -> InfoQuery<'static> {
         let mut children: Vec<Node> = vec![build_spam_list_node(&self.request)];
         if let Some(token) = &self.tc_token {
-            children.push(build_tc_token_node(token));
+            children.push(build_tc_token_node(token.as_slice()));
         }
 
         InfoQuery::set(

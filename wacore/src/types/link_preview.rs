@@ -186,7 +186,7 @@ impl LinkPreview {
                 .clone()
                 .filter(|value| !value.is_empty())
                 .or_else(|| Some(requested_url.to_string())),
-            jpeg_thumbnail: response.thumb_data.clone(),
+            jpeg_thumbnail: response.thumb_data.clone().map(JpegThumbnail::from_vec),
             hq_thumbnail,
             hq_thumbnail_bytes: None,
             preview_type,

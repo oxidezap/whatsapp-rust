@@ -1653,7 +1653,7 @@ impl AppStateProcessor {
         let key_opt = self.backend.get_sync_key(key_id).await?;
         let key = key_opt
             .ok_or_else(|| AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id)))?;
-        let expanded = Arc::new(expand_app_state_keys(&key.key_data));
+        let expanded = Arc::new(expand_app_state_keys(key.key_data.as_slice()));
         self.key_cache
             .lock()
             .await

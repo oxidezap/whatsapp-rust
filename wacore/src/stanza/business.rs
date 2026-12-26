@@ -113,14 +113,14 @@ impl VerifiedName {
             .optional_string("verified_level")
             .map(|s| VerifiedLevel::from(s.as_ref()));
         let certificate = match node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) => Some(b.to_vec()),
+            Some(NodeContentRef::Bytes(b)) => Some(BusinessCertificateBytes::from_vec(b.to_vec())),
             _ => None,
         };
 
         // usync's `<verified_name>` carries no `name`/`serial` attrs; the name
         // lives only inside the certificate protobuf (content bytes). Decode it
         // to fill the missing fields, matching WAWebCommonParsersVerifiedName.
-        if let Some(cert_bytes) = certificate.as_deref()
+        if let Some(cert_bytes) = certificate.as_ref().map(|c| c.as_slice())
             && let Ok(cert) = waproto::codec::verified_name_certificate_decode(cert_bytes)
             && let Some(details_bytes) = cert.details.as_deref()
             && let Ok(details) =

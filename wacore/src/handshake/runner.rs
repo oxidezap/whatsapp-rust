@@ -140,7 +140,7 @@ pub fn select_pattern(
     {
         return HandshakePattern::Xx;
     }
-    HandshakePattern::Ik(chain.leaf.key)
+    HandshakePattern::Ik(*chain.leaf.key.as_bytes())
 }
 
 /// Coalesced bytes are the rare path; boxing keeps every handshake and
@@ -449,7 +449,7 @@ pub async fn send_first_handshake_message(
     device: &Device,
     payload_bytes: &[u8],
 ) -> Result<()> {
-    let (header, used_edge_routing) = handshake_header(device.edge_routing_info.as_deref());
+    let (header, used_edge_routing) = handshake_header(device.edge_routing_info.as_ref().map(|info| info.as_slice()));
     if used_edge_routing {
         debug!("Sending edge routing pre-intro for optimized reconnection");
     } else if device.edge_routing_info.is_some() {

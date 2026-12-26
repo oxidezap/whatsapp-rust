@@ -109,11 +109,14 @@ impl<'de> Visitor<'de> for OptionalBytesVisitor {
     }
 }
 
-pub(crate) fn deserialize_optional_bytes<'de, D>(
+pub(crate) fn deserialize_optional_bytes<'de, D, T>(
     deserializer: D,
-) -> Result<Option<Vec<u8>>, D::Error>
+) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: From<Vec<u8>>,
 {
-    deserializer.deserialize_option(OptionalBytesVisitor)
+    Ok(deserializer
+        .deserialize_option(OptionalBytesVisitor)?
+        .map(T::from))
 }

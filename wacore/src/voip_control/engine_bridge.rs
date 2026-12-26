@@ -7,6 +7,7 @@
 //! Consuming on purpose. The split used to clone `call_key`, `relay_token`, `auth_token` and
 //! `integrity_key`; the callKey and relay credentials are the largest secret buffers on the path,
 //! and there is no reason to hold two copies of each just to cross a boundary.
+#[cfg(test)]
 use crate::types::byte_roles::CallKey;
 
 use crate::voip::audio::AudioConfig;

@@ -4,7 +4,6 @@ use crate::types::byte_roles::{
     AdvSecretKey, EdgeRoutingInfo, NctSalt, NoiseCertKey, SignedPreKeySignature,
 };
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 use std::sync::{Arc, LazyLock};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
@@ -569,12 +568,12 @@ impl From<wacore_noise::VerifiedServerCertChain> for CachedServerCertChain {
     fn from(v: wacore_noise::VerifiedServerCertChain) -> Self {
         Self {
             intermediate: CachedNoiseCert {
-                key: v.intermediate_key,
+                key: NoiseCertKey::from_bytes(v.intermediate_key),
                 not_before: v.intermediate_not_before,
                 not_after: v.intermediate_not_after,
             },
             leaf: CachedNoiseCert {
-                key: v.leaf_key,
+                key: NoiseCertKey::from_bytes(v.leaf_key),
                 not_before: v.leaf_not_before,
                 not_after: v.leaf_not_after,
             },
@@ -613,12 +612,12 @@ impl Device {
             .private_key()
             .calculate_signature(&signed_pre_key.public_key.serialize(), &mut rng)
             .expect("signing with valid Ed25519 key should succeed");
-        let signed_pre_key_signature: [u8; 64] = signature_box
+        let signed_pre_key_signature = SignedPreKeySignature::from_bytes(signature_box
             .as_ref()
             .try_into()
-            .expect("Ed25519 signature is always 64 bytes");
-        let mut adv_secret_key = [0u8; 32];
-        rng.fill_bytes(&mut adv_secret_key);
+            .expect("Ed25519 signature is always 64 bytes"));
+        let mut adv_secret_key = AdvSecretKey::from_bytes([0u8; 32]);
+        rng.fill_bytes(adv_secret_key.as_mut_bytes());
 
         Self {
             mobile_session: None,
@@ -730,7 +729,7 @@ impl Device {
         identity_key: &KeyPair,
         signed_pre_key: &KeyPair,
         signed_pre_key_id: u32,
-        signed_pre_key_signature: &[u8; 64],
+        signed_pre_key_signature: &SignedPreKeySignature,
     ) -> super::error::Result<()> {
         binding.validate()?;
         use sha2::{Digest, Sha256};
@@ -739,7 +738,7 @@ impl Device {
         hash.update(identity_key.public_key.public_key_bytes());
         hash.update(noise_key.public_key.public_key_bytes());
         let identity_hash: [u8; 32] = hash.finalize().into();
-        if binding.identity_hash != identity_hash {
+        if binding.identity_hash.as_bytes() != &identity_hash {
             return Err(super::error::StoreError::Validation(
                 "mobile identity binding mismatch".into(),
             ));
@@ -762,7 +761,7 @@ impl Device {
         }
         if !identity_key.public_key.verify_signature(
             &signed_pre_key.public_key.serialize(),
-            signed_pre_key_signature,
+            signed_pre_key_signature.as_bytes(),
         ) {
             return Err(super::error::StoreError::Validation(
                 "invalid mobile signed prekey signature".into(),
@@ -780,8 +779,8 @@ impl Device {
         identity_key: KeyPair,
         signed_pre_key: KeyPair,
         signed_pre_key_id: u32,
-        signed_pre_key_signature: [u8; 64],
-        adv_secret_key: [u8; 32],
+        signed_pre_key_signature: SignedPreKeySignature,
+        adv_secret_key: AdvSecretKey,
     ) -> super::error::Result<Self> {
         Self::validate_mobile_keys(
             &binding,
@@ -949,7 +948,7 @@ impl Device {
         data.e_ident = Some(self.identity_key.public_key.public_key_bytes().to_vec());
         data.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
         data.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
-        data.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
+        data.e_skey_sig = Some(self.signed_pre_key_signature.as_bytes().to_vec());
         data.build_hash = Some(build_hash);
         data.device_props = Some(device_props);
         data

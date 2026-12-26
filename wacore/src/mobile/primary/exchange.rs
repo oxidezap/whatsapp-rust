@@ -114,7 +114,7 @@ impl CompanionProofSpec {
             return Err(PrimaryLinkError::Authentication);
         }
         let envelope = waproto::codec::adv_signed_device_identity_hmac_decode(
-            &acknowledged.pending.issued.device_identity,
+            acknowledged.pending.issued.device_identity.as_slice(),
         )?;
         let signed = waproto::codec::adv_signed_device_identity_decode(
             envelope

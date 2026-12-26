@@ -54,6 +54,22 @@ macro_rules! fixed_role {
             pub const fn into_bytes(self) -> [u8; $len] {
                 self.0
             }
+
+            pub fn as_mut_bytes(&mut self) -> &mut [u8; $len] {
+                &mut self.0
+            }
+        }
+
+        impl crate::stats::HeapSize for $name {
+            fn heap_bytes(&self) -> usize {
+                0
+            }
+        }
+
+        impl zeroize::Zeroize for $name {
+            fn zeroize(&mut self) {
+                self.0.zeroize();
+            }
         }
 
         impl AsRef<[u8]> for $name {
@@ -146,6 +162,34 @@ macro_rules! vec_role {
 
             pub fn is_empty(&self) -> bool {
                 self.0.is_empty()
+            }
+
+            pub fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+
+            pub fn as_mut_slice(&mut self) -> &mut [u8] {
+                &mut self.0
+            }
+
+            pub fn clear(&mut self) {
+                self.0.clear();
+            }
+
+            pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+
+        impl crate::stats::HeapSize for $name {
+            fn heap_bytes(&self) -> usize {
+                self.0.capacity()
+            }
+        }
+
+        impl zeroize::Zeroize for $name {
+            fn zeroize(&mut self) {
+                self.0.zeroize();
             }
         }
 
@@ -509,6 +553,12 @@ fixed_role!(
     OneTimePreKeyPublicKey,
     32,
     debug
+);
+
+vec_role!(
+    /// Decrypted group-call epoch key (keygen v2), from which per-participant
+    /// SRTP/SRTCP keys derive. Distinct from the 1:1 [`CallKey`].
+    GroupEpochKey, redacted
 );
 
 #[cfg(test)]

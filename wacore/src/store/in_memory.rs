@@ -2376,7 +2376,7 @@ impl ProtocolStore for InMemoryBackend {
                 s.tc_tokens.insert(
                     jid.to_string(),
                     TcTokenEntry {
-                        token: Vec::new(),
+                        token: crate::types::byte_roles::TcToken::default(),
                         token_timestamp: sender_timestamp,
                         sender_timestamp: Some(sender_timestamp),
                     },
@@ -2398,7 +2398,7 @@ impl ProtocolStore for InMemoryBackend {
                 // Newer-wins (see the trait doc): don't let a stale write
                 // clobber a fresher token.
                 if entry.token.is_empty() || token_timestamp >= entry.token_timestamp {
-                    entry.token = token.to_vec();
+                    entry.token = crate::types::byte_roles::TcToken::from_vec(token.to_vec());
                     entry.token_timestamp = token_timestamp;
                     // sender_timestamp left untouched
                 }
@@ -2407,7 +2407,7 @@ impl ProtocolStore for InMemoryBackend {
                 s.tc_tokens.insert(
                     jid.to_string(),
                     TcTokenEntry {
-                        token: token.to_vec(),
+                        token: crate::types::byte_roles::TcToken::from_vec(token.to_vec()),
                         token_timestamp,
                         sender_timestamp: None,
                     },

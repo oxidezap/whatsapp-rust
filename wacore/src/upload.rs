@@ -255,7 +255,7 @@ impl MediaEncryptor {
         if let Some(mut sidecar) = sidecar {
             sidecar.update(&mac);
             info.streaming_sidecar =
-                Some(sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec());
+                Some(StreamingSidecar::from_vec(sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec()));
         }
         Ok(info)
     }
@@ -376,7 +376,7 @@ impl MediaEncryptor {
         let streaming_sidecar = match self.sidecar.take() {
             Some(mut sc) => {
                 sc.push(mac);
-                Some(sc.finish()?)
+                Some(StreamingSidecar::from_vec(sc.finish()?))
             }
             None => None,
         };

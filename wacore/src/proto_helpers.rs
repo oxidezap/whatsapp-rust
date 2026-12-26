@@ -213,7 +213,7 @@ impl MessageBuilderExt for wa::Message {
             ext.matched_text = Some(preview.matched_text.unwrap_or(preview.url));
             ext.title = preview.title;
             ext.description = preview.description;
-            ext.jpeg_thumbnail = preview.jpeg_thumbnail;
+            ext.jpeg_thumbnail = preview.jpeg_thumbnail.map(|thumb| thumb.into_vec());
             ext.preview_type = Some(preview.preview_type.to_proto());
             ext.do_not_play_inline = Some(true);
             if let Some(hq) = preview.hq_thumbnail.filter(|hq| hq.is_complete()) {

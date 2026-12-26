@@ -219,7 +219,7 @@ impl MobileSessionBinding {
             StoredMobileRole::Companion
                 if self
                     .companion_installation
-                    .is_none_or(|hash| hash == [0; 32]) =>
+                    .is_none_or(|hash| hash.as_bytes() == &[0; 32]) =>
             {
                 return Err(StoreError::Validation(
                     "missing companion installation binding".into(),

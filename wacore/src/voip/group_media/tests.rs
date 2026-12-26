@@ -52,7 +52,7 @@ fn registry() -> GroupMediaRegistry {
 fn peer_sender(key: &[u8], peer: &Jid) -> MediaPipeline {
     let participant = format_e2e_srtp_participant_id(&peer.to_string());
     MediaPipeline::new(&MediaPipelineParams {
-        call_key: key,
+        key_material: (key).into(),
         self_lid: &participant,
         peer_lid: "100001:1@lid",
         ssrc: derive_wasm_participant_ssrc("CALL", &participant, 0),
@@ -65,7 +65,7 @@ fn peer_sender(key: &[u8], peer: &Jid) -> MediaPipeline {
 fn peer_video_sender(key: &[u8], peer: &Jid) -> VideoPipeline {
     let participant = format_e2e_srtp_participant_id(&peer.to_string());
     VideoPipeline::new(&VideoPipelineParams {
-        call_key: key,
+        key_material: (key).into(),
         self_lid: &peer.to_string(),
         peer_lid: "100001:1@lid",
         ssrc: derive_video_participant_ssrc("CALL", &participant),

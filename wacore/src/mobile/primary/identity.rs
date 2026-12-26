@@ -120,8 +120,8 @@ pub fn build_signed_companion_identity<R: Rng + CryptoRng>(
     wrapped.details = Some(encoded);
     wrapped.account_type = params.encryption_type();
     Ok(SignedCompanionIdentity {
-        device_identity: waproto::codec::adv_signed_device_identity_hmac_to_vec(&wrapped),
-        key_index_list: build_signed_key_index_list(primary, params, rng)?,
+        device_identity: DeviceIdentityBytes::from_vec(waproto::codec::adv_signed_device_identity_hmac_to_vec(&wrapped)),
+        key_index_list: SignedKeyIndexBytes::from_vec(build_signed_key_index_list(primary, params, rng)?),
     })
 }
 
@@ -248,7 +248,7 @@ pub fn verify_companion_proof(
         return Err(PrimaryLinkError::InvalidInput("companion proof"));
     }
     super::validate_companion(companion_jid, own_accounts)?;
-    let envelope = waproto::codec::adv_signed_device_identity_hmac_decode(&issued.device_identity)?;
+    let envelope = waproto::codec::adv_signed_device_identity_hmac_decode(issued.device_identity.as_slice())?;
     let signed = waproto::codec::adv_signed_device_identity_decode(
         envelope
             .details
@@ -335,7 +335,7 @@ mod tests {
                 .is_some()
             );
             let envelope =
-                waproto::codec::adv_signed_device_identity_hmac_decode(&issued.device_identity)
+                waproto::codec::adv_signed_device_identity_hmac_decode(issued.device_identity.as_slice())
                     .unwrap();
             assert_eq!(
                 envelope.account_type.is_some(),

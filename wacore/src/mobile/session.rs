@@ -599,7 +599,7 @@ impl MobileNoiseTrust {
             return Err(MobileSessionError::ExpiredCertificate);
         }
         Ok(VerifiedMobileCertificate {
-            static_key: *expected_static,
+            static_key: MobileStaticKey::from_bytes(*expected_static),
             serial: details.serial,
             issuer: details.issuer,
             subject: details.subject,

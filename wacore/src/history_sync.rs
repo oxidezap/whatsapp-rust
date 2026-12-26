@@ -571,7 +571,7 @@ where
                 }
             }
             tags::history_sync::NCT_SALT if !value.is_empty() => {
-                result.nct_salt = Some(value.to_vec());
+                result.nct_salt = Some(NctSalt::from_vec(value.to_vec()));
             }
             tags::history_sync::PHONE_NUMBER_TO_LID_MAPPINGS => {
                 if let Some(mapping) = extract_lid_mapping(value) {

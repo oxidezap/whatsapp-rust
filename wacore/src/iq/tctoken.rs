@@ -342,7 +342,7 @@ impl IqSpec for IssuePrivacyTokensSpec {
 
             tokens.push(ReceivedTcToken {
                 jid,
-                token: token_data.to_vec(),
+                token: TcToken::from_vec(token_data.to_vec()),
                 timestamp,
             });
         }
@@ -391,7 +391,7 @@ pub fn parse_privacy_token_notification(
         };
 
         tokens.push(ParsedTokenData {
-            token: token_data.to_vec(),
+            token: TcToken::from_vec(token_data.to_vec()),
             timestamp,
         });
     }

@@ -4,7 +4,7 @@
 //! the backend opens, deriving our participant SSRC and selecting the endpoint, token and integrity
 //! key. It is pure, so the whole media-config build is offline testable, and it lives on the
 //! control plane so the facade can build a spec without the engine.
-use crate::types::byte_roles::CallKey;
+use crate::types::byte_roles::{CallKey, VoipIntegrityKey};
 
 use super::relay_parse::{
     RelayData, get_media_relay_endpoint, get_primary_ipv4_address, select_auth_token,
@@ -92,7 +92,7 @@ impl MediaSessionSpec {
             direction,
             self_lid: self_lid.to_string(),
             peer_lid: call_creator.to_string(),
-            call_key: vec![0; 32],
+            call_key: CallKey::from_vec(vec![0; 32]),
             ssrc: our_ssrc,
             audio: MediaAudioSpec {
                 format: super::MediaAudioFormat::MLOW_16KHZ_60MS,
@@ -145,9 +145,9 @@ impl MediaSessionSpec {
         let auth_token = select_auth_token(&relay.auth_tokens, ep.auth_token_id);
         // Signed with the base64 TEXT of `<key>`, not its decoded bytes: the relay HMACs against the
         // ASCII key material.
-        let integrity_key = relay.relay_key_ascii.clone().ok_or_else(|| {
+        let integrity_key = VoipIntegrityKey::from_vec(relay.relay_key_ascii.clone().ok_or_else(|| {
             MediaSetupError::Relay("relay has no <key> (STUN integrity key)".into())
-        })?;
+        })?);
 
         let our_ssrc = super::ssrc::derive_wasm_participant_ssrc(
             &key.call_id,
