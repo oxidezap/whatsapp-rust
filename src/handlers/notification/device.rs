@@ -818,7 +818,10 @@ pub(crate) fn parse_account_sync_device_list(devices_node: &NodeRef<'_>) -> Vec<
         .filter(|n| n.tag == "device")
         .filter_map(|n| {
             let jid = n.attrs().optional_jid("jid")?;
-            let key_index = n.attrs().optional_u64("key-index").map(|v| v as u32);
+            let key_index = n
+                .attrs()
+                .optional_u64("key-index")
+                .and_then(|v| u32::try_from(v).ok());
             Some(AccountSyncDevice { jid, key_index })
         })
         .collect()
@@ -885,7 +888,7 @@ pub(crate) async fn handle_account_sync_devices(
     let timestamp = node
         .attrs()
         .optional_u64("t")
-        .map(|v| v as i64)
+        .and_then(|v| i64::try_from(v).ok())
         .unwrap_or_else(|| client.runtime.wall_time_secs());
 
     // Preserve existing raw_id so account_sync doesn't erase it.
@@ -955,43 +958,5 @@ pub(crate) async fn handle_account_sync_devices(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_utils::log_capture;
-    use wacore_binary::builder::NodeBuilder;
-
-    #[tokio::test]
-    async fn hash_update_logs_only_shape_and_correlation() {
-        if log_capture::delegated_to_child(
-            "handlers::notification::device::tests::hash_update_logs_only_shape_and_correlation",
-        ) {
-            return;
-        }
-        let client =
-            crate::test_utils::create_test_client_with_name("device_hash_log_privacy").await;
-        let capture = log_capture::session();
-        for hash in ["synthetic-key-in-hash", "AQID"] {
-            let node = NodeBuilder::new("notification")
-                .attr("type", "devices")
-                .attr("from", "19990000046@s.whatsapp.net")
-                .children([NodeBuilder::new("update").attr("hash", hash).build()])
-                .build();
-            handle_devices_notification(&client, &node.as_node_ref()).await;
-        }
-        let records = capture.records_for("whatsapp_rust::handlers::notification::device");
-        for context in ["unusable contact hash", "unknown contact hash"] {
-            assert!(
-                records.iter().any(|(_, text)| text.contains(context)),
-                "missing {context}"
-            );
-        }
-        for (_, text) in records {
-            for marker in ["synthetic-key-in-hash", "AQID"] {
-                assert!(!text.contains(marker));
-            }
-            if !cfg!(feature = "tracing-pii") {
-                assert!(!text.contains("19990000046"));
-            }
-        }
-    }
-}
+#[path = "device_tests.rs"]
+mod tests;
