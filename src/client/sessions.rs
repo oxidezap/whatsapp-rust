@@ -438,23 +438,23 @@ impl Client {
         mode: SessionInstallMode,
     ) -> Result<IdentityChange, SignalProtocolError> {
         // `check_prekey_account_identity` reads the account anchor, which
-        // recovery replaces under the ordinary primary lock. A companion takes
-        // that lock here; a primary installed at a scoped (PQ) address takes
+        // recovery replaces under the ordinary primary locks. A companion takes
+        // them here; a primary installed at a scoped (PQ) address takes
         // it too, before its own lock, as PQ locks always come after classic
         // ones.
         let ordinary = jid.to_protocol_address();
         let scoped = signal_address.as_str() != ordinary.as_str();
         let invalidate_classic =
             scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
-        let _account_guard = if jid.device == 0 && scoped {
-            Some(
+        let _account_guards = if jid.device == 0 && scoped {
+            vec![
                 self.session_lock_for(ordinary.as_str())
                     .await
                     .lock_arc()
                     .await,
-            )
+            ]
         } else {
-            self.lock_companion_account(jid).await
+            self.lock_companion_anchor(jid).await
         };
         let classic_guard = if scoped
             && jid.device != 0

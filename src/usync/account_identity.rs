@@ -67,6 +67,34 @@ impl Client {
         matches!((own, other), (Ok(Some(own)), Ok(Some(other))) if own != other)
     }
 
+    /// Hold every slot [`Self::companion_account_identity`] may read, so the key
+    /// it returns cannot be replaced before the companion session is installed.
+    /// Same order as device-list publication. The alias is rechecked once locked
+    /// because a mapping can be learned while waiting.
+    pub(crate) async fn lock_companion_anchor(
+        &self,
+        jid: &Jid,
+    ) -> Vec<async_lock::MutexGuardArc<()>> {
+        if jid.device == 0 {
+            return Vec::new();
+        }
+        let account = wacore::types::jid::adv_account_jid(jid);
+        loop {
+            let alias = if account.is_lid() {
+                None
+            } else {
+                self.device_list_identity_alias(&account).await
+            };
+            let mut slots = vec![account.clone()];
+            slots.extend(alias.iter().map(wacore::types::jid::adv_account_jid));
+            slots.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
+            let guards = self.session_guards_for(&slots).await;
+            if account.is_lid() || self.device_list_identity_alias(&account).await == alias {
+                return guards;
+            }
+        }
+    }
+
     /// The primary a companion's prekey bundle must be certified by: the one its
     /// device list was verified against, even when the bundle is fetched under
     /// the phone-number address. An empty slot stays a miss, so a cold companion

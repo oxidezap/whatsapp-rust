@@ -217,3 +217,31 @@ async fn companion_anchor_matches_the_key_that_verified_the_list() {
     );
     client.signal_shutdown_sync();
 }
+
+/// A phone-number companion installs behind both primaries: the LID slot holds
+/// the key its bundle is checked against.
+#[tokio::test]
+async fn companion_anchor_lock_covers_the_lid_slot() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, _transport) = create_iq_test_client().await;
+    let (pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
+    let companion = pn.with_device(7);
+    assert_eq!(client.lock_companion_anchor(&companion).await.len(), 1);
+    assert!(client.lock_companion_anchor(&pn).await.is_empty());
+    let entry = LidPnEntry::new(lid.user.as_str(), pn.user.as_str(), LearningSource::Usync);
+    client.lid_pn_cache.add(&entry).await;
+    let lid_slot = client
+        .session_lock_for(lid.to_protocol_address().as_str())
+        .await;
+    let publishing = lid_slot.lock_arc().await;
+    let mut install = Box::pin(client.lock_companion_anchor(&companion));
+    assert!(futures::poll!(install.as_mut()).is_pending());
+    drop(publishing);
+    let guards = tokio::time::timeout(Duration::from_secs(5), install)
+        .await
+        .unwrap();
+    assert_eq!(guards.len(), 2);
+    assert!(lid_slot.try_lock().is_none(), "held through installation");
+    drop(guards);
+    client.signal_shutdown_sync();
+}
