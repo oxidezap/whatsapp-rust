@@ -103,14 +103,18 @@ pub(crate) fn retry_reaction_events(
 ///
 /// A reaction is latest-state for one media session, and a PID is that
 /// session's name in a group roster: the registry replaces a device's
-/// receiver when its PID changes. A direct reaction buffered across
-/// promotion carries no PID, so the first roster that names one for its
-/// device binds it -- left unbound, it would survive every later PID change
-/// and be delivered for a session that no longer exists. Once bound, only
-/// that PID keeps it, except that a connected roster entry omitting PIDs
-/// names no replacement session and so retires nothing. An unbound reaction
-/// whose device the roster names without a PID has not entered a group
-/// session yet and stays unbound until a roster completes the PID.
+/// receiver when its PID changes, and admits a device only as connected
+/// with a PID. A direct reaction buffered across promotion carries no PID;
+/// the roster that admits its device adopts the seeded direct receiver
+/// under that PID, so that roster -- and only that roster -- binds the
+/// reaction to it. Left unbound, it would survive every later PID change
+/// and be delivered for a session that no longer exists; bound to a PID
+/// merely advertised by a non-connected entry, it would label the fresh
+/// receiver a later admission creates. A roster naming the device without
+/// admitting it drops the direct receiver, so the unbound reaction is
+/// pruned with it. Once bound, only that PID keeps it, except that a
+/// connected roster entry omitting PIDs names no replacement session and
+/// so retires nothing.
 pub(crate) fn retain_current_reactions(
     pending: &mut VecDeque<CallEvent>,
     update: &crate::types::group_call::GroupCallUpdate,
@@ -128,11 +132,11 @@ pub(crate) fn retain_current_reactions(
             return false;
         };
         match (*pid, roster_device.pid) {
-            (None, Some(adopted)) => {
+            (None, Some(adopted)) if participant.is_connected() => {
                 *pid = Some(adopted);
                 true
             }
-            (None, None) => true,
+            (None, _) => false,
             (Some(held_pid), Some(roster_pid)) => held_pid == roster_pid,
             (Some(_), None) => participant.is_connected(),
         }
@@ -222,21 +226,23 @@ mod tests {
     }
 
     #[test]
-    fn pidless_promotion_roster_defers_binding_until_the_pid_arrives() {
+    fn unbound_reaction_dies_with_a_roster_that_does_not_admit_its_device() {
+        // Connected without a PID (call-link ack roster): the registry drops
+        // the seeded direct receiver, and the PID a completion roster adds
+        // later names a fresh receiver, not the direct session.
         let mut pending = VecDeque::from([reaction("200002", None, "👍")]);
-
-        // The roster names the device before its PID (call-link completion):
-        // retained, still unbound, across repeats.
         retain_current_reactions(&mut pending, &roster("connected", "200002", None));
-        assert_eq!(held_pid(&pending), Some(None));
-        retain_current_reactions(&mut pending, &roster("connected", "200002", None));
-        assert_eq!(held_pid(&pending), Some(None));
-
-        // Completion binds it; disconnecting that session then prunes it even
-        // though the PID still matches.
+        assert!(pending.is_empty());
         retain_current_reactions(&mut pending, &roster("connected", "200002", Some(7)));
-        assert_eq!(held_pid(&pending), Some(Some(7)));
-        retain_current_reactions(&mut pending, &roster("disconnected", "200002", Some(7)));
+        assert!(pending.is_empty());
+
+        // An invited entry advertising a PID does not adopt the direct
+        // receiver either; binding to that PID would label the fresh
+        // receiver created when the device later connects under it.
+        let mut pending = VecDeque::from([reaction("200002", None, "👍")]);
+        retain_current_reactions(&mut pending, &roster("invited", "200002", Some(7)));
+        assert!(pending.is_empty());
+        retain_current_reactions(&mut pending, &roster("connected", "200002", Some(7)));
         assert!(pending.is_empty());
     }
 
@@ -251,6 +257,11 @@ mod tests {
         // Pidless and no longer connected names no live session for the bound
         // PID, so the buffered reaction is retired with it.
         retain_current_reactions(&mut pending, &roster("invited", "200002", None));
+        assert!(pending.is_empty());
+
+        // Disconnecting prunes even though the PID still matches.
+        let mut pending = VecDeque::from([reaction("200002", Some(7), "👍")]);
+        retain_current_reactions(&mut pending, &roster("disconnected", "200002", Some(7)));
         assert!(pending.is_empty());
     }
 
