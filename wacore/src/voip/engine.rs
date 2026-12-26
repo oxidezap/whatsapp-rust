@@ -1713,7 +1713,9 @@ impl CallEngine {
                 ssrc::APP_DATA_SSRC_SLOT_WORD,
             );
             let state = media.pipe.take_aux_recv_state(app_data_ssrc);
-            group.registry.install_app_data_recv_state(device_jid, state);
+            group
+                .registry
+                .install_app_data_recv_state(device_jid, state);
         }
 
         self.group = Some(group);
