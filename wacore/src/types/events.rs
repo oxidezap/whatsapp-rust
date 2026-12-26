@@ -710,12 +710,6 @@ struct CapturedEvent {
 /// existed.
 const MAX_CAPTURED_EVENTS: usize = 2048;
 
-/// Capture machinery behind a pointer that stays `None` until a guaranteed
-/// section opens or a refusal is retained, and is taken back when the last
-/// section finishes with an empty queue, so an idle bus allocates no capture
-/// storage at all. The sequence counter itself lives on the inner bus: it
-/// must stay monotonic across the box being freed and rebuilt, because
-/// producers hold sequence targets outside any section's lifetime.
 /// Single-drainer election state for the capture queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainerState {
@@ -723,6 +717,12 @@ enum DrainerState {
     Draining,
 }
 
+/// Capture machinery behind a pointer that stays `None` until a guaranteed
+/// section opens or a refusal is retained, and is taken back when the last
+/// section finishes with an empty queue, so an idle bus allocates no capture
+/// storage at all. The sequence counter itself lives on the inner bus: it
+/// must stay monotonic across the box being freed and rebuilt, because
+/// producers hold sequence targets outside any section's lifetime.
 struct CaptureState {
     queue: std::collections::VecDeque<CapturedEvent>,
     drained_seq: Option<u64>,

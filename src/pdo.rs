@@ -520,8 +520,6 @@ async fn wait_on_demand_send_settled(
     }
 }
 
-/// The unrequested snapshot recoveries waiting behind the one being applied;
-/// why is on `SnapshotRecoveryState::unrequested`.
 /// Whether a drainer task is applying replies, and whether a reply was
 /// refused since it started. Overflow only exists while running: the
 /// drainer's exit consumes it to sync the collections again, and an
@@ -541,6 +539,8 @@ enum RecoveryOverflow {
     Refused,
 }
 
+/// The unrequested snapshot recoveries waiting behind the one being applied;
+/// why is on `SnapshotRecoveryState::unrequested`.
 #[derive(Default)]
 pub(crate) struct UnrequestedRecoveryQueue {
     drainer: RecoveryDrainer,

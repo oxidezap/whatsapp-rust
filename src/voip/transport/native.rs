@@ -159,13 +159,6 @@ impl From<StackError> for RelayDisconnectReason {
     }
 }
 
-/// The sans-IO relay media stack: DTLS over the relay's UDP flow, an SCTP association inside it,
-/// and the pre-negotiated id=0 stream that carries STUN/RTP/RTCP.
-///
-/// Every entry point takes the current `Instant` and every output is polled, so this type never
-/// touches a socket, a clock or a task. That is what makes the retransmission timers of both DTLS
-/// and SCTP the driver's business rather than a library thread's, and what would let the whole
-/// stack move to the runtime-agnostic core later.
 /// Which end of the relay flow this stack is. The dialling end drives both
 /// handshakes -- DTLS first, then the SCTP association inside it; the
 /// accepting end has both handed to it.
@@ -187,6 +180,13 @@ enum RelayPhase {
     Stopped,
 }
 
+/// The sans-IO relay media stack: DTLS over the relay's UDP flow, an SCTP association inside it,
+/// and the pre-negotiated id=0 stream that carries STUN/RTP/RTCP.
+///
+/// Every entry point takes the current `Instant` and every output is polled, so this type never
+/// touches a socket, a clock or a task. That is what makes the retransmission timers of both DTLS
+/// and SCTP the driver's business rather than a library thread's, and what would let the whole
+/// stack move to the runtime-agnostic core later.
 struct RelayStack {
     remote: SocketAddr,
     dtls: DtlsEndpoint,
