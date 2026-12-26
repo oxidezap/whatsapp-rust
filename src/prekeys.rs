@@ -1924,16 +1924,17 @@ impl Client {
                     Ok(queried) => {
                         let key = queried.key;
                         // Alias conflict is local; queried alias fences moves.
-                        if !self
-                            .persist_adv_bootstrap_identity_with_alias_in_epoch(
+                        if !matches!(
+                            self.persist_adv_bootstrap_identity_with_alias_in_epoch(
                                 &primary,
                                 &key,
                                 queried.parked_epoch.unwrap_or(bootstrap_epoch),
                                 queried.alias,
                                 None,
                             )
-                            .await?
-                        {
+                            .await,
+                            Ok(true)
+                        ) {
                             log::debug!(
                                 "cold primary identity recovery for {} conflicts with a \
                                  stored alias; its companions stay unkeyed this round",
@@ -1968,24 +1969,47 @@ impl Client {
                 continue;
             };
             let identity = *bundle.identity_key()?;
-            if self
+            let persisted = self
                 .persist_adv_bootstrap_identity_in_epoch(
                     jid,
                     identity.public_key().public_key_bytes(),
                     bootstrap_epoch,
                 )
-                .await?
-            {
-                continue;
+                .await;
+            match persisted {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    // One unreadable account must not discard the rest of
+                    // the batch; its companions stay unkeyed this round.
+                    log::debug!(
+                        "remembering the bootstrap anchor for {} failed: {error:?}; \
+                         its companions stay unkeyed this round",
+                        jid.observe()
+                    );
+                    conflicted.push(jid.clone());
+                    outcome.bundles.retain(|device, _| {
+                        device != jid
+                            && !(cold_companions.contains(device)
+                                && wacore::types::jid::adv_account_jid(device) == *jid)
+                    });
+                    continue;
+                }
             }
             // A stale alias key predating the fetch drops only this
-            // implicit account; a mid-fetch change/explicit primary fails.
+            // implicit account in a multi-account batch; a mid-fetch
+            // change, an explicit primary, or a fetch naming only this
+            // account fails, so a caller asking for one contact learns
+            // its anchor conflicts instead of silently losing it.
             let alias = self.device_list_identity_alias(jid).await;
             let users = [
                 jid.user.as_str(),
                 alias.as_ref().map_or("", |a| a.user.as_str()),
             ];
             if jids.contains(jid)
+                || jids
+                    .iter()
+                    .all(|device| wacore::types::jid::adv_account_jid(device) == *jid)
                 || !self
                     .signal_cache
                     .identity_continuity
@@ -2031,32 +2055,34 @@ impl Client {
                     // unanchored. The source alias rides along so the
                     // write is refused if the mapping moved off it, and a
                     // failed write only leaves this companion unkeyed.
-                    let found = match guard.and_then(|g| g.anchor_alias(&primary)) {
-                        Some(alias) => self
-                            .companion_anchor_identity(companion, alias)
+                    // Resolve the source alias first, then capture the
+                    // epoch before reading its key: learning the alias
+                    // during this fetch is the rescue's premise, not a
+                    // change to refuse, but a reset retiring the key
+                    // after the read must refuse the write. Under the
+                    // caller's locks only the in-memory reciprocal pair
+                    // is read, never a host cache callback.
+                    let alias = match guard.and_then(|g| g.anchor_alias(&primary)) {
+                        Some(Some(alias)) => Some(alias.clone()),
+                        Some(None) => self
+                            .lid_pn_cache
+                            .reciprocal_phone_number(&primary.user)
                             .await
-                            .ok()
-                            .flatten()
-                            .map(|key| (key, alias.cloned())),
-                        None => self
-                            .companion_account_identity_with_alias(companion)
-                            .await
-                            .ok()
-                            .flatten(),
+                            .map(|pn| Jid::pn(&*pn)),
+                        None => self.reciprocal_identity_alias(&primary).await,
                     };
+                    let epoch = self.signal_cache.identity_continuity.primary_snapshot();
+                    let found = self
+                        .companion_anchor_identity(companion, alias.as_ref())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|key| (key, alias));
                     match found {
                         Some((key, alias)) => {
-                            // Fresh epoch: learning the alias during this
-                            // fetch is the rescue's premise, not a change
-                            // to refuse; the alias check above fences the
-                            // write itself.
                             match self
                                 .persist_adv_bootstrap_identity_with_alias_in_epoch(
-                                    &primary,
-                                    &key,
-                                    self.signal_cache.identity_continuity.primary_snapshot(),
-                                    alias,
-                                    None,
+                                    &primary, &key, epoch, alias, None,
                                 )
                                 .await
                             {

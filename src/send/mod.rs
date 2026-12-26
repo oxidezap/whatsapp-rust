@@ -6917,7 +6917,7 @@ impl Client {
     }
 
     /// Sorted, deduplicated session lock keys (deadlock-free order).
-    #[cfg(any(test, feature = "voip-control"))]
+    #[allow(dead_code)]
     pub(crate) async fn build_session_lock_keys(&self, device_jids: &[Jid]) -> Vec<Jid> {
         self.session_lock_keys_and_anchors(device_jids).await.0
     }
@@ -7015,7 +7015,7 @@ impl Client {
     }
 
     pub(crate) async fn resolve_peer_recipient_pn(&self, chat: &Jid) -> Option<Jid> {
-        if !chat.is_lid() {
+        if !chat.server.is_lid_family() {
             return None;
         }
         let own = self.persistence_manager.get_device_snapshot();

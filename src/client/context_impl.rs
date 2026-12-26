@@ -21,10 +21,16 @@ impl SendContextResolver for Client {
         bundle: &PreKeyBundle,
         guard: &wacore::client::context::SessionLockGuard,
     ) -> Result<(), SendContextError> {
+        // A primary bundle never reads the companion anchor; resolving
+        // one would read mapping state under its session lock for nothing.
         let account = wacore::types::jid::adv_account_jid(jid);
-        let anchor = match guard.anchor_alias(&account) {
-            Some(alias) => self.companion_anchor_identity(jid, alias).await,
-            None => self.companion_account_identity(jid).await,
+        let anchor = if jid.device == 0 {
+            Ok(None)
+        } else {
+            match guard.anchor_alias(&account) {
+                Some(alias) => self.companion_anchor_identity(jid, alias).await,
+                None => self.companion_account_identity(jid).await,
+            }
         };
         self.check_prekey_account_identity(jid, bundle, anchor)
             .await

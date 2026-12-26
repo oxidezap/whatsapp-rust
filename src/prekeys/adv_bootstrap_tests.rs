@@ -1939,11 +1939,15 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
         .iter()
         .map(|user| user.attrs().optional_jid("jid").unwrap())
         .collect();
-    assert_eq!(refetched, vec![companion.clone()]);
+    // The recovered anchor also re-fetches the omitted sibling.
+    assert_eq!(refetched, vec![companion.clone(), sibling.clone()]);
     answer_list(
         &client,
         &iq_id(&refetch),
-        vec![companion_user(&account, &device, &companion, false)],
+        vec![
+            companion_user(&account, &device, &companion, false),
+            companion_user(&account, &device, &sibling, false),
+        ],
     )
     .await;
     let outcome = fetch.await.unwrap().unwrap();
@@ -2065,13 +2069,22 @@ async fn cold_batch_fetch_keeps_companion_when_recovered_primary_matches_embedde
     let bundle_query = decode_sent_iq(&transport, 1).await;
     assert!(bundle_query.get().get_optional_child("key").is_some());
     answer(&client, &iq_id(&bundle_query), &primary, &account, true).await;
+    // The omitted sibling re-fetches under the recovered anchor.
+    let refetch = decode_sent_iq(&transport, 2).await;
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![companion_user(&account, &device, &sibling, false)],
+    )
+    .await;
     let outcome = fetch.await.unwrap().unwrap();
     assert!(outcome.bundles.contains_key(&companion));
+    assert!(outcome.bundles.contains_key(&sibling));
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
         Some(*account.public_key.public_key_bytes())
     );
-    assert_eq!(transport.sent_count(), 2);
+    assert_eq!(transport.sent_count(), 3);
     client.signal_shutdown_sync();
 }
 
