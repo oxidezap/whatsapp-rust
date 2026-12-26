@@ -1071,8 +1071,19 @@ impl Client {
             let [(lid, phone)] = mappings.as_slice() else {
                 return Ok(PersistedMappingBatch::default());
             };
-            if self.lid_pn_cache.get_current_lid(phone).await.as_deref() != Some(lid.as_str())
-                || self.lid_pn_cache.get_phone_number(lid).await.as_deref() != Some(phone.as_str())
+            // A storage-only pair has neither direction cached yet;
+            // recording it is the resume. A direction naming a
+            // different counterpart means a newer mapping owns it.
+            if self
+                .lid_pn_cache
+                .get_current_lid(phone)
+                .await
+                .is_some_and(|current| current != lid.as_str())
+                || self
+                    .lid_pn_cache
+                    .get_phone_number(lid)
+                    .await
+                    .is_some_and(|current| current != phone.as_str())
             {
                 return Ok(PersistedMappingBatch::default());
             }
@@ -2330,35 +2341,20 @@ impl Client {
         if let Some(current) = &current
             && current.lid == entry.lid
             && current.phone_number == entry.phone_number
-            && self
-                .lid_pn_cache
-                .get_entry(&entry.phone_number, false)
-                .await
-                .is_some_and(|forward| forward.lid == entry.lid)
-            && self
-                .lid_pn_cache
-                .get_entry(&entry.lid, true)
-                .await
-                .is_some_and(|reverse| reverse.phone_number == entry.phone_number)
         {
             // A surviving PN roster row means the registry move never
             // completed; restore pending instead of declaring the pair
             // complete. A failed read leaves it pending too. Read the
-            // roster before marking persisted, so cancellation leaves
+            // roster before publishing state, so cancellation leaves
             // the pair unpersisted and a later resume retries it.
             let roster_unmoved =
                 !matches!(backend.get_devices(&current.phone_number).await, Ok(None));
-            // The row came from durable storage; marking it persisted
-            // keeps a later resume from rewriting it (and its
-            // `updated_at` ordering) as if it were newly learned.
+            // The row came from durable storage; publishing persisted
+            // (and pending, when owed) in one admission keeps a later
+            // resume from rewriting it or treating it as complete.
             self.lid_pn_cache
-                .mark_persisted(&current.phone_number, &current.lid)
+                .mark_hydrated(&current.phone_number, &current.lid, roster_unmoved)
                 .await;
-            if roster_unmoved {
-                self.lid_pn_cache
-                    .mark_registry_pending(&current.phone_number, &current.lid)
-                    .await;
-            }
         }
         // The roster read awaited; return what the cache holds now, not
         // a mapping that moved during it.

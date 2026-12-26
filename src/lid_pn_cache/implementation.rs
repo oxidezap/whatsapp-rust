@@ -1178,18 +1178,48 @@ impl LidPnCache {
         }
     }
 
-    /// Restore registry-pending for a durable pair whose PN roster row
-    /// still exists, so a later learn retries the registry move.
-    pub(crate) async fn mark_registry_pending(&self, phone: &str, lid: &str) {
-        let guard = self.lock_mutation().await;
-        self.transition_persisted_pair_state_guarded(
-            &guard,
-            phone,
-            lid,
-            PersistedPairState::Persisted,
-            PersistedPairState::RegistryPending,
-        )
-        .await;
+    /// Publish a hydrated durable pair's state in one admission:
+    /// persisted, plus registry-pending when its PN roster row still
+    /// exists. No-op when the cached pair has moved on, so a remap
+    /// during hydration cannot overwrite the new pair's state.
+    pub(crate) async fn mark_hydrated(&self, phone: &Arc<str>, lid: &Arc<str>, pending: bool) {
+        let _guard = self.lock_mutation().await;
+        let current = self
+            .pn_to_entry
+            .get(&**phone)
+            .await
+            .is_some_and(|entry| &entry.lid == lid)
+            && self
+                .lid_to_entry
+                .get(&**lid)
+                .await
+                .is_some_and(|entry| &entry.phone_number == phone);
+        if !current {
+            return;
+        }
+        let state = if pending {
+            PersistedPairState::RegistryPending
+        } else {
+            PersistedPairState::Persisted
+        };
+        if let Some(cache) = &self.persisted {
+            cache
+                .insert(
+                    Arc::clone(phone),
+                    PersistedValue {
+                        lid: Arc::clone(lid),
+                        state,
+                    },
+                )
+                .await;
+        } else if let Some(entry) = self.pn_to_entry.get(&**phone).await {
+            let mask = state.to_u8();
+            let _ = entry
+                .flags
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                    Some((flags & FLAG_MIGRATION_PENDING) | mask)
+                });
+        }
     }
 
     pub(crate) async fn mark_persisted(&self, phone: &Arc<str>, lid: &Arc<str>) {

@@ -6959,8 +6959,17 @@ impl Client {
     /// mapping write lands during acquisition so the anchor bindings name
     /// the aliases the held locks fence.
     pub(crate) async fn lock_device_session_guards(&self, device_jids: &[Jid]) -> DmGuards {
-        let resolved = self.resolve_encryption_jids(device_jids).await;
-        self.lock_selected_addresses(&resolved, device_jids).await
+        loop {
+            let generation = self.lid_pn_cache.mutation_generation();
+            let resolved = self.resolve_encryption_jids(device_jids).await;
+            if let Some(guards) = self
+                .lock_selected_once(&resolved, device_jids, generation)
+                .await
+            {
+                return guards;
+            }
+            crate::lid_pn_cache::yield_once().await;
+        }
     }
 
     /// Lock keys for already-selected encryption addresses, preserved
@@ -7006,20 +7015,33 @@ impl Client {
     ) -> DmGuards {
         loop {
             let generation = self.lid_pn_cache.mutation_generation();
-            let (mut keys, anchors) = self
-                .selected_lock_keys_and_anchors(addresses.to_vec())
-                .await;
-            keys.extend(extra.iter().cloned());
-            sort_session_lock_keys(&mut keys);
-            let guards = self.session_guards_for(&keys).await;
-            if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
-            {
-                let bound = wacore::client::context::SessionLockGuard::with_anchors(anchors);
-                return (guards, bound);
+            if let Some(guards) = self.lock_selected_once(addresses, extra, generation).await {
+                return guards;
             }
-            drop(guards);
             crate::lid_pn_cache::yield_once().await;
         }
+    }
+
+    /// One lock attempt over `addresses` plus wire-only `extra`
+    /// addresses; bindings cover companions in both, so a PN companion
+    /// planning keeps is bound like a selected one. `None` when a
+    /// mapping write landed during acquisition.
+    async fn lock_selected_once(
+        &self,
+        addresses: &[Jid],
+        extra: &[Jid],
+        generation: u64,
+    ) -> Option<DmGuards> {
+        let mut keys = addresses.to_vec();
+        keys.extend(extra.iter().cloned());
+        let (keys, anchors) = self.selected_lock_keys_and_anchors(keys).await;
+        let guards = self.session_guards_for(&keys).await;
+        if generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation {
+            let bound = wacore::client::context::SessionLockGuard::with_anchors(anchors);
+            return Some((guards, bound));
+        }
+        drop(guards);
+        None
     }
 
     pub(crate) async fn resolve_peer_recipient_pn(&self, chat: &Jid) -> Option<Jid> {
