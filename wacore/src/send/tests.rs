@@ -8922,19 +8922,19 @@ mod local_identity_change_on_send {
             }
         }
 
-        /// The case the reuse must not get wrong: a cold PN device that the
-        /// session phase upgraded to LID and established a session for. The
-        /// buffer is left holding the PN name (the last thing the session loop
-        /// wrote for it), while the encrypt has to address the LID session that
-        /// was just created. Only rewriting the buffer gets that right.
+        /// The case the reuse must not get wrong: a cold PN companion upgraded
+        /// to LID. The buffer is left holding the PN name, while the encrypt
+        /// has to address the LID session that was just created.
         #[tokio::test]
         async fn a_cold_pn_device_upgraded_to_lid_encrypts_against_the_new_lid_session() {
-            let pn: Jid = "5511900000033:0@s.whatsapp.net".parse().unwrap();
-            let lid: Jid = "100000000000033:0@lid".parse().unwrap();
+            // A companion: planning locks the LID account, so the fetch must
+            // name the planned LID companion, not the wire PN a remap could
+            // have rebound to another account before the fetch.
+            let pn: Jid = "5511900000033:7@s.whatsapp.net".parse().unwrap();
+            let lid: Jid = "100000000000033:7@lid".parse().unwrap();
             let mut rng = rand::make_rng::<rand::rngs::StdRng>();
 
-            // No session anywhere yet: the session phase has to create one, and
-            // it creates it under the LID address.
+            // No session anywhere yet; the session phase creates the LID one.
             let mut session_store = SharedSessionStore::default();
             let mut identity_store = SharedIdentityStore {
                 pair: IdentityKeyPair::generate(&mut rng),
@@ -8953,7 +8953,7 @@ mod local_identity_change_on_send {
             };
             let resolver = MockSendContextResolver::new()
                 .with_phone_to_lid(pn.user.as_str(), lid.user.as_str())
-                .with_bundle(pn.clone(), signed_prekey_bundle());
+                .with_bundle(lid.clone(), signed_prekey_bundle());
 
             let plan = ensure_sessions_for_devices(
                 &TokioTestRuntime,

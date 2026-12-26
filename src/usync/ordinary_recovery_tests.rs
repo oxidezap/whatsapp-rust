@@ -5356,14 +5356,14 @@ async fn group_recovery_budget_counts_requests_across_repeated_batches() {
                 attempted: std::collections::HashSet::new(),
             };
             client
-                .recover_group_adv_identities(&first, &mut budget, None)
+                .recover_group_adv_identities(&first, &mut budget, None, Freshness::Refresh)
                 .await;
             // A topology retry must not repeat a known failed member.
             client
-                .recover_group_adv_identities(&first, &mut budget, None)
+                .recover_group_adv_identities(&first, &mut budget, None, Freshness::Refresh)
                 .await;
             client
-                .recover_group_adv_identities(&later, &mut budget, None)
+                .recover_group_adv_identities(&later, &mut budget, None, Freshness::Refresh)
                 .await;
             budget
         })

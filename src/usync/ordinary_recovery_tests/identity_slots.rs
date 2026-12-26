@@ -245,3 +245,120 @@ async fn companion_anchor_lock_covers_the_lid_slot() {
     drop(guards);
     client.signal_shutdown_sync();
 }
+
+/// An explicit group refresh pays the recovery a cache-preferred send skips:
+/// both slots hold different old keys and the current roster is signed by the
+/// rotated primary, so keeping the previous devices would silently go stale
+/// until a retry receipt that may never arrive.
+#[tokio::test]
+async fn explicit_group_refresh_recovers_a_disagreeing_contact() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, transport) = create_iq_test_client().await;
+    let pn = Jid::pn("12025550196");
+    let lid = Jid::lid("100000000000196");
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            lid.user.as_str(),
+            pn.user.as_str(),
+            LearningSource::Usync,
+        ))
+        .await;
+    client
+        .signal_cache
+        .put_identity(&pn.to_protocol_address(), &[41; 32])
+        .await;
+    client
+        .signal_cache
+        .put_identity(&lid.to_protocol_address(), &[42; 32])
+        .await;
+    client
+        .update_device_list(DeviceListRecord {
+            user: pn.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            raw_id: Some(1),
+            timestamp: 1,
+            phash: None,
+        })
+        .await
+        .unwrap();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let wire = adv_wire_response(&pn, signed_list(&account, true));
+    let primary = primary_response(&pn, &account, true);
+    let caller = {
+        let client = client.clone();
+        let users = vec![pn.clone()];
+        tokio::spawn(async move { client.refresh_group_user_devices(users).await })
+    };
+    // Group query, the recovery's two device-list queries, its primary
+    // identity query, then the group query again over the recovered key.
+    for index in 0..5 {
+        let iq = decode_sent_iq(&transport, index).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        answer_iq(
+            &client,
+            &id,
+            if index == 3 {
+                &primary
+            } else {
+                &wire
+            },
+        )
+        .await;
+    }
+    let devices = tokio::time::timeout(Duration::from_secs(5), caller)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(devices.contains(&pn.with_device(2)), "{devices:?}");
+    assert!(!devices.contains(&pn.with_device(7)), "{devices:?}");
+    let recovered = Some(*account.public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&pn).await.unwrap(),
+        recovered
+    );
+    assert_eq!(
+        client.cached_adv_account_identity(&lid).await.unwrap(),
+        recovered
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A stale forward mapping left by a number change must not make a PN
+/// companion install wait on the other account's LID lock: the pair does not
+/// resolve both ways, so the anchor falls back to the PN slot alone.
+#[tokio::test]
+async fn companion_anchor_lock_skips_a_stale_forward_mapping() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, _transport) = create_iq_test_client().await;
+    let (old_pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
+    for pn in [&old_pn, &Jid::pn("12025550200")] {
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                lid.user.as_str(),
+                pn.user.as_str(),
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    assert_eq!(
+        client.device_list_identity_alias(&old_pn).await,
+        Some(lid.clone()),
+        "the forward mapping is stale, not gone"
+    );
+    let lid_slot = client
+        .session_lock_for(lid.to_protocol_address().as_str())
+        .await;
+    let _publishing = lid_slot.lock_arc().await;
+    let guards = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.lock_companion_anchor(&old_pn.with_device(7)),
+    )
+    .await
+    .expect("the unrelated LID lock must not block the install");
+    assert_eq!(guards.len(), 1, "only the PN primary is held");
+    drop(guards);
+    client.signal_shutdown_sync();
+}

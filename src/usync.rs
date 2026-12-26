@@ -2699,8 +2699,13 @@ impl Client {
                     return Err(wrap_server_refusal(error.into(), attempt, false));
                 }
             };
-            self.recover_group_adv_identities(&response, &mut recovery_budget, lease.clone())
-                .await;
+            self.recover_group_adv_identities(
+                &response,
+                &mut recovery_budget,
+                lease.clone(),
+                freshness,
+            )
+            .await;
             if let Some(devices) = self
                 .try_process_group_device_list_response_in_epoch(
                     &response,
@@ -2735,6 +2740,7 @@ impl Client {
         response: &DeviceListResponse,
         budget: &mut GroupAdvRecoveryBudget,
         lease: Option<FlightLeaseShare>,
+        freshness: crate::cache::Freshness,
     ) {
         for list in &response.device_lists {
             if list.devices.iter().any(|device| device.is_hosted) {
@@ -2759,7 +2765,7 @@ impl Client {
                 };
                 (identity, self.identity_slots_differ(&list.user).await)
             };
-            if slots_differ
+            if (slots_differ && freshness == crate::cache::Freshness::CachePreferred)
                 || wacore::adv::verify_key_index_list(bytes, &identity).is_some()
                 || wacore::adv::decode_key_index_list(bytes).is_none()
             {
