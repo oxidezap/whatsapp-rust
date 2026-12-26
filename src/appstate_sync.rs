@@ -84,7 +84,12 @@ pub(crate) mod tests {
         async fn delete_session(&self, _: &str) -> StoreResult<()> {
             Ok(())
         }
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(
+            &self,
+            _: u32,
+            _: &[u8],
+            _: wacore::store::traits::PreKeyUploadState,
+        ) -> StoreResult<()> {
             Ok(())
         }
         async fn load_prekey(&self, _: u32) -> StoreResult<Option<bytes::Bytes>> {
@@ -803,7 +808,10 @@ pub(crate) mod tests {
                     .is_none()
             );
             *backend.fail_lid_mappings.lock().await = false;
-            processor.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await.unwrap();
+            processor
+                .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+                .await
+                .unwrap();
             client.lid_pn_cache.clear().await;
             let mapping = client
                 .get_lid_pn_entry(&wacore_binary::Jid::lid("100000001"))
@@ -819,7 +827,10 @@ pub(crate) mod tests {
         for snapshot in [false, true] {
             let (backend, processor, list, action) =
                 status_privacy_patch_scenario(snapshot, false).await;
-            let (mutations, state, _) = processor.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await.unwrap();
+            let (mutations, state, _) = processor
+                .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+                .await
+                .unwrap();
             assert_eq!(mutations.len(), 1);
             assert_eq!(
                 wacore::appstate_sync::status_privacy_action(&mutations[0]),
@@ -985,7 +996,11 @@ pub(crate) mod tests {
                 fail,
             });
             *backend.commit_gate.lock().unwrap() = Some(gate.clone());
-            let task = tokio::spawn(async move { processor.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await });
+            let task = tokio::spawn(async move {
+                processor
+                    .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+                    .await
+            });
             tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
                 .await
                 .unwrap();
@@ -1099,7 +1114,11 @@ pub(crate) mod tests {
         };
 
         let error = processor
-            .process_patch_lists(vec![first, second], &download, wacore::appstate::MacValidation::Disabled)
+            .process_patch_lists(
+                vec![first, second],
+                &download,
+                wacore::appstate::MacValidation::Disabled,
+            )
             .await
             .expect_err("second collection should fail status persistence");
         let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedPatchLists(committed) =
@@ -1166,7 +1185,10 @@ pub(crate) mod tests {
         let restarted =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(backend.clone());
-        restarted.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await.unwrap();
+        restarted
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await
+            .unwrap();
         assert_eq!(backend.status_privacy.lock().await.as_ref(), Some(&action));
         assert_eq!(
             backend
@@ -1207,7 +1229,10 @@ pub(crate) mod tests {
         let restarted =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(backend.clone());
-        restarted.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await.unwrap();
+        restarted
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await
+            .unwrap();
         assert_eq!(backend.status_privacy.lock().await.as_ref(), Some(&action));
         assert_eq!(
             backend
@@ -1444,7 +1469,10 @@ pub(crate) mod tests {
             "the primary's version, not a computed one"
         );
         assert_eq!(stored.hash, lthash, "and the primary's ltHash, verbatim");
-        assert!(stored.bootstrap.is_complete(), "a recovered collection has a baseline");
+        assert!(
+            stored.bootstrap.is_complete(),
+            "a recovered collection has a baseline"
+        );
         assert!(
             !stored.mac_trust.is_mismatch_fatal(),
             "the snapshot that could not be validated is not the collection we now hold"
@@ -2075,7 +2103,9 @@ pub(crate) mod tests {
             error: None,
         };
 
-        let result = processor.process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled).await;
+        let result = processor
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
+            .await;
 
         assert!(
             result.is_ok(),
@@ -2606,7 +2636,9 @@ pub(crate) mod tests {
         let (backend, processor, patch_list, _) = snapshot_resync_scenario().await;
         *backend.fail_clear_macs.lock().await = true;
 
-        let err = processor.process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled).await;
+        let err = processor
+            .process_patch_list(patch_list, wacore::appstate::MacValidation::Disabled)
+            .await;
         assert!(err.is_err(), "clear failure must abort the resync");
 
         assert_eq!(
@@ -2781,7 +2813,10 @@ pub(crate) mod tests {
             error: None,
         };
 
-        processor.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await.unwrap();
+        processor
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await
+            .unwrap();
 
         assert_eq!(*calls.0.lock().unwrap(), ["replace", "publish"]);
     }
@@ -3418,7 +3453,7 @@ pub(crate) mod tests {
                         snapshot: Some(stale.into()),
                         ..tip_answer(name)
                     },
-                    true,
+                    wacore::appstate::MacValidation::Enabled,
                 )
                 .await
                 .unwrap();
@@ -3485,7 +3520,10 @@ pub(crate) mod tests {
             stored.bootstrap.is_complete(),
             "a final empty answer over a baseline says the collection is at the head"
         );
-        assert!(state.bootstrap.is_complete(), "the caller sees what was persisted");
+        assert!(
+            state.bootstrap.is_complete(),
+            "the caller sees what was persisted"
+        );
         assert_eq!(stored.version, seeded.version, "nothing was applied");
         assert_eq!(stored.hash, seeded.hash, "nothing was applied");
     }
@@ -3541,7 +3579,8 @@ pub(crate) mod tests {
                     .await
                     .expect("version readable")
                     .expect("the record is still there")
-                    .bootstrap.is_complete(),
+                    .bootstrap
+                    .is_complete(),
                 "{what}: the collection may be short of the head"
             );
         }

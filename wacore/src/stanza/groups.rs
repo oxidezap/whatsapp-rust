@@ -690,7 +690,7 @@ impl GroupNotification {
         let timestamp = attrs.optional_u64("t").unwrap_or(0);
         let addressing_mode = node
             .get_attr("addressing_mode")
-            .and_then(|v| crate::types::message::AddressingMode::try_from(&*v).ok())
+            .and_then(|v| crate::types::message::AddressingMode::try_from(&*v.as_str()).ok())
             .unwrap_or_default();
 
         let mut has_incomplete_participant_information = false;

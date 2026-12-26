@@ -3112,7 +3112,7 @@ mod decrypt_fail {
             proto.conversation = Some("hi".into());
             proto
         };
-        assert!(!should_hide_decrypt_fail(&msg));
+        assert!(!decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3122,7 +3122,7 @@ mod decrypt_fail {
             proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3132,7 +3132,7 @@ mod decrypt_fail {
             proto.pin_in_chat_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3146,7 +3146,7 @@ mod decrypt_fail {
             });
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3156,7 +3156,7 @@ mod decrypt_fail {
             proto.poll_update_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(!should_hide_decrypt_fail(&msg));
+        assert!(!decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3175,7 +3175,7 @@ mod decrypt_fail {
             });
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3186,7 +3186,7 @@ mod decrypt_fail {
                 waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 
     #[test]
@@ -3201,7 +3201,7 @@ mod decrypt_fail {
             });
             proto
         };
-        assert!(should_hide_decrypt_fail(&msg));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
     }
 }
 
@@ -3219,26 +3219,26 @@ mod decrypt_fail_for_send {
 
     #[test]
     fn sender_revoke_is_not_hidden() {
-        assert!(!should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::SenderRevoke),
-            &plain()
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::SenderRevoke), &plain()),
+            DecryptFailVisibility::Visible
+        );
     }
 
     #[test]
     fn admin_revoke_is_not_hidden() {
-        assert!(!should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::AdminRevoke),
-            &plain()
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::AdminRevoke), &plain()),
+            DecryptFailVisibility::Visible
+        );
     }
 
     #[test]
     fn message_edit_is_hidden() {
-        assert!(should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::MessageEdit),
-            &plain()
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::MessageEdit), &plain()),
+            DecryptFailVisibility::Hidden
+        );
     }
 
     #[test]
@@ -3249,10 +3249,10 @@ mod decrypt_fail_for_send {
             proto.reaction_message = waproto::protobuf::MessageField::some(Default::default());
             proto
         };
-        assert!(should_hide_decrypt_fail_for_send(
-            Some(&EditAttribute::SenderRevoke),
-            &msg
-        ));
+        assert_eq!(
+            decrypt_fail_visibility_for_send(Some(&EditAttribute::SenderRevoke), &msg),
+            DecryptFailVisibility::Hidden
+        );
     }
 }
 
@@ -7330,7 +7330,7 @@ mod local_identity_change_on_send {
             &resolver,
             std::slice::from_ref(&device),
             b"hello",
-            false,
+            DecryptFailVisibility::Visible,
             None,
         )
         .await
@@ -7386,11 +7386,11 @@ mod local_identity_change_on_send {
                 resolver,
                 devices,
                 b"payload",
-                false,
+                DecryptFailVisibility::Visible,
                 None,
                 nodes,
                 None,
-                false,
+                PqFanout::ClassicOnly,
                 crate::client::context::SessionLockGuard::none(),
             )
             .await
@@ -7489,11 +7489,11 @@ mod local_identity_change_on_send {
                 &resolver,
                 &[good.clone(), sessionless],
                 b"payload",
-                false,
+                DecryptFailVisibility::Visible,
                 None,
                 &mut nodes,
                 None,
-                false,
+                PqFanout::ClassicOnly,
                 crate::client::context::SessionLockGuard::none(),
             )
             .await
@@ -7701,7 +7701,7 @@ mod local_identity_change_on_send {
                         extra_nodes: &[],
                         devices: &devices,
                         pre_encoded: None,
-                        pq_fanout: false,
+                        pq_fanout: PqFanout::ClassicOnly,
                         session_guard: crate::client::context::SessionLockGuard::none(),
                     },
                 )
@@ -7790,7 +7790,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
@@ -8026,7 +8026,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: Some(&pre_encoded_bytes),
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
@@ -8110,7 +8110,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &solo_devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
@@ -8164,7 +8164,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
@@ -8235,7 +8235,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &solo_devices,
                     pre_encoded: Some(&pre_encoded_bytes),
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
                 Some(override_encoded.clone()),
@@ -8312,7 +8312,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )
@@ -8392,7 +8392,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
             )

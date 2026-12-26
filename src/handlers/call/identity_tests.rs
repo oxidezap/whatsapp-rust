@@ -244,7 +244,7 @@ async fn offer_respects_username_privacy_flags_from_server_props() {
         client
             .ab_props
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (
                         web::USERNAME_CONTACT_DISPLAY.code,
@@ -329,7 +329,7 @@ async fn reconnect_and_disabled_fetch_respect_cached_privacy() {
     client
         .ab_props
         .apply_props(
-            false,
+            wacore::store::ab_props::PropsUpdate::Full,
             [
                 (web::USERNAME_CONTACT_DISPLAY.code, "1".into()),
                 (web::ENABLE_CALLING_PHONE_NUMBER_PRIVACY.code, "1".into()),
@@ -361,7 +361,7 @@ async fn reconnect_and_disabled_fetch_respect_cached_privacy() {
     client
         .ab_props
         .apply_props(
-            false,
+            wacore::store::ab_props::PropsUpdate::Full,
             [
                 (web::USERNAME_CONTACT_DISPLAY.code, "0".into()),
                 (web::ENABLE_CALLING_PHONE_NUMBER_PRIVACY.code, "0".into()),
@@ -398,7 +398,7 @@ async fn reconnect_and_disabled_fetch_respect_cached_privacy() {
             .apply_props_for_generation(
                 1,
                 client.ab_props.interest_revision(),
-                true,
+                wacore::store::ab_props::PropsUpdate::Delta,
                 std::iter::empty()
             )
             .await

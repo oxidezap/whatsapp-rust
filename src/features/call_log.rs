@@ -247,7 +247,10 @@ mod tests {
             proto.is_video = Some(true);
             proto
         };
-        let (outcome, events) = dispatch(&call_log_mutation(&full_index(), Some(record)), true);
+        let (outcome, events) = dispatch(
+            &call_log_mutation(&full_index(), Some(record)),
+            AppStateSyncOrigin::FullSync,
+        );
 
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert_eq!(events.len(), 1);
@@ -268,7 +271,7 @@ mod tests {
         // A record with none of it, which is what an outbound call can arrive as.
         let (outcome, events) = dispatch(
             &call_log_mutation(&full_index(), Some(wa::CallLogRecord::default())),
-            false,
+            AppStateSyncOrigin::Incremental,
         );
 
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
@@ -295,7 +298,10 @@ mod tests {
                 proto
             };
             let index = ["call_log", creator, "call-7", "0"];
-            let (_, events) = dispatch(&call_log_mutation(&index, Some(record)), false);
+            let (_, events) = dispatch(
+                &call_log_mutation(&index, Some(record)),
+                AppStateSyncOrigin::Incremental,
+            );
 
             let Event::CallLogSync(update) = events[0].as_ref() else {
                 panic!("expected CallLogSync event");
@@ -321,7 +327,10 @@ mod tests {
                 proto
             };
             let index = ["call_log", PEER, "call-7", index_part];
-            let (_, events) = dispatch(&call_log_mutation(&index, Some(record)), false);
+            let (_, events) = dispatch(
+                &call_log_mutation(&index, Some(record)),
+                AppStateSyncOrigin::Incremental,
+            );
 
             let Event::CallLogSync(update) = events[0].as_ref() else {
                 panic!("expected CallLogSync event");
@@ -344,7 +353,7 @@ mod tests {
         ] {
             let (outcome, events) = dispatch(
                 &call_log_mutation(&index, Some(wa::CallLogRecord::default())),
-                false,
+                AppStateSyncOrigin::Incremental,
             );
 
             assert!(outcome != AppStateDispatchOutcome::Unclaimed);
@@ -358,7 +367,10 @@ mod tests {
 
     #[test]
     fn missing_record_is_claimed_without_event() {
-        let (outcome, events) = dispatch(&call_log_mutation(&full_index(), None), false);
+        let (outcome, events) = dispatch(
+            &call_log_mutation(&full_index(), None),
+            AppStateSyncOrigin::Incremental,
+        );
 
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());
@@ -377,7 +389,7 @@ mod tests {
         ] {
             let (outcome, events) = dispatch(
                 &call_log_mutation(index, Some(wa::CallLogRecord::default())),
-                false,
+                AppStateSyncOrigin::Incremental,
             );
 
             assert!(

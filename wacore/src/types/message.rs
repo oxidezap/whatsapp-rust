@@ -1083,8 +1083,9 @@ mod tests {
             proto_.conversation = Some("hi".into());
             proto_
         };
-        let hide =
-            |e: EditAttribute| crate::send::should_hide_decrypt_fail_for_send(Some(&e), &plain);
+        let hide = |e: EditAttribute| {
+            crate::send::decrypt_fail_visibility_for_send(Some(&e), &plain).is_hidden()
+        };
 
         assert!(hide(EditAttribute::MessageEdit));
         assert!(hide(EditAttribute::PinInChat));

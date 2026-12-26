@@ -39,7 +39,11 @@ impl AppStateSyncOrigin {
 
     #[inline]
     pub fn from_full_sync(full_sync: bool) -> Self {
-        if full_sync { Self::FullSync } else { Self::Incremental }
+        if full_sync {
+            Self::FullSync
+        } else {
+            Self::Incremental
+        }
     }
 }
 
@@ -60,7 +64,10 @@ pub struct AppStateDispatchProvenance {
 impl AppStateDispatchProvenance {
     #[inline]
     pub fn uniform(origin: AppStateSyncOrigin) -> Self {
-        Self { event: origin, log: origin }
+        Self {
+            event: origin,
+            log: origin,
+        }
     }
 }
 
@@ -1337,7 +1344,9 @@ enum SectionPhase {
     /// Closed; `target` is the last sequence this section waits for, fixed
     /// at first close so later producers cannot extend its acknowledgement
     /// boundary.
-    Closed { target: Option<u64> },
+    Closed {
+        target: Option<u64>,
+    },
     /// Outcome decided; only then may overflow records for this section's
     /// range be pruned. The target is retained because a cached `Dropped`
     /// still owes delivery of the retained queue through it.

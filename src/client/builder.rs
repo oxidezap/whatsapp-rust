@@ -1929,7 +1929,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (AURA_PINNED_CHATS_BENEFIT_ACTIVE.code, "1".into()),
                     (AURA_PINNED_CHATS_ENABLED.code, "1".into()),

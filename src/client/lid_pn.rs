@@ -197,19 +197,82 @@ struct PersistedMappingBatch {
     count: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MappingCardinality {
+    Single,
+    Batch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenRepair {
+    /// Explicit durable re-learns repair legacy token rows.
+    RepairExisting,
+    /// Background observations keep their no-I/O skip for
+    /// already-persisted pairs.
+    LeaveExisting,
+}
+
+/// Where device/session migration runs. Token repair only exists on the
+/// worker path: a caller that defers migration to itself gets the batch
+/// back and owns completion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationPlacement {
+    Caller,
+    Worker(TokenRepair),
+}
+
+/// Admission for one owned learn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LearningAdmission {
+    Normal,
+    /// Resume-only repair of a cached pair: admission is nonblocking and
+    /// the pair must still be current and reciprocal under the mutation
+    /// guard, so a cached alias is never replayed as a new observation
+    /// over a newer mapping.
+    ResumeOnly,
+}
+
 #[derive(Clone, Copy)]
 struct MappingLearningMode {
-    single: bool,
-    migrate_in_worker: bool,
-    repair_existing_tokens: bool,
+    cardinality: MappingCardinality,
+    migration: MigrationPlacement,
+    admission: LearningAdmission,
     /// Captured at spawn: the detached worker loses the inbound
     /// durability hook's poll-scoped context.
-    in_hook: bool,
-    /// Resume-only repair of a cached pair: admission is
-    /// nonblocking and the pair must still be current and
-    /// reciprocal under the mutation guard, so a cached alias is
-    /// never replayed as a new observation over a newer mapping.
-    resume_only: bool,
+    hook: crate::client::HookContext,
+}
+
+impl MappingLearningMode {
+    fn fast(cardinality: MappingCardinality) -> Self {
+        Self {
+            cardinality,
+            migration: MigrationPlacement::Worker(TokenRepair::LeaveExisting),
+            admission: LearningAdmission::Normal,
+            hook: crate::client::HookContext::OutsideHook,
+        }
+    }
+
+    fn durable(cardinality: MappingCardinality, migration: MigrationPlacement) -> Self {
+        Self {
+            cardinality,
+            migration,
+            admission: LearningAdmission::Normal,
+            hook: crate::client::HookContext::OutsideHook,
+        }
+    }
+
+    fn resume_only() -> Self {
+        Self {
+            cardinality: MappingCardinality::Single,
+            migration: MigrationPlacement::Worker(TokenRepair::RepairExisting),
+            admission: LearningAdmission::ResumeOnly,
+            hook: crate::client::HookContext::OutsideHook,
+        }
+    }
+
+    fn is_resume_only(self) -> bool {
+        self.admission == LearningAdmission::ResumeOnly
+    }
 }
 
 /// How one address-family sweep ended. `Finished` reached the last
@@ -436,8 +499,8 @@ impl Client {
         self.learn_lid_pn_mappings_owned(
             vec![(lid.to_owned(), phone_number.to_owned())],
             source,
-            true,
-            true,
+            MappingCardinality::Single,
+            MigrationPlacement::Worker(TokenRepair::RepairExisting),
         )
         .await?;
         Ok(())
@@ -453,7 +516,12 @@ impl Client {
         source: LearningSource,
     ) -> Result<usize, MappingLearningError> {
         let batch = self
-            .learn_lid_pn_mappings_owned(mappings, source, false, true)
+            .learn_lid_pn_mappings_owned(
+                mappings,
+                source,
+                MappingCardinality::Batch,
+                MigrationPlacement::Worker(TokenRepair::RepairExisting),
+            )
             .await?;
         Ok(batch.count)
     }
@@ -503,13 +571,7 @@ impl Client {
         drop(self.spawn_owned_lid_pn_learning(
             vec![(lid.to_owned(), phone_number.to_owned())],
             source,
-            MappingLearningMode {
-                single: true,
-                migrate_in_worker: true,
-                repair_existing_tokens: false,
-                in_hook: false,
-                resume_only: false,
-            },
+            MappingLearningMode::fast(MappingCardinality::Single),
             Some(recorded),
             None,
         ));
@@ -550,13 +612,7 @@ impl Client {
         drop(self.spawn_owned_lid_pn_learning(
             mappings,
             source,
-            MappingLearningMode {
-                single: false,
-                migrate_in_worker: true,
-                repair_existing_tokens: false,
-                in_hook: false,
-                resume_only: false,
-            },
+            MappingLearningMode::fast(MappingCardinality::Batch),
             Some(recorded),
             None,
         ));
@@ -590,7 +646,12 @@ impl Client {
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
         let storage = match self
-            .persist_lid_pn_batch_guarded(entries.clone(), &migration_work, false, guard)
+            .persist_lid_pn_batch_guarded(
+                entries.clone(),
+                &migration_work,
+                MappingCardinality::Batch,
+                guard,
+            )
             .await
         {
             Ok(storage) => storage,
@@ -600,7 +661,12 @@ impl Client {
         self.runtime
             .spawn(Box::pin(async move {
                 let completed = client
-                    .migrate_lid_pn_batch(storage, migration_work, false, None)
+                    .migrate_lid_pn_batch(
+                        storage,
+                        migration_work,
+                        crate::client::HookContext::OutsideHook,
+                        None,
+                    )
                     .await;
                 client.clear_migration_pending(&entries, &completed).await;
             }))
@@ -859,8 +925,8 @@ impl Client {
         &self,
         mappings: Vec<(String, String)>,
         source: LearningSource,
-        single: bool,
-        migrate_in_worker: bool,
+        cardinality: MappingCardinality,
+        migration: MigrationPlacement,
     ) -> Result<PersistedMappingBatch, MappingLearningError> {
         // Durable callers must evaluate the skip under the same mutation scope
         // as record + ACK. Separate cache reads can straddle an ownership change.
@@ -873,13 +939,7 @@ impl Client {
             .spawn_owned_lid_pn_learning(
                 mappings,
                 source,
-                MappingLearningMode {
-                    single,
-                    migrate_in_worker,
-                    repair_existing_tokens: migrate_in_worker,
-                    in_hook: false,
-                    resume_only: false,
-                },
+                MappingLearningMode::durable(cardinality, migration),
                 None,
                 None,
             )
@@ -914,13 +974,10 @@ impl Client {
             .spawn_owned_lid_pn_learning(
                 vec![(lid.to_owned(), phone_number.to_owned())],
                 source,
-                MappingLearningMode {
-                    single: true,
-                    migrate_in_worker: true,
-                    repair_existing_tokens: true,
-                    in_hook: false,
-                    resume_only: false,
-                },
+                MappingLearningMode::durable(
+                    MappingCardinality::Single,
+                    MigrationPlacement::Worker(TokenRepair::RepairExisting),
+                ),
                 None,
                 Some(scope),
             )
@@ -954,13 +1011,7 @@ impl Client {
             .spawn_owned_lid_pn_learning(
                 vec![(lid.to_owned(), phone_number.to_owned())],
                 LearningSource::Usync,
-                MappingLearningMode {
-                    single: true,
-                    migrate_in_worker: true,
-                    repair_existing_tokens: true,
-                    in_hook: false,
-                    resume_only: true,
-                },
+                MappingLearningMode::resume_only(),
                 None,
                 Some(scope),
             )
@@ -980,10 +1031,14 @@ impl Client {
         scope: Option<crate::send::ColdLidScope>,
     ) -> futures::channel::oneshot::Receiver<Result<PersistedMappingBatch, ScopedLearnError>> {
         let mut mode = mode;
-        mode.in_hook = matches!(
+        mode.hook = if matches!(
             self.ensure_signal_maintenance_context(),
             Err(crate::client::SignalMaintenanceError::InInboundDurabilityHook)
-        );
+        ) {
+            crate::client::HookContext::InHook
+        } else {
+            crate::client::HookContext::OutsideHook
+        };
         let client = Arc::clone(self);
         let (finished, completion) = futures::channel::oneshot::channel();
         self.runtime.spawn_detached(Box::pin(async move {
@@ -1019,7 +1074,7 @@ impl Client {
         )>,
         ScopedLearnError,
     > {
-        let mut guard = if mode.resume_only {
+        let mut guard = if mode.is_resume_only() {
             match self.lid_pn_cache.try_lock_mutation() {
                 Some(guard) => guard,
                 None => return Ok(None),
@@ -1042,7 +1097,7 @@ impl Client {
                         ownership = Some(own);
                         break;
                     }
-                    None if mode.resume_only => return Ok(None),
+                    None if mode.is_resume_only() => return Ok(None),
                     None => {
                         drop(guard);
                         drop(self.persistence_manager.lock_device_ownership().await);
@@ -1066,7 +1121,7 @@ impl Client {
         else {
             return Ok(PersistedMappingBatch::default());
         };
-        if mode.resume_only {
+        if mode.is_resume_only() {
             // Repair only the still-current reciprocal pair; a
             // newer mapping owns the phone number now and the send
             // resolves it normally.
@@ -1154,9 +1209,7 @@ impl Client {
             }
         }
         let mut token_repairs = Vec::new();
-        // Explicit durable re-learns repair legacy token rows. Background
-        // observations retain their no-I/O skip for already-persisted pairs.
-        if mode.repair_existing_tokens {
+        if mode.migration == MigrationPlacement::Worker(TokenRepair::RepairExisting) {
             for (lid, phone) in &mappings {
                 // A registry-pending pair is not skippable, but its
                 // explicit relearn still owes token repair alongside
@@ -1182,7 +1235,12 @@ impl Client {
             let _ = recorded.send(());
         }
         let storage = match self
-            .persist_lid_pn_batch_guarded(entries.clone(), &migration_work, mode.single, &guard)
+            .persist_lid_pn_batch_guarded(
+                entries.clone(),
+                &migration_work,
+                mode.cardinality,
+                &guard,
+            )
             .await
         {
             Ok(storage) => storage,
@@ -1212,7 +1270,7 @@ impl Client {
         // session migration locks, so neither is held across those waits.
         drop(ownership);
         drop(guard);
-        if mode.migrate_in_worker {
+        if matches!(mode.migration, MigrationPlacement::Worker(_)) {
             // Delayed migrations run after admission and after the
             // mapping guard is dropped. A scoped learn whose account or
             // connection moved in the meantime keeps its admitted write
@@ -1228,7 +1286,7 @@ impl Client {
                 self.migrate_lid_pn_batch(
                     storage.clone(),
                     migration_work.clone(),
-                    mode.in_hook,
+                    mode.hook,
                     scope.as_ref(),
                 )
                 .await
@@ -1269,7 +1327,7 @@ impl Client {
         &self,
         entries: Vec<LidPnEntry>,
         migration_work: &[MigrationWork],
-        single: bool,
+        cardinality: MappingCardinality,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
@@ -1306,7 +1364,7 @@ impl Client {
             return Ok(storage);
         }
         let backend = self.persistence_manager.backend();
-        if single {
+        if cardinality == MappingCardinality::Single {
             if writes.len() != 1 {
                 return Err(MappingLearningError::InvalidSingleBatch);
             }
@@ -1341,7 +1399,7 @@ impl Client {
         &self,
         storage: Vec<LidPnMappingEntry>,
         migration_work: Vec<MigrationWork>,
-        in_hook: bool,
+        hook: crate::client::HookContext,
         scope: Option<&crate::send::ColdLidScope>,
     ) -> Vec<bool> {
         let mut completed = Vec::with_capacity(storage.len());
@@ -1354,7 +1412,7 @@ impl Client {
                 .migrate_device_registry_on_lid_discovery_in_hook_scoped(
                     &entry.phone_number,
                     &entry.lid,
-                    in_hook,
+                    hook,
                     scope,
                 )
                 .await;
@@ -1664,8 +1722,8 @@ impl Client {
             .learn_lid_pn_mappings_owned(
                 mappings,
                 LearningSource::MigrationSyncLatest,
-                false,
-                false,
+                MappingCardinality::Batch,
+                MigrationPlacement::Caller,
             )
             .await
         {
@@ -1694,7 +1752,12 @@ impl Client {
                                 })
                                 .collect();
                             let completed = client
-                                .migrate_lid_pn_batch(storage, migration_work, false, None)
+                                .migrate_lid_pn_batch(
+                                    storage,
+                                    migration_work,
+                                    crate::client::HookContext::OutsideHook,
+                                    None,
+                                )
                                 .await;
                             client.clear_migration_pending(&entries, &completed).await;
                         }))
@@ -4204,7 +4267,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 std::iter::once((
                     wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED.code,
                     "1".into(),
@@ -4219,7 +4282,10 @@ mod tests {
         client.ab_props().begin_generation(1).await;
         client
             .ab_props()
-            .apply_props(false, std::iter::empty())
+            .apply_props(
+                wacore::store::ab_props::PropsUpdate::Full,
+                std::iter::empty(),
+            )
             .await;
         client.latch_lid_migrated_observation(observed).await;
         assert!(
@@ -4351,7 +4417,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 std::iter::once((
                     wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED.code,
                     "1".into(),
@@ -4406,7 +4472,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 std::iter::once((
                     wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED.code,
                     "1".into(),
@@ -4418,7 +4484,10 @@ mod tests {
         // ...which outlives the prop, like the WA Web pref.
         client
             .ab_props()
-            .apply_props(false, std::iter::empty())
+            .apply_props(
+                wacore::store::ab_props::PropsUpdate::Full,
+                std::iter::empty(),
+            )
             .await;
         assert!(client.is_lid_migrated().await);
     }
@@ -4431,7 +4500,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 std::iter::once((
                     wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED.code,
                     "0".into(),
@@ -4449,7 +4518,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 std::iter::once((
                     wacore::iq::abprops::web::LID_ONE_ON_ONE_MIGRATION_ENABLED.code,
                     "1".into(),

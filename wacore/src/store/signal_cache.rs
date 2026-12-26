@@ -14,6 +14,8 @@ use crate::libsignal::protocol::{
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::store::traits::SignalStore;
+#[cfg(test)]
+use crate::store::traits::{KyberKeyKind, PreKeyUploadState};
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -4707,7 +4709,7 @@ mod sender_key_lock_tests {
             unreachable!()
         }
 
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(&self, _: u32, _: &[u8], _: PreKeyUploadState) -> StoreResult<()> {
             unreachable!()
         }
 
@@ -4836,7 +4838,7 @@ mod sender_key_lock_tests {
         async fn delete_session(&self, _: &str) -> StoreResult<()> {
             unreachable!()
         }
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(&self, _: u32, _: &[u8], _: PreKeyUploadState) -> StoreResult<()> {
             unreachable!()
         }
         async fn load_prekey(&self, _: u32) -> StoreResult<Option<Bytes>> {
@@ -6472,7 +6474,7 @@ mod durable_identity_tests {
             &self,
             id: u32,
             record: &[u8],
-            uploaded: bool,
+            uploaded: PreKeyUploadState,
         ) -> crate::store::error::Result<()> {
             self.inner.store_prekey(id, record, uploaded).await
         }
@@ -7225,8 +7227,8 @@ mod durable_identity_tests {
             .store_kyber_prekeys(&[KyberPreKeyRow {
                 id: 7,
                 record: bytes::Bytes::from_static(b"kyber-row"),
-                last_resort: false,
-                uploaded: true,
+                kind: KyberKeyKind::OneTime,
+                upload_state: PreKeyUploadState::Uploaded,
                 created_at_ms: 1,
             }])
             .await
@@ -7271,8 +7273,8 @@ mod durable_identity_tests {
             .store_kyber_prekeys(&[KyberPreKeyRow {
                 id: 7,
                 record: bytes::Bytes::from_static(b"kyber-row"),
-                last_resort: false,
-                uploaded: true,
+                kind: KyberKeyKind::OneTime,
+                upload_state: PreKeyUploadState::Uploaded,
                 created_at_ms: 1,
             }])
             .await
@@ -7318,6 +7320,8 @@ mod durable_identity_tests {
 mod consumed_prekey_atomicity_tests {
     use super::*;
     use crate::store::in_memory::InMemoryBackend;
+    #[cfg(test)]
+    use crate::store::traits::PreKeyUploadState;
     use crate::store::traits::SignalStore;
 
     const PREKEY_ID: u32 = 4242;
@@ -7401,7 +7405,7 @@ mod consumed_prekey_atomicity_tests {
     /// pkmsg promotes a session for.
     async fn seed(backend: &InMemoryBackend) -> ProtocolAddress {
         backend
-            .store_prekey(PREKEY_ID, b"durable-prekey", false)
+            .store_prekey(PREKEY_ID, b"durable-prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
         ProtocolAddress::new("bob", 1.into())
@@ -7506,8 +7510,14 @@ mod consumed_prekey_atomicity_tests {
 
         let backend = InMemoryBackend::new();
         let cache = SignalStoreCache::new();
-        backend.store_prekey(PREKEY_A, b"a", false).await.unwrap();
-        backend.store_prekey(PREKEY_B, b"b", false).await.unwrap();
+        backend
+            .store_prekey(PREKEY_A, b"a", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
+        backend
+            .store_prekey(PREKEY_B, b"b", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
 
         let addr_a = ProtocolAddress::new("alice", 1.into());
         let addr_b = ProtocolAddress::new("bob", 1.into());
@@ -7759,7 +7769,7 @@ mod consumed_prekey_atomicity_tests {
                 &self,
                 id: u32,
                 record: &[u8],
-                uploaded: bool,
+                uploaded: PreKeyUploadState,
             ) -> crate::store::error::Result<()> {
                 self.0.store_prekey(id, record, uploaded).await
             }
@@ -7931,7 +7941,7 @@ mod consumed_prekey_atomicity_tests {
                 &self,
                 id: u32,
                 record: &[u8],
-                uploaded: bool,
+                uploaded: PreKeyUploadState,
             ) -> crate::store::error::Result<()> {
                 self.inner.store_prekey(id, record, uploaded).await
             }
@@ -7985,11 +7995,11 @@ mod consumed_prekey_atomicity_tests {
 
         let inner = InMemoryBackend::new();
         inner
-            .store_prekey(PREKEY_A, b"prekey-a", false)
+            .store_prekey(PREKEY_A, b"prekey-a", PreKeyUploadState::Pending)
             .await
             .unwrap();
         inner
-            .store_prekey(PREKEY_B, b"prekey-b", false)
+            .store_prekey(PREKEY_B, b"prekey-b", PreKeyUploadState::Pending)
             .await
             .unwrap();
 
@@ -8358,12 +8368,15 @@ mod lease_reload_tests {
         let row = KyberPreKeyRow {
             id: 7,
             record: bytes::Bytes::from_static(b"kyber"),
-            last_resort: false,
-            uploaded: true,
+            kind: KyberKeyKind::OneTime,
+            upload_state: PreKeyUploadState::Uploaded,
             created_at_ms: 1,
         };
         backend.store_kyber_prekeys(&[row]).await.unwrap();
-        backend.store_prekey(7, b"classic", true).await.unwrap();
+        backend
+            .store_prekey(7, b"classic", PreKeyUploadState::Uploaded)
+            .await
+            .unwrap();
         let address = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
         let (previous, checkout) = cache.checkout_session(&address, &backend).await.unwrap();
         assert!(previous.is_none());
@@ -8409,7 +8422,10 @@ mod lease_reload_tests {
         let cache = SignalStoreCache::new();
         let id = (1 << 31) | 7;
         let address = ProtocolAddress::new("100000000000007@lid", 1.into());
-        backend.store_prekey(id, b"classic", true).await.unwrap();
+        backend
+            .store_prekey(id, b"classic", PreKeyUploadState::Uploaded)
+            .await
+            .unwrap();
         cache.put_session(&address, leased_session()).await;
         cache.remove_prekey(id, address.as_str()).await;
         cache.flush(&backend).await.expect("flush");
@@ -8915,7 +8931,10 @@ mod pre_wire_gate_tests {
         let backend = InMemoryBackend::new();
         let cache = SignalStoreCache::new();
         let address = addr("19995551032");
-        backend.store_prekey(9202, b"key", false).await.unwrap();
+        backend
+            .store_prekey(9202, b"key", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         cache.put_session(&address, leased_record()).await;
         cache.remove_prekey(9202, address.as_str()).await;
         let taken = cache
@@ -9042,7 +9061,7 @@ mod pre_wire_gate_tests {
             &self,
             id: u32,
             record: &[u8],
-            uploaded: bool,
+            uploaded: PreKeyUploadState,
         ) -> crate::store::error::Result<()> {
             self.inner.store_prekey(id, record, uploaded).await
         }
@@ -9448,7 +9467,7 @@ mod pre_wire_gate_tests {
         cache.put_session(&address, leased_record()).await;
         cache.put_identity(&address, &[7; 32]).await;
         backend
-            .store_prekey(PREKEY_ID, b"prekey", false)
+            .store_prekey(PREKEY_ID, b"prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.remove_prekey(PREKEY_ID, address.as_str()).await;
@@ -9956,7 +9975,7 @@ mod cold_read_race_tests {
             Ok(())
         }
 
-        async fn store_prekey(&self, _: u32, _: &[u8], _: bool) -> StoreResult<()> {
+        async fn store_prekey(&self, _: u32, _: &[u8], _: PreKeyUploadState) -> StoreResult<()> {
             unreachable!()
         }
         async fn load_prekey(&self, _: u32) -> StoreResult<Option<Bytes>> {
@@ -11574,6 +11593,8 @@ mod flush_contention_reproduction_tests {
         ChainKey, IdentityKey, KeyPair, ProtocolAddress, RootKey, SessionRecord, SessionState,
     };
     use crate::store::in_memory::InMemoryBackend;
+    #[cfg(test)]
+    use crate::store::traits::PreKeyUploadState;
     use crate::store::traits::SignalStore;
     use std::future::poll_fn;
     use std::pin::pin;
@@ -11756,7 +11777,7 @@ mod flush_contention_reproduction_tests {
             &self,
             id: u32,
             record: &[u8],
-            uploaded: bool,
+            uploaded: PreKeyUploadState,
         ) -> crate::store::error::Result<()> {
             self.inner.store_prekey(id, record, uploaded).await
         }
@@ -11905,7 +11926,7 @@ mod flush_contention_reproduction_tests {
                 .unwrap();
             backend
                 .inner
-                .store_prekey(9301, b"key", false)
+                .store_prekey(9301, b"key", PreKeyUploadState::Pending)
                 .await
                 .unwrap();
             cache.remove_prekey(9301, address.as_str()).await;
@@ -12131,12 +12152,12 @@ mod flush_contention_reproduction_tests {
         let address = signal_address("19995551028");
         backend
             .inner
-            .store_prekey(9101, b"first", false)
+            .store_prekey(9101, b"first", PreKeyUploadState::Pending)
             .await
             .unwrap();
         backend
             .inner
-            .store_prekey(9102, b"second", false)
+            .store_prekey(9102, b"second", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.put_session(&address, session_at_index(20)).await;
@@ -12170,7 +12191,7 @@ mod flush_contention_reproduction_tests {
         let address = signal_address("19995551033");
         backend
             .inner
-            .store_prekey(9201, b"key", false)
+            .store_prekey(9201, b"key", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.put_session(&address, session_at_index(20)).await;
@@ -12206,7 +12227,7 @@ mod flush_contention_reproduction_tests {
         let address = signal_address("19995551034");
         backend
             .inner
-            .store_prekey(9203, b"key", false)
+            .store_prekey(9203, b"key", PreKeyUploadState::Pending)
             .await
             .unwrap();
         cache.put_session(&address, session_at_index(20)).await;

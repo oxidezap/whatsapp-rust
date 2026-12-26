@@ -539,7 +539,7 @@ fn push_raw_result(
 fn encrypted_device_to_participant_node(
     one: EncryptedDevice,
     mediatype: Option<&str>,
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
 ) -> Node {
     // Built without `NodeBuilder` because the keys here are four distinct
     // literals fixed at compile time, and `attr` cannot know that: every
@@ -551,7 +551,9 @@ fn encrypted_device_to_participant_node(
     // still needs is made once, at the right size.
     let pq = one.pq_session;
     let mut enc_attrs = AttrsVec::with_capacity(
-        2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail) + usize::from(pq),
+        2 + usize::from(mediatype.is_some())
+            + usize::from(decrypt_fail.is_hidden())
+            + usize::from(pq),
     );
     enc_attrs.push((Cow::Borrowed("v"), stanza::ENC_VERSION.into()));
     enc_attrs.push((Cow::Borrowed("type"), one.enc_type.into()));
@@ -560,7 +562,7 @@ fn encrypted_device_to_participant_node(
     if let Some(mt) = mediatype {
         enc_attrs.push((Cow::Borrowed("mediatype"), mt.into()));
     }
-    if hide_decrypt_fail {
+    if decrypt_fail.is_hidden() {
         enc_attrs.push((Cow::Borrowed("decrypt-fail"), "hide".into()));
     }
     if pq {
@@ -603,7 +605,7 @@ pub async fn encrypt_for_devices(
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
 ) -> Result<EncryptResult, SessionSetupError> {
     encrypt_for_devices_guarded(
@@ -612,7 +614,7 @@ pub async fn encrypt_for_devices(
         resolver,
         devices,
         plaintext_to_encrypt,
-        hide_decrypt_fail,
+        decrypt_fail,
         mediatype,
         crate::client::context::SessionLockGuard::none(),
     )
@@ -629,7 +631,7 @@ pub async fn encrypt_for_devices_guarded(
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<EncryptResult, SessionSetupError> {
@@ -647,7 +649,7 @@ pub async fn encrypt_for_devices_guarded(
         stores,
         devices,
         plaintext_to_encrypt,
-        hide_decrypt_fail,
+        decrypt_fail,
         mediatype,
         plan,
     )
@@ -717,11 +719,11 @@ pub async fn encrypt_for_devices_into(
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     participant_nodes: &mut Vec<Node>,
     signal_addresses: Option<&[Jid]>,
-    pq_fanout: bool,
+    pq_fanout: PqFanout,
     session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<EncryptFanoutSummary, SessionSetupError> {
     let plan = ensure_sessions_for_devices_scoped(
@@ -770,7 +772,7 @@ pub async fn encrypt_for_devices_into(
         participant_nodes.push(encrypted_device_to_participant_node(
             one,
             mediatype,
-            hide_decrypt_fail,
+            decrypt_fail,
         ));
     }
 
@@ -1024,13 +1026,13 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
         devices,
         signal_addressing,
         session_guard,
-        false,
+        PqFanout::ClassicOnly,
     )
     .await
 }
 
 /// [`ensure_sessions_for_devices_guarded`] for a 1:1 fan-out that may use
-/// PQ sessions. With `pq_fanout`, a device's existing PQ session wins over
+/// PQ sessions. With [`PqFanout::AllowPq`], a device's existing PQ session wins over
 /// its classic one (`WAWebPQSessionScope.resolvePqSendScope`). Sessions this
 /// fan-out creates itself stay classic: the host builds PQ sessions before
 /// the fan-out, from bundles fetched with `pqsupport`.
@@ -1041,7 +1043,7 @@ async fn ensure_sessions_for_devices_scoped(
     devices: &[Jid],
     signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
-    pq_fanout: bool,
+    pq_fanout: PqFanout,
 ) -> Result<SessionPlan, SessionSetupError> {
     // A parallel list that is not parallel to `devices` cannot be indexed by
     // device; resolving per device is always correct, so that is the fallback
@@ -1146,7 +1148,7 @@ async fn ensure_sessions_for_devices_scoped(
     let mut effective_addresses = SmallVec::with_capacity(devices.len());
 
     for (idx, device_jid) in devices.iter().enumerate() {
-        if pq_fanout {
+        if pq_fanout.allows_pq() {
             let encryption_jid = lid_upgrades[idx].as_deref().unwrap_or(device_jid);
             if let Some(pq_address) = crate::types::jid::pq_send_address(encryption_jid)
                 && has_session_or_report(stores.session_store, &pq_address, resolver, devices)
@@ -1578,7 +1580,7 @@ pub async fn encrypt_for_devices_with_sessions(
     stores: &mut SignalStores<'_>,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     plan: SessionPlan,
 ) -> EncryptResult {
@@ -1587,7 +1589,7 @@ pub async fn encrypt_for_devices_with_sessions(
         stores,
         devices,
         plaintext_to_encrypt,
-        hide_decrypt_fail,
+        decrypt_fail,
         mediatype,
         plan,
     )
@@ -1601,7 +1603,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
     stores: &mut SignalStores<'_>,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
-    hide_decrypt_fail: bool,
+    decrypt_fail: DecryptFailVisibility,
     mediatype: Option<&str>,
     plan: SessionPlan,
 ) -> EncryptAttempt {
@@ -1634,7 +1636,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
         participant_nodes.push(encrypted_device_to_participant_node(
             one,
             mediatype,
-            hide_decrypt_fail,
+            decrypt_fail,
         ));
     }
 
@@ -1855,7 +1857,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
 
 #[cfg(test)]
 mod participant_node_tests {
-    use super::{EncryptedDevice, encrypted_device_to_participant_node};
+    use super::{DecryptFailVisibility, EncryptedDevice, encrypted_device_to_participant_node};
     use wacore_binary::Jid;
     use wacore_binary::node::NodeContent;
 
@@ -1872,7 +1874,11 @@ mod participant_node_tests {
                 pq_session,
                 ciphertext,
             };
-            let to_node = encrypted_device_to_participant_node(one, Some("image"), true);
+            let to_node = encrypted_device_to_participant_node(
+                one,
+                Some("image"),
+                DecryptFailVisibility::Hidden,
+            );
             let Some(NodeContent::Nodes(children)) = to_node.content else {
                 panic!("a `<to>` node carries its `<enc>` child");
             };
@@ -1905,7 +1911,8 @@ mod participant_node_tests {
             ciphertext,
         };
 
-        let to_node = encrypted_device_to_participant_node(one, None, false);
+        let to_node =
+            encrypted_device_to_participant_node(one, None, DecryptFailVisibility::Visible);
         let Some(NodeContent::Nodes(children)) = to_node.content else {
             panic!("a `<to>` node carries its `<enc>` child");
         };

@@ -4771,12 +4771,25 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend2, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
-            .await;
-        api.dispatch(&chat(lid, None), true, Some((2, 2, 3))).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
-        api.dispatch(&chat(pn, Some("a")), true, Some((2, 3, 3)))
-            .await;
+        api.dispatch(
+            &chat(pn, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 3, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
         api.end_operation().await;
         drop(operation);
@@ -4843,12 +4856,25 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&chat(lid, None), true, Some((2, 1, 3))).await;
+        api.dispatch(
+            &chat(lid, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
-        api.dispatch(&chat(pn, Some("c")), true, Some((2, 2, 3)))
-            .await;
-        api.dispatch(&agent("c", None, false), true, Some((2, 3, 3)))
-            .await;
+        api.dispatch(
+            &chat(pn, Some("c")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 3, 3)),
+        )
+        .await;
         api.flush_pending_prune().await;
         api.end_operation().await;
         drop(operation);
@@ -5254,10 +5280,18 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation);
         assert!(
@@ -5325,9 +5359,18 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(lid, None), true, Some((2, 2, 2))).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation);
         assert!(
@@ -5396,10 +5439,18 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 4)))
-            .await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 4)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 4)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 4)),
+        )
+        .await;
         // Positions 3 and 4 are foreign mutations. Production
         // routing never calls assignment dispatch for them.
         {
@@ -5465,9 +5516,15 @@ mod tests {
         commit_prepared(&backend, state, prepared).await.unwrap();
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 2)))
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        let outcome = api
+            .dispatch(&malformed, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
             .await;
-        let outcome = api.dispatch(&malformed, true, Some((2, 2, 2))).await;
         assert_eq!(
             outcome,
             AppStateDispatchOutcome::Malformed("business assignment")
@@ -5548,10 +5605,18 @@ mod tests {
             .lid_pn_cache
             .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
             .await;
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5568,8 +5633,12 @@ mod tests {
         }
         // No preparation covered version 3. Dispatch resolves
         // the live cache, which now links the pair.
-        api.dispatch(&chat(lid, Some("a")), true, Some((3, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 1)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5634,8 +5703,12 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
         api.flush_pending_prune().await;
         {
             let slot = api.directory().lock().await;
@@ -5649,8 +5722,12 @@ mod tests {
                 "second position resolution survived the flush"
             );
         }
-        api.dispatch(&chat(lid2, Some("b")), true, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid2, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5725,10 +5802,18 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 3)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
         let stale = api
-            .dispatch(&chat(lid2, Some("b")), true, Some((1, 2, 3)))
+            .dispatch(
+                &chat(lid2, Some("b")),
+                AppStateSyncOrigin::FullSync,
+                Some((1, 2, 3)),
+            )
             .await;
         assert_eq!(
             stale,
@@ -5792,8 +5877,12 @@ mod tests {
         }
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid2, Some("b")), true, Some((3, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid2, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5842,8 +5931,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state, prepared).await.unwrap();
-        api.dispatch(&chat(lid, Some("a")), true, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
         {
             let slot = api.directory().lock().await;
             let live = slot.live.as_ref().expect("live view initialized");
@@ -5962,7 +6055,7 @@ mod tests {
         for (index, mutation) in combined.iter().enumerate() {
             api.dispatch(
                 mutation,
-                true,
+                AppStateSyncOrigin::FullSync,
                 Some((4, u32::try_from(index + 1).unwrap(), total)),
             )
             .await;
@@ -6056,8 +6149,12 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         api.clear_committed_alternates(2, 1).await;
         assert!(
             api.assigned_agent(&pn.parse().unwrap())
@@ -6135,8 +6232,12 @@ mod tests {
         api.confirm_business_commit(3, 3).await;
         client.lid_pn_cache.evict_reverse_for_tests("alias").await;
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((3, 3, 3)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 3, 3)),
+        )
+        .await;
         api.clear_committed_alternates(3, 3).await;
         assert!(
             api.assigned_agent(&pn.parse().unwrap())
@@ -6230,8 +6331,12 @@ mod tests {
         client.lid_pn_cache.evict_forward_for_tests("peer").await;
         client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
         client.lid_pn_cache.evict_forward_for_tests("peer2").await;
-        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(lid, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         api.clear_committed_alternates(2, 1).await;
         assert!(
             api.assigned_agent(&pn.parse().unwrap())
@@ -7005,11 +7110,19 @@ mod tests {
             "sync fixture ends its operation like a production sync task"
         );
         // A newer assignment dispatches first (reconnect won the race).
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 1)),
+        )
+        .await;
         // The delayed older assignment arrives afterwards.
-        api.dispatch(&chat(peer, Some("a")), false, Some((1, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            Some((1, 1, 1)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7036,8 +7149,12 @@ mod tests {
         )
         .await;
         // Two valid changes in one version apply in position order.
-        api.dispatch(&chat(peer, Some("b")), false, Some((5, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((5, 1, 2)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7046,8 +7163,12 @@ mod tests {
                 .id,
             "b"
         );
-        api.dispatch(&chat(peer, Some("a")), false, Some((5, 2, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            Some((5, 2, 2)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7057,8 +7178,12 @@ mod tests {
             "a"
         );
         // A duplicate replay of the first item does not regress the view.
-        api.dispatch(&chat(peer, Some("b")), false, Some((5, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((5, 1, 2)),
+        )
+        .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7084,8 +7209,12 @@ mod tests {
             false,
         )
         .await;
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 1)),
+        )
+        .await;
         // A delayed snapshot completion publishes without a preceding
         // replacement preparation in this generation.
         api.publish_replacement(999).await;
@@ -7147,10 +7276,18 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state, prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((version, 1, 2)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 2)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((version, 1, 2)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((version, 2, 2)),
+            )
+            .await;
             finish_current(&api).await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(
@@ -7188,8 +7325,12 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state, prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("b", None, false), true, Some((version + 1, 1, 1)))
-                .await;
+            api.dispatch(
+                &agent("b", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((version + 1, 1, 1)),
+            )
+            .await;
             finish_current(&api).await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(
@@ -7496,10 +7637,18 @@ mod tests {
         api.publish_replacement(attempt).await;
         // Batch positions run over ALL regular mutations: position 3 is an
         // unrelated action dispatched through other handlers.
-        api.dispatch(&agent("a", None, false), true, Some((version, 1, 3)))
-            .await;
-        api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 3)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((version, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((version, 2, 3)),
+        )
+        .await;
         finish_current(&api).await;
         let got = recorder.0.lock().unwrap();
         assert_eq!(
@@ -7575,8 +7724,18 @@ mod tests {
         let peer = "peer@s.whatsapp.net";
         // Live-only assignments, as on a backend without directory support:
         // mutations dispatch into the live view, nothing is durable.
-        api.dispatch(&agent("a", None, false), false, None).await;
-        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
         assert!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7692,8 +7851,18 @@ mod tests {
         let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
         let api = client.chat_assignments();
         let peer = "peer@s.whatsapp.net";
-        api.dispatch(&agent("a", None, false), false, None).await;
-        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
         assert!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -7713,7 +7882,9 @@ mod tests {
             error: None,
         };
         let processor = client.get_app_state_processor().clone();
-        let result = processor.process_patch_list(list, wacore::appstate::MacValidation::Disabled).await;
+        let result = processor
+            .process_patch_list(list, wacore::appstate::MacValidation::Disabled)
+            .await;
         assert!(result.is_err());
         // No manual reconcile or prepare ran in between.
         assert!(
@@ -7827,12 +7998,24 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(2), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
-                .await;
-            api.dispatch(&chat(second, None), true, Some((2, 3, 3)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 1, 3)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 2, 3)),
+            )
+            .await;
+            api.dispatch(
+                &chat(second, None),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 3, 3)),
+            )
+            .await;
             api.flush_pending_prune().await;
             // A prepared replacement that never commits changes nothing.
             let _uncommitted = api
@@ -7895,10 +8078,18 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(3), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((3, 1, 2)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((3, 2, 2)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((3, 1, 2)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((3, 2, 2)),
+            )
+            .await;
             let prepared = api.prepare(&[], false, &state(4)).await.unwrap().unwrap();
             commit_prepared(&backend, state(4), prepared).await.unwrap();
             finish_current(&api).await;
@@ -8021,10 +8212,18 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(2), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-                .await;
-            api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 2)))
-                .await;
+            api.dispatch(
+                &agent("a", None, false),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 1, 2)),
+            )
+            .await;
+            api.dispatch(
+                &chat(peer, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 2, 2)),
+            )
+            .await;
             finish_current(&api).await;
             assert_eq!(
                 recorder
@@ -8295,8 +8494,12 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state(2), prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         let token = api.snapshot_attempt().await;
         store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let finisher = {
@@ -8392,8 +8595,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state, prepared).await.unwrap();
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
         drop(operation);
         // The next read reconciles with committed storage on its own.
         assert_eq!(
@@ -8413,8 +8620,12 @@ mod tests {
             "committed agent c visible after cancelled dispatch"
         );
         // A later unrelated mutation applies on the reconciled view.
-        api.dispatch(&chat(second, Some("b")), false, Some((3, 1, 1)))
-            .await;
+        api.dispatch(
+            &chat(second, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 1, 1)),
+        )
+        .await;
         assert_eq!(
             api.assigned_chats("b").await.unwrap(),
             vec![peer.parse::<Jid>().unwrap(), second.parse::<Jid>().unwrap(),]
@@ -8624,8 +8835,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state, prepared).await.unwrap();
-        api.dispatch(&chat(peer, Some("c")), false, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
         drop(operation);
         // A clean second operation before any read must still recover
         // the undispatched agent item, even though the live version
@@ -8687,7 +8902,8 @@ mod tests {
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
-        api.dispatch(&remove_b, true, Some((2, 1, 1))).await;
+        api.dispatch(&remove_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
         api.flush_pending_prune().await;
         drop(operation);
         let stored: Directory =
@@ -8792,11 +9008,20 @@ mod tests {
         let mut remove_c = agent("c", None, false);
         remove_c.operation = SyncdOperation::Remove;
         remove_c.action_value = None;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
+        api.dispatch(&remove_c, AppStateSyncOrigin::FullSync, Some((2, 3, 3)))
             .await;
-        api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
-            .await;
-        api.dispatch(&remove_c, true, Some((2, 3, 3))).await;
         let _ = Ordering::SeqCst;
         PruneScenario {
             client,
@@ -9089,10 +9314,18 @@ mod tests {
             .await
             .unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), false, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("a")), false, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 2, 2)),
+        )
+        .await;
         assert!(api.finish_snapshot(Some(attempt)).await);
         assert_eq!(
             recorded_events(&recorder),
@@ -9168,11 +9401,19 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(backend, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent(id, None, false), true, Some((version, 1, 2)))
-            .await;
+        api.dispatch(
+            &agent(id, None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((version, 1, 2)),
+        )
+        .await;
         if dispatch_chat {
-            api.dispatch(&chat(peer, Some(id)), true, Some((version, 2, 2)))
-                .await;
+            api.dispatch(
+                &chat(peer, Some(id)),
+                AppStateSyncOrigin::FullSync,
+                Some((version, 2, 2)),
+            )
+            .await;
         }
         api.end_operation().await;
         drop(operation);
@@ -9265,8 +9506,12 @@ mod tests {
         let attempt_d = prepared.attempt;
         commit_prepared(&backend, state4, prepared).await.unwrap();
         api.publish_replacement(attempt_d).await;
-        api.dispatch(&agent("d", None, false), true, Some((4, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("d", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((4, 1, 1)),
+        )
+        .await;
         assert!(api.finish_snapshot(Some(attempt_d)).await);
         api.end_operation().await;
         drop(op_d);
@@ -9400,14 +9645,23 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state2, prepared).await.unwrap();
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 3)))
-            .await;
-        api.dispatch(&chat(peer, Some("b")), true, Some((2, 2, 3)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
         let mut remove_a = agent("a", None, false);
         remove_a.operation = SyncdOperation::Remove;
         remove_a.action_value = None;
-        api.dispatch(&remove_a, true, Some((2, 3, 3))).await;
+        api.dispatch(&remove_a, AppStateSyncOrigin::FullSync, Some((2, 3, 3)))
+            .await;
         flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         api.end_operation().await;
@@ -9433,10 +9687,18 @@ mod tests {
         let attempt2 = prepared.attempt;
         commit_prepared(&backend, state3, prepared).await.unwrap();
         api.publish_replacement(attempt2).await;
-        api.dispatch(&agent("c", None, false), true, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("c")), true, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 2, 2)),
+        )
+        .await;
         flag.store(false, Ordering::SeqCst);
         api.flush_pending_prune().await;
         assert!(api.finish_snapshot(Some(attempt2)).await);
@@ -9600,9 +9862,14 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(&remove_c, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
             .await;
-        api.dispatch(&remove_c, true, Some((2, 2, 2))).await;
         cas_flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         assert_eq!(
@@ -9740,9 +10007,14 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(&remove_c, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
             .await;
-        api.dispatch(&remove_c, true, Some((2, 2, 2))).await;
         cas_flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         let committed_row = backing
@@ -9968,14 +10240,23 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state2, prepared).await.unwrap();
-        api.dispatch(&agent("b", None, false), true, Some((2, 1, 3)))
-            .await;
-        api.dispatch(&chat(peer, Some("b")), true, Some((2, 2, 3)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 3)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 3)),
+        )
+        .await;
         let mut remove_a = agent("a", None, false);
         remove_a.operation = SyncdOperation::Remove;
         remove_a.action_value = None;
-        api.dispatch(&remove_a, true, Some((2, 3, 3))).await;
+        api.dispatch(&remove_a, AppStateSyncOrigin::FullSync, Some((2, 3, 3)))
+            .await;
         flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
         api.end_operation().await;
@@ -10032,10 +10313,18 @@ mod tests {
         );
         assert_eq!(assigned_before, None);
         // Dispatch now emits d exactly once.
-        api.dispatch(&agent("d", None, false), true, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("d")), true, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("d", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("d")),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 2, 2)),
+        )
+        .await;
         flag.store(false, Ordering::SeqCst);
         api.flush_pending_prune().await;
         assert!(api.finish_snapshot(Some(attempt2)).await);
@@ -10102,9 +10391,18 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, None), true, Some((2, 2, 2))).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, None),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.flush_pending_prune().await;
         assert!(
             api.finish_snapshot(Some(attempt)).await,
@@ -10180,12 +10478,17 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 2)),
+        )
+        .await;
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
-        api.dispatch(&remove_b, true, Some((2, 2, 2))).await;
+        api.dispatch(&remove_b, AppStateSyncOrigin::FullSync, Some((2, 2, 2)))
+            .await;
         // Row vanishes after having been seen: not unsupported, retryable.
         drop_flag.store(true, Ordering::SeqCst);
         api.flush_pending_prune().await;
@@ -10278,8 +10581,12 @@ mod tests {
         let attempt = prepared.attempt;
         commit_prepared(&backend, state2, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
-        api.dispatch(&agent("a", None, false), true, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((2, 1, 1)),
+        )
+        .await;
         assert!(api.finish_snapshot(Some(attempt)).await);
         assert_eq!(
             recorded_events(&recorder),
@@ -10391,8 +10698,12 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state3, prepared).await.unwrap();
-        api2.dispatch(&agent("b", None, false), true, Some((3, 1, 1)))
-            .await;
+        api2.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 1)),
+        )
+        .await;
         assert!(api2.finish_snapshot(None).await);
         assert_eq!(
             recorded_events(&recorder2),
@@ -10525,7 +10836,8 @@ mod tests {
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
-        a.dispatch(&remove_b, true, Some((2, 1, 1))).await;
+        a.dispatch(&remove_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
         // B finishes its own replacement over the same seeded
         // comparison first, clearing the durable pending obligation.
         let b_operation = b.begin_operation().await;
@@ -10542,8 +10854,12 @@ mod tests {
         let attempt_b = prepared.attempt;
         commit_prepared(&backend, state, prepared).await.unwrap();
         b.publish_replacement(attempt_b).await;
-        b.dispatch(&agent("a", None, false), true, Some((3, 1, 1)))
-            .await;
+        b.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::FullSync,
+            Some((3, 1, 1)),
+        )
+        .await;
         finish_current(&b).await;
         drop(b_operation);
         let stored: Directory =
@@ -10915,8 +11231,12 @@ mod tests {
         // A same-version dispatch landing on its final position while
         // A is still parked is accepted into the live view, but must
         // not disarm A's active lease on version equality.
-        api.dispatch(&agent("b", None, false), false, Some((2, 1, 1)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 1)),
+        )
+        .await;
         assert!(
             api.directory()
                 .lock()
@@ -10997,10 +11317,18 @@ mod tests {
             .expect("B commit landed")
             .unwrap()
             .unwrap();
-        api.dispatch(&agent("c", None, false), false, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("c")), false, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation_b);
         assert_eq!(
@@ -11193,10 +11521,18 @@ mod tests {
             .expect("B commit landed")
             .unwrap()
             .unwrap();
-        api.dispatch(&agent("c", None, false), false, Some((3, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("c")), false, Some((3, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("c", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("c")),
+            AppStateSyncOrigin::Incremental,
+            Some((3, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation_b);
         assert_eq!(
@@ -11279,10 +11615,18 @@ mod tests {
             .unwrap()
             .unwrap();
         commit_prepared(&backend, state2, prepared).await.unwrap();
-        api.dispatch(&agent("b", None, false), false, Some((2, 1, 2)))
-            .await;
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 2, 2)))
-            .await;
+        api.dispatch(
+            &agent("b", None, false),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 1, 2)),
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("b")),
+            AppStateSyncOrigin::Incremental,
+            Some((2, 2, 2)),
+        )
+        .await;
         api.end_operation().await;
         drop(operation);
         assert_eq!(
@@ -11442,8 +11786,18 @@ mod tests {
         // Legacy memory-only semantics: dispatch populates the live view
         // with no durable directory row behind it. An abandoned armed
         // operation must not wipe that view on the next read.
-        api.dispatch(&agent("a", None, false), false, None).await;
-        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        api.dispatch(
+            &agent("a", None, false),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &chat(peer, Some("a")),
+            AppStateSyncOrigin::Incremental,
+            None,
+        )
+        .await;
         let operation = api.begin_operation().await;
         drop(operation);
         assert_eq!(
@@ -11516,10 +11870,20 @@ mod tests {
             let attempt = prepared.attempt;
             commit_prepared(&backend, state(2), prepared).await.unwrap();
             api.publish_replacement(attempt).await;
-            api.dispatch(&remove_a, true, Some((2, 1, 3))).await;
-            api.dispatch(&chat(peer, None), true, Some((2, 2, 3))).await;
-            api.dispatch(&chat(second, Some("a")), true, Some((2, 3, 3)))
+            api.dispatch(&remove_a, AppStateSyncOrigin::FullSync, Some((2, 1, 3)))
                 .await;
+            api.dispatch(
+                &chat(peer, None),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 2, 3)),
+            )
+            .await;
+            api.dispatch(
+                &chat(second, Some("a")),
+                AppStateSyncOrigin::FullSync,
+                Some((2, 3, 3)),
+            )
+            .await;
             api.flush_pending_prune().await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(

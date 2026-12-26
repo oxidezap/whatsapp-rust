@@ -71,7 +71,7 @@ pub fn dm_stanza_request<'a>(
     message: &'a wa::Message,
     message_id: &'a str,
     devices: &'a ResolvedDmDevices,
-    pq_fanout: bool,
+    pq_fanout: wacore::send::PqFanout,
 ) -> DmStanzaRequest<'a> {
     DmStanzaRequest {
         own_jid,

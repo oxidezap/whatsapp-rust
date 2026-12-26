@@ -24,12 +24,7 @@ pub(crate) fn dispatch_favorites_mutation_outcome(
     m: &Mutation,
     sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_favorites_mutation_outcome_with_clock(
-        wacore::time::now_utc,
-        event_bus,
-        m,
-        sync_origin,
-    )
+    dispatch_favorites_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_favorites_mutation_outcome_with_clock(
@@ -93,7 +88,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_favorites_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
+        let outcome =
+            dispatch_favorites_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

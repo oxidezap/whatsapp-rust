@@ -10,9 +10,6 @@ use subtle::ConstantTimeEq;
 use wacore_libsignal::crypto::{PreparedAes256CbcDecryptor, aes_256_cbc_decrypt_into};
 use waproto::whatsapp as wa;
 
-/// A decoded mutation from an app state record.
-#[derive(Debug, Clone)]
-
 /// Whether record MACs are validated while decoding/processing app-state
 /// patches and snapshots. The disabled form exists for paths that already
 /// proved the bytes another way; naming it keeps a bare `false` from
@@ -30,6 +27,8 @@ impl MacValidation {
     }
 }
 
+/// A decoded mutation from an app state record.
+#[derive(Debug, Clone)]
 pub struct Mutation {
     /// The decoded action value.
     pub action_value: Option<wa::SyncActionValue>,
@@ -100,7 +99,7 @@ pub fn decode_record(
     record: &wa::SyncdRecord,
     keys: &ExpandedAppStateKeys,
     key_id: &[u8],
-    mac_validation: crate::MacValidation,
+    mac_validation: MacValidation,
 ) -> Result<(Mutation, RecordMacs), AppStateError> {
     decode_record_into(
         operation,
@@ -137,7 +136,7 @@ impl BatchRecordDecoder {
         record: &wa::SyncdRecord,
         keys: &Arc<ExpandedAppStateKeys>,
         key_id: &[u8],
-        mac_validation: crate::MacValidation,
+        mac_validation: MacValidation,
     ) -> Result<(Mutation, RecordMacs), AppStateError> {
         self.decode_parts(operation, record.into(), keys, key_id, mac_validation)
     }
@@ -148,10 +147,11 @@ impl BatchRecordDecoder {
         record: RecordParts<'_>,
         keys: &Arc<ExpandedAppStateKeys>,
         key_id: &[u8],
-        mac_validation: crate::MacValidation,
+        mac_validation: MacValidation,
     ) -> Result<(Mutation, RecordMacs), AppStateError> {
         if self.prepared.as_ref().is_none_or(|prepared| {
-            !Arc::ptr_eq(&prepared.keys, keys) || (mac_validation.is_enabled() && prepared.macs.is_none())
+            !Arc::ptr_eq(&prepared.keys, keys)
+                || (mac_validation.is_enabled() && prepared.macs.is_none())
         }) {
             self.prepared = Some(PreparedRecordCrypto {
                 keys: Arc::clone(keys),
@@ -179,7 +179,7 @@ fn decode_record_into(
     record: RecordParts<'_>,
     keys: &ExpandedAppStateKeys,
     key_id: &[u8],
-    mac_validation: crate::MacValidation,
+    mac_validation: MacValidation,
     plaintext: &mut Vec<u8>,
     prepared: Option<&PreparedRecordCrypto>,
 ) -> Result<(Mutation, RecordMacs), AppStateError> {
@@ -395,13 +395,16 @@ mod tests {
             (&second_record, &second),
             (&first_record, &first),
         ] {
-            let (_, expected) = decode_record(op, record, keys, key_id, true).unwrap();
-            let (_, actual) = decoder.decode(op, record, keys, key_id, true).unwrap();
+            let (_, expected) =
+                decode_record(op, record, keys, key_id, MacValidation::Enabled).unwrap();
+            let (_, actual) = decoder
+                .decode(op, record, keys, key_id, MacValidation::Enabled)
+                .unwrap();
             assert_eq!(actual.index_mac, expected.index_mac);
             assert_eq!(actual.value_mac, expected.value_mac);
         }
         assert!(matches!(
-            decoder.decode(op, &first_record, &second, key_id, true),
+            decoder.decode(op, &first_record, &second, key_id, MacValidation::Enabled),
             Err(AppStateError::MismatchingContentMAC)
         ));
     }
@@ -421,8 +424,10 @@ mod tests {
             action.value = value.into();
             let record = create_test_record(op, &keys, key_id, &action);
             let (expected, expected_macs) =
-                decode_record(op, &record, &keys, key_id, true).unwrap();
-            let (actual, actual_macs) = decoder.decode(op, &record, &keys, key_id, true).unwrap();
+                decode_record(op, &record, &keys, key_id, MacValidation::Enabled).unwrap();
+            let (actual, actual_macs) = decoder
+                .decode(op, &record, &keys, key_id, MacValidation::Enabled)
+                .unwrap();
             assert_eq!(actual.index, [component]);
             assert_eq!(actual.index, expected.index);
             assert_eq!(actual.action_value, expected.action_value);
@@ -437,7 +442,7 @@ mod tests {
                 index.blob = Some(mac);
                 tampered.index = index.into();
                 assert!(matches!(
-                    decoder.decode(op, &tampered, &keys, key_id, true),
+                    decoder.decode(op, &tampered, &keys, key_id, MacValidation::Enabled),
                     Err(AppStateError::MismatchingIndexMAC)
                 ));
             }
@@ -460,7 +465,7 @@ mod tests {
                 (&record).into(),
                 &keys,
                 key_id,
-                true,
+                MacValidation::Enabled,
                 &mut plaintext,
                 None,
             )
@@ -498,7 +503,7 @@ mod tests {
             &record,
             &keys,
             &key_id,
-            false, // skip MAC validation for this test
+            MacValidation::Disabled, // skip MAC validation for this test
         )
         .expect("test encryption should succeed");
 
@@ -543,7 +548,7 @@ mod tests {
             &record,
             &keys,
             &key_id,
-            true,
+            MacValidation::Enabled,
         );
         assert!(result.is_ok());
     }
@@ -582,7 +587,7 @@ mod tests {
             &record,
             &keys,
             &key_id,
-            true,
+            MacValidation::Enabled,
         )
         .unwrap_err();
         assert!(matches!(err, AppStateError::MismatchingIndexMAC));
@@ -669,7 +674,10 @@ mod tests {
         });
     }
 
-    fn decode(record: &wa::SyncdRecord, mac_validation: MacValidation) -> Result<Mutation, AppStateError> {
+    fn decode(
+        record: &wa::SyncdRecord,
+        mac_validation: MacValidation,
+    ) -> Result<Mutation, AppStateError> {
         let (keys, key_id) = test_keys();
         decode_record(
             wa::syncd_mutation::SyncdOperation::SET,
@@ -864,7 +872,8 @@ mod tests {
 
         // The index MAC still covers the raw bytes, so the record is authentic —
         // only the component split is skipped.
-        let mutation = decode(&record, MacValidation::Enabled).expect("authentic record should decode");
+        let mutation =
+            decode(&record, MacValidation::Enabled).expect("authentic record should decode");
         assert!(mutation.index.is_empty());
     }
 

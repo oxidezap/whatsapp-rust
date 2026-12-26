@@ -352,7 +352,9 @@ fn assemble_chat_labels_view(
     };
     heapsort_by(&mut memberships, cmp_chat_label_memberships);
 
-    let sync_state = if !hash_state.mac_trust.is_mismatch_fatal() && hash_state.bootstrap.is_complete() && label_complete
+    let sync_state = if !hash_state.mac_trust.is_mismatch_fatal()
+        && hash_state.bootstrap.is_complete()
+        && label_complete
     {
         ChatLabelsSyncState::Synced {
             version: hash_state.version,

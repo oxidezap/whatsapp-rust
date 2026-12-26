@@ -416,7 +416,10 @@ pub(crate) async fn ingest_stanza_observed(
                 call.from.clone(),
                 call.action.call_creator().clone(),
             );
-            session.is_video = matches!(&call.action, CallAction::Offer { is_video: true, .. });
+            session.media = wacore::types::call::CallMedia::from_is_video(matches!(
+                &call.action,
+                CallAction::Offer { is_video: true, .. }
+            ));
             session.peer_video_orientation = call
                 .video_orientation
                 .map(|orientation| (routed_call_sender(&call), orientation));
@@ -1764,7 +1767,7 @@ async fn direct_screen_share_peer(
     if state == ScreenShareState::Started
         && !registry
             .snapshot_if_current(call_id, generation)
-            .is_some_and(|session| session.is_video)
+            .is_some_and(|session| session.is_video())
     {
         return None;
     }

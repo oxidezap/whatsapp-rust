@@ -787,16 +787,24 @@ pub(crate) async fn learn_offer_identity(
     {
         return Ok(());
     }
-    let has_username = call
+    let username = if call
         .caller_username
         .as_deref()
-        .is_some_and(|username| !username.is_empty());
+        .is_some_and(|username| !username.is_empty())
+    {
+        super::direct::CallerUsername::Present
+    } else {
+        super::direct::CallerUsername::Absent
+    };
     // Only a stale offline replay, which never rings, stays cache-only. A fresh
     // offline offer can be answered, and answering decrypts through the LID, so
     // it needs the same PN-keyed session migration as a live offer.
-    let cache_only = call.offline && call.is_stale_offer();
-    host.learn_identity(peer, pn, cache_only, has_username)
-        .await
+    let learning = if call.offline && call.is_stale_offer() {
+        super::direct::IdentityLearning::CacheOnly
+    } else {
+        super::direct::IdentityLearning::Durable
+    };
+    host.learn_identity(peer, pn, learning, username).await
 }
 
 pub(crate) struct PendingOffer {
@@ -1071,12 +1079,9 @@ pub(crate) async fn apply_video_state(
         PeerVideoTransition::UpgradeRequested(token) => {
             upgrade_token = Some(token);
         }
-        PeerVideoTransition::Applied {
-            enable_plane,
-            teardown_local,
-            answer_upgrade,
-        } => {
-            if teardown_local && !registry.run_video_teardown(call_id, generation) {
+        PeerVideoTransition::Applied(applied) => {
+            let answer_upgrade = applied.answers_upgrade();
+            if applied.tears_down_local() && !registry.run_video_teardown(call_id, generation) {
                 registry.send_video_ctl(call_id, generation, VideoControl::Disable);
             }
             if transition_current && (answer_upgrade || *state == VideoState::UpgradeAccept) {
@@ -1135,7 +1140,7 @@ pub(crate) async fn apply_video_state(
                 }
                 rollback.armed = !transition_current;
             }
-            if enable_plane && transition_current {
+            if applied.enables_plane() && transition_current {
                 registry.send_video_ctl(call_id, generation, VideoControl::Enable);
             }
         }
@@ -1262,7 +1267,14 @@ mod tests {
         connected: AtomicBool,
         sent: Mutex<Vec<Node>>,
         aliases: Mutex<HashMap<Jid, Jid>>,
-        learned: Mutex<Vec<(Jid, Jid, bool, bool)>>,
+        learned: Mutex<
+            Vec<(
+                Jid,
+                Jid,
+                super::direct::IdentityLearning,
+                super::direct::CallerUsername,
+            )>,
+        >,
         receipt_gate: Mutex<Option<Gate>>,
         alias_gate: Mutex<Option<Gate>>,
         learn_gate: Mutex<Option<Gate>>,
@@ -1311,8 +1323,8 @@ mod tests {
             &self,
             lid: &Jid,
             pn: &Jid,
-            offline: bool,
-            has_username: bool,
+            learning: super::direct::IdentityLearning,
+            username: super::direct::CallerUsername,
         ) -> Result<(), CallError> {
             let gate = self.learn_gate.lock().expect("gate").take();
             if let Some(gate) = gate {
@@ -1325,8 +1337,8 @@ mod tests {
             self.learned.lock().expect("learned").push((
                 lid.clone(),
                 pn.clone(),
-                offline,
-                has_username,
+                learning,
+                username,
             ));
             Ok(())
         }
@@ -1618,7 +1630,10 @@ mod tests {
     #[tokio::test]
     async fn only_a_stale_offline_offer_learns_identity_cache_only() {
         let phone = Jid::pn("15550000002");
-        for (queued, cache_only) in [("3", false), ("45", true)] {
+        for (queued, learning) in [
+            ("3", super::direct::IdentityLearning::Durable),
+            ("45", super::direct::IdentityLearning::CacheOnly),
+        ] {
             let host = Host::new();
             let node = offline_offer(queued);
             let call = parse_call_stanza(&node.as_node_ref())
@@ -1627,7 +1642,12 @@ mod tests {
             learn_offer_identity(&*host, &call).await.expect("learn");
             assert_eq!(
                 *host.learned.lock().expect("learned"),
-                vec![(peer(), phone.clone(), cache_only, false)],
+                vec![(
+                    peer(),
+                    phone.clone(),
+                    learning,
+                    super::direct::CallerUsername::Absent
+                )],
                 "e={queued}"
             );
         }
@@ -1666,7 +1686,12 @@ mod tests {
         // It can be answered, so its identity takes the full path, not the cache-only one.
         assert_eq!(
             *host.learned.lock().expect("learned"),
-            vec![(peer(), Jid::pn("15550000002"), false, false)]
+            vec![(
+                peer(),
+                Jid::pn("15550000002"),
+                super::direct::IdentityLearning::Durable,
+                super::direct::CallerUsername::Absent
+            )]
         );
     }
 
@@ -1782,7 +1807,12 @@ mod tests {
             .expect("offer");
         assert_eq!(
             *host.learned.lock().expect("learned"),
-            vec![(sender, phone, false, true)]
+            vec![(
+                sender,
+                phone,
+                super::direct::IdentityLearning::Durable,
+                super::direct::CallerUsername::Present
+            )]
         );
         let accepted = stanza(
             "accept",

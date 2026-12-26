@@ -1493,7 +1493,7 @@ mod tests {
             1,
             "the rejected screen-share transition must stay off the wire"
         );
-        assert!(registry.set_is_video(call_id, generation, true));
+        assert!(registry.set_media(call_id, generation, wacore::types::call::CallMedia::Video,));
 
         client
             .voip()
@@ -1651,7 +1651,7 @@ mod tests {
                 .build(),
         );
         let generation = registry.insert(session);
-        assert!(registry.set_is_video(call_id, generation, true));
+        assert!(registry.set_media(call_id, generation, wacore::types::call::CallMedia::Video,));
         let transition_lock = registry
             .group_transition_lock(call_id, generation)
             .expect("group transition lane");

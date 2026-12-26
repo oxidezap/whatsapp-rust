@@ -297,11 +297,11 @@ fn isolated_official_create_helpers_match_rust_projection() {
             "default-and-unconditional-participant-username"
         );
         assert!(
-            !(participant.is_admin),
+            !(participant.is_admin()),
             "default-and-unconditional-participant-username"
         );
         assert!(
-            !(participant.is_super_admin),
+            !(participant.is_super_admin()),
             "default-and-unconditional-participant-username"
         );
         assert_eq!(
@@ -353,11 +353,11 @@ fn isolated_official_create_helpers_match_rust_projection() {
             "default-and-unconditional-participant-username"
         );
         assert!(
-            participant.is_admin,
+            participant.is_admin(),
             "default-and-unconditional-participant-username"
         );
         assert!(
-            participant.is_super_admin,
+            participant.is_super_admin(),
             "default-and-unconditional-participant-username"
         );
         assert_eq!(
@@ -1440,11 +1440,11 @@ fn isolated_official_create_helpers_match_rust_projection() {
             "time-cast-wraps-before-normalization"
         );
         assert!(
-            !(participant.is_admin),
+            !(participant.is_admin()),
             "time-cast-wraps-before-normalization"
         );
         assert!(
-            !(participant.is_super_admin),
+            !(participant.is_super_admin()),
             "time-cast-wraps-before-normalization"
         );
         assert_eq!(
@@ -2502,11 +2502,11 @@ fn isolated_official_create_helpers_match_rust_projection() {
             "history-is-read-without-feature-gate"
         );
         assert!(
-            !(participant.is_admin),
+            !(participant.is_admin()),
             "history-is-read-without-feature-gate"
         );
         assert!(
-            !(participant.is_super_admin),
+            !(participant.is_super_admin()),
             "history-is-read-without-feature-gate"
         );
         assert_eq!(
@@ -2814,11 +2814,11 @@ fn isolated_official_create_helpers_match_rust_projection() {
             "disabled-creator-country-and-username-success"
         );
         assert!(
-            !(participant.is_admin),
+            !(participant.is_admin()),
             "disabled-creator-country-and-username-success"
         );
         assert!(
-            !(participant.is_super_admin),
+            !(participant.is_super_admin()),
             "disabled-creator-country-and-username-success"
         );
         assert_eq!(

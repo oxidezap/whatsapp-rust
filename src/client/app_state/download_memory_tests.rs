@@ -381,7 +381,11 @@ async fn oversized_declared_blob_fails_before_http_with_either_adapter() {
         let processor = client.get_app_state_processor();
         let resolve = external_blob_resolver(&blobs);
         let error = processor
-            .process_parsed_patch_list(list(reference), &resolve, true)
+            .process_parsed_patch_list(
+                list(reference),
+                &resolve,
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .expect_err("resource failure must reach the processor");
         assert!(error_sources(&error).any(|cause| matches!(

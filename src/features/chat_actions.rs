@@ -13,12 +13,12 @@ use thiserror::Error;
 use wacore::appstate::schemas::{self, IndexPart, Schema};
 #[cfg(debug_assertions)]
 use wacore::types::events::app_state::AppStateEventContext;
+use wacore::types::events::{AppStateSyncOrigin, ContactRemoved, Event};
 #[cfg(not(debug_assertions))]
 use wacore::types::events::{
     ArchiveUpdate, ClearChatUpdate, ContactUpdate, DeleteChatUpdate, DeleteMessageForMeUpdate,
     LockChatUpdate, MarkChatAsReadUpdate, MuteUpdate, PinUpdate, StarUpdate, UserStatusMuteUpdate,
 };
-use wacore::types::events::{AppStateSyncOrigin, ContactRemoved, Event};
 use wacore_binary::{Jid, JidExt as _};
 use waproto::whatsapp as wa;
 
@@ -1440,7 +1440,7 @@ where
                 mutation.record.as_option().expect("mutation has a record"),
                 &keys,
                 &key_id,
-                true,
+                wacore::appstate::MacValidation::Enabled,
             )
             .expect("the record we just wrote should decode and verify");
             decoded
@@ -1976,13 +1976,17 @@ mod registry_tests {
                 // The whole payload, not just the JID: the event carries the
                 // mutation's own timestamp, not the moment it was dispatched.
                 assert_eq!(u.timestamp, wacore::time::from_millis_or_now(sent_at));
-                assert!(!u.sync_origin.is_full_sync(), "this arrived as an incremental patch");
+                assert!(
+                    !u.sync_origin.is_full_sync(),
+                    "this arrived as an incremental patch"
+                );
             }
             other => panic!("expected ContactRemoved, got {other:?}"),
         }
 
         // ...and a full-sync replay is marked as one.
-        let (_, events) = dispatch_outcome_into_recorder_with(&mutation, AppStateSyncOrigin::FullSync);
+        let (_, events) =
+            dispatch_outcome_into_recorder_with(&mutation, AppStateSyncOrigin::FullSync);
         match &*events[0] {
             Event::ContactRemoved(u) => assert!(u.sync_origin.is_full_sync()),
             other => panic!("expected ContactRemoved, got {other:?}"),
@@ -2132,7 +2136,10 @@ mod registry_tests {
                         value
                     }),
                 };
-                let (outcome, events) = dispatch_outcome_into_recorder_with(&m, AppStateSyncOrigin::from_full_sync(full_sync));
+                let (outcome, events) = dispatch_outcome_into_recorder_with(
+                    &m,
+                    AppStateSyncOrigin::from_full_sync(full_sync),
+                );
                 assert_eq!(
                     outcome,
                     AppStateDispatchOutcome::Malformed("LockChatUpdate")
@@ -2266,7 +2273,8 @@ mod registry_tests {
         let stamps: Vec<_> = mutations
             .iter()
             .map(|m| {
-                let (outcome, events) = dispatch_outcome_into_recorder_with(m, AppStateSyncOrigin::FullSync);
+                let (outcome, events) =
+                    dispatch_outcome_into_recorder_with(m, AppStateSyncOrigin::FullSync);
                 let AppStateDispatchOutcome::Event(name) = outcome else {
                     panic!("{:?} dispatched no event: {outcome:?}", m.index);
                 };
@@ -2353,7 +2361,8 @@ mod registry_tests {
         let seen: Arc<Mutex<Vec<Arc<Event>>>> = Arc::new(Mutex::new(Vec::new()));
         bus.subscribe_handler(Arc::new(Recorder(seen.clone())))
             .detach();
-        let outcome = dispatch_chat_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
+        let outcome =
+            dispatch_chat_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
         let events = seen.lock().unwrap().clone();
         (outcome, events)
     }

@@ -706,7 +706,7 @@ async fn prepare_group_stanza_inner(
             // Must match the rule applied to the main skmsg payload below: if SKDM carries
             // `decrypt-fail="hide"` but the payload does not (e.g. AdminRevoke), recipients
             // without a sender key never decrypt the skmsg and the revoke is silently dropped.
-            let skdm_hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
+            let skdm_decrypt_fail = decrypt_fail_visibility_for_send(edit, message);
             let EncryptAttempt {
                 result,
                 first_error,
@@ -718,7 +718,7 @@ async fn prepare_group_stanza_inner(
                 stores,
                 distribution_list,
                 &skdm_plaintext_to_encrypt,
-                skdm_hide_decrypt_fail,
+                skdm_decrypt_fail,
                 None,
                 plan,
             )
@@ -890,7 +890,7 @@ async fn prepare_group_stanza_inner(
     let skmsg_ciphertext = skmsg.into_serialized();
 
     let mediatype = media_type_from_message(message);
-    let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
+    let decrypt_fail = decrypt_fail_visibility_for_send(edit, message);
 
     let mut enc_builder = NodeBuilder::new("enc")
         .attr("v", stanza::ENC_VERSION)
@@ -899,7 +899,7 @@ async fn prepare_group_stanza_inner(
         enc_builder = enc_builder.attr("mediatype", mt);
     }
     enc_builder = enc_builder.bytes(skmsg_ciphertext);
-    if hide_decrypt_fail {
+    if decrypt_fail.is_hidden() {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
     }
     let content_node = enc_builder.build();

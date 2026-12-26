@@ -14,7 +14,9 @@ use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
 use crate::features::chat_actions::{IndexedSetClaim, claim_indexed_set_mutation};
 use wacore::appstate::schemas;
-use wacore::types::events::{AppStateSyncOrigin, Event, FavoriteStickerUpdate, RemoveRecentStickerUpdate};
+use wacore::types::events::{
+    AppStateSyncOrigin, Event, FavoriteStickerUpdate, RemoveRecentStickerUpdate,
+};
 
 /// Dispatch inbound sticker mutations synced from a linked device, returning
 /// the [`crate::client::AppStateDispatchOutcome`] for the semantic
@@ -25,12 +27,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome(
     m: &Mutation,
     sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_sticker_mutation_outcome_with_clock(
-        wacore::time::now_utc,
-        event_bus,
-        m,
-        sync_origin,
-    )
+    dispatch_sticker_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
@@ -136,7 +133,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_sticker_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
+        let outcome =
+            dispatch_sticker_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

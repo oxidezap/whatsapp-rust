@@ -108,8 +108,8 @@ macro_rules! forward_domains {
                 fn delete_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
                 fn has_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<bool>;
                 fn has_signal_state_for_user<'s, 'a>(this: &'s Self, user: &'a str) -> Result<bool>;
-                fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: bool) -> Result<()>;
-                fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: bool) -> Result<()>;
+                fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: PreKeyUploadState) -> Result<()>;
+                fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: PreKeyUploadState) -> Result<()>;
                 fn load_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<Bytes>>;
                 fn load_prekeys_batch<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<Vec<(u32, Bytes)>>;
                 fn mark_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
@@ -504,14 +504,20 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
         let reference = seeded().await;
         let reference_proc = processor(reference);
         reference_proc
-            .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
+            .process_patch_list(
+                list(vec![second.clone()]),
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .unwrap();
         let third = patch(&reference_proc, vec![mutation(NEW, false, 3)]).await;
 
         p.fail_write.store(fail_at, Ordering::SeqCst);
         let err = proc
-            .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
+            .process_patch_list(
+                list(vec![second.clone()]),
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -542,7 +548,9 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
         drop(proc);
         p.fail_write.store(0, Ordering::SeqCst);
         let restarted = processor(p.clone());
-        let replay = restarted.process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled).await;
+        let replay = restarted
+            .process_patch_list(list(vec![second]), wacore::appstate::MacValidation::Enabled)
+            .await;
         if fail_at == 1 {
             let (mutations, state, _) = replay.unwrap();
             assert_eq!(mutations.len(), 2);
@@ -556,7 +564,10 @@ async fn legacy_commit_failure_leaves_cursor_ahead_and_restart_cannot_replay() {
             // The current processor formats AppStateError into anyhow at this boundary.
             assert_eq!(err.to_string(), "patch version mismatch: expected 3, got 2");
             let (mutations, advanced, _) = restarted
-                .process_patch_list(list(vec![third.clone()]), wacore::appstate::MacValidation::Enabled)
+                .process_patch_list(
+                    list(vec![third.clone()]),
+                    wacore::appstate::MacValidation::Enabled,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -590,14 +601,20 @@ async fn legacy_commit_failure_preserves_earlier_result_but_persisted_cursor_can
     let reference = seeded().await;
     let reference_proc = processor(reference);
     reference_proc
-        .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
+        .process_patch_list(
+            list(vec![second.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap();
     let third = patch(&reference_proc, vec![mutation(NEW, false, 3)]).await;
     // Second patch writes version/delete/add. Third writes version then fails adding MACs.
     p.fail_write.store(5, Ordering::SeqCst);
     let err = proc
-        .process_patch_list(list(vec![second, third]), wacore::appstate::MacValidation::Enabled)
+        .process_patch_list(
+            list(vec![second, third]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap_err();
     let AppStateProcessingErrorKind::CommittedMutations(committed) = err.into_kind() else {
@@ -675,7 +692,10 @@ async fn atomic_commit_failure_keeps_cursor_and_macs_replayable_after_restart() 
         let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
         p.fail_write.store(fail_at, Ordering::SeqCst);
         let error = proc
-            .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
+            .process_patch_list(
+                list(vec![second.clone()]),
+                wacore::appstate::MacValidation::Enabled,
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -736,13 +756,19 @@ async fn atomic_commit_error_reports_exactly_the_persisted_partial_result() {
     let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
     let reference = processor(seeded().await);
     reference
-        .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
+        .process_patch_list(
+            list(vec![second.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap();
     let third = patch(&reference, vec![mutation(NEW, false, 3)]).await;
     p.fail_write.store(5, Ordering::SeqCst);
     let error = proc
-        .process_patch_list(list(vec![second, third.clone()]), wacore::appstate::MacValidation::Enabled)
+        .process_patch_list(
+            list(vec![second, third.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap_err();
     let AppStateProcessingErrorKind::CommittedMutations(committed) = error.into_kind() else {
@@ -779,7 +805,10 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
     let second = patch(&proc, vec![mutation(OLD, true, 2), mutation(NEW, false, 2)]).await;
     p.fail_after_commit.store(true, Ordering::SeqCst);
     let error = proc
-        .process_patch_list(list(vec![second.clone()]), wacore::appstate::MacValidation::Enabled)
+        .process_patch_list(
+            list(vec![second.clone()]),
+            wacore::appstate::MacValidation::Enabled,
+        )
         .await
         .unwrap_err();
     assert!(!matches!(

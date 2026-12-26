@@ -112,15 +112,16 @@ pub(crate) use groups::{
 };
 
 pub use groups::{
-    CreateGroupResult, GroupAppealStatus, GroupCreateOptions, GroupDescription,
-    GroupEphemeralSettings, GroupError, GroupHierarchy, GroupHistoryAddResult, GroupJoinError,
-    GroupLookupResult, GroupMessageReporter, GroupMetadata, GroupMetadataResult, GroupOverview,
-    GroupOverviewResult, GroupParticipant, GroupParticipantDetails, GroupParticipantOptions,
-    GroupPictureEntry, GroupProfilePicture, GroupProfilePictureOutcome, GroupSubject, Groups,
-    GrowthLockInfo, HistorySharePreparation, InviteInfoError, JoinGroupResult, MemberAddMode,
-    MemberLinkMode, MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest,
-    ParticipantChangeResponse, ParticipantType, PictureType, PreparedGroupHistoryShare,
-    PreviousDescription, ReportedGroupMessage, ReportedGroupMessages, SubgroupKind,
+    CommunityCreateSettings, CreateGroupResult, GroupAppealStatus, GroupCreateOptions,
+    GroupCreationKind, GroupDescription, GroupEphemeralSettings, GroupError, GroupHierarchy,
+    GroupHistoryAddResult, GroupJoinError, GroupLookupResult, GroupMessageReporter, GroupMetadata,
+    GroupMetadataResult, GroupOverview, GroupOverviewResult, GroupParticipant,
+    GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
+    GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
+    InviteInfoError, JoinGroupResult, MemberAddMode, MemberLinkMode, MemberShareHistoryMode,
+    MembershipApprovalMode, MembershipRequest, ParticipantChangeResponse, ParticipantType,
+    PictureType, PreparedGroupHistoryShare, PreviousDescription, ReportedGroupMessage,
+    ReportedGroupMessages, SubgroupKind,
 };
 
 pub use assignments::{

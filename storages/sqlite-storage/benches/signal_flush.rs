@@ -27,7 +27,7 @@ use bytes::Bytes;
 use divan::black_box;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use wacore::store::traits::SignalStore;
+use wacore::store::traits::{PreKeyUploadState, SignalStore};
 use whatsapp_rust_sqlite_storage::SqliteStore;
 
 fn main() {
@@ -123,7 +123,10 @@ impl Db {
     fn inserted_prekeys(&self, n: usize) -> Vec<u32> {
         let batch = self.fresh_prekeys(n);
         self.runtime
-            .block_on(self.store.store_prekeys_batch(&batch, true))
+            .block_on(
+                self.store
+                    .store_prekeys_batch(&batch, PreKeyUploadState::Uploaded),
+            )
             .expect("seed prekeys");
         batch.into_iter().map(|(id, _)| id).collect()
     }

@@ -15,7 +15,9 @@ use crate::client::Client;
 use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::schemas;
-use wacore::types::events::{AppStateSyncOrigin, DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate};
+use wacore::types::events::{
+    AppStateSyncOrigin, DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate,
+};
 use waproto::whatsapp as wa;
 
 /// Dispatch inbound syncd setting mutations synced from a linked device,
@@ -286,8 +288,12 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome =
-            dispatch_app_state_setting_mutation_outcome(current_disabled, &bus, &m.clone(), AppStateSyncOrigin::Incremental);
+        let outcome = dispatch_app_state_setting_mutation_outcome(
+            current_disabled,
+            &bus,
+            &m.clone(),
+            AppStateSyncOrigin::Incremental,
+        );
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

@@ -1248,7 +1248,7 @@ mod tests {
     fn at_version_zero_only_the_flag_separates_never_synced_from_empty() {
         let never = HashState::default();
         let empty_but_synced = HashState {
-            bootstrap: crate::hash::CollectionBootstrap::Complete,
+            bootstrap: CollectionBootstrap::Complete,
             ..Default::default()
         };
         assert_eq!(never.version, empty_but_synced.version);

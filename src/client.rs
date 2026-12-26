@@ -1543,6 +1543,21 @@ pub enum ConnectError {
 /// The split that matters to a caller is corruption versus everything else:
 /// [`Self::CorruptKey`] will keep failing until the stored material is
 /// replaced, while storage, IQ and drain failures are worth retrying.
+/// Whether work was spawned from inside an inbound durability hook. The
+/// detached worker loses the hook's poll-scoped marker, so the context is
+/// captured at spawn and carried explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookContext {
+    OutsideHook,
+    InHook,
+}
+
+impl HookContext {
+    pub(crate) fn is_in_hook(self) -> bool {
+        self == Self::InHook
+    }
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SignalMaintenanceError {

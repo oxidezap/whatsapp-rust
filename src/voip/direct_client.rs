@@ -52,13 +52,13 @@ impl DirectCallHost for Client {
         &self,
         lid: &Jid,
         pn: &Jid,
-        cache_only: bool,
-        has_username: bool,
+        learning: super::direct::IdentityLearning,
+        username: super::direct::CallerUsername,
     ) -> Result<(), CallError> {
         use crate::lid_pn_cache::LearningSource;
         use wacore::iq::abprops::web;
 
-        if has_username {
+        if username == super::direct::CallerUsername::Present {
             let privacy = self.ab_props.snapshot().await;
             if (self.ab_props_fetch_enabled() && !privacy.applied_in_generation())
                 || (privacy.is_enabled(web::USERNAME_CONTACT_DISPLAY)
@@ -67,7 +67,7 @@ impl DirectCallHost for Client {
                 return Ok(());
             }
         }
-        if cache_only {
+        if learning == super::direct::IdentityLearning::CacheOnly {
             let client = self
                 .self_weak
                 .get()

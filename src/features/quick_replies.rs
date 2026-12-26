@@ -232,7 +232,11 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_quick_reply_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
+        let outcome = dispatch_quick_reply_mutation_outcome(
+            &bus,
+            &m.clone(),
+            AppStateSyncOrigin::Incremental,
+        );
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -457,7 +461,12 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(|| now, &bus, &m, AppStateSyncOrigin::Incremental);
+        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(
+            || now,
+            &bus,
+            &m,
+            AppStateSyncOrigin::Incremental,
+        );
         assert_eq!(outcome, AppStateDispatchOutcome::Event("QuickReplyUpdate"));
         match &*rec.events.lock().unwrap()[0] {
             Event::QuickReplyUpdate(u) => {

@@ -285,7 +285,7 @@ async fn guarded_definition_write_preserves_metadata_and_field_presence() {
             mutation.record.as_option().unwrap(),
             &keys,
             &key_id,
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .unwrap();
         assert_eq!(decoded.index, ["label_edit", "42"]);
@@ -711,7 +711,7 @@ async fn guarded_label_batch_sends_one_patch_with_distinct_mutations() {
             mutation.record.as_option().unwrap(),
             &keys,
             &key_id,
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .unwrap();
         assert_eq!(decoded.index, expected_index);

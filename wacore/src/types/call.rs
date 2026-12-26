@@ -133,6 +133,36 @@ impl VideoState {
     }
 }
 
+/// Whether a call carries video from the start or is audio-only. The
+/// stanza builders take this instead of a bare `video` bool so an
+/// audio/video swap cannot hide among the other builder flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CallMedia {
+    Audio,
+    Video,
+}
+
+impl CallMedia {
+    pub fn is_video(self) -> bool {
+        self == Self::Video
+    }
+
+    /// Boundary conversion for parsed stanza facts and session state,
+    /// which still spell this as a bool.
+    pub fn from_is_video(is_video: bool) -> Self {
+        if is_video { Self::Video } else { Self::Audio }
+    }
+}
+
+/// Whether an answer targets the peer directly or the group call node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnswerScope {
+    Direct,
+    Group,
+}
+
 /// Fields kept per-variant (not a shared `BasicCallMeta`) so the `serde` shape
 /// mirrors the stanza 1:1 for downstream JS consumers.
 ///

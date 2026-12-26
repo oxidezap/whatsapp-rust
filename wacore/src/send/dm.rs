@@ -231,7 +231,7 @@ pub struct DmStanzaRequest<'a> {
     /// Encrypt each LID device in its PQ session when it has one. Set only
     /// for a 1:1 chat with PQ 1:1 messaging on; the host creates the PQ
     /// sessions before the fan-out.
-    pub pq_fanout: bool,
+    pub pq_fanout: PqFanout,
     /// Anchor bindings for the caller's DM session locks.
     pub session_guard: crate::client::context::SessionLockGuard,
 }
@@ -242,7 +242,14 @@ pub fn prepare_dm_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, false)
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        None,
+        DmAudience::RecipientRequired,
+    )
 }
 
 /// Prepare a DM stanza whose recipient copy uses a dedicated wrapped message
@@ -261,7 +268,7 @@ pub fn prepare_dm_stanza_with_recipient_plaintext(
         resolver,
         request,
         recipient_plaintext,
-        false,
+        DmAudience::RecipientRequired,
     )
 }
 
@@ -274,7 +281,23 @@ pub fn prepare_dm_resend_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, true)
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        None,
+        DmAudience::OwnOnlyAllowed,
+    )
+}
+
+/// Whether a DM stanza may address only the sender's own devices. A resend
+/// repairing a delta of linked devices has no recipient half by design; a
+/// fresh send without one reaches nobody and is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmAudience {
+    RecipientRequired,
+    OwnOnlyAllowed,
 }
 
 #[cfg_attr(
@@ -287,7 +310,7 @@ async fn prepare_dm_stanza_inner(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
     recipient_plaintext_override: Option<Vec<u8>>,
-    allow_own_only: bool,
+    audience: DmAudience,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
     sender_role.validate()?;
@@ -416,7 +439,7 @@ async fn prepare_dm_stanza_inner(
     let mut recipient_fanout = RecipientFanout::default();
     let mut unreached_devices: Vec<Jid> = Vec::new();
 
-    let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit, message);
+    let decrypt_fail = decrypt_fail_visibility_for_send(edit, message);
 
     let mediatype = media_type_from_message(message);
 
@@ -435,7 +458,7 @@ async fn prepare_dm_stanza_inner(
             resolver,
             recipient_devices,
             &recipient_plaintext,
-            hide_decrypt_fail,
+            decrypt_fail,
             mediatype,
             &mut participant_nodes,
             recipient_addresses,
@@ -463,7 +486,7 @@ async fn prepare_dm_stanza_inner(
             .into());
         }
     } else if !to_jid.matches_user_or_lid(own_jid, own_lid)
-        && (!allow_own_only || own_other_devices.is_empty())
+        && (audience == DmAudience::RecipientRequired || own_other_devices.is_empty())
     {
         return Err(NoRecipientDeviceError::Unresolved.into());
     }
@@ -475,7 +498,7 @@ async fn prepare_dm_stanza_inner(
             resolver,
             own_other_devices,
             &own_devices_plaintext,
-            hide_decrypt_fail,
+            decrypt_fail,
             mediatype,
             &mut participant_nodes,
             own_addresses,
@@ -835,7 +858,7 @@ where
     let (enc_type, is_prekey, serialized) =
         extract_serialized_ciphertext(encrypted).ok_or(PairwiseRetryError::UnexpectedCiphertext)?;
 
-    let hide_decrypt_fail = should_hide_decrypt_fail_for_send(edit.as_ref(), message);
+    let decrypt_fail = decrypt_fail_visibility_for_send(edit.as_ref(), message);
     let mut enc_builder = NodeBuilder::new("enc")
         .attr("v", stanza::ENC_VERSION)
         .attr("type", enc_type)
@@ -843,7 +866,7 @@ where
     if let Some(mt) = media_type_from_message(message) {
         enc_builder = enc_builder.attr("mediatype", mt);
     }
-    if hide_decrypt_fail {
+    if decrypt_fail.is_hidden() {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
     }
     if crate::types::jid::is_pq_session_address(&signal_address) {

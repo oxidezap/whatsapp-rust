@@ -193,8 +193,8 @@ impl DirectCallHost for Host {
         &self,
         _lid: &Jid,
         _pn: &Jid,
-        _offline: bool,
-        _has_username: bool,
+        _learning: super::direct::IdentityLearning,
+        _username: super::direct::CallerUsername,
     ) -> Result<(), CallError> {
         if self.fail_learn.load(Ordering::Relaxed) {
             return Err(CallError::Setup("synthetic identity store failure".into()));

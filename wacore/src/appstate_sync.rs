@@ -2743,14 +2743,7 @@ impl AppStateProcessor {
 
         // Offload CPU-intensive patch processing to a blocking thread
         let processed = crate::runtime::blocking(&*self.runtime, move || {
-            preparation::prepare_patch(
-                patch,
-                state_clone,
-                &keys,
-                &db_prev,
-                mac_validation,
-                &coll,
-            )
+            preparation::prepare_patch(patch, state_clone, &keys, &db_prev, mac_validation, &coll)
         })
         .await;
         let mut prepared = match processed {
@@ -3268,7 +3261,7 @@ mod future_layout_tests {
                 &mut pl,
                 keys.clone(),
                 &mut progress,
-                true,
+                crate::appstate::MacValidation::Enabled,
             );
             size_of_val(&future)
         };
@@ -3278,12 +3271,13 @@ mod future_layout_tests {
                 "regular",
                 keys,
                 &mut progress,
-                true,
-                true,
+                crate::appstate::MacValidation::Enabled,
+                PatchPagePosition::Final,
             );
             size_of_val(&future)
         };
-        let list = size_of_val(&processor.process_patch_list(pl, crate::appstate::MacValidation::Enabled));
+        let list =
+            size_of_val(&processor.process_patch_list(pl, crate::appstate::MacValidation::Enabled));
         assert!(size_of::<PatchListProgress>() <= 512);
         assert!(
             snapshot <= 2048 && patch <= 2048 && list <= 2048,

@@ -57,6 +57,26 @@ const PQ_CODES: [u32; 4] = [
     crate::iq::abprops::web::PQ_MAX_KEYS_ON_SERVER.code,
 ];
 
+/// Whether a props response replaces the cache or merges into it. A full
+/// response clears and seeds the delta-fetch cache; a delta only merges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PropsUpdate {
+    Full,
+    Delta,
+}
+
+impl PropsUpdate {
+    /// Boundary for the wire `delta_update` flag on a props response.
+    pub fn from_delta_update(delta_update: bool) -> Self {
+        if delta_update {
+            Self::Delta
+        } else {
+            Self::Full
+        }
+    }
+}
+
 #[derive(Default)]
 struct PropsState {
     props: HashMap<u32, CompactString>,
@@ -257,13 +277,13 @@ impl AbPropsCache {
     /// Apply a props response, retaining only watched flag codes.
     pub async fn apply_props(
         &self,
-        delta_update: bool,
+        update: PropsUpdate,
         props: impl Iterator<Item = (u32, CompactString)>,
     ) {
         let interest = self.extra_interest.read().await;
         let mut state = self.state.write().await;
         let revision = self.interest_revision();
-        self.apply_props_locked(delta_update, props, &interest, &mut state, revision);
+        self.apply_props_locked(update, props, &interest, &mut state, revision);
         state.applied_in_generation = true;
     }
 
@@ -276,7 +296,7 @@ impl AbPropsCache {
         &self,
         generation: u64,
         interest_revision: u32,
-        delta_update: bool,
+        update: PropsUpdate,
         props: impl Iterator<Item = (u32, CompactString)>,
     ) -> Option<AbPropsSnapshot> {
         let interest = self.extra_interest.read().await;
@@ -284,26 +304,20 @@ impl AbPropsCache {
         if state.generation != generation {
             return None;
         }
-        self.apply_props_locked(
-            delta_update,
-            props,
-            &interest,
-            &mut state,
-            interest_revision,
-        );
+        self.apply_props_locked(update, props, &interest, &mut state, interest_revision);
         state.applied_in_generation = true;
         Some(Self::snapshot_locked(&state))
     }
 
     fn apply_props_locked(
         &self,
-        delta_update: bool,
+        update: PropsUpdate,
         props: impl Iterator<Item = (u32, CompactString)>,
         interest: &HashSet<u32>,
         state: &mut PropsState,
         interest_revision: u32,
     ) {
-        if !delta_update {
+        if update == PropsUpdate::Full {
             state.props.clear();
         }
         for (code, value) in props {
@@ -315,7 +329,7 @@ impl AbPropsCache {
                 state.props.insert(code, value);
             }
         }
-        if !delta_update && interest_revision == self.interest_revision() {
+        if update == PropsUpdate::Full && interest_revision == self.interest_revision() {
             state.seeded = true;
             self.seeded
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -428,7 +442,9 @@ mod tests {
             (200, CompactString::from("0")),
             (300, CompactString::from("ignored")),
         ];
-        cache.apply_props(false, props.into_iter()).await;
+        cache
+            .apply_props(PropsUpdate::Full, props.into_iter())
+            .await;
 
         assert!(cache.is_seeded());
         assert_eq!(cache.get(flag(100)).await, Some(CompactString::from("1")));
@@ -453,7 +469,9 @@ mod tests {
             (4, CompactString::from("0")),
             (5, CompactString::from("false")),
         ];
-        cache.apply_props(false, props.into_iter()).await;
+        cache
+            .apply_props(PropsUpdate::Full, props.into_iter())
+            .await;
 
         assert!(cache.is_enabled(flag(1)).await);
         assert!(cache.is_enabled(flag(2)).await);
@@ -478,7 +496,9 @@ mod tests {
             (2, CompactString::from("0")),
             (4, CompactString::from("1")),
         ];
-        cache.apply_props(false, props.into_iter()).await;
+        cache
+            .apply_props(PropsUpdate::Full, props.into_iter())
+            .await;
 
         assert_eq!(cache.get_bool(flag(1)).await, Some(true));
         assert_eq!(cache.get_bool(flag(2)).await, Some(false));
@@ -493,7 +513,10 @@ mod tests {
         let cache = AbPropsCache::new();
         cache.watch(flag(100)).await;
         cache
-            .apply_props(false, [(100, CompactString::from("1"))].into_iter())
+            .apply_props(
+                PropsUpdate::Full,
+                [(100, CompactString::from("1"))].into_iter(),
+            )
             .await;
         assert!(cache.is_seeded());
 
@@ -506,7 +529,7 @@ mod tests {
                 .apply_props_for_generation(
                     0,
                     cache.interest_revision(),
-                    false,
+                    PropsUpdate::Full,
                     [(100, CompactString::from("0"))].into_iter(),
                 )
                 .await
@@ -519,7 +542,7 @@ mod tests {
                 .apply_props_for_generation(
                     1,
                     cache.interest_revision(),
-                    true,
+                    PropsUpdate::Delta,
                     [(100, CompactString::from("0"))].into_iter(),
                 )
                 .await
@@ -537,7 +560,7 @@ mod tests {
 
         cache
             .apply_props(
-                false,
+                PropsUpdate::Full,
                 vec![
                     (100u32, CompactString::from("old")),
                     (200, CompactString::from("keep")),
@@ -548,7 +571,7 @@ mod tests {
 
         cache
             .apply_props(
-                true,
+                PropsUpdate::Delta,
                 vec![
                     (100u32, CompactString::from("new")),
                     (300, CompactString::from("added")),
@@ -587,7 +610,9 @@ mod tests {
             ),
             (99999u32, CompactString::from("unwatched")),
         ];
-        cache.apply_props(false, props.into_iter()).await;
+        cache
+            .apply_props(PropsUpdate::Full, props.into_iter())
+            .await;
 
         assert!(cache.is_seeded());
         assert!(
@@ -623,7 +648,7 @@ mod tests {
             .apply_props_for_generation(
                 1,
                 cache.interest_revision(),
-                false,
+                PropsUpdate::Full,
                 interest
                     .iter()
                     .map(|code| (*code, CompactString::from("1"))),
@@ -634,7 +659,7 @@ mod tests {
             .apply_props_for_generation(
                 1,
                 cache.interest_revision(),
-                true,
+                PropsUpdate::Delta,
                 [
                     (first.code, CompactString::from("2")),
                     (99_999_003, CompactString::from("unwatched")),
@@ -668,7 +693,7 @@ mod tests {
 
         cache
             .apply_props(
-                false,
+                PropsUpdate::Full,
                 vec![(web::TCTOKEN_DURATION.code, CompactString::from("100"))].into_iter(),
             )
             .await;

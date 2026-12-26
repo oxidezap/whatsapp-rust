@@ -47,7 +47,7 @@ pub fn prepare_patch(
     mac_validation: crate::appstate::MacValidation,
     collection: &str,
 ) -> Result<PreparedPatch, AppStateError> {
-    let mut result = process_patch(
+    let result = process_patch(
         &patch,
         &mut state,
         |id| lookup_app_state_key(keys, id),
@@ -134,9 +134,8 @@ mod tests {
                 held.clone(),
                 &HashMap::new(),
                 &HashMap::new(),
-                true,
+                crate::appstate::MacValidation::Enabled,
                 "regular",
-                true
             )
             .is_err()
         );

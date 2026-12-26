@@ -11,16 +11,16 @@ pub(crate) use wacore::sync_engine::app_state::{
     BatchedSyncMode, BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
     CollectionRetryState, CriticalSyncPlan, MAX_SYNC_PAGES, Pagination, RETRY_BACKOFF_MAX,
     RecoveryCollection, RecoveryRequest, ReservationSkip, ReservationWait, RetryBudget,
-    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncHolderWait, SyncOutcome, SyncScope, SyncSettles,
-    Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
+    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncHolderWait, SyncOutcome, SyncScope,
+    SyncSettles, Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
 };
 
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
-use wacore::types::events::{AppStateDispatchProvenance, AppStateSyncOrigin};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
+use wacore::types::events::{AppStateDispatchProvenance, AppStateSyncOrigin};
 
 /// A batched sync plus the one decision only the link-preview
 /// backfill takes: with `rebuild`, recheck the bootstrap state after
@@ -6447,7 +6447,10 @@ impl Client {
                     let name = pl.list().name;
                     (
                         name,
-                        Box::pin(proc.process_one_prepared_patch_list(pl, wacore::appstate::MacValidation::Enabled)),
+                        Box::pin(proc.process_one_prepared_patch_list(
+                            pl,
+                            wacore::appstate::MacValidation::Enabled,
+                        )),
                     )
                 };
                 match processing.await {
@@ -6701,9 +6704,9 @@ impl Client {
                         error,
                         name,
                         _operation.is_some(),
-                        AppStateDispatchProvenance::uniform(
-                            AppStateSyncOrigin::from_full_sync(full_sync),
-                        ),
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
+                            full_sync,
+                        )),
                     )
                     .await;
                 outcome.fatal.push(name);
@@ -6723,9 +6726,9 @@ impl Client {
                         error,
                         name,
                         _operation.is_some(),
-                        AppStateDispatchProvenance::uniform(
-                            AppStateSyncOrigin::from_full_sync(full_sync),
-                        ),
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
+                            full_sync,
+                        )),
                     )
                     .await;
                 if _operation.is_some() {
@@ -7050,7 +7053,7 @@ impl Client {
             let (mutations, new_state, list) = match proc
                 .process_prepared_patch_list_tracking_baseline(
                     prepared,
-                    true,
+                    wacore::appstate::MacValidation::Enabled,
                     Some(&mut baseline_established),
                 )
                 .await
@@ -7105,9 +7108,7 @@ impl Client {
                 mutations,
                 name,
                 new_state.version,
-                AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
-                    full_sync,
-                )),
+                AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(full_sync)),
             ))
             .await;
             if !dispatched {
@@ -7883,7 +7884,10 @@ impl Client {
             if _operation.is_some() && guard.is_some_and(|guard| guard.ensure_current().is_err()) {
                 return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
             }
-            match proc.process_prepared_patch_list(prepared, wacore::appstate::MacValidation::Enabled).await {
+            match proc
+                .process_prepared_patch_list(prepared, wacore::appstate::MacValidation::Enabled)
+                .await
+            {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
                 // non-genesis first patch is refused here, with `Retry` set and
@@ -9000,8 +9004,8 @@ fn log_mutation_dispatched(
             target: "Client/AppState",
             "{line} (ordinal={position}/{total} index={:?} timestamp={ts:?} \
              log_full_sync={} handler={handler})",
-            log_origin.is_full_sync(),
-            redacted_index(m, outcome)
+            redacted_index(m, outcome),
+            log_origin.is_full_sync()
         );
     } else {
         debug!(target: "Client/AppState", "{line}");
@@ -9446,15 +9450,7 @@ impl Client {
             batch: Some(batch),
         };
         loop {
-            let (
-                mutation,
-                collection,
-                version,
-                provenance,
-                position,
-                total,
-                replay,
-            ) = {
+            let (mutation, collection, version, provenance, position, total, replay) = {
                 let batch = guard.batch.as_mut().expect("batch present until complete");
                 let Some(mutation) = batch.mutations.pop_front() else {
                     break;
@@ -9622,7 +9618,7 @@ impl Client {
             Some(ctx),
             false,
         )
-            .await
+        .await
     }
 
     /// Split dispatch: `provenance.event` is public event provenance (lands
@@ -24639,8 +24635,10 @@ mod sync_outcome_tests {
             )
             .await;
         drop(lease);
-        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
-        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        api.dispatch(&agent_a, AppStateSyncOrigin::Incremental, Some((1, 1, 2)))
+            .await;
+        api.dispatch(&chat_a, AppStateSyncOrigin::Incremental, Some((1, 2, 2)))
+            .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -24752,7 +24750,8 @@ mod sync_outcome_tests {
                 .unwrap();
         }
         for seed_mutation in &seed_mutations {
-            api.dispatch(seed_mutation, false, None).await;
+            api.dispatch(seed_mutation, AppStateSyncOrigin::Incremental, None)
+                .await;
         }
         let recorder = Arc::new(AssignmentRecorder::default());
         client
@@ -24878,8 +24877,10 @@ mod sync_outcome_tests {
             )
             .await
             .unwrap();
-        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
-        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        api.dispatch(&agent_a, AppStateSyncOrigin::Incremental, Some((1, 1, 2)))
+            .await;
+        api.dispatch(&chat_a, AppStateSyncOrigin::Incremental, Some((1, 2, 2)))
+            .await;
         let state2 = HashState {
             version: 2,
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
@@ -24917,7 +24918,8 @@ mod sync_outcome_tests {
             .await
             .unwrap();
         api.publish_replacement(prepared.attempt).await;
-        api.dispatch(&agent_b, true, Some((2, 1, 1))).await;
+        api.dispatch(&agent_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
     }
 
     #[tokio::test]
@@ -26043,7 +26045,11 @@ mod critical_bootstrap_tests {
             let mutation = pn_for_lid_mutation(lid, pn);
             assert_eq!(
                 client
-                    .dispatch_app_state_mutation(&mutation, AppStateSyncOrigin::Incremental, (WAPatchName::Regular, 8, 1, 1))
+                    .dispatch_app_state_mutation(
+                        &mutation,
+                        AppStateSyncOrigin::Incremental,
+                        (WAPatchName::Regular, 8, 1, 1)
+                    )
                     .await,
                 AppStateDispatchOutcome::Malformed("LidPnMappingStored")
             );
@@ -26054,7 +26060,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &missing_action,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::Regular, 8, 1, 1)
                 )
                 .await,
@@ -26065,7 +26071,11 @@ mod critical_bootstrap_tests {
         mutation.operation = wa::syncd_mutation::SyncdOperation::Remove;
         assert_eq!(
             client
-                .dispatch_app_state_mutation(&mutation, AppStateSyncOrigin::Incremental, (WAPatchName::Regular, 8, 1, 1))
+                .dispatch_app_state_mutation(
+                    &mutation,
+                    AppStateSyncOrigin::Incremental,
+                    (WAPatchName::Regular, 8, 1, 1)
+                )
                 .await,
             AppStateDispatchOutcome::Unclaimed
         );
@@ -26425,7 +26435,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &active_mut,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 1, 1, 1)
                 )
                 .await,
@@ -26783,8 +26793,7 @@ mod critical_bootstrap_tests {
                         (0..3).map(mutation).collect(),
                         WAPatchName::RegularLow,
                         7,
-                        false,
-                        false,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::Incremental),
                     )
                     .await
             })
@@ -26971,7 +26980,11 @@ mod critical_bootstrap_tests {
             }),
         };
         let outcome = client
-            .dispatch_app_state_mutation(&mutation, AppStateSyncOrigin::FullSync, (WAPatchName::RegularLow, 7, 1, 1))
+            .dispatch_app_state_mutation(
+                &mutation,
+                AppStateSyncOrigin::FullSync,
+                (WAPatchName::RegularLow, 7, 1, 1),
+            )
             .await;
         assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
         let events = recorder.0.lock().expect("recorder mutex");
@@ -27050,7 +27063,11 @@ mod critical_bootstrap_tests {
             .await
             .unwrap();
         let outcome = client
-            .dispatch_app_state_mutation(&mutation, AppStateSyncOrigin::FullSync, (WAPatchName::RegularHigh, 7, 1, 1))
+            .dispatch_app_state_mutation(
+                &mutation,
+                AppStateSyncOrigin::FullSync,
+                (WAPatchName::RegularHigh, 7, 1, 1),
+            )
             .await;
         assert_eq!(
             outcome,
@@ -27091,7 +27108,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &unknown_mode,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 8, 1, 1)
                 )
                 .await,
@@ -27125,7 +27142,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &missing_mode,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 9, 1, 1)
                 )
                 .await,

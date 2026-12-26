@@ -21,9 +21,9 @@ use wacore::libsignal::protocol::{
     SessionRecord, SessionState, group_decrypt, group_encrypt,
 };
 use wacore::store::traits::{
-    AppSyncStore, DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord, DeviceStore,
-    KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore, ProtocolStore, SignalStore,
-    WasaRootUpdate,
+    AppSyncStore, DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord, DeviceStore, KyberKeyKind,
+    KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore, PreKeyUploadState, ProtocolStore,
+    SignalStore, WasaRootUpdate,
 };
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig, SqliteStore};
 
@@ -262,7 +262,10 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
         assert_eq!(hash.version, 7);
         assert_eq!(hash.hash, [0x22; 128]);
         assert!(hash.mac_trust.is_mismatch_fatal());
-        assert!(!hash.bootstrap.is_complete(), "older rows must request bootstrap once");
+        assert!(
+            !hash.bootstrap.is_complete(),
+            "older rows must request bootstrap once"
+        );
         assert_eq!(
             store
                 .get_sent_message(JID, "retry")
@@ -458,12 +461,12 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
     };
     async fn assert_new_tables(store: &SqliteStore, sibling: &SqliteStore, plan: KyberSetPlan) {
         let kyber = store.load_kyber_prekey(42).await.unwrap().unwrap();
-        assert!(kyber.last_resort);
-        assert!(kyber.uploaded);
+        assert_eq!(kyber.kind, KyberKeyKind::LastResort);
+        assert_eq!(kyber.upload_state, PreKeyUploadState::Uploaded);
         assert_eq!(kyber.record.as_ref(), [0xAA; 4]);
         assert_eq!(
             store
-                .load_latest_kyber_last_resort(true)
+                .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
                 .await
                 .unwrap()
                 .map(|row| row.id),
@@ -504,8 +507,8 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
             .store_kyber_prekeys(&[KyberPreKeyRow {
                 id: 42,
                 record: vec![0xAA; 4].into(),
-                last_resort: true,
-                uploaded: false,
+                kind: KyberKeyKind::LastResort,
+                upload_state: PreKeyUploadState::Pending,
                 created_at_ms: 1_700,
             }])
             .await

@@ -30,9 +30,8 @@
 //! use wacore::iq::groups::GroupCreateOptions;
 //! let GroupCreateOptions {
 //!     subject, participants, member_link_mode, member_add_mode,
-//!     membership_approval_mode, ephemeral_expiration, is_parent, closed,
-//!     allow_non_admin_sub_group_creation, create_general_chat,
-//!     linked_parent, hidden_group, description,
+//!     membership_approval_mode, ephemeral_expiration, kind, hidden_group,
+//!     description,
 //! } = GroupCreateOptions::new("Fixture group");
 //! ```
 //!
@@ -96,12 +95,11 @@ mod tests {
         );
         assert_eq!(new.ephemeral_expiration, Some(0));
         assert!(new.participants.is_empty());
-        assert!(!new.is_parent);
-        assert!(!new.closed);
-        assert!(!new.allow_non_admin_sub_group_creation);
-        assert!(!new.create_general_chat);
+        assert_eq!(
+            new.kind,
+            wacore::iq::groups::GroupCreationKind::Standalone
+        );
         assert!(!new.hidden_group);
-        assert!(new.linked_parent.is_none());
         assert!(new.description.is_none());
 
         let (options, participant) = inputs(jid.clone());
@@ -141,9 +139,14 @@ mod tests {
         let host: HostCreate = GroupCreateOptions::builder()
             .subject("Fixture group")
             .participants(vec![host.0])
-            .is_parent(true)
+            .kind(wacore::iq::groups::GroupCreationKind::Community(
+                wacore::iq::groups::CommunityCreateSettings::default(),
+            ))
             .build();
-        assert!(host.0.is_parent);
+        assert!(matches!(
+            host.0.kind,
+            wacore::iq::groups::GroupCreationKind::Community(_)
+        ));
 
         let member = GroupParticipantOptions::new(Jid::pn("15550000002")).with_privacy(vec![4, 5]);
         let mut options = GroupCreateOptions::new("Fixture group").with_participant(member);

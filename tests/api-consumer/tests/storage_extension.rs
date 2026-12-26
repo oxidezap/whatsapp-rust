@@ -11,7 +11,7 @@ use wacore::{
         InMemoryBackend, SignalStoreCache,
         error::{Result, StoreError},
         signal_cache::SignalCacheFlushError,
-        traits::SignalStore,
+        traits::{PreKeyUploadState, SignalStore},
     },
 };
 use whatsapp_rust::{async_trait, bytes::Bytes};
@@ -198,7 +198,7 @@ fn adapter_distinguishes_missing_prekeys_from_malformed_persisted_records() {
     futures::executor::block_on(async {
         let backend = Arc::new(InMemoryBackend::new());
         // An empty protobuf decodes but lacks the required key material.
-        backend.store_prekey(41, b"", false).await.unwrap();
+        backend.store_prekey(41, b"", PreKeyUploadState::Pending).await.unwrap();
         let manager = Arc::new(PersistenceManager::new(backend).await.unwrap());
         let adapter = SignalProtocolStoreAdapter::new(manager, Arc::new(SignalStoreCache::new()));
         let corrupt = adapter

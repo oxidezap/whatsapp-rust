@@ -69,11 +69,38 @@ pub use crate::voip_control::MediaVideoUpgradeToken as VideoUpgradeToken;
 pub enum PeerVideoTransition {
     Ignored,
     UpgradeRequested(VideoUpgradeToken),
-    Applied {
-        enable_plane: bool,
-        teardown_local: bool,
-        answer_upgrade: bool,
-    },
+    Applied(AppliedVideoTransition),
+}
+
+/// What an applied peer video-state transition asks the host to do with the
+/// local video plane. Enabling and tearing down are mutually exclusive, and
+/// answering a concurrent upgrade only ever accompanies enabling, so the
+/// reachable combinations are the variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AppliedVideoTransition {
+    /// Both sides asked at once: enable the plane and answer the peer's
+    /// upgrade request with an accept.
+    EnablePlaneAndAnswerUpgrade,
+    EnablePlane,
+    TeardownLocal,
+    /// The transition applied (e.g. peer paused/stopped) with no local
+    /// plane action.
+    NoPlaneChange,
+}
+
+impl AppliedVideoTransition {
+    pub fn enables_plane(self) -> bool {
+        matches!(self, Self::EnablePlaneAndAnswerUpgrade | Self::EnablePlane)
+    }
+
+    pub fn tears_down_local(self) -> bool {
+        self == Self::TeardownLocal
+    }
+
+    pub fn answers_upgrade(self) -> bool {
+        self == Self::EnablePlaneAndAnswerUpgrade
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,8 +114,8 @@ struct VideoNegotiation {
 }
 
 impl VideoNegotiation {
-    fn new(is_video: bool) -> Self {
-        let state = if is_video {
+    fn new(media: crate::types::call::CallMedia) -> Self {
+        let state = if media.is_video() {
             VideoState::Enabled
         } else {
             VideoState::Disabled
@@ -103,8 +130,11 @@ impl VideoNegotiation {
         }
     }
 
-    fn is_video(self) -> bool {
-        !self.self_state.is_inactive_for_call_mode() || !self.peer_state.is_inactive_for_call_mode()
+    fn media(self) -> crate::types::call::CallMedia {
+        crate::types::call::CallMedia::from_is_video(
+            !self.self_state.is_inactive_for_call_mode()
+                || !self.peer_state.is_inactive_for_call_mode(),
+        )
     }
 
     fn next_peer_request(&mut self, generation: u64) -> VideoUpgradeToken {
@@ -1290,7 +1320,7 @@ impl CallRegistry {
                 // remain admissible instead of splitting registry and driver state.
                 return (GroupStateApply::InvalidSnapshot, None);
             }
-            let had_video = entry.session.is_video
+            let had_video = entry.session.is_video()
                 || entry
                     .group
                     .as_ref()
@@ -1433,15 +1463,15 @@ impl CallRegistry {
                 None
             };
             let video_teardown = if applied == GroupStateApply::Applied && downgrades_video {
-                entry.video = VideoNegotiation::new(false);
-                entry.session.is_video = false;
+                entry.video = VideoNegotiation::new(crate::types::call::CallMedia::Audio);
+                entry.session.media = crate::types::call::CallMedia::Audio;
                 entry.video_teardown.take()
             } else {
                 // Group participants cannot answer a direct upgrade. Adopt the video roster
                 // as authorization for our existing endpoints and invalidate the old timeout.
                 if roster.is_some() && entry.video.pending_peer_request.take().is_some() {
                     entry.video.peer_state = VideoState::Disabled;
-                    entry.session.is_video = entry.video.is_video();
+                    entry.session.media = entry.video.media();
                 }
                 if roster.is_some()
                     && entry.group.as_ref().is_some_and(|group| {
@@ -1455,7 +1485,7 @@ impl CallRegistry {
                     && entry.video.pending_self_request.take().is_some()
                 {
                     entry.video.self_state = VideoState::Enabled;
-                    entry.session.is_video = true;
+                    entry.session.media = crate::types::call::CallMedia::Video;
                 }
                 None
             };
@@ -2071,7 +2101,7 @@ impl CallRegistry {
                     .as_ref()
                     .and_then(GroupCallState::snapshot)
                     .cloned();
-                entry.video = VideoNegotiation::new(session.is_video);
+                entry.video = VideoNegotiation::new(session.media);
                 entry.adopt_session(session);
                 let joined_in_flight = entry.offer_attempts != 0;
                 if count_attempt {
@@ -2238,7 +2268,7 @@ impl CallRegistry {
             generation,
         };
         let media = backend.reserve(&key, direction);
-        let video = VideoNegotiation::new(session.is_video);
+        let video = VideoNegotiation::new(session.media);
         let is_group_call = force_group || session.group.is_some();
         let group = session.group.as_ref().map(|update| {
             let mut state =
@@ -2309,7 +2339,7 @@ impl CallRegistry {
             {
                 session.group = Some(latest);
             }
-            entry.video = VideoNegotiation::new(session.is_video);
+            entry.video = VideoNegotiation::new(session.media);
             entry.adopt_session(session);
             entry.generation
         };
@@ -2345,7 +2375,7 @@ impl CallRegistry {
         {
             session.group = Some(latest);
         }
-        entry.video = VideoNegotiation::new(session.is_video);
+        entry.video = VideoNegotiation::new(session.media);
         entry.adopt_session(session);
         ringing.remove(&call_id);
         true
@@ -3021,11 +3051,9 @@ impl CallRegistry {
                     entry.video.peer_state = VideoState::Enabled;
                     entry.video.pending_self_request = None;
                     entry.video.pending_peer_request = None;
-                    PeerVideoTransition::Applied {
-                        enable_plane: true,
-                        teardown_local: false,
-                        answer_upgrade: true,
-                    }
+                    PeerVideoTransition::Applied(
+                        AppliedVideoTransition::EnablePlaneAndAnswerUpgrade,
+                    )
                 } else if !entry.video.self_state.is_inactive_for_call_mode() {
                     PeerVideoTransition::Ignored
                 } else {
@@ -3041,11 +3069,7 @@ impl CallRegistry {
                     entry.video.self_state = VideoState::Enabled;
                     entry.video.peer_state = VideoState::Enabled;
                     entry.video.pending_self_request = None;
-                    PeerVideoTransition::Applied {
-                        enable_plane: true,
-                        teardown_local: false,
-                        answer_upgrade: false,
-                    }
+                    PeerVideoTransition::Applied(AppliedVideoTransition::EnablePlane)
                 } else {
                     PeerVideoTransition::Ignored
                 }
@@ -3057,11 +3081,7 @@ impl CallRegistry {
                 }
                 entry.video.peer_state = VideoState::Enabled;
                 entry.video.pending_peer_request = None;
-                PeerVideoTransition::Applied {
-                    enable_plane: true,
-                    teardown_local: false,
-                    answer_upgrade: false,
-                }
+                PeerVideoTransition::Applied(AppliedVideoTransition::EnablePlane)
             }
             VideoState::UpgradeReject | VideoState::UpgradeRejectByTimeout => {
                 if entry.video.self_state.is_upgrade_request()
@@ -3070,11 +3090,7 @@ impl CallRegistry {
                     entry.video.self_state = VideoState::Disabled;
                     entry.video.peer_state = state;
                     entry.video.pending_self_request = None;
-                    PeerVideoTransition::Applied {
-                        enable_plane: false,
-                        teardown_local: true,
-                        answer_upgrade: false,
-                    }
+                    PeerVideoTransition::Applied(AppliedVideoTransition::TeardownLocal)
                 } else {
                     PeerVideoTransition::Ignored
                 }
@@ -3087,32 +3103,20 @@ impl CallRegistry {
                 entry.video.peer_state = state;
                 entry.video.pending_self_request = None;
                 entry.video.pending_peer_request = None;
-                PeerVideoTransition::Applied {
-                    enable_plane: false,
-                    teardown_local: true,
-                    answer_upgrade: false,
-                }
+                PeerVideoTransition::Applied(AppliedVideoTransition::TeardownLocal)
             }
             VideoState::Stopped => {
                 entry.video.peer_state = VideoState::Stopped;
                 entry.video.pending_peer_request = None;
-                PeerVideoTransition::Applied {
-                    enable_plane: false,
-                    teardown_local: false,
-                    answer_upgrade: false,
-                }
+                PeerVideoTransition::Applied(AppliedVideoTransition::NoPlaneChange)
             }
             VideoState::Paused | VideoState::UnknownPeer => {
                 entry.video.peer_state = state;
-                PeerVideoTransition::Applied {
-                    enable_plane: false,
-                    teardown_local: false,
-                    answer_upgrade: false,
-                }
+                PeerVideoTransition::Applied(AppliedVideoTransition::NoPlaneChange)
             }
             VideoState::Unknown(_) => PeerVideoTransition::Ignored,
         };
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         outcome
     }
 
@@ -3136,7 +3140,7 @@ impl CallRegistry {
         }
         entry.video.self_state = VideoState::UpgradeRequestV2;
         let epoch = entry.video.next_self_request();
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         Some(epoch)
     }
 
@@ -3215,7 +3219,7 @@ impl CallRegistry {
         entry.video.self_state = VideoState::Enabled;
         entry.video.peer_state = VideoState::Enabled;
         entry.video.pending_peer_request = None;
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         true
     }
 
@@ -3247,7 +3251,7 @@ impl CallRegistry {
         entry.video.peer_state = VideoState::Disabled;
         entry.video.pending_self_request = None;
         entry.video.pending_peer_request = None;
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         true
     }
 
@@ -3279,7 +3283,7 @@ impl CallRegistry {
         }
         entry.video.self_state = VideoState::Stopped;
         entry.video.pending_self_request = None;
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         true
     }
 
@@ -3296,7 +3300,7 @@ impl CallRegistry {
         entry.video.peer_state = VideoState::Disabled;
         entry.video.pending_self_request = None;
         entry.video.pending_peer_request = None;
-        entry.session.is_video = false;
+        entry.session.media = crate::types::call::CallMedia::Audio;
         true
     }
 
@@ -3311,7 +3315,7 @@ impl CallRegistry {
         };
         entry.video.self_state = VideoState::Stopped;
         entry.video.pending_self_request = None;
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         true
     }
 
@@ -3347,7 +3351,7 @@ impl CallRegistry {
         }
         let previous = entry.video.self_state;
         entry.video.self_state = VideoState::Enabled;
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         Some(previous)
     }
 
@@ -3368,7 +3372,7 @@ impl CallRegistry {
             return false;
         };
         entry.video.self_state = state;
-        entry.session.is_video = entry.video.is_video();
+        entry.session.media = entry.video.media();
         true
     }
 
@@ -3423,14 +3427,19 @@ impl CallRegistry {
         }
     }
 
-    /// Track whether the call currently has video negotiated (offer `<video>`, upgrade accepted, or
+    /// Track the media currently negotiated for the call (offer `<video>`, upgrade accepted, or
     /// downgraded back). No-op for an unknown call.
-    pub fn set_is_video(&self, call_id: &str, generation: u64, is_video: bool) -> bool {
+    pub fn set_media(
+        &self,
+        call_id: &str,
+        generation: u64,
+        media: crate::types::call::CallMedia,
+    ) -> bool {
         if let Some(entry) = self.active_calls().get_mut(call_id)
             && entry.generation == generation
         {
-            entry.session.is_video = is_video;
-            entry.video = VideoNegotiation::new(is_video);
+            entry.session.media = media;
+            entry.video = VideoNegotiation::new(media);
             true
         } else {
             false
@@ -4816,7 +4825,7 @@ mod tests {
             Jid::new(&initial.call_id, Server::Call),
             initial.call_creator.clone(),
         );
-        session.is_video = true;
+        session.media = crate::types::call::CallMedia::Video;
         session.group = Some(initial.clone());
         let generation = reg.insert_group_checked(session).expect("group");
         let mut older = group_update(13);
@@ -4831,7 +4840,7 @@ mod tests {
         assert!(
             reg.snapshot_if_current(&initial.call_id, generation)
                 .unwrap()
-                .is_video,
+                .is_video(),
             "an old relay-carrying audio roster cannot downgrade committed video"
         );
         let mut next = initial;
@@ -7159,10 +7168,7 @@ mod tests {
         assert!(reg.peer_video_request_is_current("CID", first));
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::UpgradeCancel),
-            PeerVideoTransition::Applied {
-                teardown_local: true,
-                ..
-            }
+            PeerVideoTransition::Applied(AppliedVideoTransition::TeardownLocal)
         ));
 
         let second =
@@ -7209,29 +7215,23 @@ mod tests {
 
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Stopped),
-            PeerVideoTransition::Applied {
-                teardown_local: false,
-                ..
-            }
+            PeerVideoTransition::Applied(AppliedVideoTransition::NoPlaneChange)
         ));
         assert_eq!(
             reg.video_states("CID", generation),
             Some((VideoState::Enabled, VideoState::Stopped))
         );
-        assert!(reg.snapshot("CID").expect("session").is_video);
+        assert!(reg.snapshot("CID").expect("session").is_video());
 
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Disabled),
-            PeerVideoTransition::Applied {
-                teardown_local: true,
-                ..
-            }
+            PeerVideoTransition::Applied(AppliedVideoTransition::TeardownLocal)
         ));
         assert_eq!(
             reg.video_states("CID", generation),
             Some((VideoState::Disabled, VideoState::Disabled))
         );
-        assert!(!reg.snapshot("CID").expect("session").is_video);
+        assert!(!reg.snapshot("CID").expect("session").is_video());
     }
 
     // An upgrade asked of a peer that is already video is unanswerable: the
@@ -7243,7 +7243,7 @@ mod tests {
         let generation = reg.insert(session("CID"));
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Paused),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         assert_eq!(
             reg.video_states("CID", generation),
@@ -7267,7 +7267,7 @@ mod tests {
             .expect("begin on an audio call");
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Paused),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         assert!(
             reg.re_request_local_video("CID", generation).is_none(),
@@ -7294,7 +7294,7 @@ mod tests {
         assert!(!reg.abort_local_video_request("CID", generation, epoch));
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Paused),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         assert!(reg.abort_local_video_request("CID", generation, epoch));
         assert_eq!(
@@ -7302,7 +7302,7 @@ mod tests {
             Some((VideoState::Stopped, VideoState::Paused))
         );
         assert!(
-            reg.snapshot("CID").expect("session").is_video,
+            reg.snapshot("CID").expect("session").is_video(),
             "the peer's direction keeps the call video"
         );
         assert!(
@@ -7322,7 +7322,7 @@ mod tests {
         assert!(reg.stop_local_video("CID", generation));
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Enabled),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         assert_eq!(
             reg.video_states("CID", generation),
@@ -7336,7 +7336,7 @@ mod tests {
             reg.video_states("CID", generation),
             Some((VideoState::Enabled, VideoState::Enabled))
         );
-        assert!(reg.snapshot("CID").expect("session").is_video);
+        assert!(reg.snapshot("CID").expect("session").is_video());
     }
 
     // The re-add shares the upgrade rule: any inactive self direction with
@@ -7351,7 +7351,7 @@ mod tests {
             let generation = reg.insert(session("CID"));
             assert!(matches!(
                 reg.apply_peer_video_state("CID", generation, peer),
-                PeerVideoTransition::Applied { .. }
+                PeerVideoTransition::Applied(_)
             ));
             assert_eq!(
                 reg.resume_local_video("CID", generation),
@@ -7446,7 +7446,7 @@ mod tests {
         assert!(reg.stop_local_video("CID", generation));
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Enabled),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         assert_eq!(
             reg.resume_local_video("CID", generation),
@@ -7457,7 +7457,7 @@ mod tests {
             reg.video_states("CID", generation),
             Some((VideoState::Stopped, VideoState::Enabled))
         );
-        assert!(reg.snapshot("CID").expect("session").is_video);
+        assert!(reg.snapshot("CID").expect("session").is_video());
         assert!(!reg.restore_self_video_state("NOPE", generation, VideoState::Stopped));
     }
 
@@ -7527,14 +7527,14 @@ mod tests {
     fn cancelling_a_local_request_is_a_full_native_downgrade() {
         let reg = CallRegistry::new();
         let mut video_session = session("CID");
-        video_session.is_video = true;
+        video_session.media = crate::types::call::CallMedia::Video;
         let generation = reg.insert(video_session);
         assert!(reg.stop_local_video("CID", generation));
         // The begin below needs an answerable peer: an upgrade asked of an
         // already-video direction is refused, so the peer stands down first.
         assert!(matches!(
             reg.apply_peer_video_state("CID", generation, VideoState::Stopped),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         let epoch = reg
             .begin_local_video_request("CID", generation)
@@ -7545,7 +7545,7 @@ mod tests {
             reg.video_states("CID", generation),
             Some((VideoState::Disabled, VideoState::Disabled))
         );
-        assert!(!reg.snapshot("CID").expect("session").is_video);
+        assert!(!reg.snapshot("CID").expect("session").is_video());
     }
 
     #[test]
@@ -7572,7 +7572,7 @@ mod tests {
     fn authoritative_group_audio_downgrade_runs_video_teardown_after_unlock() {
         let reg = Arc::new(CallRegistry::new());
         let mut active = session("GROUP-CALL");
-        active.is_video = true;
+        active.media = crate::types::call::CallMedia::Video;
         let generation = reg.insert_group(active);
         let mut video = group_update(1);
         video.media = "video".to_string();
@@ -7605,7 +7605,11 @@ mod tests {
             reg.video_states("GROUP-CALL", generation),
             Some((VideoState::Disabled, VideoState::Disabled))
         );
-        assert!(!reg.snapshot("GROUP-CALL").expect("active session").is_video);
+        assert!(
+            !reg.snapshot("GROUP-CALL")
+                .expect("active session")
+                .is_video()
+        );
         assert_eq!(teardown_calls.load(Ordering::SeqCst), 1);
         assert!(
             !reg.run_video_teardown("GROUP-CALL", generation),
@@ -8359,9 +8363,9 @@ mod tests {
             })
         });
 
-        assert!(reg.set_is_video("CID", current, true));
-        assert!(!reg.set_is_video("CID", stale, false));
-        assert!(reg.snapshot("CID").expect("session").is_video);
+        assert!(reg.set_media("CID", current, crate::types::call::CallMedia::Video));
+        assert!(!reg.set_media("CID", stale, crate::types::call::CallMedia::Audio));
+        assert!(reg.snapshot("CID").expect("session").is_video());
         assert!(!reg.run_video_teardown("CID", stale));
         assert_eq!(teardown_calls.load(Ordering::SeqCst), 0);
 

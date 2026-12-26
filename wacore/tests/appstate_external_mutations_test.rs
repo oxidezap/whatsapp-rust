@@ -297,21 +297,9 @@ fn test_validate_patch_macs_reports_divergence_regardless_of_has_missing_remove(
         &keys.patch_mac,
         2,
     ));
-    for has_missing_remove in [false, true] {
-        let verdict = validate_patch_macs(
-            &patch,
-            &state,
-            &keys,
-            collection_name,
-            false,
-            has_missing_remove,
-        )
+    let verdict = validate_patch_macs(&patch, &state, &keys, collection_name)
         .expect("a snapshotMAC mismatch is divergence, not a rejected patch");
-        assert!(
-            verdict.snapshot_mac_diverged,
-            "divergence must be reported with has_missing_remove={has_missing_remove}"
-        );
-    }
+    assert!(verdict.snapshot_mac_diverged, "divergence must be reported");
 }
 
 #[test]

@@ -21,9 +21,8 @@ use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::{schemas, schemas_unlisted};
 use wacore::types::events::{
-    AppStateSyncOrigin,
-    Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange, LabelSublistUpdate,
-    MessageLabelAssociationUpdate,
+    AppStateSyncOrigin, Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange,
+    LabelSublistUpdate, MessageLabelAssociationUpdate,
 };
 use wacore::types::labels::{ChatLabel, ChatLabelsView};
 use wacore_binary::Jid;
@@ -908,7 +907,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_label_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
+        let outcome =
+            dispatch_label_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::Incremental);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -952,7 +952,11 @@ mod tests {
                     ] {
                         mutation.operation = operation;
                         assert_eq!(
-                            dispatch_label_mutation_outcome(&bus, &mutation, AppStateSyncOrigin::from_full_sync(full_sync)),
+                            dispatch_label_mutation_outcome(
+                                &bus,
+                                &mutation,
+                                AppStateSyncOrigin::from_full_sync(full_sync)
+                            ),
                             AppStateDispatchOutcome::Event("LabelSublistUpdate")
                         );
                     }
@@ -1128,7 +1132,11 @@ mod tests {
                     let rec = Arc::new(Recorder::default());
                     bus.subscribe_handler(rec.clone()).detach();
                     let before = wacore::time::now_utc();
-                    let outcome = dispatch_label_mutation_outcome(&bus, &mutation, AppStateSyncOrigin::from_full_sync(from_full_sync));
+                    let outcome = dispatch_label_mutation_outcome(
+                        &bus,
+                        &mutation,
+                        AppStateSyncOrigin::from_full_sync(from_full_sync),
+                    );
                     let after = wacore::time::now_utc();
                     let events = rec.events.lock().unwrap();
                     assert_eq!(events.len(), 1, "{kind} {raw:?}");
@@ -1705,7 +1713,7 @@ mod tests {
                 snapshot_ref: None,
                 error: None,
             },
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .await
         .unwrap();
@@ -1770,7 +1778,7 @@ mod tests {
                 snapshot_ref: None,
                 error: None,
             },
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .await
         .unwrap();
@@ -1785,7 +1793,7 @@ mod tests {
                 snapshot_ref: None,
                 error: None,
             },
-            true,
+            wacore::appstate::MacValidation::Enabled,
         )
         .await
         .unwrap();
@@ -2181,7 +2189,7 @@ mod tests {
                     snapshot_ref: None,
                     error: None,
                 },
-                true,
+                wacore::appstate::MacValidation::Enabled,
             )
             .await
             .unwrap();
