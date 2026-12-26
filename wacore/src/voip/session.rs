@@ -179,16 +179,6 @@ impl SrtpRecvStreams {
     /// stream: evicting would reset a rollover counter that a real stream is still using. Reaching
     /// the cap now requires that many distinct SSRCs to have each produced a packet with a valid tag.
     fn commit_mut(&mut self, ssrc: u32) -> Option<(&mut RecvRocTracker, &mut SrtpReplayWindow)> {
-        // `matches!` before the borrow: taking `&mut self.primary` inside the condition would hold
-        // it across the fallthrough and the borrow checker would reject the overflow path below.
-        if self.primary.is_none() || matches!(self.primary, Some((known, _, _)) if known == ssrc) {
-            let (_, roc, replay) = self.primary.get_or_insert((
-                ssrc,
-                RecvRocTracker::default(),
-                SrtpReplayWindow::default(),
-            ));
-            return Some((roc, replay));
-        }
         if let Some(index) = self
             .overflow
             .iter()
@@ -197,7 +187,14 @@ impl SrtpRecvStreams {
             let (_, roc, replay) = &mut self.overflow[index];
             return Some((roc, replay));
         }
-        // The cap counts every tracked stream, the inline one included.
+        if self.primary.is_none() || matches!(self.primary, Some((known, _, _)) if known == ssrc) {
+            let (_, roc, replay) = self.primary.get_or_insert((
+                ssrc,
+                RecvRocTracker::default(),
+                SrtpReplayWindow::default(),
+            ));
+            return Some((roc, replay));
+        }
         if self.overflow.len() + 1 >= SRTP_REPLAY_STREAM_CAP {
             return None;
         }

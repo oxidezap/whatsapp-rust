@@ -75,15 +75,9 @@ pub(crate) fn publish_reaction_event(
     pending: &mut VecDeque<CallEvent>,
     event: CallEvent,
 ) {
-    if let CallEvent::Reaction {
-        participant,
-        device,
-        ..
-    } = &event
-    {
-        pending.retain(|held| {
-            !matches!(held, CallEvent::Reaction { participant: p, device: d, .. } if p == participant && d == device)
-        });
+    if let CallEvent::Reaction { device, .. } = &event {
+        pending
+            .retain(|held| !matches!(held, CallEvent::Reaction { device: d, .. } if d == device));
     }
     if events.try_send(event.clone()).is_err() {
         if pending.len() == 64 {
@@ -114,6 +108,6 @@ pub(crate) fn retain_current_reactions(
             if update.participants.iter()
                 .filter(|p| p.state.as_deref() != Some("disconnected"))
                 .flat_map(|p| &p.devices)
-                .any(|d| &d.jid == device && (pid.is_none() || d.pid == *pid)))
+                .any(|d| &d.jid == device && (pid.is_none() || d.pid.is_none() || d.pid == *pid)))
     });
 }

@@ -1557,19 +1557,6 @@ impl CallEngine {
             call_key.zeroize();
         }
         registry.apply_group_update(&config.initial_update)?;
-        if let Some(device_jid) = &direct_peer_device_jid
-            && let Some(media) = self.media.as_mut()
-        {
-            let peer_id = ssrc::format_e2e_srtp_participant_id(&device_jid.to_string());
-            let app_data_ssrc = ssrc::derive_wasm_participant_ssrc(
-                &self.call_id,
-                &peer_id,
-                ssrc::APP_DATA_SSRC_SLOT_WORD,
-            );
-            let state = media.pipe.take_aux_recv_state(app_data_ssrc);
-            registry.install_app_data_recv_state(device_jid, state);
-        }
-
         let live_sender = self.started || self.allocated || self.allocate_pending;
         let local_sender = if live_sender {
             self.media
@@ -1716,6 +1703,19 @@ impl CallEngine {
             foreign_participants: HashSet::new(),
         };
         group.mixer.retain(group.registry.active_participant_ids());
+        if let Some(device_jid) = &direct_peer_device_jid
+            && let Some(media) = self.media.as_mut()
+        {
+            let peer_id = ssrc::format_e2e_srtp_participant_id(&device_jid.to_string());
+            let app_data_ssrc = ssrc::derive_wasm_participant_ssrc(
+                &self.call_id,
+                &peer_id,
+                ssrc::APP_DATA_SSRC_SLOT_WORD,
+            );
+            let state = media.pipe.take_aux_recv_state(app_data_ssrc);
+            registry.install_app_data_recv_state(device_jid, state);
+        }
+
         self.group = Some(group);
         self.commit_group_allocate(now, relay_refresh, true)?;
         self.sync_group_epoch()?;
