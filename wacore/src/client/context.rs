@@ -502,6 +502,7 @@ impl crate::stats::HeapSize for GroupRoutingInfo {
 /// Account -> alias primary locked with it, captured when the locks were
 /// taken; validation binds to that alias instead of re-resolving it.
 pub type AnchorBindings = Vec<(Jid, Option<Jid>)>;
+type AnchorSlice = [(Jid, Option<Jid>)];
 
 /// Opaque RAII holder for per-device session locks held across a fan-out;
 /// clones share ownership, releasing after the last chunk drops.
@@ -512,7 +513,7 @@ pub struct SessionLockGuard {
     #[allow(dead_code)]
     holder: Option<Arc<dyn crate::sync_marker::MaybeSendSync>>,
     /// Account -> alias locked with it; validation binds to that alias.
-    anchors: Option<Arc<[(Jid, Option<Jid>)]>>,
+    anchors: Option<Arc<AnchorSlice>>,
 }
 
 #[derive(Debug, thiserror::Error)]
