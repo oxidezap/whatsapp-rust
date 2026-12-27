@@ -58,6 +58,61 @@ async fn pn_recipient_client(
     (client, transport, peer_pn)
 }
 
+#[tokio::test]
+async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
+    let (client, transport, retired_phone) = pn_recipient_client(false).await;
+    let current_phone = "13025550109";
+    let lid = Jid::lid(PEER_LID);
+    for phone in [retired_phone.user.as_str(), current_phone] {
+        client
+            .add_lid_pn_mapping(&lid.user, phone, crate::lid_pn_cache::LearningSource::Usync)
+            .await
+            .unwrap();
+    }
+    assert!(!client.is_lid_migrated().await);
+    let route = tokio::spawn({
+        let client = client.clone();
+        let retired_phone = retired_phone.clone();
+        let lid = lid.clone();
+        async move {
+            let (snapshot, revision) = client
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+            client
+                .resolve_cached_dm_lid(&retired_phone, &lid.user, &scope)
+                .await
+        }
+    });
+    let request = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request,
+        &lid_answer(&request, &retired_phone, None),
+    )
+    .await;
+    assert_eq!(
+        route.await.unwrap().unwrap(),
+        Some(ColdLidOutcome::AnsweredNoLid)
+    );
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLidMigrated(true))
+        .await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    assert_eq!(
+        client
+            .resolve_cached_dm_lid(&retired_phone, &lid.user, &scope)
+            .await
+            .unwrap(),
+        Some(ColdLidOutcome::RetiredAlias(lid.user))
+    );
+}
+
 async fn request_id_of(
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
     index: usize,

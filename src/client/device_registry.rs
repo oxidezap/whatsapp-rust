@@ -595,6 +595,10 @@ impl Client {
                     continue;
                 }
             }
+            jids_to_resolve
+                .push(pinned_lid.map_or_else(|| member.to_non_ad(), |lid| Jid::lid(lid.clone())));
+        }
+        if !crate::send::includes_sender(&jids_to_resolve, own_sending_jid) {
             jids_to_resolve.push(own_sending_jid.to_non_ad());
         }
         if let Some(audience) = &mut lid_audience {
@@ -5289,12 +5293,12 @@ mod tests {
         let own_pn = Jid::pn("15550103201");
         let member_pn = Jid::pn("15550103202");
         let stray_lid = Jid::lid("100000000000030");
-        setup_device_record(&client, &own_pn.user, &[0]).await;
+        setup_device_record(&client, &own_pn.user, &[0, 2]).await;
         setup_device_record(&client, &member_pn.user, &[0, 6]).await;
         setup_device_record(&client, &stray_lid.user, &[0, 1]).await;
 
         let info = GroupRoutingInfo::new(
-            vec![own_pn.clone(), member_pn.clone(), stray_lid.clone()],
+            vec![member_pn.clone(), stray_lid.clone()],
             AddressingMode::Pn,
         );
         let devices = client
@@ -5309,6 +5313,7 @@ mod tests {
             "PN-mode fan-out must carry no LID-family devices, got {devices:?}"
         );
         assert_eq!(device_ids_of(&devices, &member_pn.user), vec![0, 6]);
+        assert_eq!(device_ids_of(&devices, &own_pn.user), vec![0, 2]);
         assert!(devices.iter().all(|d| d.user != stray_lid.user));
     }
 

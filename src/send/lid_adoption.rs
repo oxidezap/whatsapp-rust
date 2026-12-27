@@ -58,15 +58,17 @@ impl Client {
                         && device.server.is_lid_family() == wire.server.is_lid_family();
                     (belongs_to_chat || !self_device).then_some(signal)
                 });
-        let server_lid = match outcome {
-            Some(ColdLidOutcome::Resolved(lid)) => Some(lid.as_str()),
+        let proved_lid = match outcome {
+            Some(ColdLidOutcome::Resolved(lid) | ColdLidOutcome::RetiredAlias(lid)) => {
+                Some(lid.as_str())
+            }
             _ => None,
         };
         let wire_lid = wire.server.is_lid_family().then_some(wire.user.as_str());
         let observed_lid = recipient_signals
             .clone()
             .find(|jid| jid.server.is_lid_family());
-        let expected = server_lid
+        let expected = proved_lid
             .or(wire_lid)
             .or(forward.as_deref())
             .or_else(|| observed_lid.map(|jid| jid.user.as_str()));
@@ -92,32 +94,58 @@ impl Client {
         }
     }
 
-    /// Precedence verdict and scoped adoption for one cached DM
-    /// hit, boxed by the caller so its state stays out of the send
-    /// branch future frame. Returns whether the caller must
-    /// re-resolve from the server instead of using the cached pair.
     #[inline(never)]
-    pub(super) async fn adopt_superseded_durable_pair(
+    pub(super) async fn resolve_cached_dm_lid(
         &self,
         to: &Jid,
         lid: &str,
         scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        use crate::client::PairVerdict;
+        use futures::FutureExt as _;
+
+        match self.scoped_pair_verdict(&to.user, lid, scope).await? {
+            PairVerdict::Current => return Ok(None),
+            PairVerdict::RetiredPhone { .. } => {
+                // This alias proves a LID route. A phone-addressed send must
+                // resolve the original number with the server.
+                let migrated = self.is_lid_migrated().fuse();
+                futures::pin_mut!(migrated);
+                let migrated = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+                    migrated = migrated.as_mut() => migrated,
+                };
+                self.ensure_cold_lid_scope_ref_current(scope)?;
+                if migrated {
+                    return Ok(Some(ColdLidOutcome::RetiredAlias(lid.into())));
+                }
+            }
+            PairVerdict::Superseded { lid: newer } => {
+                if self
+                    .adopt_superseded_durable_pair(to, &newer, scope)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+            PairVerdict::Conflict | PairVerdict::Absent | PairVerdict::Unknown => {}
+        }
+        Box::pin(self.cold_query_lid_for_pn(to, scope))
+            .await
+            .map(Some)
+    }
+
+    #[inline(never)]
+    async fn adopt_superseded_durable_pair(
+        &self,
+        to: &Jid,
+        newer: &str,
+        scope: &ColdLidScopeRef<'_>,
     ) -> Result<bool, SendError> {
         use futures::FutureExt as _;
-        let verdict = self.scoped_pair_verdict(&to.user, lid, scope).await?;
-        let newer = match verdict {
-            crate::client::PairVerdict::Current
-            | crate::client::PairVerdict::RetiredPhone { .. } => return Ok(false),
-            crate::client::PairVerdict::Superseded { lid } => lid,
-            // Conflict, Absent, and Unknown all leave the cached
-            // pair rejected or unproven: re-resolve from the
-            // server instead of falling through to it on the wire.
-            crate::client::PairVerdict::Conflict
-            | crate::client::PairVerdict::Absent
-            | crate::client::PairVerdict::Unknown => return Ok(true),
-        };
+
         let learn = self
-            .adopt_durable_lid_pn_mapping_scoped(&newer, &to.user, scope.to_owned())
+            .adopt_durable_lid_pn_mapping_scoped(newer, &to.user, scope.to_owned())
             .fuse();
         futures::pin_mut!(learn);
         let outcome = futures::select_biased! {
@@ -143,7 +171,7 @@ impl Client {
         // learn landed, or a reread failed): the wire
         // must not keep the retired LID, so re-resolve
         // from the server instead.
-        let verdict = self.scoped_pair_verdict(&to.user, &newer, scope).await?;
+        let verdict = self.scoped_pair_verdict(&to.user, newer, scope).await?;
         // A durable-only `Current` does not prove adoption
         // landed: a declined worker leaves the old pair cached
         // while the durable row alone reads current, and the
@@ -159,7 +187,7 @@ impl Client {
                 .is_some_and(|current| current == newer)
                 && self
                     .lid_pn_cache
-                    .get_phone_number(&newer)
+                    .get_phone_number(newer)
                     .await
                     .is_some_and(|owner| owner == to.user)
         }
@@ -172,6 +200,6 @@ impl Client {
             cache_adopted = cache_adopted.as_mut() => cache_adopted,
         };
         self.ensure_cold_lid_scope_ref_current(scope)?;
-        Ok(verdict != crate::client::PairVerdict::Current || !cache_adopted)
+        Ok(verdict == crate::client::PairVerdict::Current && cache_adopted)
     }
 }

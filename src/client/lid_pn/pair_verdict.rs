@@ -105,6 +105,8 @@ impl Client {
                 .is_some_and(|entry| entry.lid.as_ref() == lid)
                 || by_pn.as_ref().is_some_and(|entry| entry.lid == lid))
             && reverse.as_deref() == Some(owner.phone_number.as_str())
+            && other_durable_lid
+                .is_none_or(|row| cached_precedence.is_some_and(|at| row.updated_at < at))
         {
             let Ok(owner_forward) = backend.get_pn_mapping(&owner.phone_number).await else {
                 return PairVerdict::Unknown;
@@ -352,6 +354,15 @@ mod tests {
             PairVerdict::RetiredPhone {
                 current: current.into()
             }
+        );
+
+        backend
+            .put_lid_mapping(&durable_row(alternative, retired, 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::Conflict
         );
 
         backend

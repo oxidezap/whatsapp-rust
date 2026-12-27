@@ -2099,13 +2099,13 @@ pub(crate) fn build_edit_message(
     }
 }
 
-/// What a cold PN-to-LID lookup established. The distinction that matters
-/// downstream is `AnsweredNoLid` against `Failed`: an answered query with
-/// no mapping is server truth, a failed one is a transient and keeps the
-/// historical PN fallback.
+/// Route evidence carried into DM preparation when the cache alone cannot
+/// supply an ordinary current pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ColdLidOutcome {
     Resolved(wacore_binary::CompactString),
+    /// The old number still routes to this LID on a migrated sender.
+    RetiredAlias(wacore_binary::CompactString),
     /// The server answered and returned no LID for the queried number.
     AnsweredNoLid,
     /// The query itself failed, so nothing is known.
@@ -4201,17 +4201,12 @@ impl Client {
                 .persistence_manager
                 .get_device_snapshot_and_account_revision();
             let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
-            if self
-                .adopt_superseded_durable_pair(chat, &lid, &scope)
+            match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
                 .await
                 .ok()?
             {
-                match self.cold_query_lid_for_pn(chat, &scope).await.ok()? {
-                    outcome @ ColdLidOutcome::Resolved(_) => Some(outcome),
-                    _ => return None,
-                }
-            } else {
-                None
+                Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => return None,
+                evidence => evidence,
             }
         } else {
             None
@@ -6274,11 +6269,9 @@ impl Client {
         };
         self.ensure_cold_lid_scope_ref_current(&scope)?;
         match cached {
-            None => {
-                return Ok(Some(
-                    Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
-                ));
-            }
+            None => Box::pin(self.cold_query_lid_for_pn(to, &scope))
+                .await
+                .map(Some),
             Some((lid, persisted, migration_pending)) => {
                 if !persisted || migration_pending {
                     // Mapping landed but its discovery migration
@@ -6320,14 +6313,9 @@ impl Client {
                     }
                     self.ensure_cold_lid_scope_ref_current(&scope)?;
                 }
-                if Box::pin(self.adopt_superseded_durable_pair(to, &lid, &scope)).await? {
-                    return Ok(Some(
-                        Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
-                    ));
-                }
+                Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await
             }
         }
-        Ok(None)
     }
 
     /// Cold PN-to-LID lookup with live sharing: concurrent sends to the

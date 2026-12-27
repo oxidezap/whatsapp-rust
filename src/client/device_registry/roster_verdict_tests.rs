@@ -204,7 +204,7 @@ async fn group_roster_relabel_requires_current_pair() {
     let new_lid = "100000000000184";
     let own_lid = Jid::lid("100000000000185");
     setup_device_record(&client, pn, &[0, 7]).await;
-    setup_device_record(&client, &own_lid.user, &[0]).await;
+    setup_device_record(&client, &own_lid.user, &[0, 2]).await;
     client
         .persistence_manager
         .backend()
@@ -225,7 +225,7 @@ async fn group_roster_relabel_requires_current_pair() {
             .is_none()
     );
     let info = GroupRoutingInfo::with_lid_to_pn_map(
-        vec![own_lid.clone(), Jid::lid(old_lid), Jid::pn(pn)],
+        vec![Jid::pn(pn), Jid::lid(old_lid)],
         AddressingMode::Lid,
         HashMap::from([(old_lid.into(), Jid::pn(pn))]),
     );
@@ -268,7 +268,7 @@ async fn group_roster_relabel_requires_current_pair() {
         "the listed LID keeps its native roster after the phone alias moves"
     );
     assert!(device_ids_of(&devices, pn).is_empty());
-    assert_eq!(device_ids_of(&devices, &own_lid.user), vec![0]);
+    assert_eq!(device_ids_of(&devices, &own_lid.user), vec![0, 2]);
 
     client
         .lid_pn_cache
