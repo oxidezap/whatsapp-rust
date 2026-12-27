@@ -2976,7 +2976,7 @@ impl Client {
     fn saved_sender_roster_in_scope<'a>(
         &'a self,
         scope: &'a DeviceRefreshScope,
-        publication: Option<&'a DeviceRegistryMutationGuard<'_>>,
+        publication: Option<&'a crate::client::device_topology::DeviceRegistryMutationGuard<'_>>,
     ) -> wacore::runtime::BoxFuture<'a, Result<(Option<Vec<Jid>>, bool), DeviceSyncError>> {
         Box::pin(async move {
             use futures::FutureExt as _;
