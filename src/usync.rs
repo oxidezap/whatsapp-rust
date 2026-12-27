@@ -4452,11 +4452,9 @@ impl Client {
             }
         }
         let mut current = HashMap::new();
-        // One-way edges that are neither reciprocal ownership
-        // nor a hosted sibling: `(user, old alias, old alias's current
-        // partner)`. They stay out of `current`; a historical LID
-        // and only identity proof of the same account (checked once
-        // the response's desired keys are known) can clear it.
+        // One-way edges neither reciprocal nor hosted sibling:
+        // `(user, old alias, old alias's current partner)`, out of
+        // `current`; only same-account identity proof clears them.
         let mut contradictory: Vec<(Jid, Jid, Option<Jid>)> = Vec::new();
         let initial_users: Vec<_> = accounts.rows.iter().map(|row| row.user.clone()).collect();
         for user in initial_users {
@@ -4472,20 +4470,23 @@ impl Client {
                     current.insert(user.clone(), alias.clone());
                 } else {
                     let plain = wacore::types::jid::adv_account_jid(&user);
-                    // A hosted sibling is exempt only while the reverse
-                    // entry agrees or is missing with that pair proposed;
-                    // a reverse naming a different partner makes even the
-                    // hosted row contradictory. Proposing a plain user's
-                    // one-way edge completes it; a missing reverse with
-                    // no proposed mapping touching either endpoint is
-                    // eviction, not contradiction.
+                    // Hosted sibling exempt only while reverse agrees
+                    // or is missing with that pair proposed.
                     let hosted_sibling = plain != user
                         && (reverse.as_ref() == Some(&plain)
                             || (reverse.is_none()
                                 && staged_mapping(&proposed, &plain) == Some(&alias)));
                     let proposed_pair =
                         reverse.is_none() && staged_mapping(&proposed, &user) == Some(&alias);
-                    let evicted_reverse = reverse.is_none()
+                    // Eviction exempts only unsigned rows: a signed
+                    // key must prove it is the old account's.
+                    let signed = response.device_lists.iter().any(|list| {
+                        list.key_index_bytes.is_some()
+                            && (list.user.with_device(0) == user
+                                || list.user.with_device(0) == alias)
+                    });
+                    let evicted_reverse = !signed
+                        && reverse.is_none()
                         && staged_mapping(&proposed, &user).is_none()
                         && staged_mapping(&proposed, &alias).is_none()
                         && staged_mapping(&proposed, &plain).is_none();

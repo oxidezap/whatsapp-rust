@@ -108,10 +108,8 @@ impl Client {
     }
 
     /// Resolve roster candidates in order, gating every alias roster
-    /// on its pair still being current. Verdicts overlap in bounded
-    /// batches: a group whose rosters are all still PN-keyed must not
-    /// serialize one durable precedence read per member, and the
-    /// native steady state pays no verdict at all.
+    /// on its pair still being current; the native steady state
+    /// pays no verdict at all.
     pub(super) async fn resolve_roster_candidates(
         &self,
         candidates: Vec<RosterCandidate>,
@@ -132,7 +130,7 @@ impl Client {
                 RosterCandidate::Alias {
                     devices, fallback, ..
                 } => {
-                    if current.next().unwrap_or(false) {
+                    if current.next() == Some(crate::client::PairVerdict::Current) {
                         Some(devices)
                     } else {
                         fallback
@@ -145,16 +143,12 @@ impl Client {
     /// Whether each PN/LID pair is still current, verdicts overlapped
     /// in bounded batches: a group-scale caller must not serialize
     /// one durable precedence read per member.
-    async fn current_pairs(&self, pairs: &[(&str, &str)]) -> Vec<bool> {
+    async fn current_pairs(&self, pairs: &[(&str, &str)]) -> Vec<crate::client::PairVerdict> {
         let mut current = Vec::with_capacity(pairs.len());
         for batch in pairs.chunks(VERDICT_BATCH) {
-            let verdicts =
-                futures::future::join_all(batch.iter().map(|(pn, lid)| self.pair_verdict(pn, lid)))
-                    .await;
             current.extend(
-                verdicts
-                    .into_iter()
-                    .map(|verdict| verdict == crate::client::PairVerdict::Current),
+                futures::future::join_all(batch.iter().map(|(pn, lid)| self.pair_verdict(pn, lid)))
+                    .await,
             );
         }
         current
@@ -168,11 +162,13 @@ impl Client {
     /// so addressing-mode normalization can still convert them
     /// through the current mapping or drop them. One verdict per
     /// distinct user; devices the group map cannot convert pay none.
+    /// The bool is certainty: an `Unknown` verdict (transient
+    /// backend error) must not be memoized as a reduced fan-out.
     pub(crate) async fn phone_devices_into_current_group_lids(
         &self,
         group_info: &wacore::client::context::GroupRoutingInfo,
         mut devices: Vec<Jid>,
-    ) -> Vec<Jid> {
+    ) -> (Vec<Jid>, bool) {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         let mut pair_index: HashMap<&str, usize> = HashMap::new();
         for device in &devices {
@@ -187,19 +183,20 @@ impl Client {
             }
         }
         if pairs.is_empty() {
-            return devices;
+            return (devices, true);
         }
-        let current = self.current_pairs(&pairs).await;
+        let verdicts = self.current_pairs(&pairs).await;
+        let certain = !verdicts.contains(&crate::client::PairVerdict::Unknown);
         for device in &mut devices {
             if device.is_pn()
                 && pair_index
                     .get(device.user.as_str())
-                    .is_some_and(|index| current[*index])
+                    .is_some_and(|index| verdicts[*index] == crate::client::PairVerdict::Current)
             {
                 *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
             }
         }
-        devices
+        (devices, certain)
     }
 
     /// Reciprocal addressing conversions for devices resolved in the
@@ -215,7 +212,10 @@ impl Client {
         &self,
         devices: &[Jid],
         is_lid_mode: bool,
-    ) -> HashMap<wacore_binary::CompactString, wacore_binary::CompactString> {
+    ) -> (
+        HashMap<wacore_binary::CompactString, wacore_binary::CompactString>,
+        bool,
+    ) {
         let mut users: Vec<&str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for device in devices {
@@ -229,6 +229,7 @@ impl Client {
             }
         }
         let mut conversions = HashMap::new();
+        let mut certain = true;
         for batch in users.chunks(VERDICT_BATCH) {
             let counterparts = futures::future::join_all(batch.iter().map(|user| async {
                 if is_lid_mode {
@@ -251,16 +252,20 @@ impl Client {
                     })
                 })
                 .collect();
-            let mut current = self.current_pairs(&pairs).await.into_iter();
+            let mut verdicts = self.current_pairs(&pairs).await.into_iter();
             for (user, counterpart) in batch.iter().zip(counterparts) {
-                if let Some(counterpart) = counterpart
-                    && current.next().unwrap_or(false)
-                {
-                    conversions.insert((*user).into(), counterpart);
+                if let Some(counterpart) = counterpart {
+                    match verdicts.next() {
+                        Some(crate::client::PairVerdict::Current) => {
+                            conversions.insert((*user).into(), counterpart);
+                        }
+                        Some(crate::client::PairVerdict::Unknown) => certain = false,
+                        _ => {}
+                    }
                 }
             }
         }
-        conversions
+        (conversions, certain)
     }
 
     /// Look up device JIDs from the device registry (cache + DB) for a single user.

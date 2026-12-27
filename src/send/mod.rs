@@ -2934,7 +2934,12 @@ impl Client {
                 if is_lid_mode {
                     devices = self
                         .phone_devices_into_current_group_lids(group_info, devices)
-                        .await;
+                        .await
+                        .0;
+                    // No normalization pass follows here: a rejected
+                    // or unknown pair must not emit PN targets into
+                    // a LID-addressed status stanza.
+                    devices.retain(|device| device.server.is_lid_family());
                 }
                 if force_distribution {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);

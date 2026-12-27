@@ -592,7 +592,7 @@ impl Client {
             jids_to_resolve.push(own);
         }
 
-        let (mut devices, complete) = match freshness {
+        let (mut devices, mut complete) = match freshness {
             crate::cache::Freshness::CachePreferred => {
                 self.get_group_user_devices_owned(jids_to_resolve).await?
             }
@@ -602,14 +602,16 @@ impl Client {
             ),
         };
         if is_lid_mode {
-            devices = self
+            let (converted, certain) = self
                 .phone_devices_into_current_group_lids(group_info, devices)
                 .await;
+            devices = converted;
+            complete &= certain;
         }
-        let devices = self
+        let (devices, certain) = self
             .normalize_group_devices_for_addressing_mode(devices, is_lid_mode)
             .await;
-        Ok((devices, complete))
+        Ok((devices, complete && certain))
     }
 
     /// WA Web's pre-send guard on the group fan-out
@@ -638,8 +640,8 @@ impl Client {
         &self,
         devices: Vec<Jid>,
         is_lid_mode: bool,
-    ) -> wacore::send::ResolvedGroupDevices {
-        let conversions = self
+    ) -> (wacore::send::ResolvedGroupDevices, bool) {
+        let (conversions, certain) = self
             .current_addressing_conversions(&devices, is_lid_mode)
             .await;
         let mut normalized = Vec::with_capacity(devices.len());
@@ -681,7 +683,10 @@ impl Client {
         }
         // The constructor sorts and deduplicates under the canonical device
         // key and prunes the frozen pairs to surviving wire devices.
-        wacore::send::ResolvedGroupDevices::with_frozen_signal_addresses(normalized, frozen)
+        (
+            wacore::send::ResolvedGroupDevices::with_frozen_signal_addresses(normalized, frozen),
+            certain,
+        )
     }
 
     /// Resolve the DM fan-out (recipient devices + our own companions),

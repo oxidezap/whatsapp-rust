@@ -13,10 +13,14 @@ async fn test_record_replacement_inherits_pending_migration() {
     let phone = "5511900000042";
     let lid_old = "200000000000042";
     let lid_new = "200000000000043";
-    let _ = client
-        .record_lid_pn_in_memory(lid_old, phone, LearningSource::Other)
-        .await;
     let guard = client.lid_pn_cache.lock_mutation().await;
+    let _ = client
+        .record_lid_pn_in_memory_guarded(lid_old, phone, LearningSource::Other, Some(100), &guard)
+        .await;
+    client
+        .lid_pn_cache
+        .set_migration_pending(phone, lid_old, true)
+        .await;
     let outcome = client
         .record_lid_pn_in_memory_guarded(lid_new, phone, LearningSource::Usync, Some(200), &guard)
         .await;
