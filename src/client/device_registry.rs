@@ -1005,14 +1005,7 @@ impl Client {
                 _ => None,
             };
             let members = self
-                .dm_memo_members(
-                    to,
-                    recipient_bare,
-                    own_jid,
-                    own_lid,
-                    resolved.devices(),
-                    alias.as_deref(),
-                )
+                .dm_memo_members(to, recipient_bare, own_jid, own_lid, alias.as_deref())
                 .await;
             self.dm_devices_memo
                 .insert(
@@ -1240,39 +1233,32 @@ impl Client {
     /// namespaces of every identity involved is what makes the scoped
     /// revalidation sound. Over-inclusion only costs a recompute; the set
     /// missing an identifier is what would serve stale.
+    #[inline(never)]
     async fn dm_memo_members(
         &self,
         to: &Jid,
         recipient_bare: &Jid,
         own_jid: &Jid,
         own_lid: Option<&Jid>,
-        devices: &[Jid],
         alias: Option<&RosterAlias>,
     ) -> MemberIndex {
-        let mut members = MemberIndex::builder(devices.len() + 6);
-        // The skip below is control flow, so it dedups on the identifiers
-        // themselves and not on their fingerprints: a collision that skipped a
-        // distinct user would leave that user's mapped counterpart out of the
-        // index entirely, which is the one error direction the index must not
-        // have. The set is one fan-out's worth of devices, so a linear scan
-        // over borrowed strs beats a hash set.
-        let mut probed: Vec<&str> = Vec::with_capacity(devices.len() + 3);
-        for user in [
-            to.user.as_str(),
-            recipient_bare.user.as_str(),
-            own_jid.user.as_str(),
-        ]
-        .into_iter()
-        .chain(own_lid.map(|lid| lid.user.as_str()))
-        .chain(devices.iter().map(|d| d.user.as_str()))
-        {
-            members.insert(user);
-            if probed.contains(&user) {
-                // Already probed on an earlier pass; the mapping relation is
-                // symmetric, so its counterpart is in too.
+        // Device JIDs inherit the recipient or sender's user. Indexing
+        // those accounts covers every device without a per-device scan.
+        let subjects = [
+            Some(to.user.as_str()),
+            Some(recipient_bare.user.as_str()),
+            Some(own_jid.user.as_str()),
+            own_lid.map(|lid| lid.user.as_str()),
+        ];
+        let mut members = MemberIndex::builder(subjects.len() * 3 + 2);
+        for (position, subject) in subjects.iter().copied().enumerate() {
+            let Some(user) = subject else {
+                continue;
+            };
+            if subjects[..position].contains(&subject) {
                 continue;
             }
-            probed.push(user);
+            members.insert(user);
             // Probe BOTH directions instead of trusting the jid's namespace:
             // a hosted or unmapped identity can be keyed either way, and a
             // mapping missed here is a change we could not prove unrelated.
