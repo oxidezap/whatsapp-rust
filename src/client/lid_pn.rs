@@ -20,6 +20,9 @@ use wacore_binary::Jid;
 use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 
+mod pair_verdict;
+pub(crate) use pair_verdict::PairVerdict;
+
 /// Failure while recording or persisting LID and phone-number mappings.
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -240,6 +243,23 @@ struct MappingLearningMode {
     /// Captured at spawn: the detached worker loses the inbound
     /// durability hook's poll-scoped context.
     hook: crate::client::HookContext,
+    kind: LearnKind,
+}
+
+/// What one owned learn may do with the pair it carries. The
+/// non-fresh kinds revalidate under the mutation guard, so a
+/// captured pair is never replayed over a newer mapping that
+/// landed between selection and admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LearnKind {
+    /// New observation from the server or a caller.
+    Fresh,
+    /// Repair of a cached pair: nonblocking admission, pair must
+    /// still be current and reciprocal.
+    ResumeCurrent,
+    /// Adoption of a durable pair a verdict selected: the durable
+    /// row must still name it and still outrank the cache.
+    AdoptDurable,
 }
 
 impl MappingLearningMode {
@@ -249,6 +269,7 @@ impl MappingLearningMode {
             migration: MigrationPlacement::Worker(TokenRepair::LeaveExisting),
             admission: LearningAdmission::Normal,
             hook: crate::client::HookContext::OutsideHook,
+            kind: LearnKind::Fresh,
         }
     }
 
@@ -258,6 +279,17 @@ impl MappingLearningMode {
             migration,
             admission: LearningAdmission::Normal,
             hook: crate::client::HookContext::OutsideHook,
+            kind: LearnKind::Fresh,
+        }
+    }
+
+    fn adopt_durable() -> Self {
+        Self {
+            cardinality: MappingCardinality::Single,
+            migration: MigrationPlacement::Worker(TokenRepair::RepairExisting),
+            admission: LearningAdmission::Normal,
+            hook: crate::client::HookContext::OutsideHook,
+            kind: LearnKind::AdoptDurable,
         }
     }
 
@@ -267,6 +299,7 @@ impl MappingLearningMode {
             migration: MigrationPlacement::Worker(TokenRepair::RepairExisting),
             admission: LearningAdmission::ResumeOnly,
             hook: crate::client::HookContext::OutsideHook,
+            kind: LearnKind::ResumeCurrent,
         }
     }
 
@@ -986,6 +1019,36 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Adopt a durable pair a precedence verdict selected. The
+    /// worker revalidates the durable row and its precedence under
+    /// the mutation guard, so a mapping learned after the verdict
+    /// is never overwritten by the captured selection.
+    pub(crate) async fn adopt_durable_lid_pn_mapping_scoped(
+        &self,
+        lid: &str,
+        phone_number: &str,
+        scope: crate::send::ColdLidScope,
+    ) -> Result<(), ScopedLearnError> {
+        let client =
+            self.self_weak
+                .get()
+                .and_then(|weak| weak.upgrade())
+                .ok_or(ScopedLearnError::Learn(
+                    MappingLearningError::ClientUnavailable,
+                ))?;
+        client
+            .spawn_owned_lid_pn_learning(
+                vec![(lid.to_owned(), phone_number.to_owned())],
+                LearningSource::Usync,
+                MappingLearningMode::adopt_durable(),
+                None,
+                Some(scope),
+            )
+            .await
+            .map_err(|_| ScopedLearnError::Learn(MappingLearningError::WorkerStopped))?
+            .map(|_| ())
+    }
+
     /// Resume-only repair for a cached pair whose migration is
     /// pending or whose mapping is not yet durable. Admission is
     /// nonblocking: if another learn holds the mutation lock or
@@ -1121,6 +1184,20 @@ impl Client {
         else {
             return Ok(PersistedMappingBatch::default());
         };
+        if mode.kind == LearnKind::AdoptDurable {
+            let [(lid, phone)] = mappings.as_slice() else {
+                return Ok(PersistedMappingBatch::default());
+            };
+            let verdict = self.pair_verdict(phone, lid).await;
+            let still_selected = match &verdict {
+                PairVerdict::Current => true,
+                PairVerdict::Superseded { lid: newer } => newer == lid,
+                _ => false,
+            };
+            if !still_selected {
+                return Ok(PersistedMappingBatch::default());
+            }
+        }
         if mode.is_resume_only() {
             // Repair only the still-current reciprocal pair; a
             // newer mapping owns the phone number now and the send
@@ -1149,20 +1226,24 @@ impl Client {
             // overwritten by resuming an old pair, however it was
             // cached. A failed remap write retries on its next live
             // learn, not through a send's resume.
-            let lid_row = self
+            // A failed durable read confirms nothing: skip the
+            // resume instead of treating the error as absence.
+            let Ok(lid_row) = self
                 .persistence_manager
                 .backend()
                 .get_lid_mapping(lid)
                 .await
-                .ok()
-                .flatten();
-            let pn_row = self
+            else {
+                return Ok(PersistedMappingBatch::default());
+            };
+            let Ok(pn_row) = self
                 .persistence_manager
                 .backend()
                 .get_pn_mapping(phone)
                 .await
-                .ok()
-                .flatten();
+            else {
+                return Ok(PersistedMappingBatch::default());
+            };
             // A LID row naming this phone confirms the pair; a PN row
             // naming another LID at a tied timestamp does not block it.
             let lid_confirms = lid_row.as_ref().is_some_and(|row| {
