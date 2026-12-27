@@ -2860,7 +2860,10 @@ impl Client {
             return Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into());
         };
         if let Some((lid, phone)) = own_route {
-            if self.persistence_manager.account_revision() != account_revision {
+            let (_, current_revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            if current_revision != account_revision {
                 return Err(not_connected_error());
             }
             for device in &mut result.devices {
