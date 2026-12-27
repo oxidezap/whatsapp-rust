@@ -404,7 +404,7 @@ impl wacore::stats::HeapSize for GroupDevicesMemo {
                     + sender.phone.heap_bytes()
                     + sender.lid.heap_bytes()
             })
-            + std::mem::size_of_val(self.aliases.as_ref())
+            + size_of_val(self.aliases.as_ref())
             + self
                 .aliases
                 .iter()
