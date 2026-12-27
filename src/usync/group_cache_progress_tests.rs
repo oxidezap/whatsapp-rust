@@ -9,70 +9,158 @@ use std::time::Duration;
 use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 use wacore_binary::builder::NodeBuilder;
 
+enum SenderRosterReply {
+    Current,
+    Omitted,
+    Refused,
+}
+
 #[tokio::test]
 async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
-    use crate::store::commands::DeviceCommand;
-    use std::collections::HashMap;
-    use wacore::client::context::GroupRoutingInfo;
-    use wacore::types::message::AddressingMode;
-
     for freshness in [
         crate::cache::Freshness::CachePreferred,
         crate::cache::Freshness::Refresh,
     ] {
-        let (client, transport) = create_iq_test_client().await;
-        let phone = Jid::pn("15550103188");
-        let lid = Jid::lid("100000000000188");
-        for command in [
-            DeviceCommand::SetId(Some(phone.clone())),
-            DeviceCommand::SetLid(Some(lid.clone())),
-        ] {
-            client.persistence_manager.process_command(command).await;
-        }
-        seed_adv_primary(&client, &phone).await;
-        let running = client.clone();
-        let sender = lid.clone();
-        let group = GroupRoutingInfo::with_lid_to_pn_map(
-            vec![lid.clone()],
-            AddressingMode::Lid,
-            HashMap::from([(lid.user.clone(), phone.clone())]),
-        );
-        let operation = tokio::spawn(async move {
-            running
-                .resolve_group_devices_uncached(&group, &sender, freshness)
-                .await
-        });
-
-        let iq = decode_sent_iq(&transport, 0).await;
-        let requested: Vec<_> = iq
-            .get()
-            .get_optional_child("usync")
-            .unwrap()
-            .get_optional_child("list")
-            .unwrap()
-            .children()
-            .unwrap()
-            .iter()
-            .map(|user| user.attrs().optional_jid("jid").unwrap())
-            .collect();
-        assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
-        let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
-        let response = adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2);
-        answer_iq(&client, &request_id, &response).await;
-
-        let devices = tokio::time::timeout(Duration::from_secs(5), operation)
-            .await
-            .expect("sender roster resolves from the PN response")
-            .unwrap()
-            .unwrap();
-        assert!(devices.devices().contains(&lid.with_device(2)));
-        assert!(
-            devices
-                .devices()
-                .iter()
-                .all(|device| device.server.is_lid_family())
-        );
+        assert_group_sender_phone_query(freshness, SenderRosterReply::Current).await;
     }
+}
+
+#[tokio::test]
+async fn omitted_sender_uses_its_saved_lid_roster() {
+    assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Omitted)
+        .await;
+}
+
+#[tokio::test]
+async fn refused_sender_phone_query_names_the_lid_flight_subject() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::CachePreferred,
+        SenderRosterReply::Refused,
+    )
+    .await;
+}
+
+async fn assert_group_sender_phone_query(
+    freshness: crate::cache::Freshness,
+    reply: SenderRosterReply,
+) {
+    use crate::store::commands::DeviceCommand;
+    use std::collections::HashMap;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::store::traits::LidPnMappingEntry;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("15550103188");
+    let lid = Jid::lid("100000000000188");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    seed_adv_primary(&client, &lid).await;
+    seed_adv_primary(&client, &phone).await;
+    if matches!(reply, SenderRosterReply::Omitted) {
+        let foreign_lid = Jid::lid("100000000000189");
+        client
+            .update_device_list(registry_record_with_device(&lid, 7))
+            .await
+            .unwrap();
+        client
+            .update_device_list(registry_record_with_device(&foreign_lid, 9))
+            .await
+            .unwrap();
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: foreign_lid.user.to_string(),
+                phone_number: phone.user.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                foreign_lid.user.as_str(),
+                phone.user.as_str(),
+                100,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+    }
+    let running = client.clone();
+    let sender = lid.clone();
+    let group = GroupRoutingInfo::with_lid_to_pn_map(
+        vec![lid.clone()],
+        AddressingMode::Lid,
+        HashMap::new(),
+    );
+    let operation = tokio::spawn(async move {
+        running
+            .resolve_group_devices_uncached(&group, &sender, freshness)
+            .await
+    });
+
+    let iq = decode_sent_iq(&transport, 0).await;
+    let requested: Vec<_> = iq
+        .get()
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
+    let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let response = match reply {
+        SenderRosterReply::Current => {
+            adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2)
+        }
+        SenderRosterReply::Omitted => NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").build()])
+                .build()])
+            .build(),
+        SenderRosterReply::Refused => NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error").attr("code", "400").build()])
+            .build(),
+    };
+    answer_iq(&client, &request_id, &response).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(5), operation)
+        .await
+        .expect("the sender roster request completes")
+        .unwrap();
+    let expected = match reply {
+        SenderRosterReply::Current => 2,
+        SenderRosterReply::Omitted => 7,
+        SenderRosterReply::Refused => {
+            let error = result.expect_err("the IQ was refused");
+            let refusal = server_refusal(&error).expect("the group refusal has flight subjects");
+            assert_eq!(refusal.users.as_slice(), std::slice::from_ref(&lid));
+            return;
+        }
+    };
+    let devices = result.unwrap();
+    assert!(devices.devices().contains(&lid.with_device(expected)));
+    assert!(
+        devices
+            .devices()
+            .iter()
+            .all(|device| device.is_same_chat_as(&lid))
+    );
+    assert!(!devices.devices().contains(&lid.with_device(9)));
 }
 
 #[tokio::test]

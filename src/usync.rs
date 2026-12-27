@@ -2780,8 +2780,6 @@ impl Client {
         let (own, account_revision) = self
             .persistence_manager
             .get_device_snapshot_and_account_revision();
-        // LID USync can omit our own roster. Prefer the authenticated account's
-        // phone on the wire while leaving the registry probe in the requested namespace.
         let own_route = own
             .lid
             .as_ref()
@@ -2790,90 +2788,91 @@ impl Client {
                 jids.iter().any(|jid| jid.is_same_chat_as(lid))
                     && !jids.iter().any(|jid| jid.is_same_chat_as(phone))
             });
-        let wire_users: Option<Vec<Jid>> = own_route.map(|(lid, phone)| {
-            jids.iter()
-                .map(|jid| {
-                    if jid.is_same_chat_as(lid) {
-                        phone.to_non_ad()
-                    } else {
-                        jid.clone()
-                    }
-                })
-                .collect()
-        });
-        let jids = wire_users.as_deref().unwrap_or(jids);
+        let ensure_sender_route_current = || {
+            if let Some((lid, phone)) = own_route {
+                let published = self.persistence_manager.lock_published_snapshot();
+                if published.account_revision() != account_revision
+                    || published.device().lid.as_ref() != Some(lid)
+                    || published.device().pn.as_ref() != Some(phone)
+                {
+                    return Err(not_connected_error());
+                }
+            }
+            Ok(())
+        };
         let mut recovery_budget = GroupAdvRecoveryBudget {
             remaining: GROUP_ADV_RECOVERY_LIMIT,
             attempted: std::collections::HashSet::new(),
         };
         let mut pending: Option<Vec<Jid>> = None;
-        let mut result = 'refresh: {
-            for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
-                let generation = self.device_topology.current();
-                let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let attempt = pending.as_deref().unwrap_or(jids);
-                let response = match self
-                    .execute_device_list_query(
-                        DeviceListSpec::new(attempt.to_vec(), self.generate_request_id()),
-                        false,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(error) => {
-                        return Err(wrap_server_refusal(error.into(), attempt, false));
-                    }
-                };
-                self.recover_group_adv_identities(
-                    &response,
-                    &mut recovery_budget,
-                    lease.clone(),
-                    freshness,
+        for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
+            let generation = self.device_topology.current();
+            let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
+            let attempt = pending.as_deref().unwrap_or(jids);
+            // LID USync can omit the sender. Use its bound PN on the wire,
+            // keeping the LID as the flight, publication and fallback subject.
+            let mut wire_users = attempt.to_vec();
+            let sender_route = own_route.and_then(|(lid, phone)| {
+                let sender = wire_users.iter_mut().find(|jid| jid.is_same_chat_as(lid))?;
+                *sender = phone.to_non_ad();
+                Some((lid, phone))
+            });
+            let mut response = match self
+                .execute_device_list_query(
+                    DeviceListSpec::new(wire_users, self.generate_request_id()),
+                    false,
+                    None,
                 )
-                .await;
-                if let Some(result) = self
-                    .try_process_group_device_list_response_in_epoch(
-                        &response,
-                        jids,
-                        generation,
-                        authentication_epoch,
-                        freshness,
-                        lease.clone(),
-                    )
-                    .await?
-                {
-                    break 'refresh result;
-                }
-                if freshness == crate::cache::Freshness::CachePreferred {
-                    // A concurrent publication can satisfy the original cache miss.
-                    // Keep its current records and query only the unresolved accounts.
-                    let (devices, missing, certain) = self
-                        .get_devices_from_registry_batch_with_certainty(jids, None)
-                        .await;
-                    if missing.is_empty() {
-                        break 'refresh DeviceListPublication { devices, certain };
-                    }
-                    pending = Some(missing);
-                }
-            }
-            return Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into());
-        };
-        if let Some((lid, phone)) = own_route {
-            let published = self.persistence_manager.lock_published_snapshot();
-            if published.account_revision() != account_revision
-                || published.device().lid.as_ref() != Some(lid)
-                || published.device().pn.as_ref() != Some(phone)
+                .await
             {
-                return Err(not_connected_error());
-            }
-            for device in &mut result.devices {
-                if device.server.is_pn_family() && device.user == phone.user {
-                    *device = lid.with_device_hosting(device.device, device.is_hosted());
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(wrap_server_refusal(error.into(), attempt, false));
                 }
+            };
+            if let Some((lid, phone)) = sender_route {
+                ensure_sender_route_current()?;
+                for list in &mut response.device_lists {
+                    if list.user.is_same_chat_as(phone) {
+                        list.user = lid.to_non_ad();
+                    }
+                }
+            }
+            self.recover_group_adv_identities(
+                &response,
+                &mut recovery_budget,
+                lease.clone(),
+                freshness,
+            )
+            .await;
+            if let Some(result) = self
+                .try_process_group_device_list_response_in_epoch(
+                    &response,
+                    jids,
+                    generation,
+                    authentication_epoch,
+                    freshness,
+                    lease.clone(),
+                )
+                .await?
+            {
+                ensure_sender_route_current()?;
+                return Ok(result);
+            }
+            if freshness == crate::cache::Freshness::CachePreferred {
+                // A concurrent publication can satisfy the original cache miss.
+                // Keep its current records and query only the unresolved accounts.
+                let (devices, missing, certain) = self
+                    .get_devices_from_registry_batch_with_certainty(jids, None)
+                    .await;
+                if missing.is_empty() {
+                    ensure_sender_route_current()?;
+                    return Ok(DeviceListPublication { devices, certain });
+                }
+                pending = Some(missing);
             }
         }
-        Ok(result)
+        Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
     }
 
     /// Recover rotated contacts individually before the group topology CAS.
