@@ -411,6 +411,47 @@ async fn native_phone_refresh_rejects_an_unsigned_roster_without_using_saved_dev
     assert!(refresh.await.unwrap().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn native_phone_refresh_requires_a_companion_index_in_the_current_signature() {
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    crate::test_utils::seed_adv_primary(&client, &peer).await;
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(DeviceListRecord {
+            user: peer.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(2, Some(2))].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let own = Jid::pn(OWN_PN);
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        let own = own.clone();
+        async move { client.refresh_dm_native_phone_roster(&peer, &own).await }
+    });
+    let (id, subject) = dm_roster_query_at(&transport, 0).await;
+    assert_eq!(subject, own);
+    crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&own, None)).await;
+
+    let (id, subject) = dm_roster_query_at(&transport, 1).await;
+    assert_eq!(subject, peer);
+    let reply = dm_device_list_answer_with_indexes(&peer, Some(2), |indexes| {
+        indexes.current_index = Some(1);
+        indexes.valid_indexes = vec![0, 1];
+    });
+    crate::test_utils::answer_iq(&client, &id, &reply).await;
+    assert_eq!(refresh.await.unwrap().unwrap(), [peer]);
+}
+
 async fn seed_paired_roster_signer(client: &Client) {
     let mut account = peer_test_account_proto();
     account.account_signature_key = Some(
@@ -426,6 +467,14 @@ async fn seed_paired_roster_signer(client: &Client) {
 }
 
 fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {
+    dm_device_list_answer_with_indexes(user, companion, |_| {})
+}
+
+fn dm_device_list_answer_with_indexes(
+    user: &Jid,
+    companion: Option<u16>,
+    update_indexes: impl FnOnce(&mut wa::ADVKeyIndexList),
+) -> Node {
     let mut devices = vec![NodeBuilder::new("device").attr("id", "0").build()];
     let mut children = Vec::new();
     if let Some(companion) = companion {
@@ -440,6 +489,7 @@ fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {
         indexes.timestamp = Some(wacore::time::now_secs().try_into().unwrap());
         indexes.current_index = Some(u32::from(companion));
         indexes.valid_indexes = vec![0, u32::from(companion)];
+        update_indexes(&mut indexes);
         let signature = crate::test_utils::sign_adv_key_index(
             waproto::codec::adv_key_index_list_to_vec(&indexes),
         );
