@@ -303,6 +303,13 @@ pub struct LidPnMappingEntry {
     pub learning_source: String,
 }
 
+/// Durable rows used to decide which direction of a mapping still owns a pair.
+#[derive(Debug)]
+pub struct LidPnMappingSnapshot {
+    pub by_phone: Option<LidPnMappingEntry>,
+    pub by_lid: Option<LidPnMappingEntry>,
+}
+
 /// Trusted contact privacy token entry.
 ///
 /// Matches WhatsApp Web's Chat.tcToken / tcTokenTimestamp / tcTokenSenderTimestamp.
@@ -1483,6 +1490,21 @@ pub trait ProtocolStore: Send + Sync {
 
     /// Get a mapping by phone number (returns the most recent LID for that phone).
     async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>>;
+
+    /// Read both directions for precedence. Stores with snapshot reads can
+    /// answer both from one committed view, independently of unrelated writes.
+    async fn get_lid_pn_mapping_snapshot(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> Result<LidPnMappingSnapshot> {
+        let (by_phone, by_lid) =
+            futures::join!(self.get_pn_mapping(phone), self.get_lid_mapping(lid));
+        Ok(LidPnMappingSnapshot {
+            by_phone: by_phone?,
+            by_lid: by_lid?,
+        })
+    }
 
     /// Store or update a LID-PN mapping.
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()>;

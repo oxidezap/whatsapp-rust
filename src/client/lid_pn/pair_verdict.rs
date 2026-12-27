@@ -24,18 +24,17 @@ impl Client {
     /// is `Unknown`, never absence.
     pub(crate) async fn pair_verdict(&self, pn: &str, lid: &str) -> PairVerdict {
         let backend = self.persistence_manager.backend();
-        let (by_pn, by_lid) =
-            futures::join!(backend.get_pn_mapping(pn), backend.get_lid_mapping(lid));
-        let (by_pn, by_lid) = match (by_pn, by_lid) {
-            (Ok(by_pn), Ok(by_lid)) => (by_pn, by_lid),
-            _ => return PairVerdict::Unknown,
+        let Ok(snapshot) = backend.get_lid_pn_mapping_snapshot(pn, lid).await else {
+            return PairVerdict::Unknown;
         };
+        let by_pn = snapshot.by_phone;
+        let by_lid = snapshot.by_lid;
         let generation = self.lid_pn_cache.mutation_generation();
-        let epoch = self.signal_cache.identity_continuity.snapshot();
+        let epoch = self.lid_pn_cache.identity_continuity.snapshot();
         let cache_unchanged = |users: &[&str]| {
             (generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation)
                 || self
-                    .signal_cache
+                    .lid_pn_cache
                     .identity_continuity
                     .unchanged_for(epoch, users.iter().copied())
         };

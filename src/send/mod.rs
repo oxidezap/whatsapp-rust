@@ -2916,7 +2916,7 @@ impl Client {
         };
 
         let is_lid_mode = group_info.addressing_mode == AddressingMode::Lid;
-        let own_phone = if is_lid_mode {
+        let own_phone = if is_lid_mode && freshness == crate::cache::Freshness::CachePreferred {
             group_info.phone_jid_for_lid_user(&own_sending_jid.user)
         } else {
             None
@@ -2928,6 +2928,7 @@ impl Client {
             .map(|jid| {
                 if is_lid_mode
                     && jid.is_lid()
+                    && !jid.is_same_chat_as(own_sending_jid)
                     && let Some(pn) = group_info.phone_jid_for_lid_user(&jid.user)
                 {
                     return pn.to_non_ad();

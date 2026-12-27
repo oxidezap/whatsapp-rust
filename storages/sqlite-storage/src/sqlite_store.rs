@@ -587,6 +587,46 @@ const DEVICE_REGISTRY_COLUMNS: (
     device_registry::raw_id,
 );
 
+enum LidPnMappingLookup<'a> {
+    Lid(&'a str),
+    Phone(&'a str),
+}
+
+#[inline(never)]
+fn read_lid_pn_mapping(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    lookup: LidPnMappingLookup<'_>,
+) -> Result<Option<LidPnMappingEntry>> {
+    let query = lid_pn_mapping::table
+        .filter(lid_pn_mapping::device_id.eq(device_id))
+        .select((
+            lid_pn_mapping::lid,
+            lid_pn_mapping::phone_number,
+            lid_pn_mapping::created_at,
+            lid_pn_mapping::learning_source,
+            lid_pn_mapping::updated_at,
+        ));
+    let row: Option<(String, String, i64, String, i64)> = match lookup {
+        LidPnMappingLookup::Lid(lid) => query.filter(lid_pn_mapping::lid.eq(lid)).first(conn),
+        LidPnMappingLookup::Phone(phone) => query
+            .filter(lid_pn_mapping::phone_number.eq(phone))
+            .order(lid_pn_mapping::updated_at.desc())
+            .first(conn),
+    }
+    .optional()
+    .map_err(database_error)?;
+    Ok(row.map(
+        |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
+            lid,
+            phone_number,
+            created_at,
+            updated_at,
+            learning_source,
+        },
+    ))
+}
+
 type DeviceRegistryRow = (String, String, i64, Option<String>, Option<i32>);
 
 fn device_registry_row_to_record(
@@ -5360,72 +5400,43 @@ impl ProtocolStore for SqliteStore {
     }
 
     async fn get_lid_mapping(&self, lid: &str) -> Result<Option<LidPnMappingEntry>> {
-        // On the write queue: the alternate-namespace secret lookup resolves the
-        // peer through here with no cache in front, and a miss there is terminal
-        // for the addon. Waiting out a concurrent mapping write costs less.
+        // Secret lookup waits for pending writes before treating a miss as final.
         let pool = self.pool.clone();
         let device_id = self.device_id;
         let lid = lid.to_string();
-        self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
+        self.with_semaphore(move || {
             let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
-                .select((
-                    lid_pn_mapping::lid,
-                    lid_pn_mapping::phone_number,
-                    lid_pn_mapping::created_at,
-                    lid_pn_mapping::learning_source,
-                    lid_pn_mapping::updated_at,
-                ))
-                .filter(lid_pn_mapping::lid.eq(&lid))
-                .filter(lid_pn_mapping::device_id.eq(device_id))
-                .first(&mut *conn)
-                .optional()
-                .map_err(database_error)?;
-            Ok(row.map(
-                |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
-                    lid,
-                    phone_number,
-                    created_at,
-                    updated_at,
-                    learning_source,
-                },
-            ))
+            read_lid_pn_mapping(&mut conn, device_id, LidPnMappingLookup::Lid(&lid))
         })
         .await
     }
 
     async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>> {
-        // On the write queue for the same reason as get_lid_mapping.
         let pool = self.pool.clone();
         let device_id = self.device_id;
         let phone = phone.to_string();
-        self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
+        self.with_semaphore(move || {
             let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
-                .select((
-                    lid_pn_mapping::lid,
-                    lid_pn_mapping::phone_number,
-                    lid_pn_mapping::created_at,
-                    lid_pn_mapping::learning_source,
-                    lid_pn_mapping::updated_at,
-                ))
-                .filter(lid_pn_mapping::phone_number.eq(&phone))
-                .filter(lid_pn_mapping::device_id.eq(device_id))
-                .order(lid_pn_mapping::updated_at.desc())
-                .first(&mut *conn)
-                .optional()
-                .map_err(database_error)?;
-            Ok(row.map(
-                |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
-                    lid,
-                    phone_number,
-                    created_at,
-                    updated_at,
-                    learning_source,
-                },
-            ))
+            read_lid_pn_mapping(&mut conn, device_id, LidPnMappingLookup::Phone(&phone))
         })
         .await
+    }
+
+    async fn get_lid_pn_mapping_snapshot(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> Result<LidPnMappingSnapshot> {
+        let device_id = self.device_id;
+        let phone = phone.to_owned();
+        let lid = lid.to_owned();
+        let read = move |conn: &mut SqliteConnection| {
+            Ok(LidPnMappingSnapshot {
+                by_phone: read_lid_pn_mapping(conn, device_id, LidPnMappingLookup::Phone(&phone))?,
+                by_lid: read_lid_pn_mapping(conn, device_id, LidPnMappingLookup::Lid(&lid))?,
+            })
+        };
+        self.read_erased(Box::new(read), ReadScope::Snapshot).await
     }
 
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
@@ -13438,6 +13449,14 @@ mod read_routing_tests {
         let store = store_with(2, &db).await;
         store.put_session(ADDR, b"blob").await.unwrap();
 
+        let mapping = LidPnMappingEntry {
+            lid: "100000000000169".into(),
+            phone_number: "15555550169".into(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".into(),
+        };
+        store.put_lid_mapping(&mapping).await.unwrap();
         let _permit = store
             .db_semaphore
             .clone()
@@ -13450,6 +13469,15 @@ mod read_routing_tests {
             .expect("a read must not queue behind the write permit")
             .expect("read succeeds");
         assert_eq!(got.as_deref(), Some(&b"blob"[..]));
+        let pair = tokio::time::timeout(
+            Duration::from_secs(10),
+            store.get_lid_pn_mapping_snapshot(&mapping.phone_number, &mapping.lid),
+        )
+        .await
+        .expect("a precedence snapshot must not queue behind an unrelated write")
+        .unwrap();
+        assert_eq!(pair.by_phone.unwrap().lid, mapping.lid);
+        assert_eq!(pair.by_lid.unwrap().phone_number, mapping.phone_number);
     }
 
     /// A reader-pool read proceeds beside a held burst; a write-queue read waits

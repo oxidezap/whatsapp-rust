@@ -4863,13 +4863,6 @@ mod tests {
         }
     }
 
-    /// An alias-keyed roster is relabeled into the query namespace
-    /// only while its pair is current. The cycle repeats: current
-    /// alias serves, a strictly newer durable pair supersedes it and
-    /// the same roster is a miss (single and batch), the native
-    /// roster behind a rejected alias still serves, adopting the
-    /// durable pair serves the alias roster under the new LID, and
-    /// the next supersession rejects it again.
     #[tokio::test]
     async fn server_aware_probe_resolves_both_namespaces() {
         let client = create_test_client().await;
