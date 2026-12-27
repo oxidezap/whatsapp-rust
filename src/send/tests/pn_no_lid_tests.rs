@@ -176,20 +176,8 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
     retire_peer_alias(&client, &peer).await;
     let own = Jid::pn(OWN_PN);
     let own_companion = own.with_device(2);
-    client
-        .update_device_list(wacore::store::traits::DeviceListRecord {
-            user: OWN_PN.into(),
-            devices: [
-                wacore::store::traits::DeviceInfo::new(0, None),
-                wacore::store::traits::DeviceInfo::new(2, Some(1)),
-            ]
-            .into(),
-            timestamp: wacore::time::now_secs(),
-            phash: None,
-            raw_id: None,
-        })
-        .await
-        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &own).await;
+    let own_list = dm_device_list_answer(&own, Some(2));
     let repair = tokio::spawn({
         let client = client.clone();
         let peer = peer.clone();
@@ -212,13 +200,15 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
     let query = request_id_of(&transport, 0).await;
     crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &peer, None)).await;
     let refresh = request_id_of(&transport, 1).await;
+    crate::test_utils::answer_iq(&client, &refresh, &own_list).await;
+    let peer_refresh = request_id_of(&transport, 2).await;
     let empty = NodeBuilder::new("iq")
         .attr("type", "result")
         .children([NodeBuilder::new("usync")
             .children([NodeBuilder::new("list").build()])
             .build()])
         .build();
-    crate::test_utils::answer_iq(&client, &refresh, &empty).await;
+    crate::test_utils::answer_iq(&client, &peer_refresh, &empty).await;
     let repair = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
         .await
         .expect("repair finishes after refreshing the roster")
@@ -226,6 +216,97 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
         .expect("the sender has another device to reach");
     assert_eq!(repair.recipient, peer);
     assert_eq!(repair.uncovered, vec![own_companion]);
+}
+
+#[tokio::test]
+async fn empty_reply_survives_eviction_of_the_retired_forward_entry() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            let (snapshot, revision) = client
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+            client.resolve_cached_dm_lid(&peer, PEER_LID, &scope).await
+        }
+    });
+    let request = request_id_of(&transport, 0).await;
+    client
+        .lid_pn_cache
+        .evict_forward_for_tests(&peer.user)
+        .await;
+    crate::test_utils::answer_iq(&client, &request, &lid_answer(&request, &peer, None)).await;
+    assert_eq!(
+        lookup.await.unwrap().unwrap(),
+        Some(ColdLidOutcome::NativePhone(PEER_LID.into()))
+    );
+}
+
+#[tokio::test]
+async fn native_phone_repair_does_not_replace_the_original_peer_session() {
+    let (client, _, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let own_companion = Jid::pn(OWN_PN).with_device(2);
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let peer_companion = peer.with_device(3);
+    let route = ColdLidOutcome::NativePhone(PEER_LID.into());
+    let eligible = client
+        .filter_dm_repair_addressing(
+            &peer,
+            vec![peer_companion, own_companion.clone()],
+            Some(&route),
+            Some(&Jid::lid(PEER_LID)),
+            &scope,
+        )
+        .await
+        .unwrap();
+    assert!(!eligible.has_peer);
+    assert_eq!(eligible.devices, vec![own_companion]);
+}
+
+fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {
+    let mut devices = vec![NodeBuilder::new("device").attr("id", "0").build()];
+    let mut children = Vec::new();
+    if let Some(companion) = companion {
+        devices.push(
+            NodeBuilder::new("device")
+                .attr("id", companion.to_string())
+                .attr("key-index", companion.to_string())
+                .build(),
+        );
+        let mut indexes = wa::ADVKeyIndexList::default();
+        indexes.raw_id = Some(1);
+        indexes.timestamp = Some(wacore::time::now_secs().try_into().unwrap());
+        indexes.current_index = Some(u32::from(companion));
+        indexes.valid_indexes = vec![0, u32::from(companion)];
+        let signature = crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&indexes),
+        );
+        children.push(
+            NodeBuilder::new("key-index-list")
+                .attr("ts", indexes.timestamp.unwrap().to_string())
+                .bytes(signature)
+                .build(),
+        );
+    }
+    children.push(NodeBuilder::new("device-list").children(devices).build());
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", user)
+                    .children([NodeBuilder::new("devices").children(children).build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build()
 }
 
 async fn request_id_of(

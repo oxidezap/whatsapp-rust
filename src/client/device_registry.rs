@@ -706,13 +706,15 @@ impl Client {
                 dropped += 1;
                 continue;
             };
-            if let Some(audience) = lid_audience.as_deref_mut() {
-                if let Some(covered) = audience.lids.get_mut(wire.user.as_str()) {
-                    *covered |= !wire.is_hosted();
-                } else if !unpinned_phone {
-                    dropped += 1;
-                    continue;
-                }
+            let requires_coverage = lid_audience.is_some() && !unpinned_phone;
+            if let Some(covered) = lid_audience
+                .as_deref_mut()
+                .and_then(|audience| audience.lids.get_mut(wire.user.as_str()))
+            {
+                *covered |= !wire.is_hosted();
+            } else if requires_coverage {
+                dropped += 1;
+                continue;
             }
             normalized.push(wire);
         }
@@ -895,10 +897,18 @@ impl Client {
         self.dm_devices_memo_recomputes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if freshness == crate::cache::Freshness::Refresh {
-            self.refresh_user_devices(vec![recipient_bare.to_non_ad(), own_jid.to_non_ad()])
-                .await?;
-        }
+        let fresh_native = match (freshness, recipient_roster) {
+            (crate::cache::Freshness::Refresh, DmRecipientRoster::MappingAware) => {
+                self.refresh_user_devices(vec![recipient_bare.to_non_ad(), own_jid.to_non_ad()])
+                    .await?;
+                None
+            }
+            (crate::cache::Freshness::Refresh, DmRecipientRoster::NativePhone) => {
+                self.refresh_dm_native_phone_roster(recipient_bare, own_jid)
+                    .await?
+            }
+            _ => None,
+        };
 
         // Local registry first; network warm only on miss.
         let (mut recipient_cached, mut certain) = match recipient_roster {
@@ -907,13 +917,18 @@ impl Client {
                     .await?
             }
             DmRecipientRoster::NativePhone => {
-                let scope = crate::usync::ColdFetchScope::capture(self);
-                let devices = crate::usync::race_scope_shutdown(
-                    &scope,
-                    self.get_native_devices_from_registry(recipient_bare),
-                )
-                .await?;
-                scope.ensure_current(self)?;
+                let devices = if fresh_native.is_some() {
+                    fresh_native
+                } else {
+                    let scope = crate::usync::ColdFetchScope::capture(self);
+                    let devices = crate::usync::race_scope_shutdown(
+                        &scope,
+                        self.get_native_devices_from_registry(recipient_bare),
+                    )
+                    .await?;
+                    scope.ensure_current(self)?;
+                    devices
+                };
                 (devices, true)
             }
         };

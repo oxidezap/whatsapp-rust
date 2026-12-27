@@ -2610,6 +2610,48 @@ impl Client {
         .await
     }
 
+    pub(crate) async fn refresh_dm_native_phone_roster(
+        &self,
+        phone: &Jid,
+        own: &Jid,
+    ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
+        let scope = ColdFetchScope::capture(self);
+        if own.user != phone.user {
+            race_scope_shutdown(&scope, self.refresh_user_devices(vec![own.to_non_ad()])).await??;
+            scope.ensure_current(self)?;
+        }
+        // Publishing this reply through the ordinary update path could write
+        // the retired number's device list over the LID owner's registry.
+        let request = DeviceListSpec::new(vec![phone.to_non_ad()], self.generate_request_id());
+        let result =
+            race_scope_shutdown(&scope, self.execute_device_list_query(request, false, None))
+                .await?;
+        scope.ensure_current(self)?;
+        Ok(match result {
+            Ok(response) => response
+                .device_lists
+                .into_iter()
+                .find(|list| {
+                    list.user.server.is_pn_family()
+                        && list.user.user == phone.user
+                        && !list.devices.is_empty()
+                })
+                .map(|list| {
+                    list.devices
+                        .into_iter()
+                        .map(|device| phone.with_device_hosting(device.device, device.is_hosted))
+                        .collect()
+                }),
+            Err(error) => {
+                warn!(
+                    "native phone roster lookup for {} failed: {error}",
+                    phone.observe()
+                );
+                None
+            }
+        })
+    }
+
     /// Publish successful group sync results, then read the complete local fanout.
     /// An omitted or invalid user keeps its previous registry record.
     #[cfg(test)]

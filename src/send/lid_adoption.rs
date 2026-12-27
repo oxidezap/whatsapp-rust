@@ -55,15 +55,12 @@ impl Client {
                         && device.server.is_lid_family() == wire.server.is_lid_family();
                     (belongs_to_chat || !self_device).then_some(signal)
                 });
-        if let Some(ColdLidOutcome::NativePhone(retired_lid)) = outcome {
+        if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            self.ensure_cold_lid_scope_ref_current(scope)?;
             if !wire.server.is_pn_family()
                 || wire.user != to.user
                 || recipient_signals
                     .any(|signal| !signal.server.is_pn_family() || signal.user != to.user)
-                || !matches!(
-                    self.native_phone_precedence(to, retired_lid, scope).await?,
-                    NativePhonePrecedence::Stable
-                )
             {
                 return Err(conflict.into());
             }
@@ -196,15 +193,44 @@ impl Client {
     ) -> Result<NativePhonePrecedence, SendError> {
         use crate::client::PairVerdict;
 
-        let cached = self.scoped_dm_forward_lid(to, scope).await?;
-        let candidate = cached.as_deref().unwrap_or(retired_lid);
-        match self.scoped_pair_verdict(&to.user, candidate, scope).await? {
-            PairVerdict::Current => Ok(match cached {
-                Some(lid) => NativePhonePrecedence::Current(lid),
-                None => NativePhonePrecedence::Adopt(retired_lid.to_owned()),
+        let (cached, durable) = match self.scoped_dm_forward_lid(to, scope).await? {
+            Some(lid) => (Some(lid), None),
+            None => {
+                use futures::FutureExt as _;
+
+                // Cache eviction loses historical ownership. Read the phone index
+                // directly instead of testing the known other owner's LID.
+                let backend = self.persistence_manager.backend();
+                let read = backend.get_pn_mapping(&to.user).fuse();
+                futures::pin_mut!(read);
+                let durable = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+                    result = read.as_mut() => result,
+                };
+                self.ensure_cold_lid_scope_ref_current(scope)?;
+                let cached = self.scoped_dm_forward_lid(to, scope).await?;
+                if cached.is_none() && durable.is_err() {
+                    return Err(SendInternalError::DmRecipientIdentityConflict.into());
+                }
+                (cached, durable.ok().flatten())
+            }
+        };
+        let candidate = match (&cached, durable) {
+            (Some(lid), _) => lid.clone(),
+            (None, Some(row)) => row.lid.into(),
+            (None, None) => return Ok(NativePhonePrecedence::Stable),
+        };
+        match self
+            .scoped_pair_verdict(&to.user, &candidate, scope)
+            .await?
+        {
+            PairVerdict::Current => Ok(if cached.is_some() {
+                NativePhonePrecedence::Current(candidate)
+            } else {
+                NativePhonePrecedence::Adopt(candidate.into())
             }),
             PairVerdict::Superseded { lid } => Ok(NativePhonePrecedence::Adopt(lid)),
-            PairVerdict::RetiredPhone { .. } if candidate == retired_lid => {
+            PairVerdict::RetiredPhone { .. } if candidate.as_str() == retired_lid => {
                 Ok(NativePhonePrecedence::Stable)
             }
             PairVerdict::Absent if cached.is_none() => Ok(NativePhonePrecedence::Stable),
@@ -274,6 +300,54 @@ impl Client {
             encryption.push(signal);
         }
         encryption
+    }
+
+    pub(super) async fn filter_dm_repair_addressing(
+        &self,
+        wire: &Jid,
+        devices: Vec<Jid>,
+        outcome: Option<&ColdLidOutcome>,
+        original_peer: Option<&Jid>,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<DmRepairAddressing, SendError> {
+        let encryption = self
+            .resolve_dm_route_encryption_jids(wire, &devices, outcome)
+            .await;
+        let native_still_current = if let Some(ColdLidOutcome::NativePhone(retired_lid)) = outcome {
+            match self.native_phone_precedence(wire, retired_lid, scope).await {
+                Ok(precedence) => matches!(precedence, NativePhonePrecedence::Stable),
+                Err(SendError::Preparation(source))
+                    if matches!(*source, SendInternalError::DmRecipientIdentityConflict) =>
+                {
+                    false
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            true
+        };
+        let mut retained = DmRepairAddressing {
+            devices: Vec::with_capacity(devices.len()),
+            encryption: Vec::with_capacity(encryption.len()),
+            has_peer: false,
+        };
+        for (device, signal) in devices.into_iter().zip(encryption) {
+            let peer = !scope
+                .account_pn
+                .into_iter()
+                .chain(scope.account_lid)
+                .any(|own| same_dm_peer(&device, own));
+            if peer
+                && (!native_still_current
+                    || !original_peer.is_some_and(|original| same_dm_peer(&signal, original)))
+            {
+                continue;
+            }
+            retained.has_peer |= peer;
+            retained.devices.push(device);
+            retained.encryption.push(signal);
+        }
+        Ok(retained)
     }
 
     #[inline(never)]
