@@ -36,12 +36,24 @@ impl Client {
         if let Some(row) = &by_pn
             && row.lid != lid
         {
+            // A cached pair learned no earlier than the durable row
+            // outranks it, whichever LID was asked about: the row
+            // must not supersede a newer cache that moved on to a
+            // third LID after the caller captured this one.
             let cache_outranks = cached.as_ref().is_some_and(|entry| {
-                entry.lid.as_ref() == lid && row.updated_at <= entry.created_at
+                entry.lid.as_ref() != row.lid && row.updated_at <= entry.created_at
             });
             if cache_outranks {
-                // One-way forward evidence never proves ownership.
-                return if reverse.as_deref() == Some(pn) {
+                // Current only for the cached pair itself, proven
+                // both ways; a durable owner naming another phone
+                // for this LID vetoes it like any conflicting owner.
+                let cached_is_asked = cached
+                    .as_ref()
+                    .is_some_and(|entry| entry.lid.as_ref() == lid);
+                let owner_veto = by_lid
+                    .as_ref()
+                    .is_some_and(|owner| owner.lid != lid || owner.phone_number != pn);
+                return if cached_is_asked && reverse.as_deref() == Some(pn) && !owner_veto {
                     PairVerdict::Current
                 } else {
                     PairVerdict::Conflict
@@ -163,5 +175,56 @@ mod tests {
             assert_eq!(client.pair_verdict(pn, next).await, PairVerdict::Current);
             current = next;
         }
+    }
+
+    fn durable_row(lid: &str, pn: &str, updated_at: i64) -> LidPnMappingEntry {
+        LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: pn.into(),
+            created_at: updated_at,
+            updated_at,
+            learning_source: "usync".into(),
+        }
+    }
+
+    /// An older durable row never supersedes a newer cached pair,
+    /// even when the caller asks about a third, captured-earlier
+    /// LID; and a durable owner naming another phone for the
+    /// cached LID vetoes `Current`.
+    #[tokio::test]
+    async fn older_durable_row_never_outranks_newer_cache() {
+        let client = create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let pn = "15555550131";
+        let cached = "100000000000141";
+        let durable = "100000000000142";
+        let captured = "100000000000143";
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                cached,
+                pn,
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        backend
+            .put_lid_mapping(&durable_row(durable, pn, 50))
+            .await
+            .unwrap();
+        // Asked about the cached pair: current. Asked about a
+        // stale capture: conflict, never superseded by the older
+        // durable row.
+        assert_eq!(client.pair_verdict(pn, cached).await, PairVerdict::Current);
+        assert_eq!(
+            client.pair_verdict(pn, captured).await,
+            PairVerdict::Conflict
+        );
+        // The cached LID durably belongs to another phone: veto.
+        backend
+            .put_lid_mapping(&durable_row(cached, "15555550132", 60))
+            .await
+            .unwrap();
+        assert_eq!(client.pair_verdict(pn, cached).await, PairVerdict::Conflict);
     }
 }

@@ -73,6 +73,8 @@ impl Drop for RetainedCleanupRestore {
 }
 
 mod account_identity;
+mod staged_accounts;
+use staged_accounts::{StagedAccounts, staged_identity, staged_mapping, staged_rejected};
 #[cfg(test)]
 #[path = "usync/hosted_recovery_tests.rs"]
 mod hosted_recovery_tests;
@@ -81,6 +83,9 @@ mod hosted_recovery_tests;
 mod device_list_flights_tests;
 #[cfg(test)]
 mod group_cache_progress_tests;
+#[cfg(test)]
+#[path = "usync/historical_contradiction_tests.rs"]
+mod historical_contradiction_tests;
 #[cfg(test)]
 mod ordinary_recovery_tests;
 
@@ -820,99 +825,6 @@ struct StagedDeviceLists {
     /// then filtered out, so planning cannot reload it by the row's
     /// own address alone. Read-only fallback evidence, never a write.
     stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>>,
-}
-
-#[derive(Default)]
-struct StagedAccounts {
-    index: std::collections::HashMap<Jid, usize>,
-    rows: Vec<StagedAccount>,
-    rejected: usize,
-}
-
-struct StagedAccount {
-    user: Jid,
-    identity: Option<[u8; 32]>,
-    prepared: Option<[u8; 32]>,
-    desired: Option<[u8; 32]>,
-    rejected: bool,
-    empty: bool,
-    requires_maintenance: bool,
-    /// Maintenance owed only because a staged row changed the
-    /// account type; a later row in the same batch can supersede
-    /// that change back to the stored type, cancelling the debt.
-    type_maintenance: bool,
-    /// Stored account type resolved for this address. The outer
-    /// `None` is "not resolved"; the inner one is "no stored type".
-    stored_type: Option<Option<waproto::whatsapp::ADVEncryptionType>>,
-    /// Effective type from rows already staged in this batch, so an
-    /// unsigned flip after a signed HOSTED row is admitted exactly
-    /// as final planning would retire it.
-    running_type: Option<waproto::whatsapp::ADVEncryptionType>,
-    /// Running signed bound from rows already staged in this batch:
-    /// a duplicate row older than an accepted row cannot win
-    /// publication, so it must not cancel maintenance debt or move
-    /// the running type.
-    running_bound: Option<i64>,
-}
-
-impl StagedAccounts {
-    #[inline(never)]
-    fn track(&mut self, user: &Jid) -> usize {
-        if let Some(index) = self.index.get(user) {
-            return *index;
-        }
-        let index = self.rows.len();
-        self.index.insert(user.clone(), index);
-        self.rows.push(StagedAccount {
-            user: user.clone(),
-            identity: None,
-            prepared: None,
-            desired: None,
-            rejected: false,
-            empty: false,
-            requires_maintenance: false,
-            type_maintenance: false,
-            stored_type: None,
-            running_type: None,
-            running_bound: None,
-        });
-        index
-    }
-
-    #[inline(never)]
-    fn reject(&mut self, user: &Jid) {
-        let index = self.track(user);
-        let row = &mut self.rows[index];
-        if !row.rejected {
-            row.rejected = true;
-            self.rejected += 1;
-        }
-    }
-
-    #[inline(never)]
-    fn row(&self, user: &Jid) -> Option<&StagedAccount> {
-        self.index.get(user).map(|index| &self.rows[*index])
-    }
-}
-
-// Share collection probes without changing the full JID hash/equality or
-// the caller's alias priority, identity selection and rejection rules.
-#[inline(never)]
-fn staged_mapping<'a>(
-    mappings: &'a std::collections::HashMap<Jid, Jid>,
-    user: &Jid,
-) -> Option<&'a Jid> {
-    mappings.get(user)
-}
-
-#[inline(never)]
-fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<[u8; 32]> {
-    keys.row(user).and_then(|row| row.identity)
-}
-
-#[inline(never)]
-fn staged_rejected(rejected: &StagedAccounts, user: &Jid) -> bool {
-    rejected.row(user).is_some_and(|row| row.rejected)
 }
 
 /// Suffix appended to a stored `phash` when the record's `timestamp`
@@ -4538,6 +4450,14 @@ impl Client {
             }
         }
         let mut current = HashMap::new();
+        // One-way edges that are neither reciprocal ownership
+        // nor a hosted sibling: `(user, old alias, old alias's current
+        // partner)`. They stay out of `current` so no consumer treats
+        // them as ownership, but a historical LID pointing at a phone
+        // names another LID contradicts any row or remap naming it,
+        // and only identity proof of the same account (checked once
+        // the response's desired keys are known) can clear it.
+        let mut contradictory: Vec<(Jid, Jid, Option<Jid>)> = Vec::new();
         let initial_users: Vec<_> = accounts.rows.iter().map(|row| row.user.clone()).collect();
         for user in initial_users {
             if let Some(alias) = self.device_list_identity_alias(&user).await {
@@ -4545,10 +4465,30 @@ impl Client {
                 // sibling resolves to the plain account, whose alias
                 // need not point back, and downstream consumers must
                 // not treat that one-way edge as ownership.
-                if self.device_list_identity_alias(&alias).await.as_ref() == Some(&user) {
+                let reverse = self.device_list_identity_alias(&alias).await;
+                if reverse.as_ref() == Some(&user) {
                     edges.push((user.clone(), alias.clone()));
                     current.insert(alias.clone(), user.clone());
-                    current.insert(user, alias.clone());
+                    current.insert(user.clone(), alias.clone());
+                } else {
+                    let plain = wacore::types::jid::adv_account_jid(&user);
+                    // A hosted sibling's alias points back at the
+                    // plain account, or this response proposes that
+                    // pair; a plain user's one-way edge is likewise
+                    // completed by proposing it while no competing
+                    // partner exists. Anything else is a contradiction
+                    // to prove against, not an edge to forget.
+                    let hosted_sibling = plain != user
+                        && (reverse.as_ref() == Some(&plain)
+                            || staged_mapping(&proposed, &plain) == Some(&alias));
+                    let proposed_pair =
+                        reverse.is_none() && staged_mapping(&proposed, &user) == Some(&alias);
+                    if !hosted_sibling && !proposed_pair {
+                        if let Some(partner) = &reverse {
+                            accounts.track(partner);
+                        }
+                        contradictory.push((user.clone(), alias.clone(), reverse));
+                    }
                 }
                 accounts.track(&alias);
             }
@@ -4568,10 +4508,20 @@ impl Client {
                 continue;
             }
             let mut anchor = None;
+            // A contradictory old alias is an identity anchor for the
+            // remap even though it is not ownership: the old phone's
+            // stored key must be compared, not skipped, when only it
+            // has one.
+            let old_aliases: Vec<&Jid> = contradictory
+                .iter()
+                .filter(|(user, _, _)| user == &pn || user == &lid)
+                .flat_map(|(_, alias, partner)| std::iter::once(alias).chain(partner.iter()))
+                .collect();
             for address in [&pn, &lid]
                 .into_iter()
                 .chain(staged_mapping(&current, &pn))
                 .chain(staged_mapping(&current, &lid))
+                .chain(old_aliases)
             {
                 if let Some(key) = staged_identity(&accounts, address) {
                     if anchor.is_some_and(|anchor| anchor != key) {
@@ -4935,6 +4885,46 @@ impl Client {
                 {
                     accounts.reject(&user);
                     accounts.reject(address);
+                }
+            }
+        }
+        // Clear each contradictory one-way edge only on identity
+        // proof of the same account: every key this response would
+        // trust for the user (stored, prepared, or desired, on either
+        // proposed endpoint) must be the old account's canonical key.
+        // No old key, no candidate key, or a different key all fail
+        // closed: accepting would let a historical address move the
+        // old account's identity anchor or save a remap over it
+        // without ever comparing identities. Rejection is scoped to
+        // the contradictory user and its proposed counterpart; the
+        // old account's own rows are peers, not accomplices, so group
+        // staging drops only the contradiction.
+        for (user, old_alias, partner) in &contradictory {
+            let old_key = account_identity::lid_slot_first(
+                old_alias,
+                staged_identity(&accounts, old_alias),
+                partner
+                    .as_ref()
+                    .and_then(|partner| staged_identity(&accounts, partner)),
+            );
+            let mut candidates = Vec::new();
+            for address in std::iter::once(user).chain(staged_mapping(&proposed, user)) {
+                if let Some(row) = accounts.row(address) {
+                    candidates.extend(
+                        [row.identity, row.prepared, row.desired]
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+            }
+            let proven_same_account = old_key.is_some_and(|old| {
+                !candidates.is_empty() && candidates.iter().all(|key| *key == old)
+            });
+            if !proven_same_account {
+                accounts.reject(user);
+                if let Some(counterpart) = staged_mapping(&proposed, user) {
+                    let counterpart = counterpart.clone();
+                    accounts.reject(&counterpart);
                 }
             }
         }
@@ -14442,6 +14432,16 @@ mod tests {
             }
         }
     }
+
+    /// A historical LID still pointing at a phone whose forward entry
+    /// names another LID is a contradiction staging must prove
+    /// against, in strict and group modes alike: a hosted row for it
+    /// carrying a different key is rejected without touching the old
+    /// account's anchor, a remap over it with only the old phone's
+    /// identity stored is not saved, and the same remap with
+    /// same-account identity proof is. A legitimate hosted sibling
+    /// of the current pair stays accepted.
+    #[tokio::test]
 
     /// Cold hosted resolution needs no primary prekey query or recovery IQ.
     #[tokio::test]

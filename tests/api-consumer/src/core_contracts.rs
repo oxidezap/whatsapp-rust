@@ -8,11 +8,12 @@ use wacore::appstate::keys::ExpandedAppStateKeys;
 use wacore::appstate::patch_decode::{PatchList, PatchSnapshot, WAPatchName};
 use wacore::appstate::processor::ProcessedSnapshot;
 use wacore::appstate_sync::preparation::prepare_snapshot;
-use wacore::client::context::SessionLockGuard;
+use wacore::client::context::{AnchorBindings, SessionLockGuard};
 use wacore::messages::MessageUtils;
 use wacore::send::{
     DmStanzaRequest, PairwiseRetryDestination, PairwiseRetryRequest, ResolvedDmDevices,
 };
+use wacore::sync_marker::MaybeSendSync;
 use wacore_binary::Jid;
 use waproto::protobuf::DecodeError;
 use waproto::whatsapp as wa;
@@ -60,6 +61,15 @@ pub fn prepare_snapshot_for_publication(
 }
 
 // Send request assembly.
+
+/// Guarded fan-out as a downstream host builds it: anchor bindings captured
+/// with the locks, then the held session guards attached to them.
+pub fn guarded_session_guard(
+    anchors: AnchorBindings,
+    guards: Box<dyn MaybeSendSync>,
+) -> SessionLockGuard {
+    SessionLockGuard::with_anchors(anchors).holding(guards)
+}
 
 pub fn dm_devices(own_jid: &Jid, devices: Vec<Jid>) -> ResolvedDmDevices {
     ResolvedDmDevices::new(devices, own_jid, None)
@@ -147,6 +157,32 @@ mod tests {
         );
         request.pre_encoded = Some(&wrapped);
         assert_eq!(request.pre_encoded, Some(wrapped.as_slice()));
+    }
+
+    #[test]
+    fn guarded_session_guard_binds_anchors_and_releases_locks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Held(Arc<AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let account: Jid = "15550000020@s.whatsapp.net".parse().unwrap();
+        let alias: Jid = "15550000020@lid".parse().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let guard = guarded_session_guard(
+            vec![(account.clone(), Some(alias.clone()))],
+            Box::new(Held(released.clone())),
+        );
+        assert!(guard.is_bound());
+        assert_eq!(guard.anchor_alias(&account), Some(Some(&alias)));
+        assert_eq!(guard.anchor_alias(&alias), None);
+        assert!(!released.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(released.load(Ordering::SeqCst));
     }
 
     #[test]

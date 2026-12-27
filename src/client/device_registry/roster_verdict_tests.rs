@@ -1,0 +1,186 @@
+//! Alias-roster precedence: relabeling requires a current pair.
+
+use super::tests::{
+    DM_OWN_PN, create_test_client, device_ids_of, dm_own_jid, dm_own_lid_jid, setup_device_record,
+};
+use super::*;
+use crate::lid_pn_cache::LearningSource;
+
+async fn alias_roster_requires_current_pair_across_supersession_cycle() {
+    use wacore::store::traits::LidPnMappingEntry;
+    let client = create_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let pn = "15550103178";
+    let old_lid = "100000000000178";
+    let new_lid = "100000000000179";
+    let next_lid = "100000000000180";
+    let durable = |lid: &str, updated_at: i64| LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: pn.into(),
+        created_at: updated_at,
+        updated_at,
+        learning_source: "usync".into(),
+    };
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            old_lid,
+            pn,
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+    setup_device_record(&client, pn, &[0, 7]).await;
+    assert_eq!(
+        client.get_devices_from_registry(&Jid::lid(old_lid)).await,
+        Some(vec![
+            Jid::lid_device(old_lid, 0),
+            Jid::lid_device(old_lid, 7)
+        ]),
+        "current pair: PN roster relabels to the LID"
+    );
+
+    backend
+        .put_lid_mapping(&durable(new_lid, 200))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_devices_from_registry(&Jid::lid(old_lid)).await,
+        None,
+        "superseded pair: PN roster must not relabel to the old LID"
+    );
+    let (devices, missing) = client
+        .get_devices_from_registry_batch(vec![Jid::lid(old_lid)])
+        .await;
+    assert!(
+        devices.is_empty(),
+        "batch must not relabel either: {devices:?}"
+    );
+    assert_eq!(missing, vec![Jid::lid(old_lid)]);
+
+    setup_device_record(&client, old_lid, &[0, 3]).await;
+    assert_eq!(
+        client.get_devices_from_registry(&Jid::lid(old_lid)).await,
+        Some(vec![
+            Jid::lid_device(old_lid, 0),
+            Jid::lid_device(old_lid, 3)
+        ]),
+        "native LID roster needs no mapping proof"
+    );
+    assert_eq!(
+        client.get_devices_from_registry(&Jid::pn(pn)).await,
+        Some(vec![Jid::pn_device(pn, 0), Jid::pn_device(pn, 7)]),
+        "rejected alias roster falls back to the native PN roster"
+    );
+
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            new_lid,
+            pn,
+            300,
+            LearningSource::Usync,
+        ))
+        .await;
+    assert_eq!(
+        client.get_devices_from_registry(&Jid::lid(new_lid)).await,
+        Some(vec![
+            Jid::lid_device(new_lid, 0),
+            Jid::lid_device(new_lid, 7)
+        ]),
+        "adopted pair: PN roster relabels to the new LID"
+    );
+
+    backend
+        .put_lid_mapping(&durable(next_lid, 400))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_devices_from_registry(&Jid::lid(new_lid)).await,
+        None,
+        "second supersession rejects the alias roster again"
+    );
+    let (devices, missing) = client
+        .get_devices_from_registry_batch(vec![Jid::lid(new_lid)])
+        .await;
+    assert!(devices.is_empty());
+    assert_eq!(missing, vec![Jid::lid(new_lid)]);
+}
+
+/// DM fan-out for a PN recipient resolved to a superseded LID:
+/// the PN-keyed roster must not be relabeled under that LID by
+/// the first registry lookup, bypassing the fallback's mapping
+/// check. The bare LID is the degraded-but-honest fan-out; after
+/// adopting the durable pair the companions return under it.
+#[tokio::test]
+async fn dm_roster_relabel_requires_current_pair() {
+    use wacore::store::traits::LidPnMappingEntry;
+    let client = create_test_client().await;
+    let pn = "15550103181";
+    let old_lid = "100000000000181";
+    let new_lid = "100000000000182";
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            old_lid,
+            pn,
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: new_lid.into(),
+            phone_number: pn.into(),
+            created_at: 200,
+            updated_at: 200,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    setup_device_record(&client, pn, &[0, 7]).await;
+    setup_device_record(&client, DM_OWN_PN, &[0, 1, 2]).await;
+
+    let resolved = client
+        .resolve_dm_devices_memoized(
+            &Jid::pn(pn),
+            &Jid::lid(old_lid),
+            &dm_own_jid(),
+            Some(&dm_own_lid_jid()),
+            crate::cache::Freshness::CachePreferred,
+        )
+        .await
+        .expect("DM resolve");
+    assert_eq!(
+        device_ids_of(resolved.devices(), old_lid),
+        vec![0],
+        "superseded LID gets the bare fan-out, not the PN companions"
+    );
+
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            new_lid,
+            pn,
+            300,
+            LearningSource::Usync,
+        ))
+        .await;
+    let resolved = client
+        .resolve_dm_devices_memoized(
+            &Jid::pn(pn),
+            &Jid::lid(new_lid),
+            &dm_own_jid(),
+            Some(&dm_own_lid_jid()),
+            crate::cache::Freshness::CachePreferred,
+        )
+        .await
+        .expect("DM resolve after adoption");
+    assert_eq!(
+        device_ids_of(resolved.devices(), new_lid),
+        vec![0, 7],
+        "adopted pair relabels the PN companions under the new LID"
+    );
+}

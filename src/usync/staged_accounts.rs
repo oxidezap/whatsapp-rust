@@ -1,0 +1,96 @@
+//! Staged account graph for device-list identity validation.
+
+use super::*;
+
+#[derive(Default)]
+pub(super) struct StagedAccounts {
+    pub(super) index: std::collections::HashMap<Jid, usize>,
+    pub(super) rows: Vec<StagedAccount>,
+    pub(super) rejected: usize,
+}
+
+pub(super) struct StagedAccount {
+    pub(super) user: Jid,
+    pub(super) identity: Option<[u8; 32]>,
+    pub(super) prepared: Option<[u8; 32]>,
+    pub(super) desired: Option<[u8; 32]>,
+    pub(super) rejected: bool,
+    pub(super) empty: bool,
+    pub(super) requires_maintenance: bool,
+    /// Maintenance owed only because a staged row changed the
+    /// account type; a later row in the same batch can supersede
+    /// that change back to the stored type, cancelling the debt.
+    pub(super) type_maintenance: bool,
+    /// Stored account type resolved for this address. The outer
+    /// `None` is "not resolved"; the inner one is "no stored type".
+    pub(super) stored_type: Option<Option<waproto::whatsapp::ADVEncryptionType>>,
+    /// Effective type from rows already staged in this batch, so an
+    /// unsigned flip after a signed HOSTED row is admitted exactly
+    /// as final planning would retire it.
+    pub(super) running_type: Option<waproto::whatsapp::ADVEncryptionType>,
+    /// Running signed bound from rows already staged in this batch:
+    /// a duplicate row older than an accepted row cannot win
+    /// publication, so it must not cancel maintenance debt or move
+    /// the running type.
+    pub(super) running_bound: Option<i64>,
+}
+
+impl StagedAccounts {
+    #[inline(never)]
+    pub(super) fn track(&mut self, user: &Jid) -> usize {
+        if let Some(index) = self.index.get(user) {
+            return *index;
+        }
+        let index = self.rows.len();
+        self.index.insert(user.clone(), index);
+        self.rows.push(StagedAccount {
+            user: user.clone(),
+            identity: None,
+            prepared: None,
+            desired: None,
+            rejected: false,
+            empty: false,
+            requires_maintenance: false,
+            type_maintenance: false,
+            stored_type: None,
+            running_type: None,
+            running_bound: None,
+        });
+        index
+    }
+
+    #[inline(never)]
+    pub(super) fn reject(&mut self, user: &Jid) {
+        let index = self.track(user);
+        let row = &mut self.rows[index];
+        if !row.rejected {
+            row.rejected = true;
+            self.rejected += 1;
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn row(&self, user: &Jid) -> Option<&StagedAccount> {
+        self.index.get(user).map(|index| &self.rows[*index])
+    }
+}
+
+// Share collection probes without changing the full JID hash/equality or
+// the caller's alias priority, identity selection and rejection rules.
+#[inline(never)]
+pub(super) fn staged_mapping<'a>(
+    mappings: &'a std::collections::HashMap<Jid, Jid>,
+    user: &Jid,
+) -> Option<&'a Jid> {
+    mappings.get(user)
+}
+
+#[inline(never)]
+pub(super) fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<[u8; 32]> {
+    keys.row(user).and_then(|row| row.identity)
+}
+
+#[inline(never)]
+pub(super) fn staged_rejected(rejected: &StagedAccounts, user: &Jid) -> bool {
+    rejected.row(user).is_some_and(|row| row.rejected)
+}

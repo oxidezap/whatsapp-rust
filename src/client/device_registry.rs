@@ -1,20 +1,17 @@
-//! Device Registry methods for Client.
-//!
-//! Manages the device registry cache for tracking known devices per user.
-//! Uses LID-first storage with bidirectional lookup support.
-
+//! Device registry cache: LID-first storage, bidirectional lookup.
+use super::Client;
+use super::device_topology::DeviceRegistryMutationGuard;
+use super::member_index::MemberIndex;
 use log::{debug, info, warn};
 use portable_atomic::AtomicU64;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wacore_binary::{Jid, JidExt as _, Server};
-
-use super::Client;
-use super::device_topology::DeviceRegistryMutationGuard;
-use super::member_index::MemberIndex;
-
+mod roster_candidate;
+#[cfg(test)]
+mod roster_verdict_tests;
+use roster_candidate::{RosterCandidate, RosterClassifier};
 const SIGNAL_NAMESPACE_COUNT: usize = 4;
-
 /// Typed classification for backend errors in logs. Backend source
 /// text can carry arbitrary application strings, so only the variant
 /// and, for I/O, the OS kind are formatted.
@@ -3942,42 +3939,83 @@ impl Client {
     }
 
     pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {
-        let mut devices = Vec::with_capacity(jids.len() * 2);
-        let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
         let can_skip_alias_lookup = self.lid_pn_cache.is_unbounded_local();
-        'users: for jid in jids {
+        let mut candidates: Vec<RosterCandidate> = Vec::with_capacity(jids.len());
+        let mut lookups: Vec<Option<UserLookupKeys>> = Vec::with_capacity(jids.len());
+        for jid in jids {
             // For a LID query, its own key is always first, even with a PN alias.
             let lid_first = can_skip_alias_lookup && jid.server == Server::Lid;
             if lid_first
                 && let Some(record) = self.device_registry_cache.get(&jid.user).await
                 && !record.devices.is_empty()
             {
-                devices.extend(Self::device_jids(jid, &record));
+                candidates.push(RosterCandidate::Ready(
+                    Self::device_jids(jid, &record).collect(),
+                ));
+                lookups.push(None);
                 continue;
             }
 
             let lookup = self.resolve_lookup_keys_for_jid(jid).await;
+            let mut classifier = RosterClassifier::default();
+            let mut candidate = None;
             if lid_first {
-                if let UserLookupKeys::LidWithPn { pn, .. } = &lookup
-                    && let Some(record) = self.device_registry_cache.get(pn).await
-                    && !record.devices.is_empty()
-                {
-                    devices.extend(Self::device_jids(jid, &record));
-                    continue;
+                if let UserLookupKeys::LidWithPn { pn, .. } = &lookup {
+                    let devices = self
+                        .device_registry_cache
+                        .get(pn)
+                        .await
+                        .map(|record| Self::device_jids(jid, &record).collect());
+                    candidate = classifier.push(&lookup, jid, pn, devices);
                 }
             } else {
                 for key in lookup.all_keys() {
-                    if let Some(record) = self.device_registry_cache.get(key).await {
-                        let found = Self::device_jids(jid, &record);
-                        if found.len() != 0 {
-                            devices.extend(found);
-                            continue 'users;
-                        }
+                    let devices = self
+                        .device_registry_cache
+                        .get(key)
+                        .await
+                        .map(|record| Self::device_jids(jid, &record).collect());
+                    candidate = classifier.push(&lookup, jid, key, devices);
+                    if candidate.is_some() || classifier.has_alias() {
+                        break;
                     }
                 }
             }
-            pending.push((jid.clone(), lookup));
+            let candidate = candidate.unwrap_or_else(|| classifier.finish());
+            lookups.push(match candidate {
+                RosterCandidate::Ready(_)
+                | RosterCandidate::Alias {
+                    fallback: Some(_), ..
+                } => None,
+                _ => Some(lookup),
+            });
+            candidates.push(candidate);
+        }
+        let was_alias: Vec<bool> = candidates
+            .iter()
+            .map(|candidate| matches!(candidate, RosterCandidate::Alias { .. }))
+            .collect();
+        let mut resolved = self.resolve_roster_candidates(candidates).await;
+        for (index, roster) in resolved.iter_mut().enumerate() {
+            if roster.is_none()
+                && was_alias[index]
+                && let Some(record) = self.device_registry_cache.get(&jids[index].user).await
+                && !record.devices.is_empty()
+            {
+                *roster = Some(Self::device_jids(&jids[index], &record).collect());
+            }
+        }
+        let mut devices = Vec::with_capacity(jids.len() * 2);
+        let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
+        for ((jid, lookup), roster) in jids.iter().zip(lookups).zip(resolved) {
+            match roster {
+                Some(roster) => devices.extend(roster),
+                None => pending.push((
+                    jid.clone(),
+                    lookup.expect("unresolved probe slot keeps its lookup"),
+                )),
+            }
         }
         DeviceRegistryProbe { devices, pending }
     }
@@ -3999,72 +4037,30 @@ impl Client {
             .flat_map(|(_, lookup)| lookup.all_keys())
             .collect();
         let rows = self.fetch_registry_rows(&keys, publication).await;
+        let candidates: Vec<RosterCandidate> = pending
+            .iter()
+            .map(|(jid, lookup)| {
+                let mut classifier = RosterClassifier::default();
+                for key in lookup.all_keys() {
+                    let devices = rows
+                        .get(key)
+                        .map(|record| Self::device_jids(jid, record).collect());
+                    if let Some(candidate) = classifier.push(lookup, jid, key, devices) {
+                        return candidate;
+                    }
+                }
+                classifier.finish()
+            })
+            .collect();
+        let resolved = self.resolve_roster_candidates(candidates).await;
         let mut missing = Vec::new();
-        for (jid, lookup) in pending {
-            let found = lookup
-                .all_keys()
-                .find_map(|key| rows.get(key))
-                .map(|record| Self::device_jids(&jid, record))
-                .filter(|found| found.len() != 0);
-            match found {
-                Some(found) => devices.extend(found),
+        for ((jid, _), roster) in pending.into_iter().zip(resolved) {
+            match roster {
+                Some(roster) => devices.extend(roster),
                 None => missing.push(jid),
             }
         }
         (devices, missing)
-    }
-
-    /// Look up device JIDs from the device registry (cache + DB) for a single user.
-    ///
-    /// Returns `None` if no record exists. On DB hit, re-populates the
-    /// `device_registry_cache` for subsequent `has_device()` calls.
-    ///
-    /// This follows the same 2-tier pattern as [`has_device`]: registry cache first,
-    /// then the backend database.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.get_devices_from_registry", level = "trace", skip_all, fields(peer = %jid.observe())))]
-    pub(crate) async fn get_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
-        // Use the borrowed `&str` keys directly: both the in-process cache and the
-        // backend take `&str`, so going through `get_lookup_keys` (which re-owns
-        // the already-cloned keys into a `Vec<String>`) just churns per member on
-        // every group send. `lookup` owns the key Strings for the duration here.
-        let lookup = self.resolve_lookup_keys_for_jid(jid).await;
-
-        // L1: device_registry_cache (in-process, fast)
-        for key in lookup.all_keys() {
-            if let Some(record) = self.device_registry_cache.get(key).await {
-                let devices = Self::reconstruct_device_jids(jid, &record);
-                // An empty record is never a valid device set — WA Web always keeps
-                // the primary (device 0) — so read it as a miss instead of `Some([])`.
-                // The 1:1 send path reads this directly and only warms from the network
-                // on `None`; returning `Some([])` would shadow that warmup and the
-                // bare-JID fallback, leaving a corrupted empty row unhealed.
-                if !devices.is_empty() {
-                    return Some(devices);
-                }
-            }
-        }
-
-        // L2: backend DB
-        let keys: Vec<_> = lookup.all_keys().collect();
-        match self
-            .read_device_registry_rows(
-                &keys,
-                RegistryReadKind::Single {
-                    include_empty: false,
-                    checked: false,
-                },
-                None,
-            )
-            .await
-        {
-            Ok(records) => records
-                .first()
-                .map(|record| Self::reconstruct_device_jids(jid, record)),
-            Err(error) => {
-                warn!("get_devices_from_registry: DB lookup failed: {error}");
-                None
-            }
-        }
     }
 
     /// Reconstruct `Vec<Jid>` from a `DeviceListRecord`, using the query JID's
@@ -4627,7 +4623,7 @@ mod tests {
     use crate::test_utils::{create_test_client_with_failing_http, wait_for_lock_waiter};
     use std::sync::Arc;
 
-    async fn create_test_client() -> Arc<Client> {
+    pub(super) async fn create_test_client() -> Arc<Client> {
         create_test_client_with_failing_http("device_registry").await
     }
 
@@ -4637,7 +4633,7 @@ mod tests {
         client.lid_pn_cache.add(&entry).await;
     }
 
-    async fn setup_device_record(client: &Arc<Client>, user: &str, device_ids: &[u16]) {
+    pub(super) async fn setup_device_record(client: &Arc<Client>, user: &str, device_ids: &[u16]) {
         let record = wacore::store::traits::DeviceListRecord {
             user: user.into(),
             devices: device_ids
@@ -4799,9 +4795,13 @@ mod tests {
         }
     }
 
-    /// The server-aware probe must resolve the same canonical record as the
-    /// blind two-probe for both namespaces: a LID jid via its lid->pn mapping
-    /// and a PN jid via pn->lid, plus the unmapped-PN fallback.
+    /// An alias-keyed roster is relabeled into the query namespace
+    /// only while its pair is current. The cycle repeats: current
+    /// alias serves, a strictly newer durable pair supersedes it and
+    /// the same roster is a miss (single and batch), the native
+    /// roster behind a rejected alias still serves, adopting the
+    /// durable pair serves the alias roster under the new LID, and
+    /// the next supersession rejects it again.
     #[tokio::test]
     async fn server_aware_probe_resolves_both_namespaces() {
         let client = create_test_client().await;
@@ -10937,17 +10937,17 @@ mod tests {
     /// Fictitious identities for the DM memo tests.
     const DM_RECIPIENT_PN: &str = "5511999991001";
     const DM_RECIPIENT_LID: &str = "100000000001001";
-    const DM_OWN_PN: &str = "5511999992002";
+    pub(super) const DM_OWN_PN: &str = "5511999992002";
     const DM_OWN_LID: &str = "100000000002002";
     const DM_REPAIRED_OWN_PN: &str = "5511999993003";
 
-    fn dm_own_jid() -> Jid {
+    pub(super) fn dm_own_jid() -> Jid {
         let mut own = Jid::pn(DM_OWN_PN);
         own.device = 1;
         own
     }
 
-    fn dm_own_lid_jid() -> Jid {
+    pub(super) fn dm_own_lid_jid() -> Jid {
         let mut lid = Jid::lid(DM_OWN_LID);
         lid.device = 1;
         lid
@@ -10955,7 +10955,7 @@ mod tests {
 
     /// Device ids resolved for one user, sorted, so assertions read as the
     /// device set instead of a fan-out order that is deliberately unstable.
-    fn device_ids_of(devices: &[Jid], user: &str) -> Vec<u16> {
+    pub(super) fn device_ids_of(devices: &[Jid], user: &str) -> Vec<u16> {
         let mut ids: Vec<u16> = devices
             .iter()
             .filter(|jid| jid.user == user)
