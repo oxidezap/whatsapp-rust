@@ -1998,6 +1998,50 @@ async fn seed_reciprocal_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
 }
 
 #[tokio::test]
+async fn retired_paired_sender_cannot_admit_a_device_query() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("12025550127");
+    let lid = Jid::lid("100000000000127");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let revision = client.persistence_manager.account_revision();
+    let scope = client
+        .capture_paired_sender_scope(&lid, &phone, revision)
+        .unwrap();
+    assert!(scope.is_live(&client));
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000128"))))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(lid)))
+        .await;
+    assert_eq!(client.persistence_manager.account_revision(), revision);
+    let request = DeviceListSpec::new(vec![phone], client.generate_request_id());
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.execute_device_list_query(request, false, Some(&scope)),
+    )
+    .await
+    .expect("retirement stops the request without waiting for an IQ reply");
+    assert!(matches!(
+        outcome,
+        Err(IqError::ClientState(source))
+            if matches!(source.as_ref(), crate::client::ClientError::StaleConnectionGeneration)
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
 async fn supersession_matches_hosted_accounts_and_only_their_known_aliases() {
     let (client, _) = create_iq_test_client().await;
     let pn = Jid::pn("12025550127");

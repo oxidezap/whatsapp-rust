@@ -1786,12 +1786,23 @@ pub use wacore::iq::usync::{
     UsyncValidationError,
 };
 
-struct GroupSenderRoster {
+pub(crate) struct GroupSenderRoster {
     lid: Jid,
     phone: Jid,
+    revision: u64,
 }
 
 impl GroupSenderRoster {
+    pub(crate) fn matches_device(
+        &self,
+        device: &crate::store::Device,
+        group_sender_revision: u64,
+    ) -> bool {
+        group_sender_revision == self.revision
+            && device.pn.as_ref() == Some(&self.phone)
+            && device.lid.as_ref() == Some(&self.lid)
+    }
+
     fn contains_key(&self, user: &str) -> bool {
         user == self.phone.user.as_str() || user == self.lid.user.as_str()
     }
@@ -1822,19 +1833,8 @@ pub(crate) struct DeviceRefreshScope {
 impl DeviceRefreshScope {
     #[inline(never)]
     pub(crate) fn is_live(&self, client: &Client) -> bool {
-        if !std::ptr::eq(self.client.as_ptr(), client)
-            || self.connection_for(client).ensure_current().is_err()
-        {
-            return false;
-        }
-        if let Some(sender) = &self.group_sender {
-            let published = client.persistence_manager.lock_published_snapshot();
-            let device = published.device();
-            return published.account_revision() == self.account_revision
-                && device.pn.as_ref() == Some(&sender.phone)
-                && device.lid.as_ref() == Some(&sender.lid);
-        }
-        client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
+        std::ptr::eq(self.client.as_ptr(), client)
+            && self.connection_for(client).ensure_current().is_ok()
     }
 
     fn requires_flush_ack(&self) -> bool {
@@ -1865,14 +1865,17 @@ impl DeviceRefreshScope {
             generation: self.generation,
             socket: self.socket.clone(),
             shutdown: self.shutdown.clone(),
-            account_binding: self
-                .group_sender
-                .is_none()
-                .then(|| crate::client::AccountBinding {
+            account_binding: Some(match &self.group_sender {
+                Some(sender) => crate::client::AccountBinding::PairedSender {
+                    sender: sender.clone(),
+                    account_revision: self.account_revision,
+                },
+                None => crate::client::AccountBinding::PendingSync {
                     account: self.account.clone(),
                     epoch: self.epoch,
                     account_revision: self.account_revision,
-                }),
+                },
+            }),
         }
     }
 }
@@ -3148,6 +3151,16 @@ impl Client {
             .get()
             .ok_or_else(not_connected_error)?
             .clone();
+        let revision = {
+            let published = self.persistence_manager.lock_published_snapshot();
+            if published.account_revision() != account_revision
+                || published.device().pn.as_ref() != Some(phone)
+                || published.device().lid.as_ref() != Some(lid)
+            {
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
+            self.persistence_manager.group_sender_revision()
+        };
         let account = phone.to_non_ad();
         let epoch = self
             .pending_device_sync
@@ -3163,6 +3176,7 @@ impl Client {
             group_sender: Some(std::sync::Arc::new(GroupSenderRoster {
                 lid: lid.clone(),
                 phone: phone.clone(),
+                revision,
             })),
         })
     }
@@ -6110,8 +6124,8 @@ impl Client {
                     return false;
                 }
                 if let Some(sender) = sender {
-                    return snapshot.lid.as_ref() == Some(&sender.lid)
-                        && snapshot.pn.as_ref() == Some(&sender.phone);
+                    return sender
+                        .matches_device(&snapshot, persistence_manager.group_sender_revision());
                 }
                 crate::store::persistence_manager::effective_paired_identity(
                     snapshot.pn.as_ref(),

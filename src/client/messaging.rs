@@ -84,8 +84,7 @@ impl Client {
                 let epoch = admission
                     .account_binding
                     .as_ref()
-                    .expect("binding checked present")
-                    .epoch;
+                    .and_then(AccountBinding::pending_sync_epoch);
                 let enqueue = socket.enqueue_send_observed(plaintext, observer);
                 let retired = admission.wait_account_binding_retired();
                 futures::pin_mut!(enqueue, retired);
@@ -101,7 +100,7 @@ impl Client {
                     if admission.ensure_current().is_err() {
                         return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
                     }
-                    let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
+                    let mut admit = || {
                         let snapshot = self.persistence_manager.lock_published_snapshot();
                         if !admission.account_binding_matches(&snapshot) {
                             return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
@@ -110,8 +109,14 @@ impl Client {
                             .as_mut()
                             .poll(cx)
                             .map(|result| result.map_err(ClientError::from))
-                    });
-                    admitted.unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration)))
+                    };
+                    match epoch {
+                        Some(epoch) => self
+                            .pending_device_sync
+                            .admit_under_epoch(epoch, admit)
+                            .unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration))),
+                        None => admit(),
+                    }
                 })
                 .await?
             }
