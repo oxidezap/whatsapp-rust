@@ -2932,9 +2932,9 @@ impl Client {
         match resolved {
             Ok(mut devices) => {
                 if is_lid_mode {
-                    for device in &mut devices {
-                        *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
-                    }
+                    devices = self
+                        .phone_devices_into_current_group_lids(group_info, devices)
+                        .await;
                 }
                 if force_distribution {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);

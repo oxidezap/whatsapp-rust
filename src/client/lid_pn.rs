@@ -686,6 +686,7 @@ impl Client {
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
+                None,
                 guard,
             )
             .await
@@ -884,7 +885,7 @@ impl Client {
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.
-            let work = match self
+            let mut work = match self
                 .lid_pn_cache
                 .persisted_pair_state(phone_number, lid)
                 .await
@@ -923,9 +924,14 @@ impl Client {
                     };
                     self.lid_pn_cache.add_guarded(&entry, guard).await;
                     if work != MigrationWork::None {
-                        self.lid_pn_cache
-                            .set_migration_pending(phone_number, lid, true)
-                            .await;
+                        let current = self.lid_pn_cache.get_current_lid(phone_number).await;
+                        if current.as_deref() == Some(lid) {
+                            self.lid_pn_cache
+                                .set_migration_pending(phone_number, lid, true)
+                                .await;
+                        } else if work == MigrationWork::Full {
+                            work = MigrationWork::None;
+                        }
                     }
                     RecordOutcome::Written { entry, work }
                 }
@@ -957,6 +963,11 @@ impl Client {
                     .is_some_and(|(_, _, pending)| pending);
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
             self.lid_pn_cache.add_guarded(&entry, guard).await;
+            // A losing older write claims no pending marker or Full work:
+            // add_guarded may keep a newer PN entry, and the marker must
+            // match the pair that is actually current.
+            let current = self.lid_pn_cache.get_current_lid(phone_number);
+            let migration_owed = migration_owed && current.await.as_deref() == Some(lid);
             if migration_owed {
                 self.lid_pn_cache
                     .set_migration_pending(phone_number, lid, true)
@@ -1303,6 +1314,7 @@ impl Client {
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
+                adopted_at,
                 &guard,
             )
             .await
@@ -1392,6 +1404,7 @@ impl Client {
         entries: Vec<LidPnEntry>,
         migration_work: &[MigrationWork],
         cardinality: MappingCardinality,
+        adopted_at: Option<i64>,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
@@ -1403,11 +1416,14 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                // Historical rows keep their ordering below live ones.
-                updated_at: if entry.created_at == 0 || is_stale_source(entry.learning_source) {
-                    entry.created_at
-                } else {
-                    entry.created_at.max(self.runtime.wall_time_secs())
+                // Historical/adopted rows keep their timestamp exactly,
+                // not wall-inflated; fresher reaffirms keep freshness.
+                updated_at: match adopted_at {
+                    Some(at) if at == entry.created_at => at,
+                    _ if entry.created_at == 0 || is_stale_source(entry.learning_source) => {
+                        entry.created_at
+                    }
+                    _ => entry.created_at.max(self.runtime.wall_time_secs()),
                 },
                 learning_source: entry.learning_source.as_str().to_string(),
             })
@@ -3488,11 +3504,6 @@ mod tests {
             Some(lid)
         );
     }
-
-    /// A replacement LID inherits the old pair's unfinished
-    /// migration and, on durable adoption, the durable row's
-    /// timestamp instead of a fresh wall-clock stamp.
-    #[tokio::test]
 
     /// A failed batch persist leaves the pair cached but not durable. Retrying
     /// the same batch must retain its discovery migration instead of treating

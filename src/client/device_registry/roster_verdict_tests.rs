@@ -6,6 +6,7 @@ use super::tests::{
 use super::*;
 use crate::lid_pn_cache::LearningSource;
 
+#[tokio::test]
 async fn alias_roster_requires_current_pair_across_supersession_cycle() {
     use wacore::store::traits::LidPnMappingEntry;
     let client = create_test_client().await;
@@ -182,5 +183,94 @@ async fn dm_roster_relabel_requires_current_pair() {
         device_ids_of(resolved.devices(), new_lid),
         vec![0, 7],
         "adopted pair relabels the PN companions under the new LID"
+    );
+}
+
+/// Group fan-out for a LID participant the snapshot maps to a PN:
+/// the native PN roster relabels under the snapshot LID only while
+/// that pair is current. A durable row superseding it must not let
+/// either the group-map conversion or addressing normalization put
+/// the roster back under the old LID; once the new pair is adopted,
+/// normalization converts the PN roster under the new LID instead.
+#[tokio::test]
+async fn group_roster_relabel_requires_current_pair() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::store::traits::LidPnMappingEntry;
+    use wacore::types::message::AddressingMode;
+
+    let client = create_test_client().await;
+    let pn = "15550103183";
+    let old_lid = "100000000000183";
+    let new_lid = "100000000000184";
+    let own_lid = Jid::lid("100000000000185");
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            old_lid,
+            pn,
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+    setup_device_record(&client, pn, &[0, 7]).await;
+    setup_device_record(&client, &own_lid.user, &[0]).await;
+    let info = GroupRoutingInfo::with_lid_to_pn_map(
+        vec![own_lid.clone(), Jid::lid(old_lid)],
+        AddressingMode::Lid,
+        std::collections::HashMap::from([(old_lid.into(), Jid::pn(pn))]),
+    );
+    let resolve = || async {
+        client
+            .resolve_group_devices_uncached(
+                &info,
+                &own_lid,
+                crate::cache::Freshness::CachePreferred,
+            )
+            .await
+            .expect("group resolve")
+            .devices()
+            .to_vec()
+    };
+
+    assert_eq!(
+        device_ids_of(&resolve().await, old_lid),
+        vec![0, 7],
+        "current pair: PN roster relabels to the snapshot LID"
+    );
+
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: new_lid.into(),
+            phone_number: pn.into(),
+            created_at: 200,
+            updated_at: 200,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    let devices = resolve().await;
+    assert!(
+        devices
+            .iter()
+            .all(|device| device.user != old_lid && device.user != pn),
+        "superseded pair: roster must not ride under the old LID or PN, got {devices:?}"
+    );
+    assert_eq!(device_ids_of(&devices, &own_lid.user), vec![0]);
+
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            new_lid,
+            pn,
+            300,
+            LearningSource::Usync,
+        ))
+        .await;
+    assert_eq!(
+        device_ids_of(&resolve().await, new_lid),
+        vec![0, 7],
+        "adopted pair: normalization converts the PN roster to the new LID"
     );
 }

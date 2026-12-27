@@ -602,11 +602,9 @@ impl Client {
             ),
         };
         if is_lid_mode {
-            // WA Web expects LID addressing in SKDM <to> nodes for LID groups.
-            devices = devices
-                .into_iter()
-                .map(|d| group_info.phone_device_jid_into_lid(d))
-                .collect();
+            devices = self
+                .phone_devices_into_current_group_lids(group_info, devices)
+                .await;
         }
         let devices = self
             .normalize_group_devices_for_addressing_mode(devices, is_lid_mode)
@@ -624,8 +622,10 @@ impl Client {
     /// because the mismatch lives in the roster or the mapping cache, a
     /// metadata refresh alone never clears it: the same device is resolved
     /// again on every resend. The group-map conversion above handles pairs
-    /// the group query itself carried; this pass covers the rest through
-    /// the global LID↔PN cache, then drops what remains unconvertible.
+    /// the group query itself carried while they are current; this pass
+    /// covers the rest through the global LID↔PN cache, converting only
+    /// while the reciprocal pair is still current and dropping what
+    /// remains unconvertible, superseded reciprocal pairs included.
     ///
     /// A converted member also records its verified roster address as a
     /// frozen Signal address (the LID behind a PN wire device): carrying it
@@ -639,6 +639,9 @@ impl Client {
         devices: Vec<Jid>,
         is_lid_mode: bool,
     ) -> wacore::send::ResolvedGroupDevices {
+        let conversions = self
+            .current_addressing_conversions(&devices, is_lid_mode)
+            .await;
         let mut normalized = Vec::with_capacity(devices.len());
         let mut frozen: Vec<(Jid, Jid)> = Vec::new();
         let mut dropped = 0usize;
@@ -649,31 +652,19 @@ impl Client {
             // Signal address, and an already-matching device is its own.
             let wire = match (is_lid_mode, device.server) {
                 (true, server) if server.is_pn_family() => {
-                    match self.lid_pn_cache.reciprocal_lid(&device.user).await {
-                        Some(lid) => Some(
-                            Jid::lid(lid).with_device_hosting(device.device, device.is_hosted()),
-                        ),
-                        None => None,
-                    }
+                    conversions.get(&device.user).map(|lid| {
+                        Jid::lid(lid.clone()).with_device_hosting(device.device, device.is_hosted())
+                    })
                 }
-                (false, server) if server.is_lid_family() => {
-                    // A stale reverse row would convert this LID to a phone
-                    // number whose current LID is a different account. Only a
-                    // reciprocal pair converges, so anything else drops.
-                    match self
-                        .lid_pn_cache
-                        .reciprocal_phone_number(&device.user)
-                        .await
-                    {
-                        Some(pn) => {
-                            let converted =
-                                Jid::pn(pn).with_device_hosting(device.device, device.is_hosted());
-                            frozen.push((converted.clone(), device));
-                            Some(converted)
-                        }
-                        None => None,
+                (false, server) if server.is_lid_family() => match conversions.get(&device.user) {
+                    Some(pn) => {
+                        let converted = Jid::pn(pn.clone())
+                            .with_device_hosting(device.device, device.is_hosted());
+                        frozen.push((converted.clone(), device));
+                        Some(converted)
                     }
-                }
+                    None => None,
+                },
                 _ if device.server.is_lid_family() == is_lid_mode => Some(device),
                 _ => None,
             };

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Bounded overlap for pair-verdict batches.
+const VERDICT_BATCH: usize = 64;
+
 /// One registry roster candidate, classified by provenance. A roster
 /// stored under the query's own key is the account's by construction.
 /// A roster stored under the alias key is relabeled into the query's
@@ -120,19 +123,7 @@ impl Client {
                 _ => None,
             })
             .collect();
-        const VERDICT_BATCH: usize = 64;
-        let mut current: Vec<bool> = Vec::with_capacity(alias_pairs.len());
-        for batch in alias_pairs.chunks(VERDICT_BATCH) {
-            let verdicts =
-                futures::future::join_all(batch.iter().map(|(pn, lid)| self.pair_verdict(pn, lid)))
-                    .await;
-            current.extend(
-                verdicts
-                    .into_iter()
-                    .map(|verdict| verdict == crate::client::PairVerdict::Current),
-            );
-        }
-        let mut current = current.into_iter();
+        let mut current = self.current_pairs(&alias_pairs).await.into_iter();
         candidates
             .into_iter()
             .map(|candidate| match candidate {
@@ -149,6 +140,127 @@ impl Client {
                 }
             })
             .collect()
+    }
+
+    /// Whether each PN/LID pair is still current, verdicts overlapped
+    /// in bounded batches: a group-scale caller must not serialize
+    /// one durable precedence read per member.
+    async fn current_pairs(&self, pairs: &[(&str, &str)]) -> Vec<bool> {
+        let mut current = Vec::with_capacity(pairs.len());
+        for batch in pairs.chunks(VERDICT_BATCH) {
+            let verdicts =
+                futures::future::join_all(batch.iter().map(|(pn, lid)| self.pair_verdict(pn, lid)))
+                    .await;
+            current.extend(
+                verdicts
+                    .into_iter()
+                    .map(|verdict| verdict == crate::client::PairVerdict::Current),
+            );
+        }
+        current
+    }
+
+    /// Relabel native PN devices to the LID the group snapshot maps
+    /// them to, but only while that pair is still current: the
+    /// snapshot can carry a superseded LID, and relabeling the PN
+    /// roster under it puts the account's devices on the wire under
+    /// the rejected identity. A rejected pair keeps its PN devices,
+    /// so addressing-mode normalization can still convert them
+    /// through the current mapping or drop them. One verdict per
+    /// distinct user; devices the group map cannot convert pay none.
+    pub(crate) async fn phone_devices_into_current_group_lids(
+        &self,
+        group_info: &wacore::client::context::GroupRoutingInfo,
+        mut devices: Vec<Jid>,
+    ) -> Vec<Jid> {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        let mut pair_index: HashMap<&str, usize> = HashMap::new();
+        for device in &devices {
+            if device.is_pn()
+                && !pair_index.contains_key(device.user.as_str())
+                && let Some(lid) = group_info.lid_user_for_phone_user(&device.user)
+                && let Some(pn) = group_info.phone_jid_for_lid_user(lid)
+                && pn.user == device.user
+            {
+                pair_index.insert(pn.user.as_str(), pairs.len());
+                pairs.push((pn.user.as_str(), lid.as_str()));
+            }
+        }
+        if pairs.is_empty() {
+            return devices;
+        }
+        let current = self.current_pairs(&pairs).await;
+        for device in &mut devices {
+            if device.is_pn()
+                && pair_index
+                    .get(device.user.as_str())
+                    .is_some_and(|index| current[*index])
+            {
+                *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
+            }
+        }
+        devices
+    }
+
+    /// Reciprocal addressing conversions for devices resolved in the
+    /// wrong namespace for the group's mode, keyed by device user:
+    /// the counterpart user only while that pair is still current. A
+    /// reciprocal cache pair a durable row has superseded must not
+    /// convert, or normalization re-derives the superseded identity
+    /// the roster and group-map gates just rejected. Reciprocal
+    /// lookups and verdicts overlap in bounded batches, once per
+    /// distinct user; devices already in the mode's namespace (the
+    /// steady state) pay neither.
+    pub(super) async fn current_addressing_conversions(
+        &self,
+        devices: &[Jid],
+        is_lid_mode: bool,
+    ) -> HashMap<wacore_binary::CompactString, wacore_binary::CompactString> {
+        let mut users: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for device in devices {
+            let mismatched = if is_lid_mode {
+                device.server.is_pn_family()
+            } else {
+                device.server.is_lid_family()
+            };
+            if mismatched && seen.insert(device.user.as_str()) {
+                users.push(device.user.as_str());
+            }
+        }
+        let mut conversions = HashMap::new();
+        for batch in users.chunks(VERDICT_BATCH) {
+            let counterparts = futures::future::join_all(batch.iter().map(|user| async {
+                if is_lid_mode {
+                    self.lid_pn_cache.reciprocal_lid(user).await
+                } else {
+                    self.lid_pn_cache.reciprocal_phone_number(user).await
+                }
+            }))
+            .await;
+            let pairs: Vec<(&str, &str)> = batch
+                .iter()
+                .zip(&counterparts)
+                .filter_map(|(user, counterpart)| {
+                    counterpart.as_ref().map(|counterpart| {
+                        if is_lid_mode {
+                            (*user, counterpart.as_str())
+                        } else {
+                            (counterpart.as_str(), *user)
+                        }
+                    })
+                })
+                .collect();
+            let mut current = self.current_pairs(&pairs).await.into_iter();
+            for (user, counterpart) in batch.iter().zip(counterparts) {
+                if let Some(counterpart) = counterpart
+                    && current.next().unwrap_or(false)
+                {
+                    conversions.insert((*user).into(), counterpart);
+                }
+            }
+        }
+        conversions
     }
 
     /// Look up device JIDs from the device registry (cache + DB) for a single user.

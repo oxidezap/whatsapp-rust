@@ -4,6 +4,15 @@ use super::tests::signed_key_index_bytes;
 use super::*;
 use crate::test_utils::create_test_client;
 
+/// A historical LID still pointing at a phone whose forward entry
+/// names another LID is a contradiction staging must prove
+/// against, in strict and group modes alike: a hosted row for it
+/// carrying a different key is rejected without touching the old
+/// account's anchor, a remap over it with only the old phone's
+/// identity stored is not saved, and the same remap with
+/// same-account identity proof is. A legitimate hosted sibling
+/// of the current pair stays accepted.
+#[tokio::test]
 async fn staged_historical_lid_contradiction_requires_same_account_proof() {
     use wacore::libsignal::protocol::KeyPair;
     use wacore::usync::{UserDeviceList, UsyncDevice, UsyncLidMapping};

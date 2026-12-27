@@ -4472,18 +4472,24 @@ impl Client {
                     current.insert(user.clone(), alias.clone());
                 } else {
                     let plain = wacore::types::jid::adv_account_jid(&user);
-                    // A hosted sibling's alias points back at the
-                    // plain account, or this response proposes that
-                    // pair; a plain user's one-way edge is likewise
-                    // completed by proposing it while no competing
-                    // partner exists. Anything else is a contradiction
-                    // to prove against, not an edge to forget.
+                    // A hosted sibling is exempt only while the reverse
+                    // entry agrees or is missing with that pair proposed;
+                    // a reverse naming a different partner makes even the
+                    // hosted row contradictory. Proposing a plain user's
+                    // one-way edge completes it; a missing reverse with
+                    // no proposed mapping touching either endpoint is
+                    // eviction, not contradiction.
                     let hosted_sibling = plain != user
                         && (reverse.as_ref() == Some(&plain)
-                            || staged_mapping(&proposed, &plain) == Some(&alias));
+                            || (reverse.is_none()
+                                && staged_mapping(&proposed, &plain) == Some(&alias)));
                     let proposed_pair =
                         reverse.is_none() && staged_mapping(&proposed, &user) == Some(&alias);
-                    if !hosted_sibling && !proposed_pair {
+                    let evicted_reverse = reverse.is_none()
+                        && staged_mapping(&proposed, &user).is_none()
+                        && staged_mapping(&proposed, &alias).is_none()
+                        && staged_mapping(&proposed, &plain).is_none();
+                    if !hosted_sibling && !proposed_pair && !evicted_reverse {
                         if let Some(partner) = &reverse {
                             accounts.track(partner);
                         }
@@ -4508,28 +4514,31 @@ impl Client {
                 continue;
             }
             let mut anchor = None;
-            // A contradictory old alias is an identity anchor for the
-            // remap even though it is not ownership: the old phone's
-            // stored key must be compared, not skipped, when only it
-            // has one.
-            let old_aliases: Vec<&Jid> = contradictory
+            // Each account contributes its canonical key only (LID slot
+            // wins; a stale PN key is fallback, never an independent
+            // constraint), including a contradictory old alias.
+            let canonical = |user: &Jid, partner: Option<&Jid>| {
+                account_identity::lid_slot_first(
+                    user,
+                    staged_identity(&accounts, user),
+                    partner.and_then(|partner| staged_identity(&accounts, partner)),
+                )
+            };
+            let old_keys: Vec<_> = contradictory
                 .iter()
                 .filter(|(user, _, _)| user == &pn || user == &lid)
-                .flat_map(|(_, alias, partner)| std::iter::once(alias).chain(partner.iter()))
+                .map(|(_, alias, partner)| canonical(alias, partner.as_ref()))
                 .collect();
-            for address in [&pn, &lid]
-                .into_iter()
-                .chain(staged_mapping(&current, &pn))
-                .chain(staged_mapping(&current, &lid))
-                .chain(old_aliases)
-            {
-                if let Some(key) = staged_identity(&accounts, address) {
-                    if anchor.is_some_and(|anchor| anchor != key) {
-                        accounts.reject(&pn);
-                        accounts.reject(&lid);
-                    }
-                    anchor = Some(key);
+            let endpoint_keys = [
+                canonical(&pn, staged_mapping(&current, &pn)),
+                canonical(&lid, staged_mapping(&current, &lid)),
+            ];
+            for key in endpoint_keys.into_iter().chain(old_keys).flatten() {
+                if anchor.is_some_and(|anchor| anchor != key) {
+                    accounts.reject(&pn);
+                    accounts.reject(&lid);
                 }
+                anchor = Some(key);
             }
         }
         // `device_list_account_identity` over the staged rows: the LID key wins
@@ -14432,16 +14441,6 @@ mod tests {
             }
         }
     }
-
-    /// A historical LID still pointing at a phone whose forward entry
-    /// names another LID is a contradiction staging must prove
-    /// against, in strict and group modes alike: a hosted row for it
-    /// carrying a different key is rejected without touching the old
-    /// account's anchor, a remap over it with only the old phone's
-    /// identity stored is not saved, and the same remap with
-    /// same-account identity proof is. A legitimate hosted sibling
-    /// of the current pair stays accepted.
-    #[tokio::test]
 
     /// Cold hosted resolution needs no primary prekey query or recovery IQ.
     #[tokio::test]
