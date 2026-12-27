@@ -275,6 +275,13 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+    /// Persist LID/PN observations from validated contact SETs before advancing the cursor.
+    async fn persist_contact_lid_pn_mappings(
+        &self,
+        _mappings: Vec<(String, String)>,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
 
     /// Persist validated `wasa_root_secret` mutations before advancing the collection cursor.
     /// The default preserves compatibility with adapters that ignore WASA root secrets.
@@ -1317,14 +1324,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
                 .await?;
         }
-        let mappings: Vec<_> = mutations
-            .iter()
-            .filter_map(|m| contact_mapping::observed_pair(collection, m))
-            .map(|(lid, pn)| (lid.user.to_string(), pn.user.to_string()))
-            .collect();
-        if !mappings.is_empty() {
-            persistence.persist_lid_pn_mappings(mappings).await?;
-        }
+        contact_mapping::persist(persistence, collection, mutations).await?;
         let directory = if collection == WAPatchName::Regular.as_str()
             && (replace
                 || mutations.iter().any(|m| {

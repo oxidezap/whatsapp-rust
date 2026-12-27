@@ -36,6 +36,17 @@ impl Drop for PhoneWitness {
 }
 
 impl PhoneWitnesses {
+    pub(super) fn names_different_phone(&self, lid: &str, phone: &str) -> bool {
+        let current = self.0.get().and_then(|index| {
+            index
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(lid)
+                .and_then(Weak::upgrade)
+        });
+        current.is_some_and(|entry| entry.is_current() && entry.phone.as_ref() != phone)
+    }
+
     pub(super) fn observe(&self, lid: &Arc<str>, phone: &Arc<str>) -> Option<Arc<PhoneWitness>> {
         let index = self.0.get_or_init(Arc::default);
         let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());

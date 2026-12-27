@@ -6,6 +6,7 @@ pub(crate) mod prefetch_bench;
 #[cfg(test)]
 mod guarded_labels_tests;
 
+mod contact_mapping;
 mod key_wait;
 
 use super::*;
@@ -582,18 +583,14 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         mappings: Vec<(String, String)>,
     ) -> wacore::store::error::Result<()> {
-        let client = self.client.upgrade().ok_or_else(|| {
-            wacore::store::error::StoreError::Io(std::io::Error::other(
-                "app-state client dropped before mapping persistence",
-            ))
-        })?;
-        client
-            .add_lid_pn_mappings(mappings, crate::lid_pn_cache::LearningSource::Other)
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                wacore::store::error::StoreError::Io(std::io::Error::other(error.to_string()))
-            })
+        self.persist_observed_lid_pn_mappings(mappings).await
+    }
+
+    async fn persist_contact_lid_pn_mappings(
+        &self,
+        mappings: Vec<(String, String)>,
+    ) -> wacore::store::error::Result<()> {
+        self.persist_observed_lid_pn_mappings(mappings).await
     }
 
     async fn persist_wasa_root_secrets(

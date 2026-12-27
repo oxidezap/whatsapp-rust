@@ -96,11 +96,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             match cache.revalidate_picture_phone_hint(hint, phone).await {
                 Ok(true) => {}
                 Ok(false) => candidate = None,
-                Err(_) => {
-                    result = Err(wacore::store::error::StoreError::Io(std::io::Error::other(
-                        "contact alias cache read failed",
-                    )))
-                }
+                Err(error) => result = Err(picture_alias_cache_error(error)),
             }
         }
         if cache.mutation_generation() == generation
@@ -140,6 +136,12 @@ enum DurableHashMatch {
     Ambiguous,
 }
 
+fn picture_alias_cache_error(
+    _: crate::cache_store::CacheError,
+) -> wacore::store::error::StoreError {
+    wacore::store::error::StoreError::Io(std::io::Error::other("contact alias cache read failed"))
+}
+
 async fn read_durable_picture_target(
     client: &Client,
     hash: [u8; 3],
@@ -159,11 +161,15 @@ async fn read_durable_picture_target(
     }
     // Several durable LID rows can name one phone. Use the backend's current
     // reverse owner rather than the unspecified order of the warm-up rows.
-    let phone_lid = if let Some(phone) = &phone {
-        backend
-            .get_pn_mapping(phone)
-            .await?
-            .map(|mapping| mapping.lid)
+    let phone_lid = if let Some(phone) = &phone
+        && let Some(mapping) = backend.get_pn_mapping(phone).await?
+        && !client
+            .lid_pn_cache
+            .picture_phone_retired(&mapping.lid, phone)
+            .await
+            .map_err(picture_alias_cache_error)?
+    {
+        Some(mapping.lid)
     } else {
         None
     };
@@ -214,18 +220,6 @@ mod tests {
                 LearningSource::Usync,
             ))
             .await;
-        client
-            .persistence_manager
-            .backend()
-            .put_lid_mapping(&LidPnMappingEntry {
-                lid: lid.into(),
-                phone_number: new.into(),
-                created_at: 2,
-                updated_at: 2,
-                learning_source: "usync".into(),
-            })
-            .await
-            .unwrap();
         let shutdown = client.connection_shutdown_signal();
         let scope = NotificationScope::new(
             client.connection_generation.load(Ordering::Acquire),
@@ -235,10 +229,29 @@ mod tests {
             cache.picture_hash_match(hash).await,
             PictureHashMatch::Missing
         ));
-        assert_eq!(
-            resolve_durable_picture_target(&client, scope, hash).await,
-            Ok(None)
-        );
+        for (phone, timestamp) in [(old, 1), (new, 2)] {
+            client
+                .persistence_manager
+                .backend()
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: phone.into(),
+                    created_at: timestamp,
+                    updated_at: timestamp,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                resolve_durable_picture_target(&client, scope, hash).await,
+                Ok(None)
+            );
+            cache.evict_reverse_for_tests(lid).await;
+            assert_eq!(
+                resolve_durable_picture_target(&client, scope, hash).await,
+                Ok(None)
+            );
+        }
     }
 
     #[tokio::test]

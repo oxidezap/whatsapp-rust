@@ -219,6 +219,16 @@ impl Drop for DurableMappingWrite<'_> {
 }
 
 impl LidPnCache {
+    pub(crate) async fn picture_phone_retired(&self, lid: &str, phone: &str) -> CacheResult<bool> {
+        if let Some(reverse) = self.lid_to_entry.get_checked(lid).await? {
+            return Ok(reverse.phone_number.as_ref() != phone);
+        }
+        Ok(!self.has_custom_store()
+            && self
+                .contact_phone_witnesses
+                .names_different_phone(lid, phone))
+    }
+
     /// Keep a phone observation alive with its hash entry, independently of
     /// eviction of either mapping direction.
     pub(crate) async fn revalidate_picture_phone_hint(
