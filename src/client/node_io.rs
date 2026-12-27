@@ -4463,7 +4463,7 @@ mod tests {
                 .persistence_manager
                 .backend()
                 .set_sync_key(
-                    &[0, 0, 0, 0, 0, 1],
+                    &crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
                     crate::store::traits::AppStateSyncKey {
                         key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
                         fingerprint: crate::AppStateKeyFingerprint::from_vec(
@@ -4551,7 +4551,7 @@ mod tests {
     #[tokio::test]
     async fn primary_with_a_durable_key_becomes_ready_without_companion_bootstrap() {
         let client = primary_startup_client().await;
-        let key_id = [0, 0, 0, 0, 0, 1];
+        let key_id = crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]);
         let mut fingerprint = waproto::whatsapp::message::AppStateSyncKeyFingerprint::default();
         fingerprint.raw_id = Some(7);
         fingerprint.current_index = Some(0);

@@ -1388,7 +1388,7 @@ where
     use wacore::appstate::{decode_record, expand_app_state_keys};
 
     let (client, transport) = crate::test_utils::create_iq_test_client().await;
-    let key_id = b"capture-key".to_vec();
+    let key_id = crate::AppStateKeyId::from_vec(b"capture-key".to_vec());
     let backend = client.persistence_manager.backend();
     backend
         .set_sync_key(

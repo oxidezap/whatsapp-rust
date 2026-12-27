@@ -8436,10 +8436,8 @@ mod tests {
                         .public_key_bytes()
                         .to_vec(),
                 );
-                *bytes = wacore::types::byte_roles::SignedKeyIndexBytes::from_vec(
-                    crate::SignedKeyIndexBytes::from_vec(
-                        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
-                    ),
+                *bytes = crate::SignedKeyIndexBytes::from_vec(
+                    waproto::codec::adv_signed_key_index_list_to_vec(&signed),
                 );
             }
         }

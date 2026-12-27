@@ -3658,12 +3658,15 @@ mod tests {
         .unwrap();
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
         let stale = InMemoryBackend::new();
-        stale.put_identity("15551234567", [3; 32]).await.unwrap();
+        stale
+            .put_identity("15551234567", IdentityKeyBytes::from_bytes([3; 32]))
+            .await
+            .unwrap();
         assert!(stale.initialize_mobile_device(&device).await.is_err());
         assert!(stale.load().await.unwrap().is_none());
         assert_eq!(
             stale.load_identity("15551234567").await.unwrap(),
-            Some([3; 32])
+            Some(IdentityKeyBytes::from_bytes([3; 32]))
         );
         let fresh = InMemoryBackend::new();
         fresh.initialize_mobile_device(&device).await.unwrap();
@@ -4794,9 +4797,12 @@ mod tests {
 
         // Non-zero device is keyed `user:dev@server`; identity-only also counts.
         let dev = InMemoryBackend::new();
-        dev.put_identity("5511999990000:5@s.whatsapp.net", [7u8; 32])
-            .await
-            .unwrap();
+        dev.put_identity(
+            "5511999990000:5@s.whatsapp.net",
+            IdentityKeyBytes::from_bytes([7u8; 32]),
+        )
+        .await
+        .unwrap();
         assert!(dev.has_signal_state_for_user(user).await.unwrap());
     }
 

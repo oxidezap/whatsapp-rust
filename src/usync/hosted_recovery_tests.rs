@@ -279,10 +279,8 @@ impl Rotation {
                     UsyncDevice::new(99, Some(1)).with_hosting(true),
                 ],
                 phash: None,
-                key_index_bytes: Some(wacore::types::byte_roles::SignedKeyIndexBytes::from_vec(
-                    crate::SignedKeyIndexBytes::from_vec(
-                        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
-                    ),
+                key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
+                    waproto::codec::adv_signed_key_index_list_to_vec(&signed),
                 )),
             }],
             lid_mappings: vec![],

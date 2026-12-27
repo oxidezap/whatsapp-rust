@@ -364,8 +364,6 @@ pub(crate) fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldIn
 /// `#[content(bytes)]`: the node's own byte content.
 pub(crate) struct ContentFieldInfo {
     pub(crate) field_ident: syn::Ident,
-    /// Inner `ProtocolBytes` type of the `Option<T>` field.
-    pub(crate) field_ty: syn::Type,
 }
 
 pub(crate) fn extract_content_info(
@@ -393,11 +391,7 @@ pub(crate) fn extract_content_info(
                 "#[content(...)] requires `bytes`",
             ));
         }
-        let field_ty = inner_generic_type(&field.ty).unwrap_or_else(|| field.ty.clone());
-        return Ok(Some(ContentFieldInfo {
-            field_ident,
-            field_ty,
-        }));
+        return Ok(Some(ContentFieldInfo { field_ident }));
     }
     Ok(None)
 }

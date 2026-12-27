@@ -380,7 +380,7 @@ mod tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"profile-key",
+                &crate::AppStateKeyId::from_vec(b"profile-key".to_vec()),
                 crate::store::traits::AppStateSyncKey {
                     key_data: vec![5u8; 32],
                     ..Default::default()

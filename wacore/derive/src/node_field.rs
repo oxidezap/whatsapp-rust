@@ -738,7 +738,6 @@ pub(crate) fn child_parser(
             be_width,
             optional,
             len,
-            field_ty,
         } => match (be_width, optional, len) {
             (Some(width), _, _) => quote! {
                 ::wacore::protocol::derive_support::required_child_be_u32(node, #child_name, #width)#map
@@ -746,22 +745,35 @@ pub(crate) fn child_parser(
             (None, true, Some(len)) => quote! {
                 ::wacore::protocol::derive_support::optional_child_bytes_len(
                     node, #child_name, #len,
-                )#map
-                .map(|bytes| {
-                    ::wacore::protocol::derive_support::convert_protocol_bytes::<#field_ty>(
-                        bytes, #child_name,
-                    )
-                })
-                .transpose()#map
+                )#map.map(|bytes| {
+                    ::core::convert::TryFrom::try_from(bytes).map_err(|_| {
+                        <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                            #tag,
+                            ::wacore::protocol::ProtocolNodeError::InvalidLength {
+                                tag: #child_name,
+                                expected: #len,
+                                actual: #len,
+                            },
+                        )
+                    })
+                }).transpose()?
             },
             (None, true, None) => quote! {
                 ::wacore::protocol::derive_support::optional_child_bytes(node, #child_name)#map
-                .map(|bytes| {
-                    ::wacore::protocol::derive_support::convert_protocol_bytes::<#field_ty>(
-                        bytes, #child_name,
-                    )
-                })
-                .transpose()#map
+                    .map(|bytes| {
+                        let actual = bytes.len();
+                        ::core::convert::TryFrom::try_from(bytes).map_err(|_| {
+                            <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                                #tag,
+                                ::wacore::protocol::ProtocolNodeError::InvalidLength {
+                                    tag: #child_name,
+                                    expected: actual,
+                                    actual,
+                                },
+                            )
+                        })
+                    })
+                    .transpose()?
             },
             (None, false, Some(len)) => quote! {
                 {
@@ -778,16 +790,35 @@ pub(crate) fn child_parser(
                             },
                         ));
                     }
-                    ::wacore::protocol::derive_support::convert_protocol_bytes::<#field_ty>(
-                        bytes, #child_name,
-                    )#map
+                    ::core::convert::TryFrom::try_from(bytes).map_err(|_| {
+                        <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                            #tag,
+                            ::wacore::protocol::ProtocolNodeError::InvalidLength {
+                                tag: #child_name,
+                                expected: #len,
+                                actual: #len,
+                            },
+                        )
+                    })?
                 }
             },
             (None, false, None) => quote! {
-                ::wacore::protocol::derive_support::convert_protocol_bytes::<#field_ty>(
-                    ::wacore::protocol::derive_support::required_child_bytes(node, #child_name)#map,
-                    #child_name,
-                )#map
+                {
+                    let bytes = ::wacore::protocol::derive_support::required_child_bytes(
+                        node, #child_name,
+                    )#map;
+                    let actual = bytes.len();
+                    ::core::convert::TryFrom::try_from(bytes).map_err(|_| {
+                        <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                            #tag,
+                            ::wacore::protocol::ProtocolNodeError::InvalidLength {
+                                tag: #child_name,
+                                expected: actual,
+                                actual,
+                            },
+                        )
+                    })?
+                }
             },
         },
         ChildKind::DynamicTags => quote! {

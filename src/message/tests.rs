@@ -13612,7 +13612,7 @@ async fn app_state_sync_key_share_honored_only_from_self() {
     let client = crate::test_utils::create_test_client().await;
     ensure_bob_paired(&client).await;
 
-    let key_id = vec![1u8, 2, 3, 4, 5, 6];
+    let key_id = crate::AppStateKeyId::from_vec(vec![1u8, 2, 3, 4, 5, 6]);
     let share = {
         let mut proto_ = wa::Message::default();
         proto_.protocol_message = waproto::protobuf::MessageField::some({
@@ -13853,9 +13853,9 @@ async fn app_state_sync_key_request_preserves_known_and_orphan_ids() {
 
     let client = crate::test_utils::create_test_client().await;
     let backend = client.persistence_manager.backend();
-    let known_id = vec![1, 2, 3, 4, 5, 6];
+    let known_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4, 5, 6]);
     let orphan_id = vec![6, 5, 4, 3, 2, 1];
-    let corrupt_id = vec![9, 8, 7, 6, 5, 4];
+    let corrupt_id = crate::AppStateKeyId::from_vec(vec![9, 8, 7, 6, 5, 4]);
     let fingerprint = {
         let mut proto = wa::message::AppStateSyncKeyFingerprint::default();
         proto.raw_id = Some(7);
@@ -13975,7 +13975,7 @@ async fn app_state_key_share_waits_outside_the_offline_message_lane() {
     let _ = client.inbound_commit_batch.reset();
     client.swap_message_semaphore(1);
     assert!(client.inbound_commit_batch.is_active());
-    let requested_key_id = vec![1, 2, 3, 4];
+    let requested_key_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4]);
     let request = {
         let mut proto_ = wa::Message::default();
         proto_.protocol_message = waproto::protobuf::MessageField::some({

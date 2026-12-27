@@ -549,7 +549,7 @@ pub(crate) mod tests {
         } else {
             processor
         };
-        let key_id = b"status_privacy_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"status_privacy_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
@@ -665,7 +665,7 @@ pub(crate) mod tests {
         } else {
             processor
         };
-        let key_id = b"pn_for_lid_chat_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"pn_for_lid_chat_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
@@ -873,7 +873,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(backend.clone());
-        let key_id = b"partial_status_privacy_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"partial_status_privacy_key".to_vec());
         let master_key = [23u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
@@ -1317,7 +1317,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn status_privacy_recovery_replays_after_a_failed_save() {
         let backend = Arc::new(MockBackend::default());
-        let key_id = b"status_recovery_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"status_recovery_key".to_vec());
         backend
             .set_sync_key(
                 &key_id,
@@ -1414,7 +1414,7 @@ pub(crate) mod tests {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let key_id = b"test_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
@@ -1592,7 +1592,7 @@ pub(crate) mod tests {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let key_id = b"test_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
@@ -1607,7 +1607,7 @@ pub(crate) mod tests {
             .unwrap();
 
         // A second key, so the test can also pin what "the same index" means.
-        let other_key_id = b"another_key_id".to_vec();
+        let other_key_id = crate::AppStateKeyId::from_vec(b"another_key_id".to_vec());
         let other_master_key = [9u8; 32];
         let other_keys = expand_app_state_keys(&other_master_key);
         backend
@@ -1723,7 +1723,7 @@ pub(crate) mod tests {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let key_id = b"test_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         backend
             .set_sync_key(
@@ -2020,7 +2020,7 @@ pub(crate) mod tests {
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let collection_name = WAPatchName::Regular;
         let index_mac = vec![1; 32];
-        let key_id_bytes = b"test_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"test_key_id".to_vec());
         let master_key = [7u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -2179,7 +2179,7 @@ pub(crate) mod tests {
 
         let mut patches = Vec::with_capacity(KEYS);
         for i in 0..KEYS {
-            let key_id = format!("key-{i:02}").into_bytes();
+            let key_id = crate::AppStateKeyId::from_vec(format!("key-{i:02}").into_bytes());
             let master_key = [i as u8; 32];
             backend
                 .set_sync_key(
@@ -2257,7 +2257,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let collection_name = WAPatchName::Regular;
-        let key_id_bytes = b"snap_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"snap_key_id".to_vec());
         let master_key = [9u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -2353,7 +2353,7 @@ pub(crate) mod tests {
     async fn process_patch_list_returns_snapshot_and_patches_to_caller() {
         let (backend, processor, mut patch_list, _) = snapshot_resync_scenario().await;
 
-        let key_id_bytes = b"snap_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"snap_key_id".to_vec());
         let master_key = [9u8; 32];
         let keys = expand_app_state_keys(&master_key);
         let plaintext = {
@@ -2467,7 +2467,7 @@ pub(crate) mod tests {
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let collection_name = WAPatchName::Regular;
         let index_mac = vec![4; 32];
-        let key_id_bytes = b"patch_key_id".to_vec();
+        let key_id_bytes = crate::AppStateKeyId::from_vec(b"patch_key_id".to_vec());
         let master_key = [11u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -2908,7 +2908,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
                 .with_mutation_persistence(calls.clone());
-        let key_id = b"delivery_key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"delivery_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
         backend
@@ -3232,7 +3232,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let name = WAPatchName::RegularLow;
-        let key_id = b"diverged_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"diverged_key_id".to_vec());
         let master_key = [3u8; 32];
         let keys = expand_app_state_keys(&master_key);
 
@@ -3337,7 +3337,7 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
         let name = WAPatchName::RegularLow;
-        let key_id = b"trailing_key_id".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"trailing_key_id".to_vec());
         let master_key = [4u8; 32];
         let keys = expand_app_state_keys(&master_key);
 

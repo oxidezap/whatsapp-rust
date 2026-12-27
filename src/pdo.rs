@@ -5694,9 +5694,9 @@ mod tests {
             let backend = client.persistence_manager.backend();
             backend
                 .set_sync_key(
-                    RECOVERY_KEY_ID,
+                    &crate::AppStateKeyId::from_vec(RECOVERY_KEY_ID.to_vec()),
                     wacore::store::traits::AppStateSyncKey {
-                        key_data: RECOVERY_KEY.to_vec(),
+                        key_data: crate::AppStateKeyData::from_vec(RECOVERY_KEY.to_vec()),
                         ..Default::default()
                     },
                 )

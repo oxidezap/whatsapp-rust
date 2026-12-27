@@ -5504,7 +5504,12 @@ mod tests {
                 .with_device(0)
                 .to_protocol_address();
             // Durable only: the migration must reach the backend read.
-            raw.put_identity(source.as_str(), [7; 32]).await.unwrap();
+            raw.put_identity(
+                source.as_str(),
+                crate::IdentityKeyBytes::from_bytes([7; 32]),
+            )
+            .await
+            .unwrap();
             // Warm the other family's absent slots while reads succeed,
             // so the armed failure is the only skip in the failing
             // family and cannot hide behind the other family's counts.
@@ -5544,7 +5549,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 raw.load_identity(source.as_str()).await.unwrap(),
-                Some([7; 32]),
+                Some(crate::IdentityKeyBytes::from_bytes([7; 32])),
                 "the PN identity must stay put"
             );
             assert_eq!(raw.load_identity(destination.as_str()).await.unwrap(), None);
@@ -5564,7 +5569,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 raw.load_identity(destination.as_str()).await.unwrap(),
-                Some([7; 32]),
+                Some(crate::IdentityKeyBytes::from_bytes([7; 32])),
                 "the retry moves the identity"
             );
             assert_eq!(raw.load_identity(source.as_str()).await.unwrap(), None);
@@ -6552,7 +6557,7 @@ mod tests {
         assert_eq!(backend.load_identity(pn_addr.as_str()).await.unwrap(), None);
         assert_eq!(
             backend.load_identity(lid_addr.as_str()).await.unwrap(),
-            Some([8; 32]),
+            Some(crate::IdentityKeyBytes::from_bytes([8; 32])),
             "the destination identity must win and the cleanup must be durable"
         );
     }

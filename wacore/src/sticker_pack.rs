@@ -294,25 +294,23 @@ pub fn sticker_pack_data_url(pack_id: &str, locale: &str) -> String {
     format!("{STICKER_CDN_BASE}?lottie=1&cat=sticker_pack_data&id={pack_id}&lg={locale}")
 }
 
-/// Base64-standard JSON string into bytes; absent/empty becomes `None`.
-/// The CDN encodes `media-key`/`file-hash`/`enc-file-hash` as base64 strings
-/// (matching Go's `[]byte` JSON unmarshalling in whatsmeow).
-fn de_b64_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: TryFrom<Vec<u8>>,
-    T::Error: std::fmt::Display,
-{
+/// Decode one base64 media field. Absent/empty is `Absent`; present but
+/// undecodable or the wrong length is `Malformed`, so one bad sticker does
+/// not block the pack and is not silently treated as absent metadata.
+enum B64Media<T> {
+    Absent,
+    Malformed,
+    Present(T),
+}
+
+fn decode_b64_media<T: TryFrom<Vec<u8>>>(raw: Option<String>) -> B64Media<T> {
     use base64::engine::{Engine, general_purpose::STANDARD};
-    let raw = Option::<String>::deserialize(d)?;
     match raw {
-        Some(s) if !s.is_empty() => STANDARD
-            .decode(s)
-            .map_err(serde::de::Error::custom)?
-            .try_into()
-            .map(Some)
-            .map_err(serde::de::Error::custom),
-        _ => Ok(None),
+        Some(s) if !s.is_empty() => match STANDARD.decode(s).ok().and_then(|b| b.try_into().ok()) {
+            Some(value) => B64Media::Present(value),
+            None => B64Media::Malformed,
+        },
+        _ => B64Media::Absent,
     }
 }
 
@@ -320,30 +318,83 @@ where
 ///
 /// Implements [`Downloadable`] (as a `Sticker`) so each entry can be fetched
 /// directly. Unknown JSON fields are ignored.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct StickerPackItem {
-    #[serde(default, rename = "media-key", deserialize_with = "de_b64_opt")]
     pub media_key: Option<MediaKey>,
-    #[serde(default, rename = "file-hash", deserialize_with = "de_b64_opt")]
     pub file_hash: Option<FileSha256>,
-    #[serde(default, rename = "enc-file-hash", deserialize_with = "de_b64_opt")]
     pub enc_file_hash: Option<FileEncSha256>,
-    #[serde(default, rename = "direct-path")]
+    /// A media field was present but malformed; this sticker cannot be
+    /// downloaded, but the rest of the pack is unaffected.
+    pub malformed_media_metadata: bool,
     pub direct_path: Option<String>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default, rename = "file-size")]
     pub file_size: Option<u64>,
-    #[serde(default)]
     pub mimetype: Option<String>,
-    #[serde(default)]
     pub width: Option<u32>,
-    #[serde(default)]
     pub height: Option<u32>,
-    #[serde(default)]
     pub emojis: Vec<String>,
-    #[serde(default, rename = "accessibility-text")]
     pub accessibility_text: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for StickerPackItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default, rename = "media-key")]
+            media_key: Option<String>,
+            #[serde(default, rename = "file-hash")]
+            file_hash: Option<String>,
+            #[serde(default, rename = "enc-file-hash")]
+            enc_file_hash: Option<String>,
+            #[serde(default, rename = "direct-path")]
+            direct_path: Option<String>,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default, rename = "file-size")]
+            file_size: Option<u64>,
+            #[serde(default)]
+            mimetype: Option<String>,
+            #[serde(default)]
+            width: Option<u32>,
+            #[serde(default)]
+            height: Option<u32>,
+            #[serde(default)]
+            emojis: Vec<String>,
+            #[serde(default, rename = "accessibility-text")]
+            accessibility_text: Option<String>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let mut malformed = false;
+        let mut take = |field| match field {
+            B64Media::Present(value) => Some(value),
+            B64Media::Absent => None,
+            B64Media::Malformed => {
+                malformed = true;
+                None
+            }
+        };
+        let media_key = take(decode_b64_media(raw.media_key));
+        let file_hash = take(decode_b64_media(raw.file_hash));
+        let enc_file_hash = take(decode_b64_media(raw.enc_file_hash));
+        Ok(Self {
+            media_key,
+            file_hash,
+            enc_file_hash,
+            malformed_media_metadata: malformed,
+            direct_path: raw.direct_path,
+            url: raw.url,
+            file_size: raw.file_size,
+            mimetype: raw.mimetype,
+            width: raw.width,
+            height: raw.height,
+            emojis: raw.emojis,
+            accessibility_text: raw.accessibility_text,
+        })
+    }
 }
 
 impl Downloadable for StickerPackItem {
@@ -429,6 +480,25 @@ mod tests {
         let riff_size = (buf.len() - 8) as u32;
         buf[4..8].copy_from_slice(&riff_size.to_le_bytes());
         buf
+    }
+
+    #[test]
+    fn malformed_sticker_metadata_does_not_block_pack() {
+        use base64::engine::{Engine, general_purpose::STANDARD};
+        let good = STANDARD.encode([7u8; 32]);
+        let body = format!(
+            r#"[{{"stickers":[{{"media-key":"{}"}},{{"media-key":"{good}"}}]}},{{"stickers":[{{"media-key":"!!!"}}]}}]"#,
+            STANDARD.encode([1u8; 31])
+        );
+        let pack = parse_sticker_pack_response(body.as_bytes()).unwrap();
+        assert_eq!(pack.stickers.len(), 2);
+        assert!(pack.stickers[0].malformed_media_metadata);
+        assert!(pack.stickers[0].media_key.is_none());
+        assert!(!pack.stickers[1].malformed_media_metadata);
+        assert_eq!(
+            pack.stickers[1].media_key.as_ref().map(|k| k.as_bytes()),
+            Some(&[7u8; 32])
+        );
     }
 
     #[test]

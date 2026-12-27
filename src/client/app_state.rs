@@ -11078,7 +11078,7 @@ mod tests {
     async fn key_arrival_finishes_before_a_slow_fanout() {
         let client = crate::test_utils::create_test_client_with_name("appstate_slow_peer").await;
         let backend = client.persistence_manager.backend();
-        let key_id = vec![7, 8, 9, 10];
+        let key_id = crate::AppStateKeyId::from_vec(vec![7, 8, 9, 10]);
         let listener = client.initial_keys_synced_notifier.listen();
         let notifier = client.initial_keys_synced_notifier.clone();
         let writer = backend.clone();
@@ -11176,7 +11176,7 @@ mod tests {
     #[tokio::test]
     async fn active_key_wait_shortens_a_passive_dedup_stamp() {
         let client = crate::test_utils::create_test_client_with_name("appstate_retry_stamp").await;
-        let key_id = vec![1, 2, 3, 4];
+        let key_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4]);
         client.app_state_key_requests.lock().await.insert(
             key_id.clone(),
             wacore::time::Instant::now() + APP_STATE_KEY_REQUEST_DEDUP,
@@ -11256,7 +11256,7 @@ mod send_patch_response_tests {
     /// a patch, not about reaching that state.
     pub(super) async fn seed_collection(client: &Arc<Client>, collection: &str) -> Vec<u8> {
         let backend = client.persistence_manager.backend();
-        let key_id = b"send-patch-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec());
         backend
             .set_sync_key(
                 &key_id,
@@ -11613,10 +11613,10 @@ mod send_patch_response_tests {
                     Ordering::SeqCst,
                 );
                 let backend = client.persistence_manager.backend();
-                let key_id = b"primary-incoming-patch";
+                let key_id = crate::AppStateKeyId::from_vec(b"primary-incoming-patch".to_vec());
                 backend
                     .set_sync_key(
-                        key_id,
+                        &key_id,
                         crate::store::traits::AppStateSyncKey {
                             key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                             ..Default::default()
@@ -11894,7 +11894,7 @@ mod send_patch_response_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"send-patch-key",
+                &crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec()),
                 crate::store::traits::AppStateSyncKey {
                     key_data: vec![5u8; 32],
                     ..Default::default()
@@ -24169,14 +24169,14 @@ mod sync_outcome_tests {
     /// bytes are self-contained, so a second client with the same
     /// key material and starting state applies them identically.
     async fn assignment_patch_chain(groups: Vec<Vec<wa::SyncdMutation>>) -> Vec<Vec<u8>> {
-        let key_id: &[u8] = b"assign-two-patch";
+        let key_id = crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec());
         let (builder, btransport) = crate::test_utils::create_iq_test_client().await;
         crate::test_utils::authenticate_iq_test_client(&builder);
         builder
             .persistence_manager
             .backend()
             .set_sync_key(
-                key_id,
+                &key_id,
                 crate::store::traits::AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
@@ -24298,7 +24298,7 @@ mod sync_outcome_tests {
         crate::test_utils::authenticate_iq_test_client(&client);
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
@@ -24435,7 +24435,7 @@ mod sync_outcome_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
@@ -24658,7 +24658,7 @@ mod sync_outcome_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()

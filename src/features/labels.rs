@@ -1472,7 +1472,7 @@ mod tests {
     async fn setup_app_state_keys(
         client: &Client,
     ) -> (Vec<u8>, wacore::appstate::keys::ExpandedAppStateKeys) {
-        let key_id = b"label-test-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"label-test-key".to_vec());
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         client
@@ -2078,7 +2078,7 @@ mod tests {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
         crate::test_utils::authenticate_iq_test_client(&client);
 
-        let key_id = b"key-1".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"key-1".to_vec());
         let master = [7u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         client

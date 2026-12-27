@@ -7712,7 +7712,7 @@ mod ensure_sessions_concurrency {
                     .load_identity(primary.to_protocol_address().as_str())
                     .await
                     .unwrap(),
-                Some(expected.into_bytes())
+                Some(expected)
             );
             assert!(
                 !client

@@ -15742,7 +15742,7 @@ mod control_only_tests {
             generation,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "333333333333333:0@lid".into(),
-            call_key: CallKey::from_vec(vec![0u8; 32]),
+            call_key: vec![0u8; 32],
             audio: AudioEndpoints::Pcm {
                 source: Arc::new(mic_rx),
                 sink: Arc::new(spk_tx),

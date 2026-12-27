@@ -36,14 +36,12 @@ pub(crate) enum ChildKind {
     },
     /// `Option<String>`: text of a grandchild (`<description><body>`).
     TextChild { nested: String },
-    /// Byte content of the child: a `ProtocolBytes` field (`Vec<u8>`
-    /// or a role-typed wrapper, optionally in `Option`), or a
+    /// Byte content of the child: `Vec<u8>`, `Option<Vec<u8>>`, or a
     /// big-endian `u32` when `be_width` is set.
     Bytes {
         be_width: Option<usize>,
         optional: bool,
         len: Option<usize>,
-        field_ty: syn::Type,
     },
     /// `Vec<String>`: tags of the child's children.
     DynamicTags,
@@ -355,11 +353,6 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 be_width,
                 optional: is_option_type(&field.ty),
                 len: bytes_len,
-                field_ty: if is_option_type(&field.ty) {
-                    inner_generic_type(&field.ty).unwrap_or_else(|| field.ty.clone())
-                } else {
-                    field.ty.clone()
-                },
             }
         } else if is_vec_type(&field.ty) {
             let Some(elem) = inner_generic_type(&field.ty) else {

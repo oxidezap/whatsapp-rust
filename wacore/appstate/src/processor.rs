@@ -1535,12 +1535,12 @@ mod tests {
         // Exact MAC bytes (not just counts): catches empty/swapped MACs.
         assert_eq!(
             result.mutation_macs[0].index_mac,
-            generate_index_mac(&index_mac, keys.index.as_bytes())
+            AppStateIndexMac::from_vec(generate_index_mac(&index_mac, keys.index.as_bytes()))
         );
         assert!(!result.mutation_macs[0].value_mac.is_empty());
         assert_ne!(
-            result.mutation_macs[0].index_mac,
-            result.mutation_macs[0].value_mac
+            result.mutation_macs[0].index_mac.as_slice(),
+            result.mutation_macs[0].value_mac.as_slice()
         );
         assert_eq!(
             result.mutations[0]
@@ -1795,12 +1795,12 @@ mod tests {
         // Exact MAC bytes (not just counts): catches empty/swapped MACs.
         assert_eq!(
             result.added_macs[0].index_mac,
-            generate_index_mac(&index_mac, keys.index.as_bytes())
+            AppStateIndexMac::from_vec(generate_index_mac(&index_mac, keys.index.as_bytes()))
         );
         assert!(!result.added_macs[0].value_mac.is_empty());
         assert_ne!(
-            result.added_macs[0].index_mac,
-            result.added_macs[0].value_mac
+            result.added_macs[0].index_mac.as_slice(),
+            result.added_macs[0].value_mac.as_slice()
         );
         assert!(result.removed_index_macs.is_empty());
     }
@@ -2883,10 +2883,15 @@ mod tests {
             // The MAC store ends with the index present (delete-then-put), so the
             // hash above is the only self-consistent answer. The wire blob is the
             // HMAC of the index identity, recomputed by decode_record.
-            let wire_index_mac = generate_index_mac(&index_mac, keys.index.as_bytes());
+            let wire_index_mac =
+                AppStateIndexMac::from_vec(generate_index_mac(&index_mac, keys.index.as_bytes()));
             assert_eq!(result.added_macs.len(), 1, "{label}");
             assert_eq!(result.added_macs[0].index_mac, wire_index_mac, "{label}");
-            assert_eq!(result.added_macs[0].value_mac, set_tail, "{label}");
+            assert_eq!(
+                result.added_macs[0].value_mac.as_slice(),
+                set_tail.as_slice(),
+                "{label}"
+            );
             assert_eq!(
                 result.removed_index_macs,
                 vec![wire_index_mac.clone()],

@@ -4313,15 +4313,14 @@ mod tests {
             code,
         )
         .unwrap();
-        let primary_identity = crate::IdentityKeyBytes::from_bytes(
-            *registration
-                .get_optional_child("primary_identity_pub")
-                .unwrap()
-                .content_bytes()
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        );
+        let primary_identity_bytes: &[u8; 32] = registration
+            .get_optional_child("primary_identity_pub")
+            .unwrap()
+            .content_bytes()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let primary_identity = crate::IdentityKeyBytes::from_bytes(*primary_identity_bytes);
         let (bundle, secret) = PairCodeUtils::prepare_key_bundle(
             &ephemeral,
             &primary_ephemeral,

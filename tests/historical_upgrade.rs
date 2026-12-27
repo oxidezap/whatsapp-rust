@@ -154,10 +154,13 @@ async fn produce(dir: &Path) {
             .await;
         peer.manager.flush().await.unwrap();
         let mut key = AppStateSyncKey::default();
-        key.key_data = vec![id as u8; 32];
-        key.fingerprint = vec![id as u8; 4];
+        key.key_data = whatsapp_rust::AppStateKeyData::from_vec(vec![id as u8; 32]);
+        key.fingerprint = whatsapp_rust::AppStateKeyFingerprint::from_vec(vec![id as u8; 4]);
         key.timestamp = 1700000000 + i64::from(id);
-        peer.store.set_sync_key(&[id as u8], key).await.unwrap();
+        peer.store
+            .set_sync_key(&whatsapp_rust::AppStateKeyId::from_vec(vec![id as u8]), key)
+            .await
+            .unwrap();
         let mut state = HashState::default();
         state.version = 9;
         state.hash = [id as u8; 128];
@@ -331,9 +334,14 @@ async fn consume(dir: &Path) {
             ] {
                 assert_eq!(current[field], old[field], "device {id}, field {field}");
             }
-            let key = peer.store.get_sync_key(&[id as u8]).await.unwrap().unwrap();
-            assert_eq!(key.key_data, vec![id as u8; 32]);
-            assert_eq!(key.fingerprint, vec![id as u8; 4]);
+            let key = peer
+                .store
+                .get_sync_key(&whatsapp_rust::AppStateKeyId::from_vec(vec![id as u8]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(key.key_data.as_slice(), &[id as u8; 32]);
+            assert_eq!(key.fingerprint.as_slice(), &[id as u8; 4]);
             let state = peer.store.get_version("regular").await.unwrap().unwrap();
             assert_eq!(state.version, 9);
             assert_eq!(state.hash, [id as u8; 128]);

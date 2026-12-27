@@ -17,7 +17,7 @@ fn lookup_app_state_key(
     // Return the Arc (refcount bump) instead of deep-cloning the 160-byte
     // ExpandedAppStateKeys; the callback runs once per mutation (up to ~1000/patch).
     keys_map
-        .get(&AppStateKeyId::from_vec(key_id.to_vec()))
+        .get(key_id)
         .map(Arc::clone)
         .ok_or(AppStateError::KeyNotFound)
 }

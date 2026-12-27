@@ -217,41 +217,6 @@ pub fn collect_lenient_children<T: ProtocolNode>(
         .collect()
 }
 
-/// A byte-string field the derive can read and write: raw `Vec<u8>`
-/// or a role-typed wrapper over it. The conversion is the single
-/// place a typed role meets the wire bytes, so a `#[child(bytes)]`
-/// field keeps its role instead of falling back to `Vec<u8>`.
-#[doc(hidden)]
-pub trait ProtocolBytes: Sized {
-    /// Wrap wire bytes. `Err((expected, actual))` when a fixed-width
-    /// role rejects the length; the derive names the child tag.
-    fn from_protocol_bytes(bytes: Vec<u8>) -> Result<Self, (usize, usize)>;
-    fn into_protocol_bytes(self) -> Vec<u8>;
-}
-
-impl ProtocolBytes for Vec<u8> {
-    fn from_protocol_bytes(bytes: Vec<u8>) -> Result<Self, (usize, usize)> {
-        Ok(bytes)
-    }
-    fn into_protocol_bytes(self) -> Vec<u8> {
-        self
-    }
-}
-
-/// Wrap wire bytes in their field type, naming the child on a
-/// fixed-width length mismatch.
-#[doc(hidden)]
-pub fn convert_protocol_bytes<T: ProtocolBytes>(
-    bytes: Vec<u8>,
-    tag: &'static str,
-) -> Result<T, ProtocolNodeError> {
-    T::from_protocol_bytes(bytes).map_err(|(expected, actual)| ProtocolNodeError::InvalidLength {
-        tag,
-        expected,
-        actual,
-    })
-}
-
 /// Byte content of a required child.
 #[doc(hidden)]
 #[inline(never)]

@@ -1029,7 +1029,7 @@ mod tests {
         let decrypted = PairCodeUtils::decrypt_primary_ephemeral_pub(wrapped.as_bytes(), code)
             .expect("Decryption should succeed");
 
-        assert_eq!(decrypted, ephemeral_pub);
+        assert_eq!(decrypted.as_bytes(), &ephemeral_pub);
     }
 
     #[test]
@@ -1428,7 +1428,7 @@ mod tests {
                 .expect("Decryption should succeed structurally");
 
         // The decrypted data should NOT match the original
-        assert_ne!(decrypted, ephemeral_pub);
+        assert_ne!(decrypted.as_bytes(), &ephemeral_pub);
     }
 
     #[test]

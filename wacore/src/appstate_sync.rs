@@ -1782,9 +1782,9 @@ impl AppStateProcessor {
                     record_index: i,
                 }
             })?);
-            if !keys_by_id.contains_key(&key_id) {
-                let keys = self.get_app_state_key(&key_id).await?;
-                keys_by_id.insert(key_id, keys);
+            if let std::collections::hash_map::Entry::Vacant(entry) = keys_by_id.entry(key_id) {
+                let keys = self.get_app_state_key(entry.key()).await?;
+                entry.insert(keys);
             }
         }
 

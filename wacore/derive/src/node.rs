@@ -218,9 +218,7 @@ fn expand_struct(
             let field_ident = &info.field_ident;
             Some(quote! {
                 if let Some(bytes) = self.#field_ident {
-                    builder = builder.bytes(
-                        ::wacore::protocol::derive_support::ProtocolBytes::into_protocol_bytes(bytes),
-                    );
+                    builder = builder.bytes(bytes.as_ref().to_vec());
                 }
             })
         }
@@ -265,17 +263,23 @@ fn expand_struct(
                     attr_parser(info, &quote!(node), &tag, error_ty, config.custom_error)
                 }
                 FieldInfo::Child(info) => child_parser(info, &tag, error_ty),
-                FieldInfo::Content(info) => {
-                    let field_ty = &info.field_ty;
-                    let map = crate::node_field::factory_map(error_ty, &tag);
+                FieldInfo::Content(_) => {
                     quote! {
                         ::wacore::protocol::derive_support::optional_content_bytes(node)
                             .map(|bytes| {
-                                ::wacore::protocol::derive_support::convert_protocol_bytes::<#field_ty>(
-                                    bytes, #tag,
-                                )
+                                let actual = bytes.len();
+                                ::core::convert::TryFrom::try_from(bytes).map_err(|_| {
+                                    <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                                        #tag,
+                                        ::wacore::protocol::ProtocolNodeError::InvalidLength {
+                                            tag: #tag,
+                                            expected: actual,
+                                            actual,
+                                        },
+                                    )
+                                })
                             })
-                            .transpose()#map
+                            .transpose()?
                     }
                 }
             };

@@ -5608,7 +5608,10 @@ mod sender_key_lock_tests {
         let evicted_addr =
             ProtocolAddress::new(&format!("{evicted_user}@s.whatsapp.net"), 0.into());
         backend
-            .put_identity(evicted_addr.as_str(), [9u8; 32])
+            .put_identity(
+                evicted_addr.as_str(),
+                IdentityKeyBytes::from_bytes([9u8; 32]),
+            )
             .await
             .unwrap();
         cache.has_session(&evicted_addr, &backend).await.unwrap();
@@ -6583,7 +6586,7 @@ mod durable_identity_tests {
         let inner = InMemoryBackend::new();
         let address = ProtocolAddress::new("100000000000007@lid", 0.into());
         inner
-            .put_identity(address.as_str(), [11; 32])
+            .put_identity(address.as_str(), IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         let (entered_tx, entered_rx) = async_channel::bounded(1);
@@ -6627,7 +6630,7 @@ mod durable_identity_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([11; 32])
+            Some(IdentityKeyBytes::from_bytes([11; 32]))
         );
     }
 
@@ -6652,7 +6655,7 @@ mod durable_identity_tests {
         // The write committed despite the error.
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         cache.clear_after_flush().await;
         assert_eq!(
@@ -6679,7 +6682,7 @@ mod durable_identity_tests {
         assert_eq!(change.keys(), Some((identity_key(11), identity_key(22))));
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
     }
 
@@ -6721,7 +6724,7 @@ mod durable_identity_tests {
         cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
     }
 
@@ -6777,7 +6780,7 @@ mod durable_identity_tests {
         assert_eq!(change.keys(), Some((identity_key(22), identity_key(33))));
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
     }
 
@@ -6802,7 +6805,7 @@ mod durable_identity_tests {
         assert!(result.is_err());
         assert_eq!(
             backend.load_identity(absent.as_str()).await.unwrap(),
-            Some([22; 32]),
+            Some(IdentityKeyBytes::from_bytes([22; 32])),
             "the failing write committed before reporting the error"
         );
 
@@ -6835,7 +6838,7 @@ mod durable_identity_tests {
         assert_eq!(change, IdentityChange::NewOrUnchanged);
         assert_eq!(
             backend.load_identity(absent.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         let _ = address;
     }
@@ -6861,7 +6864,7 @@ mod durable_identity_tests {
             .unwrap();
         assert_eq!(
             backend.load_identity(absent.as_str()).await.unwrap(),
-            Some([22; 32]),
+            Some(IdentityKeyBytes::from_bytes([22; 32])),
             "the write itself commits before the flush rolls it back"
         );
         cache.flush(&*backend).await.unwrap();
@@ -6888,7 +6891,7 @@ mod durable_identity_tests {
         cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
 
         let tracker = cache.pq_identity_changes();
@@ -6918,7 +6921,7 @@ mod durable_identity_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32]),
+            Some(IdentityKeyBytes::from_bytes([33; 32])),
             "storage keeps the newer anchor"
         );
         assert_eq!(
@@ -6940,7 +6943,7 @@ mod durable_identity_tests {
         let cache = Arc::new(SignalStoreCache::with_max_entries(0));
         let address = ProtocolAddress::new("100000000000014@lid", 0.into());
         backend
-            .put_identity(address.as_str(), [11; 32])
+            .put_identity(address.as_str(), IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         cache
@@ -6989,7 +6992,7 @@ mod durable_identity_tests {
         result.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         {
             let state = cache.identities.lock().await;
@@ -7077,7 +7080,7 @@ mod durable_identity_tests {
         cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         let tracker = cache.pq_identity_changes();
         assert_eq!(
@@ -7172,7 +7175,7 @@ mod durable_identity_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([33; 32])
+            Some(IdentityKeyBytes::from_bytes([33; 32]))
         );
 
         // The timed-out clear left its discard pending. The next checkout
@@ -7229,7 +7232,7 @@ mod durable_identity_tests {
         clear.await;
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([22; 32])
+            Some(IdentityKeyBytes::from_bytes([22; 32]))
         );
         let tracker = cache.pq_identity_changes();
         let current = tracker.generation();
@@ -9543,7 +9546,7 @@ mod pre_wire_gate_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([7; 32])
+            Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
         assert!(
             backend
@@ -10096,9 +10099,9 @@ mod cold_read_race_tests {
             cache.flush(backend.as_ref()).await.unwrap();
             cache.clear_after_flush().await;
             let expected = match mutation {
-                "aba" => Some([1; 32]),
+                "aba" => Some(IdentityKeyBytes::from_bytes([1; 32])),
                 "retire" => None,
-                _ => Some([2; 32]),
+                _ => Some(IdentityKeyBytes::from_bytes([2; 32])),
             };
             assert_eq!(
                 backend.load_identity(address.as_str()).await.unwrap(),
@@ -10146,7 +10149,7 @@ mod cold_read_race_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([1; 32])
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
         );
         assert_eq!(
             cache
@@ -10175,7 +10178,10 @@ mod cold_read_race_tests {
                 &backend,
             ));
             assert!(futures::poll!(write.as_mut()).is_pending());
-            assert_eq!(*backend.pending_identity.lock().unwrap(), Some([1; 32]));
+            assert_eq!(
+                *backend.pending_identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([1; 32]))
+            );
             if retire {
                 drop(cache.identity_continuity.changing_primary([]));
             }
@@ -10430,7 +10436,10 @@ mod cold_read_race_tests {
             &IdentityTestRuntime,
         ));
         assert!(futures::poll!(newer.as_mut()).is_pending());
-        assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
+        );
         backend.pause_identity_write.store(false, Ordering::Relaxed);
         backend.identity_write_release.wait().await;
         assert!(
@@ -10439,7 +10448,10 @@ mod cold_read_race_tests {
                 .unwrap()
                 .unwrap()
         );
-        assert_eq!(*backend.identity.lock().unwrap(), Some([3; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([3; 32]))
+        );
         assert_eq!(
             cache
                 .get_identity(&address, backend.as_ref())
@@ -10511,7 +10523,10 @@ mod cold_read_race_tests {
                     .unwrap(),
                 "cache eviction is not a CAS conflict"
             );
-            assert_eq!(*backend.identity.lock().unwrap(), Some([2; 32]));
+            assert_eq!(
+                *backend.identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([2; 32]))
+            );
         }
     }
 
@@ -10544,7 +10559,10 @@ mod cold_read_race_tests {
                 .unwrap()
                 .unwrap()
             );
-            assert_eq!(*backend.identity.lock().unwrap(), Some([2; 32]));
+            assert_eq!(
+                *backend.identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([2; 32]))
+            );
             assert!(backend.reads() <= expected.len() * (UNLOCKED_COLD_READ_ATTEMPTS + 2));
         }
     }
@@ -10610,7 +10628,10 @@ mod cold_read_race_tests {
                 .contains(address.as_str())
         );
         cache.flush(backend.as_ref()).await.unwrap();
-        assert_eq!(*backend.identity.lock().unwrap(), Some([3; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([3; 32]))
+        );
         assert!(
             !cache
                 .identities
@@ -10693,7 +10714,17 @@ mod cold_read_race_tests {
                 &[1; 32]
             );
         }
-        assert_eq!(outcomes, vec![(false, Some([1; 32]), vec![1; 32]); 3]);
+        assert_eq!(
+            outcomes,
+            vec![
+                (
+                    false,
+                    Some(IdentityKeyBytes::from_bytes([1; 32])),
+                    vec![1; 32]
+                );
+                3
+            ]
+        );
     }
 
     #[tokio::test]
@@ -10736,7 +10767,7 @@ mod cold_read_race_tests {
         );
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
-            Some([1; 32])
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
         );
     }
 
@@ -10778,7 +10809,10 @@ mod cold_read_race_tests {
             epoch,
         ));
         assert!(futures::poll!(write.as_mut()).is_pending());
-        assert_eq!(*backend.pending_identity.lock().unwrap(), Some([1; 32]));
+        assert_eq!(
+            *backend.pending_identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
+        );
         drop(
             cache
                 .identity_continuity
@@ -10851,7 +10885,10 @@ mod cold_read_race_tests {
                 .expect("persist succeeds"),
             "admitted write still lands"
         );
-        assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
+        );
     }
 
     #[tokio::test]
@@ -10885,7 +10922,10 @@ mod cold_read_race_tests {
                 assert!(write.await.is_err());
             }
             assert_eq!(cache.try_get_identity(&primary), Some(None));
-            assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
+            assert_eq!(
+                *backend.identity.lock().unwrap(),
+                Some(IdentityKeyBytes::from_bytes([1; 32]))
+            );
             assert!(
                 cache
                     .identities
@@ -10933,7 +10973,10 @@ mod cold_read_race_tests {
             })
             .collect();
         backend
-            .put_identity(writes[1].address.as_str(), [9; 32])
+            .put_identity(
+                writes[1].address.as_str(),
+                IdentityKeyBytes::from_bytes([9; 32]),
+            )
             .await
             .unwrap();
         let outcomes = cache
@@ -10958,7 +11001,7 @@ mod cold_read_race_tests {
                 .load_identity(writes[1].address.as_str())
                 .await
                 .unwrap(),
-            Some([9; 32]),
+            Some(IdentityKeyBytes::from_bytes([9; 32])),
             "the conflicting anchor is untouched"
         );
         assert_eq!(
@@ -10974,7 +11017,7 @@ mod cold_read_race_tests {
                 .load_identity(writes[209].address.as_str())
                 .await
                 .unwrap(),
-            Some([209; 32])
+            Some(IdentityKeyBytes::from_bytes([209; 32]))
         );
         // A second batch over the same anchors is absent-or-equal: the
         // already-persisted members accept again, verdicts unchanged.
@@ -12097,7 +12140,7 @@ mod flush_contention_reproduction_tests {
                 );
                 assert_eq!(
                     backend.inner.load_identity(address.as_str()).await.unwrap(),
-                    Some([1; 32])
+                    Some(IdentityKeyBytes::from_bytes([1; 32]))
                 );
             } else {
                 assert!(
@@ -12116,7 +12159,7 @@ mod flush_contention_reproduction_tests {
             if target == FlushTarget::Identities {
                 assert_eq!(
                     backend.inner.load_identity(address.as_str()).await.unwrap(),
-                    Some([2; 32])
+                    Some(IdentityKeyBytes::from_bytes([2; 32]))
                 );
             }
         }
@@ -12663,7 +12706,10 @@ mod identity_continuity_tests {
             let backend = crate::store::in_memory::InMemoryBackend::new();
             let from = ProtocolAddress::new("12025550171@s.whatsapp.net", 0.into());
             let to = ProtocolAddress::new("100000000000271@lid", 0.into());
-            backend.put_identity(from.as_str(), [1; 32]).await.unwrap();
+            backend
+                .put_identity(from.as_str(), IdentityKeyBytes::from_bytes([1; 32]))
+                .await
+                .unwrap();
             if case == "equal" || case == "conflict_to" {
                 backend
                     .put_identity(to.as_str(), if case == "equal" { [1; 32] } else { [2; 32] })
@@ -12717,7 +12763,7 @@ mod identity_continuity_tests {
                 );
                 assert_eq!(
                     backend.load_identity(to.as_str()).await.unwrap(),
-                    Some([1; 32])
+                    Some(IdentityKeyBytes::from_bytes([1; 32]))
                 );
                 assert!(
                     cache
@@ -13116,7 +13162,7 @@ mod identity_continuity_tests {
         );
         assert_eq!(
             backend.load_identity(primary.as_str()).await.unwrap(),
-            Some([1; 32])
+            Some(IdentityKeyBytes::from_bytes([1; 32]))
         );
         let earlier = cache.identity_continuity.changing_primary(["12025550106"]);
         let later = cache.identity_continuity.changing_primary(["12025550106"]);

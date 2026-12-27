@@ -95,9 +95,9 @@ macro_rules! forward_domains {
     ($owner:ty) => {
         impl SignalStore for $owner {
             forward_methods! {
-                fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: [u8; 32]) -> Result<()>;
-                fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, [u8; 32])]) -> Result<()>;
-                fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<[u8; 32]>>;
+                fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: wacore::types::byte_roles::IdentityKeyBytes) -> Result<()>;
+                fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, wacore::types::byte_roles::IdentityKeyBytes)]) -> Result<()>;
+                fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<wacore::types::byte_roles::IdentityKeyBytes>>;
                 fn delete_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_identities_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
                 fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;
@@ -130,7 +130,7 @@ macro_rules! forward_domains {
         impl AppSyncStore for $owner {
             fn commit_patch<'s, 'a, 'b, 'c, 'async_trait>(
                 &'s self, name: &'a str, state: HashState,
-                removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC],
+                removed_index_macs: &'b [wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC],
             ) -> BoxFuture<'async_trait, Result<()>>
             where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, Self: 'async_trait {
                 Box::pin(async move {
@@ -158,17 +158,17 @@ macro_rules! forward_domains {
             }
 
             forward_methods! {
-                fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8]) -> Result<Option<AppStateSyncKey>>;
-                fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8], key: AppStateSyncKey) -> Result<()>;
+                fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a wacore::types::byte_roles::AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
+                fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a wacore::types::byte_roles::AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
                 fn get_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<Option<HashState>>;
                 fn delete_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
                 fn set_version<'s, 'a>(this: &'s Self, name: &'a str, state: HashState) -> Result<()>;
                 fn put_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, version: u64, mutations: &'b [AppStateMutationMAC]) -> Result<()>;
-                fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b [u8]) -> Result<Option<Vec<u8>>>;
-                fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>>;
-                fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [Vec<u8>]) -> Result<()>;
+                fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b wacore::appstate::processor::AppStateIndexMac) -> Result<Option<wacore::appstate::processor::AppStateValueMac>>;
+                fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>;
+                fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [wacore::appstate::processor::AppStateIndexMac]) -> Result<()>;
                 fn clear_mutation_macs<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
-                fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<Vec<u8>>>;
+                fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<wacore::types::byte_roles::AppStateKeyId>>;
                 fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
                 fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
@@ -176,7 +176,7 @@ macro_rules! forward_domains {
             }
             fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd, 'async_trait>(
                 &'s self, name: &'a str, state: HashState,
-                removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC],
+                removed_index_macs: &'b [wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC],
                 label_commit: Option<wacore::types::labels::LabelCommit<'d>>,
             ) -> BoxFuture<'async_trait, Result<()>>
             where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, 'd: 'async_trait, Self: 'async_trait {
@@ -479,8 +479,13 @@ async fn patch(p: &AppStateProcessor, mutations: Vec<wa::SyncdMutation>) -> wa::
 }
 const OLD: &[u8] = b"[\"synthetic-old\"]";
 const NEW: &[u8] = b"[\"synthetic-new\"]";
-fn index_mac(index: &[u8]) -> Vec<u8> {
-    wacore::appstate::hash::generate_index_mac(index, &expand_app_state_keys(&[7; 32]).index)
+fn index_mac(index: &[u8]) -> wacore::appstate::processor::AppStateIndexMac {
+    wacore::appstate::processor::AppStateIndexMac::from_vec(
+        wacore::appstate::hash::generate_index_mac(
+            index,
+            expand_app_state_keys(&[7; 32]).index.as_bytes(),
+        ),
+    )
 }
 async fn seeded() -> Arc<Probe> {
     seed(Arc::new(Probe::new())).await
@@ -488,7 +493,7 @@ async fn seeded() -> Arc<Probe> {
 async fn seed(p: Arc<Probe>) -> Arc<Probe> {
     p.backend
         .set_sync_key(
-            b"synthetic-key",
+            &wacore::types::byte_roles::AppStateKeyId::from_vec(b"synthetic-key".to_vec()),
             AppStateSyncKey {
                 key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![7; 32]),
                 ..Default::default()

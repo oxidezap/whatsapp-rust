@@ -102,7 +102,7 @@ mod tests {
         let uri = "file:appstate-permit?mode=memory&cache=shared";
         let database = SqliteDatabase::open(uri, config).await.unwrap();
         let backend = database.create_device().await.unwrap();
-        let key_id = vec![1, 2, 3, 4];
+        let key_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4]);
         let request = async {
             backend
                 .set_sync_key(
@@ -153,10 +153,10 @@ mod tests {
         let database = SqliteDatabase::open(uri, config).await.unwrap();
         let backend = database.create_device().await.unwrap();
         armed.store(true, Ordering::SeqCst);
-        let key_id = vec![1, 2, 3, 4];
+        let key_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4]);
         // Park an unrelated write: the requested key stays absent, so the
         // final check after the drop must report the timeout.
-        let parked_key_id = vec![9, 9];
+        let parked_key_id = crate::AppStateKeyId::from_vec(vec![9, 9]);
         let request = async {
             backend
                 .set_sync_key(

@@ -1,5 +1,6 @@
 use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
+use crate::types::byte_roles::{IdentityKeyBytes, PollOptionHash};
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
 use crate::types::message::{MessageEditOrigin, MessageInfo};
@@ -1896,11 +1897,11 @@ pub struct IdentityChange {
     /// Absent when a custom store reports a change without retaining the keys,
     /// or a storage error prevented reading the prior key.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous_identity_key: Option<crate::types::byte_roles::IdentityKeyBytes>,
+    pub previous_identity_key: Option<IdentityKeyBytes>,
     /// Replacement raw public key. Server identity notifications contain no new
     /// key, so this is absent until a subsequent key fetch or local replacement.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_identity_key: Option<crate::types::byte_roles::IdentityKeyBytes>,
+    pub current_identity_key: Option<IdentityKeyBytes>,
 }
 
 /// Type of business status update.
@@ -2904,7 +2905,7 @@ pub struct NewsletterLiveUpdateReaction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct NewsletterLiveUpdatePollVote {
-    pub option_hash: crate::types::byte_roles::PollOptionHash,
+    pub option_hash: PollOptionHash,
     pub count: u64,
 }
 
@@ -6077,8 +6078,8 @@ mod tests {
             .user(Jid::pn("15550001000"))
             .lid_user(Jid::lid("100000000000001"))
             .implicit(true)
-            .previous_identity_key(crate::types::byte_roles::IdentityKeyBytes::from_bytes([11; 32]))
-            .current_identity_key(crate::types::byte_roles::IdentityKeyBytes::from_bytes([22; 32]))
+            .previous_identity_key(IdentityKeyBytes::from_bytes([11; 32]))
+            .current_identity_key(IdentityKeyBytes::from_bytes([22; 32]))
             .build();
         let ciborium::Value::Map(fields) = ciborium::Value::serialized(&event).unwrap() else {
             panic!("event must serialize as a struct");

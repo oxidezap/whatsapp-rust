@@ -13271,7 +13271,15 @@ mod read_routing_tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(store.get_sync_key(b"k1").await.unwrap().is_none());
+        assert!(
+            store
+                .get_sync_key(&wacore::types::byte_roles::AppStateKeyId::from_vec(
+                    b"k1".to_vec()
+                ))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(store.get_latest_sync_key_id().await.unwrap(), None);
         assert!(store.get_version("critical").await.unwrap().is_none());
         assert_eq!(
@@ -13385,14 +13393,28 @@ mod read_routing_tests {
             fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![2; 4]),
             timestamp: 99,
         };
-        store.set_sync_key(b"k1", key.clone()).await.unwrap();
-        let got = store.get_sync_key(b"k1").await.unwrap().expect("sync key");
+        store
+            .set_sync_key(
+                &wacore::types::byte_roles::AppStateKeyId::from_vec(b"k1".to_vec()),
+                key.clone(),
+            )
+            .await
+            .unwrap();
+        let got = store
+            .get_sync_key(&wacore::types::byte_roles::AppStateKeyId::from_vec(
+                b"k1".to_vec(),
+            ))
+            .await
+            .unwrap()
+            .expect("sync key");
         assert_eq!(got.key_data, key.key_data);
         assert_eq!(got.fingerprint, key.fingerprint);
         assert_eq!(got.timestamp, key.timestamp);
         assert_eq!(
             store.get_latest_sync_key_id().await.unwrap(),
-            Some(b"k1".to_vec())
+            Some(wacore::types::byte_roles::AppStateKeyId::from_vec(
+                b"k1".to_vec()
+            ))
         );
 
         let state = HashState {

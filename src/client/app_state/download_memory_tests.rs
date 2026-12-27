@@ -122,7 +122,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
     use waproto::protobuf::Message as _;
 
     let name = WAPatchName::Regular;
-    let key_id = b"snapshot-key";
+    let key_id = crate::AppStateKeyId::from_vec(b"snapshot-key".to_vec());
     let key_data = [5; 32];
     let keys = wacore::appstate::keys::expand_app_state_keys(&key_data);
     for snapshot_version in [42, 43] {
@@ -132,7 +132,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
         };
         let mut snapshot = wa::SyncdSnapshot::default();
         snapshot.version.get_or_insert_default().version = Some(snapshot_version);
-        snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
+        snapshot.key_id.get_or_insert_default().id = Some(key_id.as_slice().to_vec());
         snapshot.mac =
             Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
         let (reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
@@ -166,9 +166,9 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
             .unwrap();
         backend
             .set_sync_key(
-                key_id,
+                &key_id,
                 AppStateSyncKey {
-                    key_data: key_data.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
                 },
             )
@@ -656,7 +656,7 @@ fn signed_snapshot_fixture(
     };
     let mut snapshot = wa::SyncdSnapshot::default();
     snapshot.version.get_or_insert_default().version = Some(version);
-    snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
+    snapshot.key_id.get_or_insert_default().id = Some(key_id.as_slice().to_vec());
     snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
     let (mut reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
     reference.direct_path = Some(format!("/blob-{}", name.as_str()));
@@ -707,9 +707,9 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     ] {
         backend
             .set_sync_key(
-                key_id,
+                &key_id,
                 AppStateSyncKey {
-                    key_data: key_data.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
                 },
             )
@@ -808,9 +808,9 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     }
     backend
         .set_sync_key(
-            b"high-key-2",
+            &crate::AppStateKeyId::from_vec(b"high-key-2".to_vec()),
             AppStateSyncKey {
-                key_data: [9; 32].to_vec(),
+                key_data: crate::AppStateKeyData::from_vec(vec![9; 32]),
                 ..Default::default()
             },
         )
@@ -913,9 +913,9 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
     ] {
         backend
             .set_sync_key(
-                key_id,
+                &key_id,
                 AppStateSyncKey {
-                    key_data: key_data.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
                 },
             )

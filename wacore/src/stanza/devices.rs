@@ -119,7 +119,6 @@ pub struct KeyIndexInfo {
     #[content(bytes)]
     pub signed_bytes: Option<crate::types::byte_roles::SignedKeyIndexBytes>,
 }
-
 /// Device element from notification.
 ///
 /// Wire format:

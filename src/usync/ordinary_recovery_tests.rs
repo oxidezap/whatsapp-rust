@@ -2167,7 +2167,7 @@ async fn adv_review_round9_hosted_rotation_cache_delete_can_modify_device() {
                 .load_identity(user.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(next.into_bytes())
+            Some(next)
         );
         assert!(!store.cancelled.load(Ordering::Acquire));
         if callback_enabled {
@@ -2493,7 +2493,7 @@ async fn check_hosted_rotation_eviction(case: EvictionCase) {
                 .load_identity(user.to_protocol_address().as_str())
                 .await
                 .unwrap()
-                != Some(next.into_bytes())
+                != Some(next)
                 || backend.get_devices(&user.user).await.unwrap().is_none()
             {
                 tokio::task::yield_now().await;
@@ -3191,10 +3191,8 @@ async fn unsigned_stale_reply_after_primary_retirement_keeps_hosted_roster() {
                 wacore::usync::UsyncDevice::new(9, Some(9)).with_hosting(true),
             ],
             phash: None,
-            key_index_bytes: Some(wacore::types::byte_roles::SignedKeyIndexBytes::from_vec(
-                crate::SignedKeyIndexBytes::from_vec(
-                    waproto::codec::adv_signed_key_index_list_to_vec(&signed),
-                ),
+            key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
+                waproto::codec::adv_signed_key_index_list_to_vec(&signed),
             )),
         }],
         lid_mappings: Vec::new(),
@@ -7481,7 +7479,7 @@ async fn bootstrap_fence_failure_and_cancellation_keep_the_pinned_anchor() {
             raw.load_identity(lid.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            cancel.then_some(key.into_bytes())
+            cancel.then_some(key)
         );
         let other = IdentityKeyBytes::from_bytes(
             *KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>())
@@ -7827,7 +7825,7 @@ async fn cancelled_bootstrap_waits_for_outstanding_host_write_before_new_trust()
         raw.load_identity(primary.to_protocol_address().as_str())
             .await
             .unwrap(),
-        Some(newer_key.into_bytes())
+        Some(newer_key)
     );
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
@@ -9995,7 +9993,7 @@ async fn adv_review_cancelled_bootstrap_cannot_restore_a_reset_primary() {
                     .load_identity(primary.to_protocol_address().as_str())
                     .await
                     .unwrap(),
-                (!reset).then_some(key.into_bytes())
+                (!reset).then_some(key)
             );
             if reset {
                 let fresh = IdentityKeyBytes::from_bytes(
@@ -10014,7 +10012,7 @@ async fn adv_review_cancelled_bootstrap_cannot_restore_a_reset_primary() {
                         .load_identity(primary.to_protocol_address().as_str())
                         .await
                         .unwrap(),
-                    Some(fresh.into_bytes())
+                    Some(fresh)
                 );
             }
             client.signal_shutdown_sync();

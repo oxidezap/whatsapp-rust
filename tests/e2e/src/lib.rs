@@ -598,7 +598,11 @@ impl TestClient {
         Ok(())
     }
 
-    pub async fn wait_for_sync_key(&self, key_id: &[u8], timeout_secs: u64) -> anyhow::Result<()> {
+    pub async fn wait_for_sync_key(
+        &self,
+        key_id: &whatsapp_rust::AppStateKeyId,
+        timeout_secs: u64,
+    ) -> anyhow::Result<()> {
         tokio::time::timeout(tokio::time::Duration::from_secs(timeout_secs), async {
             loop {
                 if self.backend.get_sync_key(key_id).await?.is_some() {
@@ -610,7 +614,8 @@ impl TestClient {
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "Timed out after {}s waiting for app-state sync key {key_id:02x?}",
+                "Timed out after {}s waiting for app-state sync key {:02x?}",
+                key_id.as_slice(),
                 timeout_secs,
             )
         })?

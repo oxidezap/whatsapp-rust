@@ -154,10 +154,9 @@ mod wire_unit;
 ///   A `bool` field with `equals = "value"` is whether the attribute
 ///   equals that value. `nested = "tag"` with `attr`/`equals` reads
 ///   a grandchild attribute instead.
-/// - `bytes` - byte content in a `ProtocolBytes` field (`Vec<u8>`
-///   or a role-typed wrapper, optionally in `Option`), `len = N`
-///   to require an exact length, or `be_u32 = 3|4` for a
-///   big-endian `u32` id.
+/// - `bytes` - byte content (`Vec<u8>` required, `Option<Vec<u8>>`
+///   optional), `len = N` to require an exact length, or
+///   `be_u32 = 3|4` for a big-endian `u32` id.
 /// - `dynamic_tags` - `Vec<String>` tags of the child's children.
 ///   `requires = "field"` emits the group only when that sibling
 ///   bool field is true.
@@ -177,7 +176,7 @@ mod wire_unit;
 ///
 /// # Content: `#[content(bytes)]`
 ///
-/// `Option<T: ProtocolBytes>` byte content of the node itself, present exactly
+/// `Option<Vec<u8>>` byte content of the node itself, present exactly
 /// when non-empty. Content and child fields cannot combine.
 ///
 #[proc_macro_derive(ProtocolNode, attributes(protocol, attr, child, content))]

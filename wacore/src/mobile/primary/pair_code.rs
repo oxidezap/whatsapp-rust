@@ -197,7 +197,7 @@ mod tests {
                 "12345678"
             )
             .unwrap()
-            .as_slice(),
+            .as_bytes(),
             primary.public_key.public_key_bytes()
         );
         let shared = companion

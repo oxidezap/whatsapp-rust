@@ -1168,8 +1168,11 @@ impl PreKeyBundleUserNode {
         let signed_pre_key_public =
             SignedPreKeyPublicKey::from_bytes(*bundle.signed_pre_key_public()?.public_key_bytes());
         let signed_pre_key_signature =
-            SignedPreKeySignature::try_from(bundle.signed_pre_key_signature()?)
-                .expect("bundle signature is 64 bytes");
+            SignedPreKeySignature::try_from(bundle.signed_pre_key_signature()?).map_err(|_| {
+                crate::libsignal::protocol::SignalProtocolError::InvalidArgument(
+                    "signed pre-key signature is not 64 bytes".into(),
+                )
+            })?;
 
         let signed_pre_key = SignedPreKeyNode::new(
             signed_pre_key_id,

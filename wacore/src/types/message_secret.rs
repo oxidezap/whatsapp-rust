@@ -114,7 +114,7 @@ mod tests {
         let bytes = [177; MESSAGE_SECRET_SIZE];
         let secret = MessageSecret::try_from(bytes.as_slice()).unwrap();
         assert_eq!(secret.as_bytes(), &bytes);
-        assert_eq!(secret.clone().into_bytes(), bytes);
+        assert_eq!(secret.into_bytes(), bytes);
         assert!(format!("{bytes:?}").contains("177"), "negative control");
         assert_eq!(format!("{secret:?}"), "MessageSecret([REDACTED])");
         assert_eq!(format!("{secret:#?}"), "MessageSecret([REDACTED])");

@@ -1983,7 +1983,7 @@ mod tests {
                 .await
                 .expect("the test backend should accept a version");
         }
-        let key_id = b"server-sync-test-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"server-sync-test-key".to_vec());
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         backend
