@@ -13777,7 +13777,13 @@ mod tests {
                 }),
             )
             .await;
-        crate::test_utils::seed_peer_session(&client, &member.with_device(0)).await;
+        crate::test_support::seed_peer_session_with_identity(
+            &client,
+            &member.with_device(0),
+            Some(crate::test_utils::adv_test_account().clone().into()),
+        )
+        .await
+        .unwrap();
         client
             .send_message_with_options(
                 group.clone(),
