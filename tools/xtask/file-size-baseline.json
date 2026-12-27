@@ -241,7 +241,7 @@
     "wacore/src/stanza/groups/envelope_conformance.rs": 2077,
     "wacore/src/stats.rs": 1699,
     "wacore/src/store/device.rs": 1730,
-    "wacore/src/store/in_memory.rs": 6712,
+    "wacore/src/store/in_memory.rs": 6710,
     "wacore/src/store/signal_cache.rs": 13661,
     "wacore/src/store/signal_cache_durability_chaos.rs": 1073,
     "wacore/src/store/traits.rs": 2958,

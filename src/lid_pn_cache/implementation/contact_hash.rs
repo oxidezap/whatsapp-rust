@@ -7,9 +7,6 @@ mod phone_witness;
 use phone_witness::PhoneWitness;
 pub(super) use phone_witness::PhoneWitnesses;
 
-// Keep a bound per cache key as well as the configured bound on cache keys.
-const MAX_BINDINGS_PER_HASH: usize = 4;
-
 #[inline]
 pub(super) fn pack_contact_hash(hash: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, hash[0], hash[1], hash[2]])
@@ -56,7 +53,6 @@ pub(super) struct ContactHashEntry {
     device_lid: Option<Arc<str>>,
     first: Option<ContactHashBinding>,
     others: Option<Arc<Vec<ContactHashBinding>>>,
-    overflow: bool,
     checked_generation: Option<u64>,
 }
 
@@ -84,11 +80,7 @@ impl ContactHashEntry {
             }
         } else {
             self.checked_generation = None;
-            if others.len() < MAX_BINDINGS_PER_HASH - 1 {
-                others.push(binding);
-            } else {
-                self.overflow = true;
-            }
+            others.push(binding);
         }
     }
 
@@ -127,9 +119,6 @@ impl ContactHashEntry {
     }
 
     fn unique_binding(&self) -> Result<Option<&ContactHashBinding>, ()> {
-        if self.overflow {
-            return Err(());
-        }
         let mut live = self
             .first
             .iter()
@@ -361,7 +350,6 @@ impl LidPnCache {
                 device_lid: None,
                 first: None,
                 others: None,
-                overflow: false,
                 checked_generation: None,
             })
     }
@@ -434,6 +422,40 @@ impl LidPnCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn picture_hash_recovers_when_many_competing_aliases_retire() {
+        let cache = LidPnCache::new();
+        let hash = [4, 5, 6];
+        let key = pack_contact_hash(hash);
+        let first: Arc<str> = "111111111111111".into();
+        cache.remember_contact_hash(key, &first, None).await;
+        let competing: Vec<(Arc<str>, Arc<str>)> = (0..6)
+            .map(|i| {
+                (
+                    format!("test-lid-{i}").into(),
+                    format!("test-pn-{i}").into(),
+                )
+            })
+            .collect();
+        for (lid, phone) in &competing {
+            cache.remember_contact_hash(key, lid, Some(phone)).await;
+        }
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Ambiguous
+        ));
+
+        let mut entry = cache.contact_hash_to_lid.get(&key).await.unwrap();
+        for (lid, phone) in &competing {
+            entry.remove_phone(lid, phone);
+        }
+        cache.contact_hash_to_lid.insert(key, entry).await;
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Candidate(binding) if binding.lid == first
+        ));
+    }
 
     #[tokio::test]
     async fn warm_up_preserves_device_hash_without_claiming_the_retired_picture_alias() {
