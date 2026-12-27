@@ -111,7 +111,7 @@ async fn receipt_withheld_when_connection_retires_during_publication() {
         crate::flush_scope::DrainOutcome::Completed
     );
     assert!(
-        receipt.try_recv().is_err(),
+        matches!(receipt.try_recv(), Ok(None)),
         "receipt for a retired connection must stay withheld for redelivery"
     );
 }
