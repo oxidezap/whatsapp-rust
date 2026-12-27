@@ -154,6 +154,11 @@ pub(super) enum RosterCandidate {
     Missing,
 }
 
+pub(super) enum ResolvedRoster {
+    Native(Option<Vec<Jid>>),
+    AliasChecked(Option<Vec<Jid>>),
+}
+
 /// Incremental [`RosterCandidate`] classification in key order, so
 /// batch probes classify as they read instead of collecting a
 /// per-user candidate list. An empty device set is a miss, never a
@@ -255,7 +260,7 @@ impl Client {
     pub(super) async fn resolve_roster_candidates(
         &self,
         candidates: Vec<RosterCandidate>,
-    ) -> Vec<(Option<Vec<Jid>>, bool)> {
+    ) -> Vec<ResolvedRoster> {
         let alias_pairs: Vec<(&str, &str)> = candidates
             .iter()
             .filter_map(|candidate| match candidate {
@@ -272,16 +277,16 @@ impl Client {
         candidates
             .into_iter()
             .map(|candidate| match candidate {
-                RosterCandidate::Ready(devices) => (Some(devices), true),
-                RosterCandidate::Missing => (None, true),
+                RosterCandidate::Ready(devices) => ResolvedRoster::Native(Some(devices)),
+                RosterCandidate::Missing => ResolvedRoster::Native(None),
                 RosterCandidate::Alias {
                     devices, fallback, ..
                 } => {
                     // The durable owner may change without a local topology bump.
                     if current.next() == Some(crate::client::PairVerdict::Current) {
-                        (Some(devices), false)
+                        ResolvedRoster::AliasChecked(Some(devices))
                     } else {
-                        (fallback, false)
+                        ResolvedRoster::AliasChecked(fallback)
                     }
                 }
             })

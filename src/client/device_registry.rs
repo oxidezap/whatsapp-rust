@@ -11,7 +11,7 @@ mod roster_candidate;
 pub(crate) use roster_candidate::DeviceRegistryProbe;
 #[cfg(test)]
 mod roster_verdict_tests;
-use roster_candidate::{RosterCandidate, RosterClassifier};
+use roster_candidate::{ResolvedRoster, RosterCandidate, RosterClassifier};
 pub(crate) struct DeviceRegistryProbePlan {
     pub(crate) needs_verdict: bool,
     candidates: Vec<RosterCandidate>,
@@ -4053,25 +4053,24 @@ impl Client {
             lookups,
             ..
         } = plan;
-        let was_alias: Vec<bool> = candidates
-            .iter()
-            .map(|candidate| matches!(candidate, RosterCandidate::Alias { .. }))
-            .collect();
         let resolved = self.resolve_roster_candidates(candidates).await;
-        let certain = resolved.iter().all(|(_, certain)| *certain);
-        let mut resolved: Vec<_> = resolved.into_iter().map(|(roster, _)| roster).collect();
-        for (index, roster) in resolved.iter_mut().enumerate() {
-            if roster.is_none()
-                && was_alias[index]
-                && let Some(record) = self.device_registry_cache.get(&jids[index].user).await
-                && !record.devices.is_empty()
-            {
-                *roster = Some(Self::reconstruct_device_jids(&jids[index], &record));
-            }
-        }
+        let mut certain = true;
         let mut devices = Vec::with_capacity(jids.len() * 2);
         let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
-        for ((jid, lookup), roster) in jids.iter().zip(lookups).zip(resolved) {
+        for ((jid, lookup), result) in jids.iter().zip(lookups).zip(resolved) {
+            let roster = match result {
+                ResolvedRoster::Native(roster) => roster,
+                ResolvedRoster::AliasChecked(mut roster) => {
+                    certain = false;
+                    if roster.is_none()
+                        && let Some(record) = self.device_registry_cache.get(&jid.user).await
+                        && !record.devices.is_empty()
+                    {
+                        roster = Some(Self::reconstruct_device_jids(jid, &record));
+                    }
+                    roster
+                }
+            };
             match roster {
                 Some(roster) => devices.extend(roster),
                 None => pending.push((
@@ -4134,9 +4133,16 @@ impl Client {
                 })
                 .collect();
             let resolved = self.resolve_roster_candidates(candidates).await;
-            let certain = certain && resolved.iter().all(|(_, certain)| *certain);
+            let mut certain = certain;
             let mut missing = Vec::new();
-            for ((jid, _), (roster, _)) in pending.into_iter().zip(resolved) {
+            for ((jid, _), result) in pending.into_iter().zip(resolved) {
+                let roster = match result {
+                    ResolvedRoster::Native(roster) => roster,
+                    ResolvedRoster::AliasChecked(roster) => {
+                        certain = false;
+                        roster
+                    }
+                };
                 match roster {
                     Some(roster) => devices.extend(roster),
                     None => missing.push(jid),
