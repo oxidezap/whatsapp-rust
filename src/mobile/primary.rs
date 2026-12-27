@@ -4320,7 +4320,7 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let primary_identity = crate::IdentityKeyBytes::from_bytes(*primary_identity_bytes);
+        let primary_identity = IdentityKeyBytes::from_bytes(*primary_identity_bytes);
         let (bundle, secret) = PairCodeUtils::prepare_key_bundle(
             &ephemeral,
             &primary_ephemeral,
