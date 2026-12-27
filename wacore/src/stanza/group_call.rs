@@ -2843,12 +2843,8 @@ mod tests {
         ];
         let refs = children.iter().map(Node::as_node_ref).collect::<Vec<_>>();
         assert_eq!(
-            parse_indexed_tokens::<crate::types::byte_roles::RelayToken>(&refs, "token"),
-            [
-                crate::types::byte_roles::RelayToken::from_vec(b"zero".to_vec()),
-                crate::types::byte_roles::RelayToken::default(),
-                crate::types::byte_roles::RelayToken::from_vec(b"two".to_vec())
-            ]
+            parse_indexed_tokens(&refs, "token"),
+            [b"zero".to_vec(), Vec::new(), b"two".to_vec()]
         );
     }
 

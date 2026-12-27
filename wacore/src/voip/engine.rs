@@ -5415,7 +5415,11 @@ mod encoded_tests {
     /// the built-in codec. The MLOW test module has richer group helpers, but they are gated on the
     /// very feature these tests exist to exercise the absence of.
     #[cfg(not(feature = "voip-mlow"))]
-    fn pcm_group_engine() -> (CallEngine, [u8; 32], MediaPipeline) {
+    fn pcm_group_engine() -> (
+        CallEngine,
+        crate::types::byte_roles::GroupEpochKey,
+        MediaPipeline,
+    ) {
         let relay = group_relay();
         let mut update = group_update();
         update.relay = Some(relay.clone());
