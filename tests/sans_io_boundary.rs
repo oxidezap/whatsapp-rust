@@ -169,6 +169,7 @@ impl Boundary {
             "crate::iq::prekeys::SignedPreKeyNode",
             "crate::libsignal::protocol::PublicKey",
             "crate::protocol::ProtocolNode",
+            "crate::types::byte_roles::AppStateKeyId",
             "crate::types::byte_roles::DeviceIdentityBytes",
             "crate::types::byte_roles::SignedPreKeySignature",
             "crate::types::wire_enums::RECEIPT_MODE_HID_FAILED_DECRYPT",
