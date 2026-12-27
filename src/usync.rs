@@ -497,7 +497,7 @@ pub(crate) async fn race_scope_shutdown<T>(
 #[inline(never)]
 async fn race_scope_read<T>(
     scope: &ColdFetchScope,
-    future: crate::runtime_impl::PinnedFuture<'_, T>,
+    future: crate::PinnedFuture<'_, T>,
 ) -> Result<T, DeviceSyncError> {
     use futures::FutureExt as _;
     futures::select_biased! {

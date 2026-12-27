@@ -6552,7 +6552,7 @@ impl Client {
     async fn race_cold_lid_read_erased<T>(
         &self,
         scope: &ColdLidScopeRef<'_>,
-        future: crate::runtime_impl::PinnedFuture<'_, T>,
+        future: crate::PinnedFuture<'_, T>,
     ) -> Result<T, SendError> {
         use futures::FutureExt as _;
 

@@ -1,9 +1,3 @@
-// Keep a caller's future on its stack while sharing the polling machinery.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type PinnedFuture<'a, T> = std::pin::Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>;
-#[cfg(target_arch = "wasm32")]
-pub(crate) type PinnedFuture<'a, T> = std::pin::Pin<&'a mut (dyn Future<Output = T> + 'a)>;
-
 /// Tokio-based implementation of [`wacore::runtime::Runtime`]. Only available on native targets.
 #[cfg(not(target_arch = "wasm32"))]
 mod tokio_impl {
