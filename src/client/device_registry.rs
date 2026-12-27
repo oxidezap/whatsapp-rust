@@ -634,18 +634,23 @@ impl Client {
         let members = members.build();
 
         let devices = Arc::new(devices);
+        let memo = Arc::new(GroupDevicesMemo {
+            group_info: Arc::downgrade(group_info),
+            generation: AtomicU64::new(generation),
+            members,
+            devices: Arc::clone(&devices),
+            sender_projection: sender_projection.map(Box::new),
+        });
         self.group_devices_memo
-            .insert(
-                group.clone(),
-                Arc::new(GroupDevicesMemo {
-                    group_info: Arc::downgrade(group_info),
-                    generation: AtomicU64::new(generation),
-                    members,
-                    devices: Arc::clone(&devices),
-                    sender_projection: sender_projection.map(Box::new),
-                }),
-            )
+            .insert(group.clone(), Arc::clone(&memo))
             .await;
+        if memo
+            .sender_projection
+            .as_deref()
+            .is_some_and(|sender| !sender.is_current(self, own_sending_jid))
+        {
+            return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
         Ok(devices)
     }
 
