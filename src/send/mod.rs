@@ -7112,9 +7112,9 @@ impl Client {
             }
 
             let mut extra_stanza_nodes = extra_stanza_nodes;
-            // tctoken applies to 1:1 chats; status reactions share the fanout
-            // path but WA Web does not attach tctokens to them.
-            if !to.is_group() && !to.is_newsletter() && !is_status_addon {
+            // Native PN fallback cannot reuse privacy state from a retired LID.
+            // Status reactions also bypass the DM token path.
+            if !native_phone && !to.is_group() && !to.is_newsletter() && !is_status_addon {
                 should_issue_tc_token_after_send = self
                     .maybe_include_tc_token(to, &mut extra_stanza_nodes, sent_at)
                     .await;

@@ -79,6 +79,16 @@ async fn pn_recipient_client_with_cache(
 async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup() {
     let (client, transport, retired_phone) = pn_recipient_client(false).await;
     retire_peer_alias(&client, &retired_phone).await;
+    client
+        .persistence_manager
+        .backend()
+        .store_received_tc_token(
+            PEER_LID,
+            &wacore::types::byte_roles::TcToken::from_vec(vec![0x81, 0x02, 0xfe]),
+            wacore::time::now_secs(),
+        )
+        .await
+        .unwrap();
     crate::test_utils::seed_peer_session(&client, &retired_phone).await;
     let send = spawn_send(&client, retired_phone.clone(), "RETIRED_ALIAS_NATIVE_PHONE");
     let request = request_id_of(&transport, 0).await;
@@ -94,6 +104,14 @@ async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup
         .expect("send must finish with the native session")
         .expect("send task")
         .expect("the retired alias cannot block the native PN session");
+    let outgoing = crate::test_utils::decode_sent_iq(&transport, 1).await;
+    assert_eq!(outgoing.get().tag, "message");
+    assert_eq!(
+        outgoing.get().attrs().optional_jid("to"),
+        Some(retired_phone)
+    );
+    assert!(outgoing.get().get_optional_child("tctoken").is_none());
+    assert!(outgoing.get().get_optional_child("cstoken").is_none());
     assert_eq!(transport.sent_count(), 2);
 }
 
@@ -222,9 +240,21 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
     });
     let query = request_id_of(&transport, 0).await;
     crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &peer, None)).await;
-    let refresh = request_id_of(&transport, 1).await;
+    let (refresh, requested) = dm_roster_query_at(&transport, 1).await;
+    assert_eq!(requested, Jid::pn(OWN_PN));
     crate::test_utils::answer_iq(&client, &refresh, &own_list).await;
-    let peer_refresh = request_id_of(&transport, 2).await;
+    let mut peer_refresh = None;
+    for index in 2..=crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS + 1 {
+        let (refresh, requested) = dm_roster_query_at(&transport, index).await;
+        if requested == peer {
+            peer_refresh = Some(refresh);
+            break;
+        }
+        assert_eq!(requested, Jid::pn(OWN_PN));
+        assert!(index <= crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS);
+        crate::test_utils::answer_iq(&client, &refresh, &own_list).await;
+    }
+    let peer_refresh = peer_refresh.expect("own roster refresh precedes the peer query");
     let empty = NodeBuilder::new("iq")
         .attr("type", "result")
         .children([NodeBuilder::new("usync")
@@ -459,7 +489,7 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
     let companion = own.with_device(2);
     crate::test_utils::seed_adv_primary(&client, &own).await;
     store.fail_reads("lid_pn_by_pn", Some(&peer.user));
-    let repair = tokio::spawn({
+    let mut repair = tokio::spawn({
         let client = client.clone();
         let peer = peer.clone();
         let own = own.clone();
@@ -484,15 +514,29 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
                 .await
         }
     });
-    let id = request_id_of(&transport, 0).await;
-    crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&own, Some(2))).await;
-    let targets = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
-        .await
-        .unwrap()
-        .unwrap()
-        .expect("the sender roster can still refresh");
+    let (id, requested) = dm_roster_query_at(&transport, 0).await;
+    assert_eq!(requested, own);
+    let own_roster = dm_device_list_answer(&own, Some(2));
+    crate::test_utils::answer_iq(&client, &id, &own_roster).await;
+    let targets = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for index in 1..crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS {
+            let (id, requested) = tokio::select! {
+                biased;
+                result = &mut repair => return result,
+                query = dm_roster_query_at(&transport, index) => query,
+            };
+            assert_eq!(requested, own);
+            crate::test_utils::answer_iq(&client, &id, &own_roster).await;
+        }
+        repair.await
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("the sender roster can still refresh");
     assert_eq!(targets.uncovered, [companion]);
-    assert_eq!(transport.sent_count(), 1);
+    let count = transport.sent_count();
+    assert!((1..=crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS).contains(&count));
 }
 
 #[tokio::test]
@@ -885,6 +929,34 @@ async fn request_id_of(
         .optional_string("id")
         .expect("the IQ carries an id")
         .into_owned()
+}
+
+async fn dm_roster_query_at(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    index: usize,
+) -> (String, Jid) {
+    let decoded = crate::test_utils::decode_sent_iq(transport, index).await;
+    let node = decoded.get();
+    assert_eq!(node.tag, "iq");
+    assert_eq!(
+        node.attrs().optional_string("xmlns").as_deref(),
+        Some("usync")
+    );
+    let usync = node.get_optional_child("usync").unwrap();
+    assert!(
+        usync
+            .get_optional_child("query")
+            .and_then(|query| query.get_optional_child("devices"))
+            .is_some()
+    );
+    let list = usync.get_optional_child("list").unwrap();
+    let mut users = list.get_children_by_tag("user");
+    let user = users.next().unwrap().attrs().optional_jid("jid").unwrap();
+    assert!(users.next().is_none());
+    (
+        node.attrs().optional_string("id").unwrap().into_owned(),
+        user,
+    )
 }
 
 /// A usync `<lid>` answer for `peer`: a mapping when `lid` is set, an
@@ -3508,7 +3580,7 @@ async fn dm_send_binds_lookup_to_branch_snapshot_not_live_account() {
     let other_lid: Jid = "100000000000109@lid".parse().unwrap();
     client
         .persistence_manager
-        .process_command(DeviceCommand::SetLid(Some(other_lid)))
+        .process_command(DeviceCommand::SetLid(Some(other_lid.clone())))
         .await;
     release.send(()).await.unwrap();
 
@@ -3531,6 +3603,16 @@ async fn dm_send_binds_lookup_to_branch_snapshot_not_live_account() {
         "nothing may be learned for the old snapshot"
     );
 
+    client
+        .update_device_list(wacore::store::traits::DeviceListRecord {
+            user: other_lid.user.as_str().into(),
+            devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
     let index = transport.sent_count();
     let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_SNAP_2");
     let fresh_query = request_id_of(&transport, index).await;

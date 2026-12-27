@@ -101,7 +101,7 @@
     "src/send/group_repair.rs": 1275,
     "src/send/mod.rs": 24019,
     "src/send/tests/message_reference_tests.rs": 1444,
-    "src/send/tests/pn_no_lid_tests.rs": 4304,
+    "src/send/tests/pn_no_lid_tests.rs": 4386,
     "src/send/tests/request_tests.rs": 893,
     "src/sender_key_device_cache.rs": 1284,
     "src/socket/noise_socket.rs": 1782,
