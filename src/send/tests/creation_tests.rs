@@ -547,7 +547,7 @@ async fn malformed_raw_inputs_fail_before_wire_and_debug_has_negative_controls()
     };
     assert!(format!("{raw:?}").contains("177"));
     assert!(!format!("{secret:?}").contains("177"));
-    let poll = CreatedPoll::new(raw.clone(), peer.clone(), secret.clone());
+    let poll = CreatedPoll::new(raw.clone(), peer.clone(), secret);
     let event = CreatedEvent::new(raw, peer, secret);
     assert_redacted(&poll, "CreatedPoll");
     assert_redacted(&event, "CreatedEvent");

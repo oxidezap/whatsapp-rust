@@ -178,7 +178,11 @@ fn state(version: u64) -> HashState {
 fn patch_inputs(
     counter: &portable_atomic::AtomicU64,
     n: usize,
-) -> (u64, Vec<Vec<u8>>, Vec<AppStateMutationMAC>) {
+) -> (
+    u64,
+    Vec<wacore::appstate::processor::AppStateIndexMac>,
+    Vec<AppStateMutationMAC>,
+) {
     let version = counter.fetch_add(1, portable_atomic::Ordering::Relaxed) + 1;
     let seed = (version % 250) as u8;
     let removed = macs(n, seed).into_iter().map(|m| m.index_mac).collect();
