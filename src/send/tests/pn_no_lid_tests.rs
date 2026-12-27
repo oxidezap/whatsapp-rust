@@ -495,6 +495,55 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
     assert_eq!(transport.sent_count(), 1);
 }
 
+#[tokio::test]
+async fn lid_retry_phone_hint_stops_when_its_durable_read_outlives_the_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::unbounded();
+    let (entered, parked) = async_channel::unbounded();
+    backend.gate_method = "get_pn_mapping";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, _) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    client
+        .add_lid_pn_mapping(
+            PEER_LID,
+            PEER_PN,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+
+    enabled.store(true, Ordering::Release);
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .resolve_current_peer_recipient_pn(&Jid::lid(PEER_LID))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .expect("the hint reads the durable verdict")
+        .unwrap();
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .expect("the hint lookup stops before the backend resumes")
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(SendError::Client(ClientError::StaleConnectionGeneration))
+    ));
+}
+
 async fn request_id_of(
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
     index: usize,

@@ -4714,7 +4714,7 @@ impl Client {
                 Err(error) => return Err(error),
             }
         } else {
-            self.resolve_current_peer_recipient_pn(&to).await
+            self.resolve_current_peer_recipient_pn(&to).await?
         };
         // The repair reaches devices the original fan-out missed, so it
         // decides PQ the same way a fresh 1:1 send does.
@@ -7609,19 +7609,42 @@ impl Client {
         }
     }
 
-    pub(crate) async fn resolve_current_peer_recipient_pn(&self, chat: &Jid) -> Option<Jid> {
-        let phone = self.resolve_peer_recipient_pn(chat).await?;
-        let own = self.persistence_manager.get_device_snapshot();
+    #[inline(never)]
+    pub(crate) async fn resolve_current_peer_recipient_pn(
+        &self,
+        chat: &Jid,
+    ) -> Result<Option<Jid>, SendError> {
+        use futures::FutureExt as _;
+
+        if !chat.server.is_lid_family() {
+            return Ok(None);
+        }
+        let (own, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let scope = self.cold_lid_scope_from_snapshot(&own, revision);
+        let resolve = self.resolve_peer_recipient_pn(chat).fuse();
+        futures::pin_mut!(resolve);
+        let phone = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(&scope).fuse() => return Err(error),
+            phone = resolve.as_mut() => phone,
+        };
+        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        let Some(phone) = phone else {
+            return Ok(None);
+        };
         if own
             .lid
             .as_ref()
             .is_some_and(|lid| lid.is_same_chat_as(chat))
             && own.pn.as_ref().is_some_and(|pn| pn.is_same_chat_as(&phone))
         {
-            return Some(phone);
+            return Ok(Some(phone));
         }
-        (self.pair_verdict(&phone.user, &chat.user).await == crate::client::PairVerdict::Current)
-            .then_some(phone)
+        let verdict = self
+            .scoped_pair_verdict(&phone.user, &chat.user, &scope)
+            .await?;
+        Ok((verdict == crate::client::PairVerdict::Current).then_some(phone))
     }
 
     /// [`Self::resolve_encryption_jid`] over a device list, in order.

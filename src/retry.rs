@@ -4443,7 +4443,7 @@ impl Client {
             && requester_is_own_device
             && let Some(chat) = recipient.as_ref()
         {
-            self.resolve_current_peer_recipient_pn(chat).await
+            self.resolve_current_peer_recipient_pn(chat).await?
         } else {
             None
         };
