@@ -192,7 +192,7 @@
     "wacore/noise/src/handshake.rs": 1521,
     "wacore/noise/src/pq.rs": 1890,
     "wacore/src/adv.rs": 1377,
-    "wacore/src/appstate_sync.rs": 3855,
+    "wacore/src/appstate_sync.rs": 3856,
     "wacore/src/client/context.rs": 1220,
     "wacore/src/download.rs": 3633,
     "wacore/src/handshake/runner.rs": 1104,

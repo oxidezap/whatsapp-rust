@@ -1830,15 +1830,16 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         // by one or two, and the cache behind this makes a repeat cheap anyway.
         let mut keys_by_id: HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>> = HashMap::new();
         for (i, record) in recovery.mutation_records.iter().enumerate() {
-            let key_id = AppStateKeyId::from_vec(record.key_id.clone().ok_or_else(|| {
+            let key_id = record.key_id.as_deref().ok_or_else(|| {
                 SnapshotRecoveryError::MissingRecordKeyId {
                     collection: name.to_string(),
                     record_index: i,
                 }
-            })?);
-            if let std::collections::hash_map::Entry::Vacant(entry) = keys_by_id.entry(key_id) {
-                let keys = self.get_app_state_key(entry.key()).await?;
-                entry.insert(keys);
+            })?;
+            if !keys_by_id.contains_key(key_id) {
+                let key_id = AppStateKeyId::from_vec(key_id.to_vec());
+                let keys = self.get_app_state_key(&key_id).await?;
+                keys_by_id.insert(key_id, keys);
             }
         }
 
