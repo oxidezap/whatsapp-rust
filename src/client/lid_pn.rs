@@ -657,6 +657,8 @@ impl Client {
         is_offline: bool,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<(), MappingLearningError> {
+        let publication =
+            (!is_offline).then(|| self.lid_pn_cache.begin_durable_mapping_write(guard));
         let outcome = self
             .record_lid_pn_batch_in_memory_guarded(mappings, source, guard)
             .await;
@@ -676,18 +678,15 @@ impl Client {
         }
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
-        let storage = match self
+        let storage = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
                 guard,
             )
-            .await
-        {
-            Ok(storage) => storage,
-            Err(error) => return Err(error),
-        };
+            .await?;
+        drop(publication);
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
@@ -1301,6 +1300,7 @@ impl Client {
                 }
             }
         }
+        let publication = self.lid_pn_cache.begin_durable_mapping_write(&guard);
         let BatchRecordOutcome {
             entries,
             migration_work,
@@ -1313,20 +1313,16 @@ impl Client {
         if let Some(recorded) = recorded {
             let _ = recorded.send(());
         }
-        let storage = match self
+        // Pending migration survives a failed persist.
+        let storage = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
                 &guard,
             )
-            .await
-        {
-            Ok(storage) => storage,
-            // Pending migration survives a failed persist: the
-            // pair is neither durable nor migrated yet.
-            Err(error) => return Err(error.into()),
-        };
+            .await?;
+        drop(publication);
         let mut token_complete = vec![true; storage.len()];
         if let Some(scope) = &scope {
             // Complete admitted pairs' token repair inside the ownership

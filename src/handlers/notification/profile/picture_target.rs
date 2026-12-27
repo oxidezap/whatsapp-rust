@@ -70,11 +70,8 @@ enum ColdTarget {
 async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResult<ColdTarget> {
     let cache = &client.lid_pn_cache;
     for _ in 0..2 {
-        // A mapping can be visible in the cache before its durable write
-        // finishes. Join the writer, then release the guard before storage I/O.
-        let admission = cache.lock_mutation().await;
+        let durable_generation = cache.await_durable_mapping_generation().await;
         let generation = cache.mutation_generation();
-        drop(admission);
         let mut candidate = match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
@@ -92,8 +89,10 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => candidate = Some(lid),
             PictureHashMatch::Missing => {}
         }
-        let admission = cache.lock_mutation().await;
-        if cache.mutation_generation() == generation {
+        if generation & 1 == 0
+            && cache.mutation_generation() == generation
+            && cache.durable_mapping_generation() == durable_generation
+        {
             let target = match result? {
                 DurableHashMatch::Ambiguous => None,
                 DurableHashMatch::Missing => {
@@ -111,7 +110,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             };
             if let Some(target) = &target {
                 cache
-                    .mark_picture_hash_checked(hash, &target.user, &admission)
+                    .mark_picture_hash_checked(hash, &target.user, generation, durable_generation)
                     .await;
             }
             return Ok(ColdTarget::Stable(target));
@@ -234,6 +233,7 @@ mod tests {
         let phone = "12025550111";
         let lid = "111111111111111";
         let guard = client.lid_pn_cache.lock_mutation().await;
+        let publication = client.lid_pn_cache.begin_durable_mapping_write(&guard);
         client
             .lid_pn_cache
             .add_guarded(&LidPnEntry::new(lid, phone, LearningSource::Usync), &guard)
@@ -259,8 +259,9 @@ mod tests {
             })
             .await
             .unwrap();
-        drop(guard);
+        drop(publication);
         assert_eq!(target.await, Ok(Some(Jid::lid(lid))));
+        drop(guard);
     }
 
     #[tokio::test]

@@ -18,8 +18,8 @@ use crate::cache_store::TypedCache;
 use wacore::types::{LearningSource, LidPnEntry};
 
 mod contact_hash;
-use contact_hash::ContactHashEntry;
 pub(crate) use contact_hash::PictureHashMatch;
+use contact_hash::{ContactHashEntry, DurableMappingFence};
 
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
@@ -293,6 +293,7 @@ pub struct LidPnCache {
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
+    durable_mapping_fence: DurableMappingFence,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
 }
@@ -421,6 +422,7 @@ impl LidPnCache {
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
+                durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
             None => Self {
@@ -435,6 +437,7 @@ impl LidPnCache {
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
+                durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
         }

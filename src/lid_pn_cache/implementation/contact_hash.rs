@@ -1,5 +1,7 @@
 use super::{CachedMapping, LidPnCache, pack_contact_hash};
+use portable_atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 // Keep a bound per cache key as well as the configured bound on cache keys.
 const MAX_BINDINGS_PER_HASH: usize = 4;
@@ -135,7 +137,52 @@ pub(crate) enum PictureHashMatch {
     Ambiguous,
 }
 
+#[derive(Default)]
+pub(super) struct DurableMappingFence {
+    generation: AtomicU64,
+    settled: event_listener::Event,
+}
+
+pub(crate) struct DurableMappingWrite<'a>(&'a DurableMappingFence);
+
+impl Drop for DurableMappingWrite<'_> {
+    fn drop(&mut self) {
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
+        self.0.settled.notify(usize::MAX);
+    }
+}
+
 impl LidPnCache {
+    pub(crate) fn begin_durable_mapping_write<'a>(
+        &'a self,
+        _admission: &'a super::LidPnMutationGuard<'_>,
+    ) -> DurableMappingWrite<'a> {
+        let fence = &self.durable_mapping_fence;
+        fence.generation.fetch_add(1, Ordering::AcqRel);
+        DurableMappingWrite(fence)
+    }
+
+    pub(crate) fn durable_mapping_generation(&self) -> u64 {
+        self.durable_mapping_fence
+            .generation
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn await_durable_mapping_generation(&self) -> u64 {
+        // The mapping lock also covers registry operations. Cold hash reads
+        // only need to join publications that can change their durable view.
+        loop {
+            let generation = self.durable_mapping_generation();
+            if generation & 1 == 0 {
+                return generation;
+            }
+            let listener = self.durable_mapping_fence.settled.listen();
+            if self.durable_mapping_generation() == generation {
+                listener.await;
+            }
+        }
+    }
+
     pub(super) async fn contact_hash_stats(&self) -> wacore::stats::CollectionStats {
         let include_identifiers = !self.is_unbounded_local();
         self.contact_hash_to_lid
@@ -206,9 +253,17 @@ impl LidPnCache {
         &self,
         hash: [u8; 3],
         lid: &str,
-        _admission: &super::LidPnMutationGuard<'_>,
+        generation: u64,
+        durable_generation: u64,
     ) {
-        let generation = self.mutation_generation();
+        let Some(_admission) = self.try_lock_mutation() else {
+            return;
+        };
+        if generation != self.mutation_generation()
+            || durable_generation != self.durable_mapping_generation()
+        {
+            return;
+        }
         let key = pack_contact_hash(hash);
         if let Some(mut entry) = self.contact_hash_to_lid.get(&key).await
             && matches!(entry.picture_match(generation), PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == lid)
@@ -233,9 +288,14 @@ mod tests {
         let phone: Arc<str> = "12025550111".into();
         cache.remember_contact_hash(key, &first, None).await;
         cache.remember_contact_hash(key, &first, Some(&phone)).await;
-        let guard = cache.lock_mutation().await;
-        cache.mark_picture_hash_checked(hash, &first, &guard).await;
-        drop(guard);
+        cache
+            .mark_picture_hash_checked(
+                hash,
+                &first,
+                cache.mutation_generation(),
+                cache.durable_mapping_generation(),
+            )
+            .await;
         assert!(matches!(
             cache.picture_hash_match(hash).await,
             PictureHashMatch::Verified(_)
