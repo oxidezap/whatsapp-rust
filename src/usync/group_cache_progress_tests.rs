@@ -55,7 +55,7 @@ async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
             .iter()
             .map(|user| user.attrs().optional_jid("jid").unwrap())
             .collect();
-        assert_eq!(requested, [phone.clone()]);
+        assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
         let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
         let response = adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2);
         answer_iq(&client, &request_id, &response).await;
