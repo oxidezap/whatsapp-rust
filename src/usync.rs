@@ -1899,7 +1899,7 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        self.get_user_devices_cached_first(jids, false, None)
+        self.get_user_devices_cached_first(jids, false, None, None)
             .await
             .map(|(devices, _)| devices)
     }
@@ -2043,16 +2043,20 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        self.get_user_devices_cached_first(jids, true, None).await
+        self.get_user_devices_cached_first(jids, true, None, None)
+            .await
     }
 
     pub(crate) async fn get_group_user_devices_with_routing(
         &self,
         jids: Vec<Jid>,
         routing: &wacore::client::context::GroupRoutingInfo,
-    ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        self.get_user_devices_cached_first(jids, true, Some(routing))
-            .await
+    ) -> Result<(Vec<Jid>, bool, Vec<crate::client::RosterAlias>), DeviceSyncError> {
+        let mut aliases = Vec::new();
+        let (devices, certain) = self
+            .get_user_devices_cached_first(jids, true, Some(routing), Some(&mut aliases))
+            .await?;
+        Ok((devices, certain, aliases))
     }
 
     /// Primary wids for group participants the sync left without devices.
@@ -2136,6 +2140,7 @@ impl Client {
         jids: Vec<Jid>,
         group: bool,
         routing: Option<&wacore::client::context::GroupRoutingInfo>,
+        alias_evidence: Option<&mut Vec<crate::client::RosterAlias>>,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
         // One batched registry pass: the cache answers per user, and every
         // user it cannot answer goes to the backend in ONE read. The
@@ -2191,7 +2196,13 @@ impl Client {
             scope.ensure_current(self)?;
         }
         if probe.is_complete() {
-            return Ok((probe.devices, probe.certain));
+            let certain = if let Some(evidence) = alias_evidence {
+                evidence.extend(probe.aliases);
+                probe.certain
+            } else {
+                probe.certain && probe.aliases.is_empty()
+            };
+            return Ok((probe.devices, certain));
         }
         // Registry may stay locked through a storage ACK. Subscribe before
         // joining its queue, while keeping cache-only hits subscription-free.
@@ -2212,13 +2223,23 @@ impl Client {
         // `unresolved` and never re-enter `pending`. The captured scope is
         // rechecked after every wait and reread, before any claim, merge,
         // or return.
-        Box::pin(self.get_user_devices_cold(scope, jids, probe, probe_seq, group, routing)).await
+        Box::pin(self.get_user_devices_cold(
+            scope,
+            jids,
+            probe,
+            probe_seq,
+            group,
+            routing,
+            alias_evidence,
+        ))
+        .await
     }
 
     /// Cold miss loop for `get_user_devices_cached_first`, behind one
     /// boxed future so its state stays out of caller frames (send and
     /// receive futures embed this resolver). Runs only after the warm
     /// registry hit has already returned.
+    #[allow(clippy::too_many_arguments)]
     async fn get_user_devices_cold(
         &self,
         mut scope: ColdFetchScope,
@@ -2227,13 +2248,23 @@ impl Client {
         mut probe_seq: u64,
         group: bool,
         routing: Option<&wacore::client::context::GroupRoutingInfo>,
+        alias_evidence: Option<&mut Vec<crate::client::RosterAlias>>,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        let (mut all_devices, mut pending, mut certain) =
-            race_scope_shutdown(&scope, self.complete_device_registry_probe(probe, None)).await?;
+        let mut aliases = Vec::new();
+        let evidence = alias_evidence.is_some().then_some(&mut aliases);
+        let (mut all_devices, mut pending, mut certain) = race_scope_shutdown(
+            &scope,
+            self.complete_device_registry_probe_with_aliases(probe, None, evidence),
+        )
+        .await?;
         scope.ensure_current(self)?;
         if pending.is_empty() {
+            if let Some(evidence) = alias_evidence {
+                evidence.extend(aliases);
+            }
             return Ok((all_devices, certain));
         }
+        certain &= aliases.is_empty();
         wacore::types::jid::sort_dedup_by_user(&mut pending);
         let mut unresolved: Vec<Jid> = Vec::new();
         let mut claimed_any = false;

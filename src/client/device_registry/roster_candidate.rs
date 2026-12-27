@@ -131,6 +131,7 @@ pub(crate) struct DeviceRegistryProbe {
     pub(crate) devices: Vec<Jid>,
     pub(super) pending: Vec<(Jid, UserLookupKeys)>,
     pub(crate) certain: bool,
+    pub(crate) aliases: Vec<RosterAlias>,
 }
 
 impl DeviceRegistryProbe {
@@ -151,8 +152,7 @@ pub(super) enum RosterCandidate {
     Ready(Vec<Jid>),
     Uncertain(Vec<Jid>),
     Alias {
-        pn: String,
-        lid: String,
+        alias: RosterAlias,
         devices: Vec<Jid>,
         fallback: Option<Vec<Jid>>,
     },
@@ -161,7 +161,8 @@ pub(super) enum RosterCandidate {
 
 pub(super) enum ResolvedRoster {
     Native(Option<Vec<Jid>>),
-    AliasChecked(Option<Vec<Jid>>),
+    VerifiedAlias(Vec<Jid>, RosterAlias),
+    Uncertain(Option<Vec<Jid>>),
 }
 
 /// Incremental [`RosterCandidate`] classification in key order, so
@@ -174,7 +175,7 @@ pub(super) enum ResolvedRoster {
 /// current or rejected.
 #[derive(Default)]
 pub(super) struct RosterClassifier {
-    pub(super) alias: Option<(String, String, Vec<Jid>)>,
+    pub(super) alias: Option<(RosterAlias, Vec<Jid>)>,
 }
 
 impl RosterClassifier {
@@ -191,14 +192,19 @@ impl RosterClassifier {
             && let UserLookupKeys::LidWithPn { lid, pn } | UserLookupKeys::PnWithLid { lid, pn } =
                 lookup
         {
-            self.alias = Some((pn.to_string(), lid.to_string(), devices));
+            self.alias = Some((
+                RosterAlias {
+                    pn: pn.clone(),
+                    lid: lid.clone(),
+                },
+                devices,
+            ));
             return None;
         }
         Some(match self.alias.take() {
-            Some((pn, lid, alias_devices)) => RosterCandidate::Alias {
-                pn,
-                lid,
-                devices: alias_devices,
+            Some((alias, devices_from_alias)) => RosterCandidate::Alias {
+                alias,
+                devices: devices_from_alias,
                 fallback: Some(devices),
             },
             None => RosterCandidate::Ready(devices),
@@ -211,9 +217,8 @@ impl RosterClassifier {
 
     pub(super) fn finish(self) -> RosterCandidate {
         match self.alias {
-            Some((pn, lid, devices)) => RosterCandidate::Alias {
-                pn,
-                lid,
+            Some((alias, devices)) => RosterCandidate::Alias {
+                alias,
                 devices,
                 fallback: None,
             },
@@ -237,19 +242,18 @@ impl Client {
             }
             RosterCandidate::Missing => Ok((None, RosterReadAuthority::Native)),
             RosterCandidate::Alias {
-                pn,
-                lid,
+                alias,
                 devices,
                 fallback,
             } => {
                 let scope = ColdFetchScope::capture(self);
                 let (roster, authority) = race_scope_shutdown(&scope, async {
-                    let verdict = self.pair_verdict(&pn, &lid).await;
+                    let verdict = self.pair_verdict(&alias.pn, &alias.lid).await;
                     scope.ensure_current(self)?;
                     if verdict == crate::client::PairVerdict::Current {
                         return Ok::<_, DeviceSyncError>((
                             Some(devices),
-                            RosterReadAuthority::Alias(VerifiedRosterAlias { pn, lid }),
+                            RosterReadAuthority::Alias(alias),
                         ));
                     }
                     let roster = if fallback.is_some() {
@@ -276,7 +280,9 @@ impl Client {
         let alias_pairs: Vec<(&str, &str)> = candidates
             .iter()
             .filter_map(|candidate| match candidate {
-                RosterCandidate::Alias { pn, lid, .. } => Some((pn.as_str(), lid.as_str())),
+                RosterCandidate::Alias { alias, .. } => {
+                    Some((alias.pn.as_str(), alias.lid.as_str()))
+                }
                 _ => None,
             })
             .collect();
@@ -290,16 +296,17 @@ impl Client {
             .into_iter()
             .map(|candidate| match candidate {
                 RosterCandidate::Ready(devices) => ResolvedRoster::Native(Some(devices)),
-                RosterCandidate::Uncertain(devices) => ResolvedRoster::AliasChecked(Some(devices)),
+                RosterCandidate::Uncertain(devices) => ResolvedRoster::Uncertain(Some(devices)),
                 RosterCandidate::Missing => ResolvedRoster::Native(None),
                 RosterCandidate::Alias {
-                    devices, fallback, ..
+                    alias,
+                    devices,
+                    fallback,
                 } => {
-                    // The durable owner may change without a local topology bump.
                     if current.next() == Some(crate::client::PairVerdict::Current) {
-                        ResolvedRoster::AliasChecked(Some(devices))
+                        ResolvedRoster::VerifiedAlias(devices, alias)
                     } else {
-                        ResolvedRoster::AliasChecked(fallback)
+                        ResolvedRoster::Uncertain(fallback)
                     }
                 }
             })
@@ -310,7 +317,7 @@ impl Client {
     /// in bounded batches: a group-scale caller must not serialize
     /// one durable precedence read per member.
     #[inline(never)]
-    fn current_pairs<'a>(
+    pub(super) fn current_pairs<'a>(
         &'a self,
         pairs: &'a [(&str, &str)],
     ) -> wacore::runtime::BoxFuture<'a, Vec<crate::client::PairVerdict>> {

@@ -2061,8 +2061,11 @@ async fn group_absent_miss_yields_to_an_alias_only_first_install() {
     )
     .await;
     assert_eq!(kinds, ["usync"], "an alias identity ends the skip");
-    let (devices, complete) = second.unwrap();
-    assert!(complete);
+    let (devices, reusable_without_rechecking) = second.unwrap();
+    assert!(
+        !reusable_without_rechecking,
+        "the projected roster depends on durable alias ownership"
+    );
     assert!(
         devices.contains(&refused.with_device(2)),
         "the alias-installed member resolves from the fresh list: {devices:?}"

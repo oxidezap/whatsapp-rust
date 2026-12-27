@@ -12191,16 +12191,36 @@ mod tests {
 
             let fixture = GroupSendFixture::new_lid(member_count).await;
             let companion = fixture.add_own_companion(1).await;
-            fixture.send_text("cold send").await;
-            fixture
-                .send_text("first warm send, populates both memos")
-                .await;
             let group_info = fixture
                 .client
                 .get_group_cache()
                 .get(&fixture.group)
                 .await
                 .expect("group metadata must be cached");
+            // This measures the steady state once device lists have been
+            // saved under their LIDs. PN-keyed alias rosters need durable
+            // revalidation and are covered by the repeat-send test.
+            for participant in &group_info.participants {
+                let user: Arc<str> = participant.user.as_str().into();
+                fixture
+                    .client
+                    .device_registry_cache
+                    .raw_insert_for_tests(
+                        user.clone(),
+                        Arc::new(wacore::store::traits::DeviceListRecord {
+                            user,
+                            devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                            timestamp: wacore::time::now_secs(),
+                            phash: None,
+                            raw_id: None,
+                        }),
+                    )
+                    .await;
+            }
+            fixture.send_text("cold send").await;
+            fixture
+                .send_text("first warm send, populates both memos")
+                .await;
             let group_jid = fixture.group.to_string();
             let lookup = || {
                 fixture.client.resolve_skdm_targets_memoized(

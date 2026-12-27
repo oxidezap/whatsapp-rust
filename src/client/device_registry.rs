@@ -369,6 +369,7 @@ struct GroupDeviceResolution {
     complete: bool,
     sender_revision: u64,
     sender_projection: Option<GroupSenderProjection>,
+    aliases: Vec<RosterAlias>,
 }
 
 /// Per-group device-list snapshot for `resolve_group_devices_memoized`.
@@ -387,6 +388,7 @@ pub(crate) struct GroupDevicesMemo {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     sender_revision: u64,
     sender_projection: Option<Box<GroupSenderProjection>>,
+    aliases: Box<[RosterAlias]>,
 }
 
 impl wacore::stats::HeapSize for GroupDevicesMemo {
@@ -400,6 +402,12 @@ impl wacore::stats::HeapSize for GroupDevicesMemo {
                     + sender.phone.heap_bytes()
                     + sender.lid.heap_bytes()
             })
+            + std::mem::size_of_val(self.aliases.as_ref())
+            + self
+                .aliases
+                .iter()
+                .map(wacore::stats::HeapSize::heap_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -409,14 +417,24 @@ pub(crate) enum DmRecipientRoster {
     NativePhone,
 }
 
-struct VerifiedRosterAlias {
-    pn: String,
-    lid: String,
+pub(crate) struct RosterAlias {
+    pn: wacore_binary::CompactString,
+    lid: wacore_binary::CompactString,
+}
+
+impl wacore::stats::HeapSize for RosterAlias {
+    fn heap_bytes(&self) -> usize {
+        [&self.pn, &self.lid]
+            .into_iter()
+            .filter(|user| user.is_heap_allocated())
+            .map(|user| user.capacity())
+            .sum()
+    }
 }
 
 enum RosterReadAuthority {
     Native,
-    Alias(VerifiedRosterAlias),
+    Alias(RosterAlias),
     Uncertain,
 }
 
@@ -438,7 +456,7 @@ pub(crate) struct DmDevicesMemo {
     /// topology log's touched users against this set.
     pub(crate) members: MemberIndex,
     pub(crate) devices: Arc<wacore::send::ResolvedDmDevices>,
-    alias: Option<Box<VerifiedRosterAlias>>,
+    alias: Option<Box<RosterAlias>>,
 }
 
 impl wacore::stats::HeapSize for DmDevicesMemo {
@@ -447,9 +465,10 @@ impl wacore::stats::HeapSize for DmDevicesMemo {
             + self.own_lid.as_ref().map_or(0, |lid| lid.heap_bytes())
             + self.members.heap_bytes()
             + self.devices.heap_bytes()
-            + self.alias.as_deref().map_or(0, |alias| {
-                size_of::<VerifiedRosterAlias>() + alias.pn.capacity() + alias.lid.capacity()
-            })
+            + self
+                .alias
+                .as_deref()
+                .map_or(0, |alias| size_of::<RosterAlias>() + alias.heap_bytes())
     }
 }
 
@@ -591,7 +610,7 @@ impl Client {
             ));
         }
         // Sample after waiting for the memo and before any registry reads.
-        let generation;
+        let mut generation;
 
         // Each exit records the term that decided it, on the branch that
         // decided it, rather than classifying into a value and dispatching on
@@ -612,26 +631,29 @@ impl Client {
             {
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissTopology);
-            } else if memo_generation == generation {
-                // Refcount bump: the snapshot is immutable, so a hit shares
-                // it instead of cloning the device Vec.
-                self.device_memo_counters.record_group_devices(Outcome::Hit);
-                return Ok(Arc::clone(&memo.devices));
-            } else if self
-                .device_topology
-                .unchanged_for(memo_generation, &memo.members)
-            {
-                // Stale stamp, but every change since it touched only users
-                // outside this group: re-stamp instead of recomputing, so
-                // write storms on unrelated groups don't tank the hit rate.
-                // Any doubt (log overflow, member touched) falls through to
-                // the recompute below.
-                self.device_memo_counters
-                    .record_group_devices(Outcome::Restamp);
-                // A concurrent validation may have published a later stamp.
-                memo.generation.fetch_max(generation, Ordering::AcqRel);
-                return Ok(Arc::clone(&memo.devices));
             } else {
+                let aliases_current = if memo.aliases.is_empty() {
+                    true
+                } else {
+                    let current = self.group_roster_aliases_are_current(&memo.aliases).await?;
+                    generation = self.device_topology.current();
+                    current
+                        && memo.sender_revision == self.persistence_manager.group_sender_revision()
+                };
+                if aliases_current && memo_generation == generation {
+                    self.device_memo_counters.record_group_devices(Outcome::Hit);
+                    return Ok(Arc::clone(&memo.devices));
+                }
+                if aliases_current
+                    && self
+                        .device_topology
+                        .unchanged_for(memo_generation, &memo.members)
+                {
+                    self.device_memo_counters
+                        .record_group_devices(Outcome::Restamp);
+                    memo.generation.fetch_max(generation, Ordering::AcqRel);
+                    return Ok(Arc::clone(&memo.devices));
+                }
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissTopology);
             }
@@ -646,6 +668,7 @@ impl Client {
             complete,
             sender_revision,
             sender_projection,
+            aliases,
         } = self
             .resolve_group_devices_checked(
                 group_info,
@@ -692,6 +715,10 @@ impl Client {
                 members.insert(&device.user);
             }
         }
+        for alias in &aliases {
+            members.insert(&alias.pn);
+            members.insert(&alias.lid);
+        }
         let members = members.build();
 
         let devices = Arc::new(devices);
@@ -702,12 +729,32 @@ impl Client {
             devices: Arc::clone(&devices),
             sender_revision,
             sender_projection: sender_projection.map(Box::new),
+            aliases: aliases.into_boxed_slice(),
         });
         self.group_devices_memo.insert(group.clone(), memo).await;
         if sender_revision != self.persistence_manager.group_sender_revision() {
             return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
         Ok(devices)
+    }
+
+    #[inline(never)]
+    async fn group_roster_aliases_are_current(
+        &self,
+        aliases: &[RosterAlias],
+    ) -> Result<bool, crate::usync::DeviceSyncError> {
+        // Durable ownership can change without notifying the topology log.
+        let scope = crate::usync::ColdFetchScope::capture(self);
+        let pairs: Vec<_> = aliases
+            .iter()
+            .map(|alias| (alias.pn.as_str(), alias.lid.as_str()))
+            .collect();
+        let verdicts =
+            crate::usync::race_scope_shutdown(&scope, self.current_pairs(&pairs)).await?;
+        scope.ensure_current(self)?;
+        Ok(verdicts
+            .into_iter()
+            .all(|verdict| verdict == crate::client::PairVerdict::Current))
     }
 
     /// The memo's recompute body: derive the resolve set from `group_info`
@@ -763,7 +810,7 @@ impl Client {
             let (jids_to_resolve, mut lid_audience) =
                 LidGroupAudience::plan(group_info, wire_sender, own_phone, is_lid_mode);
 
-            let (mut devices, mut complete) = match freshness {
+            let (mut devices, mut complete, aliases) = match freshness {
                 crate::cache::Freshness::CachePreferred => {
                     self.get_group_user_devices_with_routing(jids_to_resolve, group_info)
                         .await?
@@ -772,7 +819,7 @@ impl Client {
                     let result = self
                         .refresh_group_user_devices_checked(jids_to_resolve, Some(group_info))
                         .await?;
-                    (result.devices, result.certain)
+                    (result.devices, result.certain, Vec::new())
                 }
             };
             if is_lid_mode {
@@ -798,6 +845,7 @@ impl Client {
                 complete: complete && certain,
                 sender_revision,
                 sender_projection,
+                aliases,
             })
         })
     }
@@ -982,7 +1030,7 @@ impl Client {
 
     async fn dm_roster_alias_is_current(
         &self,
-        alias: Option<&VerifiedRosterAlias>,
+        alias: Option<&RosterAlias>,
     ) -> Result<bool, crate::usync::DeviceSyncError> {
         let Some(alias) = alias else {
             return Ok(true);
@@ -1195,7 +1243,7 @@ impl Client {
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         devices: &[Jid],
-        alias: Option<&VerifiedRosterAlias>,
+        alias: Option<&RosterAlias>,
     ) -> MemberIndex {
         let mut members = MemberIndex::builder(devices.len() + 6);
         // The skip below is control flow, so it dedups on the identifiers
@@ -4642,12 +4690,17 @@ impl Client {
         } = plan;
         let resolved = self.resolve_roster_candidates(candidates).await;
         let mut certain = true;
+        let mut aliases = Vec::new();
         let mut devices = Vec::with_capacity(jids.len() * 2);
         let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
         for ((jid, lookup), result) in jids.iter().zip(lookups).zip(resolved) {
             let roster = match result {
                 ResolvedRoster::Native(roster) => roster,
-                ResolvedRoster::AliasChecked(mut roster) => {
+                ResolvedRoster::VerifiedAlias(devices, alias) => {
+                    aliases.push(alias);
+                    Some(devices)
+                }
+                ResolvedRoster::Uncertain(mut roster) => {
                     certain = false;
                     if roster.is_none()
                         && let Some(record) = self.device_registry_cache.get(&jid.user).await
@@ -4670,6 +4723,7 @@ impl Client {
             devices,
             pending,
             certain,
+            aliases,
         }
     }
 
@@ -4678,15 +4732,31 @@ impl Client {
         probe: DeviceRegistryProbe,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
+        self.complete_device_registry_probe_with_aliases(probe, publication, None)
+            .await
+    }
+
+    pub(crate) async fn complete_device_registry_probe_with_aliases(
+        &self,
+        probe: DeviceRegistryProbe,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+        mut evidence: Option<&mut Vec<RosterAlias>>,
+    ) -> (Vec<Jid>, Vec<Jid>, bool) {
         let DeviceRegistryProbe {
             devices,
             pending,
-            certain,
+            mut certain,
+            aliases,
         } = probe;
+        if let Some(evidence) = evidence.as_deref_mut() {
+            evidence.extend(aliases);
+        } else {
+            certain &= aliases.is_empty();
+        }
         if pending.is_empty() {
             return (devices, Vec::new(), certain);
         }
-        self.complete_registry_misses(devices, pending, certain, publication)
+        self.complete_registry_misses(devices, pending, certain, publication, evidence)
             .await
     }
 
@@ -4697,6 +4767,7 @@ impl Client {
         pending: Vec<(Jid, UserLookupKeys)>,
         certain: bool,
         publication: Option<&'a DeviceRegistryMutationGuard<'_>>,
+        mut evidence: Option<&'a mut Vec<RosterAlias>>,
     ) -> wacore::runtime::BoxFuture<'a, (Vec<Jid>, Vec<Jid>, bool)> {
         Box::pin(async move {
             let keys: Vec<&str> = pending
@@ -4725,7 +4796,15 @@ impl Client {
             for ((jid, _), result) in pending.into_iter().zip(resolved) {
                 let roster = match result {
                     ResolvedRoster::Native(roster) => roster,
-                    ResolvedRoster::AliasChecked(roster) => {
+                    ResolvedRoster::VerifiedAlias(devices, alias) => {
+                        if let Some(evidence) = evidence.as_deref_mut() {
+                            evidence.push(alias);
+                        } else {
+                            certain = false;
+                        }
+                        Some(devices)
+                    }
+                    ResolvedRoster::Uncertain(roster) => {
                         certain = false;
                         roster
                     }
