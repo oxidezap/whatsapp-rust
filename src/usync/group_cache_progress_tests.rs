@@ -174,9 +174,15 @@ async fn assert_group_sender_phone_query(
         let mut visible = registry_record_with_device(&lid, 8);
         visible.timestamp = 1_800_000_000;
         visible.phash = Some(mark_signed_phash(None));
+        let guard = client.device_topology.lock_registry().await;
         client
             .device_registry_cache
-            .try_insert(Arc::clone(&visible.user), Arc::new(visible))
+            .try_insert(
+                &guard,
+                Arc::clone(&visible.user),
+                Arc::new(visible),
+                [lid.user.as_str(), phone.user.as_str()],
+            )
             .await
             .unwrap();
     }
