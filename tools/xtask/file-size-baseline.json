@@ -274,7 +274,7 @@
     "wacore/src/voip_control/relay_parse.rs": 1260,
     "wacore/src/voip_control/resident_session.rs": 830,
     "wacore/tests/storage_contract_repro.rs": 908,
-    "wacore/tests/wire_enum_serde_test.rs": 1141,
+    "wacore/tests/wire_enum_serde_test.rs": 1139,
     "waproto/codegen/emit_owned.rs": 2118,
     "waproto/codegen/names.rs": 842,
     "waproto/src/lib.rs": 945,
