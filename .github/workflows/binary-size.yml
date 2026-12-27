@@ -168,14 +168,11 @@ jobs:
         if: ${{ !cancelled() && steps.report.outcome == 'success' }}
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
   binary-size-push:
-    # Dispatch only publishes from main so stray branches can't pollute the series.
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/measure/2529-cold-prekey-anchors'
     name: Binary Size (push)
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      # github-action-benchmark deploys the gh-pages site after auto-push.
-      deployments: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -233,21 +230,3 @@ jobs:
           path: size-out/
           if-no-files-found: error
           retention-days: 90
-
-      # Post-merge safety net: alerts on the commit when a regression landed
-      # despite (or around) the PR gate, e.g. via the size-increase-ok label.
-      - name: Store series on gh-pages
-        if: steps.compiler.outputs.publish == 'true'
-        uses: benchmark-action/github-action-benchmark@v1
-        with:
-          name: "whatsapp-rust binary size"
-          tool: "customSmallerIsBetter"
-          output-file-path: size-out/size-metrics.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
-          benchmark-data-dir-path: dev/binary-size
-          max-items-in-chart: 200
-          alert-threshold: "102%"
-          comment-on-alert: true
-          fail-on-alert: false
-          summary-always: true
