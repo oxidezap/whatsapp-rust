@@ -33,7 +33,7 @@ pub async fn assert_patch_commit_contract(store: &impl AppSyncStore) {
             "regular",
             HashState {
                 version: 2,
-                hash: crate::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
                 ..Default::default()
             },
             &[old.index_mac.clone(), removed.index_mac.clone()],

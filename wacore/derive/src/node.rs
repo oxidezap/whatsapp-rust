@@ -218,7 +218,7 @@ fn expand_struct(
             let field_ident = &info.field_ident;
             Some(quote! {
                 if let Some(bytes) = self.#field_ident {
-                    builder = builder.bytes(bytes.as_ref().to_vec());
+                    builder = builder.bytes(::core::convert::AsRef::<[u8]>::as_ref(&bytes).to_vec());
                 }
             })
         }

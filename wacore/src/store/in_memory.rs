@@ -4618,6 +4618,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(returned.as_slice(), value.as_slice());
+                returned.clear();
                 assert_eq!(
                     backend
                         .get_mutation_mac(name, &AppStateIndexMac::from_vec(index.clone()))

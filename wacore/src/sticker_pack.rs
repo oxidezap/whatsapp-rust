@@ -427,6 +427,11 @@ impl Downloadable for StickerPackItem {
     fn app_info(&self) -> MediaType {
         MediaType::Sticker
     }
+    fn is_encrypted(&self) -> bool {
+        // Malformed metadata must fail as missing encrypted material, not
+        // fall through to the plaintext path as if it were absent.
+        self.malformed_media_metadata || self.media_key.is_some()
+    }
 }
 
 /// A first-party sticker pack fetched from the CDN.

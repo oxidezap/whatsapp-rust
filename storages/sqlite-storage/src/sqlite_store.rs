@@ -3675,7 +3675,8 @@ impl SqliteStore {
         name: &str,
         index_macs: &[[u8; 32]],
         device_id: i32,
-    ) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>
+    {
         if index_macs.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
@@ -3701,7 +3702,10 @@ impl SqliteStore {
                 for row in rows {
                     let (AppStateIndexMac(key), value) = row.map_err(database_error)?;
                     if let Some(key) = key {
-                        out.insert(key, value);
+                        out.insert(
+                            key,
+                            wacore::appstate::processor::AppStateValueMac::from_vec(value),
+                        );
                     }
                 }
             }
@@ -4857,17 +4861,8 @@ impl AppSyncStore for SqliteStore {
         index_macs: &[[u8; 32]],
     ) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>
     {
-        Ok(self
-            .get_app_state_mutation_macs_batch_for_device(name, index_macs, self.device_id)
-            .await?
-            .into_iter()
-            .map(|(key, value)| {
-                (
-                    key,
-                    wacore::appstate::processor::AppStateValueMac::from_vec(value),
-                )
-            })
-            .collect())
+        self.get_app_state_mutation_macs_batch_for_device(name, index_macs, self.device_id)
+            .await
     }
 
     async fn delete_mutation_macs(

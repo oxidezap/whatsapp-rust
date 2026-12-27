@@ -255,6 +255,10 @@ macro_rules! mac_role {
             pub fn capacity(&self) -> usize {
                 self.0.capacity()
             }
+
+            pub fn clear(&mut self) {
+                self.0.clear();
+            }
         }
 
         impl From<Vec<u8>> for $name {

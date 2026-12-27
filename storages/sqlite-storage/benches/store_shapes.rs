@@ -341,16 +341,16 @@ fn appstate_macs_read_batch(bencher: divan::Bencher, n: usize) {
 #[divan::bench(args = N)]
 fn appstate_macs_read_each(bencher: divan::Bencher, n: usize) {
     let d = macs_read_db();
-    let keys = mac_keys(n);
+    let keys: Vec<_> = mac_keys(n)
+        .into_iter()
+        .map(|key| wacore::appstate::processor::AppStateIndexMac::from_vec(key.to_vec()))
+        .collect();
     bencher.bench(|| {
         d.runtime.block_on(async {
             for key in &keys {
                 black_box(
                     d.store
-                        .get_mutation_mac(
-                            "regular",
-                            &wacore::appstate::processor::AppStateIndexMac::from_vec(key.to_vec()),
-                        )
+                        .get_mutation_mac("regular", key)
                         .await
                         .expect("read one"),
                 );
