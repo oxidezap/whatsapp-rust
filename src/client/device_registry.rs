@@ -10,6 +10,8 @@ use wacore_binary::{Jid, JidExt as _, Server};
 mod roster_candidate;
 pub(crate) use roster_candidate::DeviceRegistryProbe;
 #[cfg(test)]
+mod roster_memo_tests;
+#[cfg(test)]
 mod roster_race_tests;
 #[cfg(test)]
 mod roster_verdict_tests;
