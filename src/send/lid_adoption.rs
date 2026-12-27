@@ -259,19 +259,19 @@ impl Client {
         freshness: crate::cache::Freshness,
         outcome: Option<&ColdLidOutcome>,
     ) -> Result<std::sync::Arc<wacore::send::ResolvedDmDevices>, SendError> {
-        if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+        use crate::client::DmRecipientRoster;
+
+        let (to, roster) = if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
             if !wire.server.is_pn_family() || wire.user != to.user {
                 return Err(SendInternalError::DmRecipientIdentityConflict.into());
             }
-            Ok(
-                Box::pin(self.resolve_dm_native_phone_devices(wire, own, own_lid, freshness))
-                    .await?,
-            )
+            (wire, DmRecipientRoster::NativePhone)
         } else {
-            Ok(self
-                .resolve_dm_devices_memoized(to, wire, own, own_lid, freshness)
-                .await?)
-        }
+            (to, DmRecipientRoster::MappingAware)
+        };
+        Ok(self
+            .resolve_dm_devices_with_roster(to, wire, own, own_lid, freshness, roster)
+            .await?)
     }
 
     pub(super) async fn resolve_dm_route_encryption_jids(

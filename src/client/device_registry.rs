@@ -273,12 +273,12 @@ impl wacore::stats::HeapSize for GroupDevicesMemo {
 }
 
 #[derive(Clone, Copy)]
-enum DmRecipientRoster {
+pub(crate) enum DmRecipientRoster {
     MappingAware,
     NativePhone,
 }
 
-/// Per-recipient DM fan-out snapshot for `resolve_dm_devices_memoized`.
+/// Per-recipient DM fan-out snapshot for mapping-aware routes.
 /// Valid while the sending identity is unchanged AND the device-topology
 /// generation is unchanged (or every change since it provably missed
 /// [`members`](Self::members)).
@@ -743,8 +743,27 @@ impl Client {
         ))
     }
 
-    /// Resolve the DM fan-out (recipient devices + our own companions),
-    /// memoized per recipient.
+    #[cfg(test)]
+    pub(crate) async fn resolve_dm_devices_memoized(
+        &self,
+        to: &Jid,
+        recipient_bare: &Jid,
+        own_jid: &Jid,
+        own_lid: Option<&Jid>,
+        freshness: crate::cache::Freshness,
+    ) -> Result<Arc<wacore::send::ResolvedDmDevices>, crate::usync::DeviceSyncError> {
+        self.resolve_dm_devices_with_roster(
+            to,
+            recipient_bare,
+            own_jid,
+            own_lid,
+            freshness,
+            DmRecipientRoster::MappingAware,
+        )
+        .await
+    }
+
+    /// Resolve the DM fan-out for the recipient and our own companions.
     ///
     /// The set is a pure function of the recipient's and our own registry
     /// records, the LID-PN mappings those lookups resolve through, and the
@@ -759,13 +778,15 @@ impl Client {
     /// account's 1:1-LID-migration state is folded into the key: a migration
     /// flip lands on a different entry instead of needing its own
     /// invalidation.
-    pub(crate) async fn resolve_dm_devices_memoized(
+    #[inline(never)]
+    pub(crate) async fn resolve_dm_devices_with_roster(
         &self,
         to: &Jid,
         recipient_bare: &Jid,
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         freshness: crate::cache::Freshness,
+        recipient_roster: DmRecipientRoster,
     ) -> Result<Arc<wacore::send::ResolvedDmDevices>, crate::usync::DeviceSyncError> {
         // Refresh asks for the server's truth, so a memo hit would serve
         // exactly what the caller asked to bypass. Store-backed registry or
@@ -775,8 +796,9 @@ impl Client {
         // Sample the stamp before the registry reads so racing writes
         // invalidate the eventual memo rather than being marked as observed.
         let generation = (freshness == crate::cache::Freshness::CachePreferred
-            && self.device_memos_enabled)
-            .then(|| self.device_topology.current());
+            && self.device_memos_enabled
+            && matches!(recipient_roster, DmRecipientRoster::MappingAware))
+        .then(|| self.device_topology.current());
 
         if generation.is_some()
             && let Some(memo) = self.dm_devices_memo.get(recipient_bare).await
@@ -817,7 +839,7 @@ impl Client {
                 own_jid,
                 own_lid,
                 freshness,
-                DmRecipientRoster::MappingAware,
+                recipient_roster,
             )
             .await?;
         let resolved = Arc::new(wacore::send::ResolvedDmDevices::new(
@@ -845,28 +867,6 @@ impl Client {
                 .await;
         }
         Ok(resolved)
-    }
-
-    pub(crate) async fn resolve_dm_native_phone_devices(
-        &self,
-        phone: &Jid,
-        own_jid: &Jid,
-        own_lid: Option<&Jid>,
-        freshness: crate::cache::Freshness,
-    ) -> Result<Arc<wacore::send::ResolvedDmDevices>, crate::usync::DeviceSyncError> {
-        let (devices, _) = self
-            .resolve_dm_devices_uncached(
-                phone,
-                phone,
-                own_jid,
-                own_lid,
-                freshness,
-                DmRecipientRoster::NativePhone,
-            )
-            .await?;
-        Ok(Arc::new(wacore::send::ResolvedDmDevices::new(
-            devices, own_jid, own_lid,
-        )))
     }
 
     /// The DM memo's recompute body: all known recipient devices plus our own
