@@ -18,7 +18,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use portable_atomic::AtomicU64;
-use wacore::store::traits::DeviceListRecord;
 use wacore_binary::Jid;
 
 use super::member_index::{ChangedMembers, MemberIndex};
@@ -98,12 +97,12 @@ struct PendingTopology {
 }
 
 struct PendingPairedRoster {
-    proposed: Weak<DeviceListRecord>,
+    proposed: Weak<wacore::store::traits::DeviceListRecord>,
     basis: PairedRosterBasis,
 }
 
 enum PairedRosterBasis {
-    Observed(Box<[DeviceListRecord]>),
+    Observed(Box<[wacore::store::traits::DeviceListRecord]>),
     Replaced,
 }
 
@@ -331,8 +330,8 @@ impl DeviceTopology {
     pub(crate) fn mark_paired_roster_write(
         &self,
         _guard: &DeviceRegistryMutationGuard<'_>,
-        proposed: Weak<DeviceListRecord>,
-        basis: Box<[DeviceListRecord]>,
+        proposed: Weak<wacore::store::traits::DeviceListRecord>,
+        basis: Box<[wacore::store::traits::DeviceListRecord]>,
     ) {
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         log.pending.get_or_insert_with(Box::default).paired_roster =
@@ -345,7 +344,7 @@ impl DeviceTopology {
     pub(crate) fn confirm_paired_roster_write(
         &self,
         _guard: &DeviceRegistryMutationGuard<'_>,
-        roster: &Weak<DeviceListRecord>,
+        roster: &Weak<wacore::store::traits::DeviceListRecord>,
     ) {
         self.log
             .lock()
@@ -355,8 +354,8 @@ impl DeviceTopology {
 
     pub(super) fn paired_roster_precedence(
         &self,
-        roster: &Arc<DeviceListRecord>,
-        durable: Option<&[DeviceListRecord]>,
+        roster: &Arc<wacore::store::traits::DeviceListRecord>,
+        durable: Option<&[wacore::store::traits::DeviceListRecord]>,
     ) -> PairedRosterPrecedence {
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = log
@@ -409,7 +408,7 @@ impl DeviceTopology {
                 PairedRosterBasis::Replaced => 0,
             };
             let expired_allocation = usize::from(entry.proposed.strong_count() == 0)
-                * (size_of::<DeviceListRecord>() + 2 * size_of::<usize>());
+                * (size_of::<wacore::store::traits::DeviceListRecord>() + 2 * size_of::<usize>());
             size_of::<PendingPairedRoster>() + basis_bytes + expired_allocation
         });
         (size_of::<PendingTopology>() + paired_bytes) as u64
