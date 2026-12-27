@@ -60,16 +60,15 @@ pub(crate) fn validate_attr_info(info: &AttrFieldInfo, child_attr: bool) -> Resu
     if info.literal_true && (info.attr_type != AttrType::Bool || info.strict) {
         return reject("literal_true requires a non-strict bool field");
     }
-    if info.skip_default {
-        if !matches!(info.attr_type, AttrType::Bool | AttrType::StringEnum)
+    if info.skip_default
+        && (!matches!(info.attr_type, AttrType::Bool | AttrType::StringEnum)
             || info.optional
             || info.default.is_none()
-            || info.emit_method.is_some()
-        {
-            return reject(
-                "skip_default requires a non-optional bool or string_enum field with a default and no emit method",
-            );
-        }
+            || info.emit_method.is_some())
+    {
+        return reject(
+            "skip_default requires a non-optional bool or string_enum field with a default and no emit method",
+        );
     }
     if info.strict
         && !matches!(
