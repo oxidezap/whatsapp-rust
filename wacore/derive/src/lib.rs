@@ -44,10 +44,12 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 
 /// Derive macro for implementing `ProtocolNode` on structs with attributes.
 mod node;
+mod node_child_config;
 mod node_config;
 mod node_emit;
 mod node_enum;
 mod node_field;
+mod node_validate;
 mod wire;
 mod wire_int;
 mod wire_tagged;
@@ -63,6 +65,9 @@ mod wire_unit;
 /// `#[child]`, or `#[content]`; an unannotated field is an error, not
 /// a silently skipped one. When every field can default, a `Default`
 /// impl is generated from the declaration (`no_default` opts out).
+/// An option the expansion cannot honor for the declared shape is a
+/// compile error, never silently dropped: every accepted option
+/// either changes the wire behavior or rejects the declaration.
 ///
 /// # Container: `#[protocol(...)]`
 ///
@@ -163,7 +168,8 @@ mod wire_unit;
 /// - `alias = "community", parent_alias = "communities"` - the
 ///   child tag follows the envelope (`<communities>` carries
 ///   `<community>` children, `<groups>` carries `<group>`).
-/// - `max_len = "MAX_CONST"` - reject more than that many children.
+/// - `max_len = "MAX_CONST"` - reject more than that many children
+///   (after `lenient` skipping, when both are declared).
 /// - `with_parse = "path"` / `with_emit = "path"` - a named codec
 ///   for shapes with no generic form: `parse(&NodeRef) -> Field` and
 ///   `emit(Field) -> Vec<Node>`.

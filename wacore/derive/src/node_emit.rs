@@ -50,7 +50,9 @@ pub(crate) fn child_group_setters(
     setters
 }
 
-fn const_child_setter(child: &crate::node_config::ConstChild) -> proc_macro2::TokenStream {
+pub(crate) fn const_child_setter(
+    child: &crate::node_config::ConstChild,
+) -> proc_macro2::TokenStream {
     let name = &child.name;
     let bytes = &child.bytes;
     quote! {
@@ -92,6 +94,13 @@ fn child_group_setter(child_name: &str, group: &[&ChildFieldInfo]) -> proc_macro
     let mut always_children = false;
     for info in group {
         let field_ident = &info.field_ident;
+        if info.requires.is_some() {
+            return quote! {
+                compile_error!(
+                    "requires cannot gate one field of a merged child group; gate the presence field instead"
+                );
+            };
+        }
         match &info.kind {
             ChildKind::Presence => {
                 if gate.is_some() {
@@ -152,6 +161,14 @@ fn child_group_setter(child_name: &str, group: &[&ChildFieldInfo]) -> proc_macro
                 });
                 present_checks.push(quote! { self.#field_ident.is_some() });
             }
+            ChildKind::Text => {
+                contributions.push(quote! {
+                    if let Some(text) = self.#field_ident {
+                        child_builder = child_builder.string_content(text);
+                    }
+                });
+                present_checks.push(quote! { self.#field_ident.is_some() });
+            }
             ChildKind::DynamicTags => {
                 always_children = true;
                 contributions.push(quote! {
@@ -162,10 +179,23 @@ fn child_group_setter(child_name: &str, group: &[&ChildFieldInfo]) -> proc_macro
                     );
                 });
             }
+            ChildKind::TextEnum(_) => {
+                contributions.push(quote! {
+                    if let Some(value) = self.#field_ident {
+                        child_builder = child_builder.string_content(value.as_str());
+                    }
+                });
+                present_checks.push(quote! { self.#field_ident.is_some() });
+            }
             _ => {
-                // Shapes that cannot merge fall back to their own
-                // standalone emission inside the group.
-                contributions.push(standalone_child_setter(info));
+                // A shape with no merged form must not fall back to
+                // standalone emission: that would emit a second child
+                // with the group's tag.
+                return quote! {
+                    compile_error!(
+                        "this child shape cannot merge with sibling fields sharing its tag"
+                    );
+                };
             }
         }
     }
@@ -418,7 +448,12 @@ fn attr_default(info: &AttrFieldInfo) -> Option<proc_macro2::TokenStream> {
                 Some(::wacore::protocol::parse_string_enum(#default)
                     .expect("invalid default for StringEnum field"))
             }),
-            (_, Some(default)) => Some(quote! { Some(#default.into()) }),
+            (AttrType::Bool, Some(default)) => {
+                let value = default == "true";
+                Some(quote! { Some(#value) })
+            }
+            (AttrType::String, Some(default)) => Some(quote! { Some(#default.into()) }),
+            (_, Some(_)) => None,
             (_, None) => Some(quote! { None }),
         };
     }

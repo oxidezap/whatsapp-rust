@@ -898,6 +898,7 @@ fn connect_failure_reason_serializes_as_int_and_roundtrips() {
 }
 
 #[test]
+#[rustfmt::skip]
 fn derived_protocol_node_reports_typed_parse_failures() {
     use wacore::protocol::{ProtocolNode, ProtocolNodeError};
 
@@ -924,14 +925,8 @@ fn derived_protocol_node_reports_typed_parse_failures() {
         Err(ProtocolNodeError::MissingAttribute { name: "id" })
     ));
     let overflow = NodeBuilder::new("fixture").attr("id", "4294967296").build();
-    assert!(matches!(
-        Fixture::try_from_node_ref(&overflow.as_node_ref()),
-        Err(ProtocolNodeError::AttributeOverflow {
-            name: "id",
-            value: 4_294_967_296,
-            maximum: 4_294_967_295,
-        })
-    ));
+    assert!(matches!(Fixture::try_from_node_ref(&overflow.as_node_ref()),
+        Err(ProtocolNodeError::AttributeOverflow { name: "id", value, maximum: 4_294_967_295 }) if value == 4_294_967_296));
     let unknown = NodeBuilder::new("fixture")
         .attr("id", "1")
         .attr("kind", "future")
@@ -1061,6 +1056,7 @@ fn derived_protocol_node_children_and_custom_errors() {
 }
 
 #[test]
+#[rustfmt::skip]
 fn derived_protocol_node_validate_hook_and_numeric_defaults() {
     use wacore::protocol::{ProtocolNode, ProtocolNodeError};
 
@@ -1076,11 +1072,7 @@ fn derived_protocol_node_validate_hook_and_numeric_defaults() {
     impl Bounded {
         fn check_bounds(&self) -> Result<(), ProtocolNodeError> {
             if self.count > 10 {
-                return Err(ProtocolNodeError::AttributeOverflow {
-                    name: "count",
-                    value: self.count,
-                    maximum: 10,
-                });
+                return Err(ProtocolNodeError::AttributeOverflow { name: "count", value: self.count, maximum: 10 });
             }
             Ok(())
         }
@@ -1116,14 +1108,8 @@ fn derived_protocol_node_validate_hook_and_numeric_defaults() {
         }
     );
     let out_of_bounds = NodeBuilder::new("bounded").attr("count", "11").build();
-    assert!(matches!(
-        Bounded::try_from_node_ref(&out_of_bounds.as_node_ref()),
-        Err(ProtocolNodeError::AttributeOverflow {
-            name: "count",
-            value: 11,
-            maximum: 10,
-        })
-    ));
+    assert!(matches!(Bounded::try_from_node_ref(&out_of_bounds.as_node_ref()),
+        Err(ProtocolNodeError::AttributeOverflow { name: "count", value: 11, maximum: 10 })));
 
     // Validation is a parse rule. Building a node from a value the rule would
     // reject still works, so a caller can round-trip through the wire type.

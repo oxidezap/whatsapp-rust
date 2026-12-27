@@ -325,3 +325,148 @@ fn expansion_covers_grouped_children_aliases_and_lenient_lists() {
         })
     ));
 }
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-aliased")]
+pub struct SyntheticAliased {
+    #[attr(name = "count", alias = "legacy_count", u64)]
+    pub count: Option<u64>,
+    #[attr(name = "enabled", alias = "legacy_enabled", bool, strict)]
+    pub enabled: Option<bool>,
+    #[attr(name = "peer", alias = "legacy_peer", jid)]
+    pub peer: Option<wacore_binary::Jid>,
+    #[attr(name = "limit", alias = "legacy_limit", u32, bounded = "SYNTHETIC_MAX", default = "3")]
+    pub limit: Option<u32>,
+    #[attr(name = "flag", bool, default = "true")]
+    pub flag: Option<bool>,
+    #[attr(name = "offset", i64, default = "7")]
+    pub offset: Option<i64>,
+    #[attr(name = "strict_count", u64, strict, default = "9")]
+    pub strict_count: u64,
+    #[attr(name = "literal", bool, literal_true)]
+    pub literal: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(
+    tag = "synthetic-unit",
+    alias = "synthetic-unit-legacy",
+    const_attr(name = "version", value = "1"),
+    const_child(name = "marker", bytes = [5])
+)]
+pub struct SyntheticUnit;
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(
+    tag = "synthetic-validated-choice",
+    alias = "synthetic-validated-legacy",
+    const_attr(name = "version", value = "1"),
+    validate = "validate"
+)]
+pub enum SyntheticValidatedChoice {
+    #[child(name = "synthetic-entry")]
+    Entry(SyntheticEntry),
+}
+
+impl SyntheticValidatedChoice {
+    fn validate(&self) -> Result<(), wacore::protocol::ProtocolNodeError> {
+        match self {
+            Self::Entry(entry) if entry.id == 0 => Err(
+                wacore::protocol::ProtocolNodeError::MissingAttribute { name: "id" },
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(tag = "synthetic-grouped-text")]
+pub struct SyntheticGroupedText {
+    #[child(name = "note", presence)]
+    pub note_present: bool,
+    #[child(name = "note", text)]
+    pub note: Option<String>,
+}
+
+#[test]
+fn expansion_honors_aliases_defaults_and_wrapper_options() {
+    use wacore_binary::builder::NodeBuilder;
+
+    let aliased = NodeBuilder::new("synthetic-aliased")
+        .attr("legacy_count", "7")
+        .attr("legacy_enabled", "true")
+        .attr("legacy_peer", "12345@s.whatsapp.net")
+        .build();
+    let parsed = SyntheticAliased::try_from_node(&aliased).unwrap();
+    assert_eq!(parsed.count, Some(7));
+    assert_eq!(parsed.enabled, Some(true));
+    assert_eq!(parsed.peer.map(|jid| jid.user.to_string()), Some("12345".to_string()));
+    // Defaults cover absence for optional and bounded fields alike.
+    assert_eq!(parsed.limit, Some(3));
+    assert_eq!(parsed.flag, Some(true));
+    assert_eq!(parsed.offset, Some(7));
+    assert_eq!(parsed.strict_count, 9);
+    assert_eq!(parsed.literal, None);
+    assert_eq!(SyntheticAliased::default().flag, Some(true));
+    // A present but malformed strict value errors instead of
+    // falling back to the default.
+    let malformed = NodeBuilder::new("synthetic-aliased")
+        .attr("strict_count", "bogus")
+        .build();
+    assert!(matches!(
+        SyntheticAliased::try_from_node(&malformed),
+        Err(wacore::protocol::ProtocolNodeError::InvalidInteger {
+            name: "strict_count",
+            ..
+        })
+    ));
+    let literal = NodeBuilder::new("synthetic-aliased")
+        .attr("literal", "1")
+        .build();
+    assert_eq!(
+        SyntheticAliased::try_from_node(&literal).unwrap().literal,
+        Some(false)
+    );
+
+    // Unit structs emit their constants and parse their alias.
+    let unit = SyntheticUnit.into_node();
+    assert_eq!(unit.attrs().optional_string("version").as_deref(), Some("1"));
+    assert_eq!(unit.children().map(|c| c.len()), Some(1));
+    let legacy_unit = NodeBuilder::new("synthetic-unit-legacy").build();
+    assert_eq!(
+        SyntheticUnit::try_from_node(&legacy_unit).unwrap(),
+        SyntheticUnit
+    );
+
+    // Child-tag enums honor the wrapper tag policy, constants and
+    // the validator.
+    let choice = SyntheticValidatedChoice::Entry(SyntheticEntry { id: 2 }).into_node();
+    assert_eq!(choice.attrs().optional_string("version").as_deref(), Some("1"));
+    let legacy_choice = NodeBuilder::new("synthetic-validated-legacy")
+        .children([NodeBuilder::new("synthetic-entry").attr("id", "2").build()])
+        .build();
+    assert_eq!(
+        SyntheticValidatedChoice::try_from_node(&legacy_choice).unwrap(),
+        SyntheticValidatedChoice::Entry(SyntheticEntry { id: 2 })
+    );
+    let invalid_choice = NodeBuilder::new("synthetic-validated-choice")
+        .children([NodeBuilder::new("synthetic-entry").attr("id", "0").build()])
+        .build();
+    assert!(SyntheticValidatedChoice::try_from_node(&invalid_choice).is_err());
+
+    // A presence flag and a text field sharing a tag emit one child.
+    let grouped = SyntheticGroupedText {
+        note_present: true,
+        note: Some("hello".to_string()),
+    }
+    .into_node();
+    let children = grouped.children().expect("grouped child");
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        SyntheticGroupedText::try_from_node(&grouped).unwrap(),
+        SyntheticGroupedText {
+            note_present: true,
+            note: Some("hello".to_string()),
+        }
+    );
+}

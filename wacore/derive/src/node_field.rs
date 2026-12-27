@@ -117,7 +117,18 @@ pub(crate) fn attr_parser(
 
     match info.attr_type {
         AttrType::Jid => {
-            if info.optional {
+            if info.alias.is_some() {
+                let parsed = quote! {
+                    #raw.and_then(|s| {
+                        <::wacore_binary::Jid as ::core::str::FromStr>::from_str(&s).ok()
+                    })
+                };
+                if info.optional {
+                    parsed
+                } else {
+                    quote! { #parsed #missing }
+                }
+            } else if info.optional {
                 quote! { #node.attrs().optional_jid(#attr_name) }
             } else {
                 quote! { #node.attrs().optional_jid(#attr_name)#missing }
@@ -177,19 +188,63 @@ pub(crate) fn attr_parser(
         }
         AttrType::Bool => {
             let default = info.default.as_deref() == Some("true");
+            // Strict reads go through the attribute parser so a
+            // malformed value surfaces its recorded error; with an
+            // alias, whichever name is present is the one read.
+            let strict_read = match &info.alias {
+                Some(alias) => quote! {
+                    match #node.attrs().optional_string(#attr_name) {
+                        Some(_) => ::wacore::protocol::derive_support::optional_strict_bool_attr(
+                            #node, #attr_name,
+                        ),
+                        None => ::wacore::protocol::derive_support::optional_strict_bool_attr(
+                            #node, #alias,
+                        ),
+                    }#map
+                },
+                None => quote! {
+                    ::wacore::protocol::derive_support::optional_strict_bool_attr(#node, #attr_name)#map
+                },
+            };
             if info.optional {
-                if info.strict {
-                    quote! {
-                        ::wacore::protocol::derive_support::optional_strict_bool_attr(#node, #attr_name)#map
+                if info.literal_true {
+                    if info.default.is_some() {
+                        quote! {
+                            match #raw {
+                                None => Some(#default),
+                                Some(s) => Some(s == "true"),
+                            }
+                        }
+                    } else {
+                        quote! { #raw.map(|s| s == "true") }
                     }
+                } else if info.strict {
+                    if info.default.is_some() {
+                        quote! { #strict_read.map(|value| value.or(Some(#default))) }
+                    } else {
+                        strict_read
+                    }
+                } else if info.default.is_some() {
+                    // The default covers a missing attribute only: a
+                    // present but malformed value reads as absent.
+                    quote! {
+                        match #raw {
+                            None => Some(#default),
+                            Some(s) => ::wacore_binary::coerce_protocol_bool(&s),
+                        }
+                    }
+                } else if info.alias.is_some() {
+                    quote! { #raw.and_then(|s| ::wacore_binary::coerce_protocol_bool(&s)) }
                 } else {
                     quote! { #node.attrs().optional_bool_value(#attr_name) }
                 }
             } else if info.literal_true {
                 quote! { #raw.is_some_and(|s| s == "true") }
             } else if info.strict {
+                quote! { #strict_read.unwrap_or(#default) }
+            } else if info.alias.is_some() {
                 quote! {
-                    ::wacore::protocol::derive_support::optional_strict_bool_attr(#node, #attr_name)#map
+                    #raw.and_then(|s| ::wacore_binary::coerce_protocol_bool(&s))
                         .unwrap_or(#default)
                 }
             } else {
@@ -197,62 +252,91 @@ pub(crate) fn attr_parser(
             }
         }
         AttrType::U64 => match (info.optional, &info.default, info.strict) {
-            (false, Some(_), _) => {
-                quote! { #node.attrs().optional_u64(#attr_name).unwrap_or(#numeric_default) }
+            (false, Some(_), true) => quote! {
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
+                    #raw, #attr_name,
+                )#map
+                .unwrap_or(#numeric_default)
+            },
+            (false, Some(_), false) => {
+                quote! { #raw.and_then(|s| s.parse().ok()).unwrap_or(#numeric_default) }
             }
             (false, None, false) => {
-                quote! { #node.attrs().optional_u64(#attr_name)#missing }
+                quote! { #raw.and_then(|s| s.parse().ok())#missing }
             }
             (false, None, true) => quote! {
-                ::wacore::protocol::strict_numeric_attr::<u64>(#node, #attr_name)#map
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
+                    #raw, #attr_name,
+                )#map
+                #missing
             },
             // The default covers a missing attribute only: a present
-            // but unparseable value reads as absent.
-            (true, Some(_), _) => quote! {
+            // but unparseable value reads as absent (or errors, when
+            // strict).
+            (true, Some(_), true) => quote! {
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
+                    #raw, #attr_name,
+                )#map
+                .map(|value| value.or(Some(#numeric_default)))
+            },
+            (true, Some(_), false) => quote! {
                 match #raw {
                     None => Some(#numeric_default),
                     Some(s) => s.parse().ok(),
                 }
             },
             (true, None, true) => quote! {
-                ::wacore::protocol::derive_support::optional_strict_numeric_attr::<u64>(#node, #attr_name)#map
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
+                    #raw, #attr_name,
+                )#map
             },
-            (true, None, false) => quote! { #node.attrs().optional_u64(#attr_name) },
+            (true, None, false) => quote! { #raw.and_then(|s| s.parse().ok()) },
         },
         AttrType::U32 => {
             if let Some(bounded) = &info.bounded {
-                return if info.optional {
-                    quote! {
-                        ::wacore::protocol::derive_support::optional_bounded_u32_attr(
-                            #node, #attr_name, #bounded,
-                        )#map
+                let bounded_read = quote! {
+                    ::wacore::protocol::derive_support::optional_bounded_u32_value(
+                        #raw, #attr_name, #bounded,
+                    )#map
+                };
+                return match (info.optional, &info.default) {
+                    (true, Some(_)) => quote! {
+                        #bounded_read.map(|value| value.or(Some(#numeric_default as u32)))
+                    },
+                    (true, None) => bounded_read,
+                    (false, Some(_)) => {
+                        quote! { #bounded_read.unwrap_or(#numeric_default as u32) }
                     }
-                } else {
-                    quote! {
-                        ::wacore::protocol::derive_support::required_bounded_u32_attr(
-                            #node, #attr_name, #bounded,
-                        )#map
-                    }
+                    (false, None) => quote! { #bounded_read #missing },
                 };
             }
             let overflow = overflow_map(error_ty, tag, attr_name, quote!(u64::from(u32::MAX)));
             match (info.optional, &info.default, info.strict, info.lenient) {
+                (false, Some(_), true, _) => quote! {
+                    ::wacore::protocol::derive_support::optional_strict_numeric_value::<u32>(
+                        #raw, #attr_name,
+                    )#map
+                    .unwrap_or(#numeric_default as u32)
+                },
                 (false, Some(_), _, _) => quote! {
-                    #node.attrs().optional_u64(#attr_name)
+                    #raw.and_then(|s| s.parse::<u64>().ok())
                         .map(|v| u32::try_from(v).map_err(|_| v))
                         .transpose()
                         #overflow
                         .unwrap_or(#numeric_default as u32)
                 },
                 (false, None, false, _) => quote! {
-                    #node.attrs().optional_u64(#attr_name)
+                    #raw.and_then(|s| s.parse::<u64>().ok())
                         .map(|v| u32::try_from(v).map_err(|_| v))
                         .transpose()
                         #overflow
                         #missing
                 },
                 (false, None, true, _) => quote! {
-                    ::wacore::protocol::strict_numeric_attr::<u32>(#node, #attr_name)#map
+                    ::wacore::protocol::derive_support::optional_strict_numeric_value::<u32>(
+                        #raw, #attr_name,
+                    )#map
+                    #missing
                 },
                 (true, Some(_), _, true) => quote! {
                     match #raw {
@@ -261,7 +345,13 @@ pub(crate) fn attr_parser(
                     }
                 },
                 (true, None, _, true) => quote! {
-                    ::wacore::protocol::optional_u32_lenient_attr(#node, #attr_name)
+                    #raw.and_then(|s| s.parse::<u32>().ok())
+                },
+                (true, Some(_), true, false) => quote! {
+                    ::wacore::protocol::derive_support::optional_strict_numeric_value::<u32>(
+                        #raw, #attr_name,
+                    )#map
+                    .map(|value| value.or(Some(#numeric_default as u32)))
                 },
                 (true, Some(_), _, false) => quote! {
                     match #raw {
@@ -273,10 +363,12 @@ pub(crate) fn attr_parser(
                     }
                 },
                 (true, None, true, false) => quote! {
-                    ::wacore::protocol::derive_support::optional_strict_numeric_attr::<u32>(#node, #attr_name)#map
+                    ::wacore::protocol::derive_support::optional_strict_numeric_value::<u32>(
+                        #raw, #attr_name,
+                    )#map
                 },
                 (true, None, false, false) => quote! {
-                    #node.attrs().optional_u64(#attr_name)
+                    #raw.and_then(|s| s.parse::<u64>().ok())
                         .map(|v| u32::try_from(v).map_err(|_| v))
                         .transpose()
                         #overflow
@@ -284,38 +376,80 @@ pub(crate) fn attr_parser(
             }
         }
         AttrType::I32 => match (info.optional, &info.default, info.strict) {
-            (false, Some(_), _) => quote! {
+            (false, Some(_), true) => quote! {
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<i32>(
+                    #raw, #attr_name,
+                )#map
+                .unwrap_or(#numeric_default)
+            },
+            (false, Some(_), false) => quote! {
                 #raw.and_then(|s| s.parse().ok()).unwrap_or(#numeric_default)
             },
             (false, None, false) => quote! {
                 #raw.and_then(|s| s.parse().ok())#missing
             },
             (false, None, true) => quote! {
-                ::wacore::protocol::strict_numeric_attr::<i32>(#node, #attr_name)#map
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<i32>(
+                    #raw, #attr_name,
+                )#map
+                #missing
             },
-            (true, Some(_), _) => quote! {
+            (true, Some(_), true) => quote! {
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<i32>(
+                    #raw, #attr_name,
+                )#map
+                .map(|value| value.or(Some(#numeric_default)))
+            },
+            (true, Some(_), false) => quote! {
                 match #raw {
                     None => Some(#numeric_default),
                     Some(s) => s.parse().ok(),
                 }
             },
             (true, None, true) => quote! {
-                ::wacore::protocol::derive_support::optional_strict_numeric_attr::<i32>(#node, #attr_name)#map
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<i32>(
+                    #raw, #attr_name,
+                )#map
             },
             (true, None, false) => quote! { #raw.and_then(|s| s.parse().ok()) },
         },
         AttrType::I64 => {
             let overflow = overflow_map(error_ty, tag, attr_name, quote!(i64::MAX as u64));
             let narrowed = quote! {
-                #node.attrs().optional_u64(#attr_name)
+                #raw.and_then(|s| s.parse::<u64>().ok())
                     .map(|v| i64::try_from(v).map_err(|_| v))
                     .transpose()
                     #overflow
             };
-            match (info.optional, &info.default) {
-                (false, Some(_)) => quote! { #narrowed.unwrap_or(#numeric_default) },
-                (false, None) => quote! { #narrowed #missing },
-                (true, _) => quote! { #narrowed },
+            let strict_narrowed = quote! {
+                ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
+                    #raw, #attr_name,
+                )#map
+                .map(|value| value.map(|v| i64::try_from(v).map_err(|_| v)).transpose())
+                .transpose()
+                #overflow
+            };
+            match (info.optional, &info.default, info.strict) {
+                (false, Some(_), true) => {
+                    quote! { #strict_narrowed.unwrap_or(#numeric_default) }
+                }
+                (false, Some(_), false) => {
+                    quote! { #narrowed.unwrap_or(#numeric_default) }
+                }
+                (false, None, true) => quote! { #strict_narrowed #missing },
+                (false, None, false) => quote! { #narrowed #missing },
+                (true, Some(_), true) => quote! {
+                    #strict_narrowed.map(|value| value.or(Some(#numeric_default)))
+                },
+                (true, Some(_), false) => quote! {
+                    if #raw.is_none() {
+                        Some(#numeric_default)
+                    } else {
+                        #narrowed
+                    }
+                },
+                (true, None, true) => quote! { #strict_narrowed },
+                (true, None, false) => quote! { #narrowed },
             }
         }
     }
@@ -408,10 +542,29 @@ pub(crate) fn child_parser(
                     None => quote!(None),
                 };
                 let warn_target = info.warn_target.as_deref().unwrap_or("protocol_node");
-                quote! {
+                let collected = quote! {
                     ::wacore::protocol::derive_support::collect_lenient_children::<#elem_ty>(
                         node, #child_name, #container, #warn_target,
                     )
+                };
+                match &info.max_len {
+                    Some(max_len) => quote! {
+                        {
+                            let children = #collected;
+                            if children.len() > #max_len as usize {
+                                return Err(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                                    #tag,
+                                    ::wacore::protocol::ProtocolNodeError::TooManyChildren {
+                                        tag: #child_name,
+                                        count: children.len(),
+                                        maximum: u64::from(#max_len),
+                                    },
+                                ));
+                            }
+                            children
+                        }
+                    },
+                    None => collected,
                 }
             } else if let Some(max_len) = &info.max_len {
                 quote! {

@@ -4,7 +4,9 @@
 
 use quote::quote;
 
+use crate::node::{const_attr_setter, tag_check};
 use crate::node_config::ProtocolConfig;
+use crate::node_emit::const_child_setter;
 
 struct VariantInfo {
     ident: syn::Ident,
@@ -61,6 +63,12 @@ fn variant_info(variant: &syn::Variant) -> Result<VariantInfo, syn::Error> {
             "ProtocolNode enum variant requires #[child(name = \"...\")] or #[protocol(attr = \"...\")]",
         ));
     }
+    if child_tag.is_some() && attr.is_some() {
+        return Err(syn::Error::new_spanned(
+            variant,
+            "ProtocolNode enum variant takes one discriminator, not both",
+        ));
+    }
     Ok(VariantInfo {
         ident: variant.ident.clone(),
         field_ty,
@@ -86,7 +94,7 @@ pub(crate) fn expand_enum(
     let error_ty = &config.error_ty;
     let discriminated = variants.iter().all(|variant| variant.attr.is_some());
     let child_variants = variants.iter().all(|variant| variant.child_tag.is_some());
-    if !discriminated && !child_variants {
+    if variants.is_empty() || (!discriminated && !child_variants) {
         return syn::Error::new_spanned(
             name,
             "ProtocolNode enum variants must all use #[child(...)] or all use #[protocol(attr = ...)]",
@@ -94,22 +102,60 @@ pub(crate) fn expand_enum(
         .to_compile_error();
     }
 
-    let tag_check = quote! {
-        if node.tag != #tag {
-            return Err(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
-                #tag,
-                ::wacore::protocol::unexpected_tag_error(#tag, node.tag.as_ref()),
-            ));
+    let mut discriminators: Vec<&str> = Vec::new();
+    for variant in &variants {
+        let discriminator = variant
+            .child_tag
+            .as_deref()
+            .or(variant.attr.as_deref())
+            .expect("discriminator checked");
+        if discriminators.contains(&discriminator) {
+            return syn::Error::new_spanned(
+                &variant.ident,
+                format!("duplicate variant discriminator `{discriminator}`"),
+            )
+            .to_compile_error();
         }
+        discriminators.push(discriminator);
+    }
+
+    let tag_check = tag_check(config, &tag);
+    // Constant attributes/children belong to the wrapper the enum
+    // emits; a discriminated enum forwards the variant node, so
+    // constants there would have no wrapper to attach to.
+    let const_attr_setters: Vec<_> = config.const_attrs.iter().map(const_attr_setter).collect();
+    let const_children: Vec<_> = config
+        .const_children
+        .iter()
+        .map(const_child_setter)
+        .collect();
+    if discriminated
+        && (!const_attr_setters.is_empty() || !const_children.is_empty() || config.empty_children)
+    {
+        return syn::Error::new_spanned(
+            name,
+            "const_attr, const_child and empty_children require a child-tag enum wrapper",
+        )
+        .to_compile_error();
+    }
+    let validate_call = match &config.validate_method {
+        Some(method) => quote! { value.#method()?; },
+        None => quote! {},
     };
 
     let (into_node, parse) = if child_variants {
         let arms = variants.iter().map(|variant| {
             let ident = &variant.ident;
             quote! {
-                Self::#ident(value) => ::wacore_binary::builder::NodeBuilder::new(#tag)
-                    .children([::wacore::protocol::ProtocolNode::into_node(value)])
-                    .build()
+                Self::#ident(value) => {
+                    let mut builder = ::wacore_binary::builder::NodeBuilder::new(#tag);
+                    #(#const_attr_setters)*
+                    let mut children: ::std::vec::Vec<::wacore_binary::node::Node> =
+                        ::std::vec::Vec::new();
+                    #(#const_children)*
+                    children.push(::wacore::protocol::ProtocolNode::into_node(value));
+                    builder.children(children).build()
+                }
             }
         });
         let checks = variants.iter().map(|variant| {
@@ -118,10 +164,12 @@ pub(crate) fn expand_enum(
             let child_tag = variant.child_tag.as_deref().expect("child variant");
             quote! {
                 if child.tag == #child_tag {
-                    return Ok(Self::#ident(
+                    let value = Self::#ident(
                         <#field_ty as ::wacore::protocol::ProtocolNode>::try_from_node_ref(child)
                             .map_err(<#error_ty as ::core::convert::From<<#field_ty as ::wacore::protocol::ProtocolNode>::Error>>::from)?,
-                    ));
+                    );
+                    #validate_call
+                    return Ok(value);
                 }
             }
         });
@@ -156,10 +204,12 @@ pub(crate) fn expand_enum(
             let field_ty = &variant.field_ty;
             quote! {
                 if present[#index] {
-                    return Ok(Self::#ident(
+                    let value = Self::#ident(
                         <#field_ty as ::wacore::protocol::ProtocolNode>::try_from_node_ref(node)
                             .map_err(<#error_ty as ::core::convert::From<<#field_ty as ::wacore::protocol::ProtocolNode>::Error>>::from)?,
-                    ));
+                    );
+                    #validate_call
+                    return Ok(value);
                 }
             }
         });

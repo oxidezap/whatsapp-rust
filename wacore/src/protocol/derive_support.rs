@@ -44,7 +44,21 @@ pub fn optional_strict_numeric_attr<T>(
 where
     T: std::str::FromStr<Err = std::num::ParseIntError>,
 {
-    match node.attrs().optional_string(name) {
+    optional_strict_numeric_value(node.attrs().optional_string(name), name)
+}
+
+/// [`optional_strict_numeric_attr`] over an already-read value, for
+/// attributes with an alias fallback.
+#[doc(hidden)]
+#[inline(never)]
+pub fn optional_strict_numeric_value<T>(
+    value: Option<std::borrow::Cow<'_, str>>,
+    name: &'static str,
+) -> Result<Option<T>, ProtocolNodeError>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    match value {
         None => Ok(None),
         Some(value) => {
             value
@@ -69,7 +83,18 @@ pub fn optional_bounded_u32_attr(
     name: &'static str,
     maximum: u32,
 ) -> Result<Option<u32>, ProtocolNodeError> {
-    let Some(value) = optional_strict_numeric_attr::<u64>(node, name)? else {
+    optional_bounded_u32_value(node.attrs().optional_string(name), name, maximum)
+}
+
+/// [`optional_bounded_u32_attr`] over an already-read value.
+#[doc(hidden)]
+#[inline(never)]
+pub fn optional_bounded_u32_value(
+    raw: Option<std::borrow::Cow<'_, str>>,
+    name: &'static str,
+    maximum: u32,
+) -> Result<Option<u32>, ProtocolNodeError> {
+    let Some(value) = optional_strict_numeric_value::<u64>(raw, name)? else {
         return Ok(None);
     };
     if value > u64::from(maximum) {
@@ -93,6 +118,18 @@ pub fn required_bounded_u32_attr(
     maximum: u32,
 ) -> Result<u32, ProtocolNodeError> {
     optional_bounded_u32_attr(node, name, maximum)?
+        .ok_or(ProtocolNodeError::MissingAttribute { name })
+}
+
+/// [`required_bounded_u32_attr`] over an already-read value.
+#[doc(hidden)]
+#[inline(never)]
+pub fn required_bounded_u32_value(
+    raw: Option<std::borrow::Cow<'_, str>>,
+    name: &'static str,
+    maximum: u32,
+) -> Result<u32, ProtocolNodeError> {
+    optional_bounded_u32_value(raw, name, maximum)?
         .ok_or(ProtocolNodeError::MissingAttribute { name })
 }
 
