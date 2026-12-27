@@ -1041,6 +1041,92 @@ impl Client {
         None
     }
 
+    fn registry_lookup_is_paired(&self, lookup: &UserLookupKeys) -> bool {
+        self.paired_device_registry_keys(lookup.canonical_key(), None)
+            .is_some_and(|paired| paired.all_keys().eq(lookup.all_keys()))
+    }
+
+    fn select_registry_row<'a>(
+        &self,
+        lookup: &UserLookupKeys,
+        rows: &'a [wacore::store::traits::DeviceListRecord],
+    ) -> Option<&'a wacore::store::traits::DeviceListRecord> {
+        let mut ordered = lookup
+            .all_keys()
+            .filter_map(|key| rows.iter().find(|record| record.user.as_ref() == key));
+        if self.registry_lookup_is_paired(lookup) {
+            newest_paired_roster(ordered)
+        } else {
+            ordered.next()
+        }
+    }
+
+    pub(crate) fn prefer_durable_registry_record(
+        &self,
+        visible: &wacore::store::traits::DeviceListRecord,
+        durable: &wacore::store::traits::DeviceListRecord,
+    ) -> bool {
+        self.paired_device_registry_keys(&visible.user, None)
+            .is_none()
+            || !migration_canonical_wins(visible, durable)
+    }
+
+    /// A paired live roster may still be ahead of its write ACK. Consult both
+    /// native keys without installing a durable row over a newer cache entry.
+    async fn load_visible_paired_roster(
+        &self,
+        lookup: &UserLookupKeys,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> (
+        Option<wacore::store::traits::DeviceListRecord>,
+        Result<(), wacore::store::error::StoreError>,
+    ) {
+        let keys: Vec<_> = lookup.all_keys().collect();
+        let mut cached = Vec::new();
+        if publication.is_none() || !self.device_registry_cache.is_custom() {
+            for &key in &keys {
+                if let Some(record) = self.device_registry_cache.get(key).await {
+                    cached.push(record);
+                }
+            }
+        }
+        let backend = self.persistence_manager.backend();
+        let durable = match publication {
+            Some(_) => backend.get_devices_batch(&keys).await,
+            None => {
+                let _guard = self.device_topology.lock_registry().await;
+                backend.get_devices_batch(&keys).await
+            }
+        };
+        let stored = durable.as_deref().unwrap_or_default();
+        let ordered = keys.into_iter().flat_map(|key| {
+            cached
+                .iter()
+                .map(Arc::as_ref)
+                .chain(stored)
+                .filter(move |record| record.user.as_ref() == key)
+        });
+        let roster = newest_paired_roster(ordered).cloned();
+        (roster, durable.map(|_| ()))
+    }
+
+    pub(crate) async fn load_durable_paired_roster(
+        &self,
+        user: &Jid,
+    ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
+    {
+        let Some(lookup) = self.paired_device_registry_keys(&user.user, Some(user.server)) else {
+            return Ok(None);
+        };
+        let keys: Vec<_> = lookup.all_keys().collect();
+        let rows = self
+            .persistence_manager
+            .backend_ref()
+            .get_devices_batch(&keys)
+            .await?;
+        Ok(self.select_registry_row(&lookup, &rows).cloned())
+    }
+
     /// Resolve a user identifier to its lookup keys with type information.
     ///
     /// Returns a `UserLookupKeys` enum that explicitly represents:
@@ -2428,6 +2514,7 @@ impl Client {
         let selection = self.select_durable_rows(&refs, false).await?;
         for (position, slot) in records.iter_mut().enumerate() {
             if let (Some(existing), Some(backend_record)) = (slot.as_ref(), selection.get(position))
+                && self.prefer_durable_registry_record(existing, backend_record)
                 && !same_device_record(existing, backend_record)
             {
                 *slot = Some(backend_record.clone());
@@ -2612,16 +2699,19 @@ impl Client {
                 .iter()
                 .all(|key| alias_after.all_keys().any(|after| after == key.as_str()));
         let backend = self.persistence_manager.backend();
-        let durable_now = backend
+        let durable_now = match backend
             .get_devices_batch(&alias_keys.iter().map(String::as_str).collect::<Vec<_>>())
             .await
-            .ok()
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row.user.as_ref() == resolved.canonical_key.as_ref())
-                    .or_else(|| rows.first())
-                    .cloned()
-            });
+        {
+            Ok(rows) => self
+                .select_registry_row(&alias_after, &rows)
+                .or_else(|| rows.first())
+                .cloned(),
+            Err(error) => {
+                warn!("guarded device write revalidation failed: {error}");
+                return false;
+            }
+        };
         let base_intact = match (&base_snapshot, &durable_now) {
             (Some(base), Some(current)) => same_device_record(base, current),
             (None, None) => true,
@@ -3014,15 +3104,7 @@ impl Client {
                             return false;
                         }
                     };
-                    let selected_row = rows
-                        .iter()
-                        .find(|row| row.user.as_ref() == lookup.canonical_key())
-                        .or_else(|| {
-                            lookup
-                                .all_keys()
-                                .find_map(|key| rows.iter().find(|row| row.user.as_ref() == key))
-                        })
-                        .cloned();
+                    let selected_row = self.select_registry_row(&lookup, &rows).cloned();
                     if let Some(row) = &selected_row {
                         record = row.clone();
                     }
@@ -3632,15 +3714,7 @@ impl Client {
             let batch_keys: Vec<&str> = lookup.all_keys().collect();
             let backend = self.persistence_manager.backend();
             let rows = backend.get_devices_batch(&batch_keys).await?;
-            let selected_row = rows
-                .iter()
-                .find(|row| row.user.as_ref() == lookup.canonical_key())
-                .or_else(|| {
-                    lookup
-                        .all_keys()
-                        .find_map(|key| rows.iter().find(|row| row.user.as_ref() == key))
-                })
-                .cloned();
+            let selected_row = self.select_registry_row(lookup, &rows).cloned();
             if want_cleanup && selection.cleanup_record.is_none() {
                 // Legacy selection derives no cleanup union, so the
                 // roster the caller loaded (which may be the cached
@@ -3794,6 +3868,13 @@ impl Client {
         patch: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
     {
+        if self.registry_lookup_is_paired(lookup) {
+            let (roster, read) = self.load_visible_paired_roster(lookup, patch).await;
+            if roster.is_none() {
+                read?;
+            }
+            return Ok(roster);
+        }
         // Guarded loads run under Mapping and Registry. A custom
         // cache get awaits host code there, which may reenter a
         // mapping learn and stall on those same guards. Skip the
@@ -3956,6 +4037,7 @@ impl Client {
         let mut canonicals: Vec<wacore_binary::CompactString> =
             Vec::with_capacity(if want_canonicals { users.len() } else { 0 });
         let mut pending = Vec::new();
+        let mut paired_read = Ok(());
         for (index, jid) in users.iter().enumerate() {
             let paired = self.paired_device_registry_keys(&jid.user, Some(jid.server));
             let needs_paired_selection = paired.is_some();
@@ -3981,6 +4063,14 @@ impl Client {
             if want_canonicals {
                 canonicals.push(lookup.canonical_key().into());
             }
+            if needs_paired_selection {
+                let (roster, read) = self.load_visible_paired_roster(&lookup, publication).await;
+                if paired_read.is_ok() {
+                    paired_read = read;
+                }
+                out.push(roster);
+                continue;
+            }
             let mut cached = None;
             for key in lookup.all_keys() {
                 if let Some(record) = self.device_registry_cache.get(key).await {
@@ -3989,36 +4079,28 @@ impl Client {
                     break;
                 }
             }
-            if cached.is_none() || needs_paired_selection {
-                pending.push((index, lookup, needs_paired_selection));
+            if cached.is_none() {
+                pending.push((index, lookup));
             }
             out.push(cached);
         }
         if pending.is_empty() {
-            return (out, canonicals, Ok(()));
+            return (out, canonicals, paired_read);
         }
         let keys: Vec<&str> = pending
             .iter()
-            .flat_map(|(_, lookup, _)| lookup.all_keys())
+            .flat_map(|(_, lookup)| lookup.all_keys())
             .collect();
         let rows = match self.fetch_registry_rows_checked(&keys, publication).await {
             Ok(rows) => rows,
             Err(e) => return (out, canonicals, Err(e)),
         };
-        for (index, lookup, paired) in &pending {
-            let mut candidates = lookup
-                .all_keys()
-                .filter_map(|key| rows.get(key).map(Arc::as_ref));
-            let record = if *paired {
-                newest_paired_roster(candidates)
-            } else {
-                candidates.next()
-            };
-            if let Some(record) = record {
-                out[*index] = Some(record.clone());
+        for (index, lookup) in &pending {
+            if let Some(record) = lookup.all_keys().find_map(|key| rows.get(key)) {
+                out[*index] = Some((**record).clone());
             }
         }
-        (out, canonicals, Ok(()))
+        (out, canonicals, paired_read)
     }
 
     /// Registry devices for many users at once: the cache is probed per
@@ -4064,7 +4146,10 @@ impl Client {
         jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
-        let probe = self.probe_device_registry_cache(jids, None).await;
+        let plan = self
+            .plan_device_registry_probe(jids, None, publication)
+            .await;
+        let probe = self.resolve_device_registry_probe(jids, plan).await;
         self.complete_device_registry_probe(probe, publication)
             .await
     }
@@ -4074,7 +4159,7 @@ impl Client {
         jids: &[Jid],
         routing: Option<&wacore::client::context::GroupRoutingInfo>,
     ) -> DeviceRegistryProbe {
-        let plan = self.plan_device_registry_probe(jids, routing).await;
+        let plan = self.plan_device_registry_probe(jids, routing, None).await;
         self.resolve_device_registry_probe(jids, plan).await
     }
 
@@ -4082,13 +4167,36 @@ impl Client {
         &self,
         jids: &[Jid],
         routing: Option<&wacore::client::context::GroupRoutingInfo>,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> DeviceRegistryProbePlan {
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
         let can_skip_alias_lookup = self.lid_pn_cache.is_unbounded_local();
         let mut candidates: Vec<RosterCandidate> = Vec::with_capacity(jids.len());
         let mut needs_verdict = false;
         let mut lookups: Vec<Option<UserLookupKeys>> = Vec::with_capacity(jids.len());
+        let own = self.persistence_manager.get_device_snapshot();
+        let paired = own.pn.as_ref().zip(own.lid.as_ref());
         for jid in jids {
+            if paired.is_some_and(|(pn, lid)| jid.is_same_chat_as(pn) || jid.is_same_chat_as(lid))
+                && let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server))
+            {
+                let (record, read) = self.load_visible_paired_roster(&keys, publication).await;
+                if let Some(record) = record.filter(|row| !row.devices.is_empty()) {
+                    let devices = Self::reconstruct_device_jids(jid, &record);
+                    let candidate = if read.is_ok() {
+                        RosterCandidate::Ready(devices)
+                    } else {
+                        RosterCandidate::Uncertain(devices)
+                    };
+                    candidates.push(candidate);
+                    lookups.push(None);
+                } else {
+                    candidates.push(RosterCandidate::Missing);
+                    lookups.push(Some(keys));
+                }
+                continue;
+            }
+
             // For a LID query, its own key is always first, even with a PN alias.
             let lid_first = can_skip_alias_lookup && jid.server == Server::Lid;
             if lid_first
@@ -4140,6 +4248,7 @@ impl Client {
             let candidate = candidate.unwrap_or_else(|| classifier.finish());
             lookups.push(match candidate {
                 RosterCandidate::Ready(_)
+                | RosterCandidate::Uncertain(_)
                 | RosterCandidate::Alias {
                     fallback: Some(_), ..
                 } => None,

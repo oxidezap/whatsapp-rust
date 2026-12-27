@@ -2986,6 +2986,39 @@ impl Client {
         needs_skdm
     }
 
+    async fn resolve_status_sender_devices(
+        &self,
+        lid: &Jid,
+        phone: &Jid,
+    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+        if self
+            .paired_device_registry_keys(&lid.user, Some(lid.server))
+            .is_some()
+            && let (Some(devices), _) = self.get_devices_from_registry_checked(lid).await?
+        {
+            return Ok(devices);
+        }
+        if let Some(devices) = self.get_native_devices_from_registry(lid).await {
+            return Ok(devices);
+        }
+        match self.get_native_devices_from_registry(phone).await {
+            Some(devices) => match self.pair_verdict(&phone.user, &lid.user).await {
+                crate::client::PairVerdict::Current | crate::client::PairVerdict::Absent => {
+                    Ok(devices
+                        .into_iter()
+                        .filter(|device| !device.is_hosted())
+                        .map(|device| lid.with_device(device.device))
+                        .collect())
+                }
+                _ => Err(
+                    crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
+                        .into(),
+                ),
+            },
+            None => self.get_user_devices_owned(vec![lid.to_non_ad()]).await,
+        }
+    }
+
     /// SKDM target resolution for the status path, whose `GroupRoutingInfo` is built
     /// fresh per send (no stable identity to memoize against).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.resolve_skdm_targets", level = "debug", skip_all, fields(group = %ObservedJid::from(group_jid))))]
@@ -3016,7 +3049,6 @@ impl Client {
             .map(|jid| {
                 if is_lid_mode
                     && jid.is_lid()
-                    && !jid.is_same_chat_as(own_sending_jid)
                     && let Some(pn) = group_info.phone_jid_for_lid_user(&jid.user)
                 {
                     return pn.to_non_ad();
@@ -3035,29 +3067,10 @@ impl Client {
             Ok(mut devices) => {
                 if let Some(phone) = own_phone {
                     let scope = crate::usync::ColdFetchScope::capture(self);
-                    let own_devices = crate::usync::race_scope_shutdown(&scope, async {
-                        if let Some(native) =
-                            self.get_native_devices_from_registry(own_sending_jid).await
-                        {
-                            return Ok(native);
-                        }
-                        if let Some(native) = self.get_native_devices_from_registry(phone).await
-                        {
-                            if !matches!(
-                                self.pair_verdict(&phone.user, &own_sending_jid.user).await,
-                                crate::client::PairVerdict::Current | crate::client::PairVerdict::Absent
-                            ) {
-                                return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
-                            }
-                            return Ok(native
-                                .into_iter()
-                                .filter(|device| !device.is_hosted())
-                                .map(|device| own_sending_jid.with_device(device.device))
-                                .collect());
-                        }
-                        self.get_user_devices_owned(vec![own_sending_jid.to_non_ad()])
-                            .await
-                    })
+                    let own_devices = crate::usync::race_scope_shutdown(
+                        &scope,
+                        self.resolve_status_sender_devices(own_sending_jid, phone),
+                    )
                     .await??;
                     scope.ensure_current(self)?;
                     devices.extend(own_devices);

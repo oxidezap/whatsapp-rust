@@ -14,6 +14,7 @@ enum SenderRosterReply {
     Older,
     Omitted,
     OmittedPhone,
+    CachedOnlyNewer,
     ConflictingAlias,
     Retired,
     Refused,
@@ -40,6 +41,15 @@ async fn omitted_sender_keeps_companions_from_the_unmigrated_phone_roster() {
     assert_group_sender_phone_query(
         crate::cache::Freshness::Refresh,
         SenderRosterReply::OmittedPhone,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_keeps_a_visible_roster_that_is_newer_than_storage() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::CachedOnlyNewer,
     )
     .await;
 }
@@ -156,6 +166,20 @@ async fn assert_group_sender_phone_query(
             ))
             .await;
     }
+    if matches!(reply, SenderRosterReply::CachedOnlyNewer) {
+        let mut older = registry_record_with_device(&lid, 7);
+        older.timestamp = 1_600_000_000;
+        older.phash = Some(mark_signed_phash(None));
+        backend.update_device_lists(vec![older]).await.unwrap();
+        let mut visible = registry_record_with_device(&lid, 8);
+        visible.timestamp = 1_800_000_000;
+        visible.phash = Some(mark_signed_phash(None));
+        client
+            .device_registry_cache
+            .try_insert(Arc::clone(&visible.user), Arc::new(visible))
+            .await
+            .unwrap();
+    }
     let foreign_phone = Jid::pn("15550103192");
     if matches!(reply, SenderRosterReply::ConflictingAlias) {
         backend
@@ -239,7 +263,9 @@ async fn assert_group_sender_phone_query(
                     .build()])
                 .build()
         }
-        SenderRosterReply::Omitted | SenderRosterReply::OmittedPhone => NodeBuilder::new("iq")
+        SenderRosterReply::Omitted
+        | SenderRosterReply::OmittedPhone
+        | SenderRosterReply::CachedOnlyNewer => NodeBuilder::new("iq")
             .attr("type", "result")
             .children([NodeBuilder::new("usync")
                 .children([NodeBuilder::new("list").build()])
@@ -265,7 +291,9 @@ async fn assert_group_sender_phone_query(
         .unwrap();
     let expected = match reply {
         SenderRosterReply::Current | SenderRosterReply::ConflictingAlias => 2,
-        SenderRosterReply::Older | SenderRosterReply::OmittedPhone => 8,
+        SenderRosterReply::Older
+        | SenderRosterReply::OmittedPhone
+        | SenderRosterReply::CachedOnlyNewer => 8,
         SenderRosterReply::Omitted => 7,
         SenderRosterReply::Retired => {
             assert!(result.is_err());
@@ -317,7 +345,10 @@ async fn assert_group_sender_phone_query(
     }
     if matches!(
         reply,
-        SenderRosterReply::Current | SenderRosterReply::ConflictingAlias
+        SenderRosterReply::Current
+            | SenderRosterReply::ConflictingAlias
+            | SenderRosterReply::Older
+            | SenderRosterReply::CachedOnlyNewer
     ) {
         let warm = tokio::time::timeout(
             Duration::from_secs(5),

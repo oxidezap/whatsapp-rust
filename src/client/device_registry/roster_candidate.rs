@@ -145,6 +145,7 @@ impl DeviceRegistryProbe {
 /// alias roster falls back to instead of shadowing it.
 pub(super) enum RosterCandidate {
     Ready(Vec<Jid>),
+    Uncertain(Vec<Jid>),
     Alias {
         pn: String,
         lid: String,
@@ -227,6 +228,7 @@ impl Client {
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         match candidate {
             RosterCandidate::Ready(devices) => Ok((Some(devices), true)),
+            RosterCandidate::Uncertain(devices) => Ok((Some(devices), false)),
             RosterCandidate::Missing => Ok((None, true)),
             RosterCandidate::Alias {
                 pn,
@@ -278,6 +280,7 @@ impl Client {
             .into_iter()
             .map(|candidate| match candidate {
                 RosterCandidate::Ready(devices) => ResolvedRoster::Native(Some(devices)),
+                RosterCandidate::Uncertain(devices) => ResolvedRoster::AliasChecked(Some(devices)),
                 RosterCandidate::Missing => ResolvedRoster::Native(None),
                 RosterCandidate::Alias {
                     devices, fallback, ..
@@ -459,6 +462,13 @@ impl Client {
         &self,
         jid: &Jid,
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
+        if let Some(lookup) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
+            let (record, read) = self.load_visible_paired_roster(&lookup, None).await;
+            let devices = record
+                .filter(|record| !record.devices.is_empty())
+                .map(|record| Self::reconstruct_device_jids(jid, &record));
+            return Ok((devices, read.is_ok()));
+        }
         // Use the borrowed `&str` keys directly: both the in-process cache and the
         // backend take `&str`, so going through `get_lookup_keys` (which re-owns
         // the already-cloned keys into a `Vec<String>`) just churns per member on
@@ -557,17 +567,16 @@ impl Client {
         lid: &Jid,
         phone: &Jid,
         guard: &DeviceRegistryMutationGuard<'_>,
-    ) -> Result<Option<Vec<Jid>>, wacore::store::error::StoreError> {
-        let keys = [lid.user.as_str(), phone.user.as_str()];
-        let rows = self
-            .read_device_registry_rows(&keys, RegistryReadKind::Batch, Some(guard))
-            .await?;
-        let ordered = keys.into_iter().filter_map(|key| {
-            rows.iter()
-                .map(Arc::as_ref)
-                .find(|record| record.user.as_ref() == key)
-        });
-        Ok(newest_paired_roster(ordered).map(|record| Self::reconstruct_device_jids(lid, record)))
+    ) -> (Option<Vec<Jid>>, bool) {
+        let lookup = UserLookupKeys::LidWithPn {
+            lid: lid.user.clone(),
+            pn: phone.user.clone(),
+        };
+        let (record, read) = self.load_visible_paired_roster(&lookup, Some(guard)).await;
+        let devices = record
+            .filter(|record| !record.devices.is_empty())
+            .map(|record| Self::reconstruct_device_jids(lid, &record));
+        (devices, read.is_ok())
     }
 }
 

@@ -2137,7 +2137,7 @@ impl Client {
         let external_scope = (!self.device_memos_enabled)
             .then(|| self.cold_scope_for_miss(generation_at_entry))
             .transpose()?;
-        let plan = self.plan_device_registry_probe(&jids, routing);
+        let plan = self.plan_device_registry_probe(&jids, routing, None);
         let plan = if let Some(scope) = &external_scope {
             race_scope_shutdown(scope, plan).await?
         } else {
@@ -4634,12 +4634,18 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
-                let mut requested = std::borrow::Cow::Borrowed(users);
-                if let Some(sender) = group_sender {
-                    requested
-                        .to_mut()
-                        .retain(|user| !user.is_same_chat_as(&sender.lid));
-                }
+                let requested = group_sender.map_or_else(
+                    || std::borrow::Cow::Borrowed(users),
+                    |sender| {
+                        std::borrow::Cow::Owned(
+                            users
+                                .iter()
+                                .filter(|user| !user.is_same_chat_as(&sender.lid))
+                                .cloned()
+                                .collect(),
+                        )
+                    },
+                );
                 let (mut roster, mut missing, mut certain) = self
                     .get_devices_from_registry_batch_with_certainty(
                         &requested,
@@ -4650,10 +4656,11 @@ impl Client {
                     (Some(sender), true) => {
                         // Omission can recover only a native roster belonging to
                         // the paired account, including an unmigrated phone row.
-                        match self
+                        let (saved, observed) = self
                             .get_saved_paired_roster(&sender.lid, &sender.phone, &registry_guard)
-                            .await?
-                        {
+                            .await;
+                        certain &= observed;
+                        match saved {
                             Some(saved) => roster.extend(saved),
                             None => {
                                 certain = false;
@@ -6579,7 +6586,9 @@ impl Client {
                             cleanup_by_position.resize_with(record_count, || None);
                         }
                         cleanup_by_position[position] = Some((union, existing.devices.to_vec()));
-                        *slot = Some(backend_record.clone());
+                        if self.prefer_durable_registry_record(existing, backend_record) {
+                            *slot = Some(backend_record.clone());
+                        }
                     }
                 }
             }
@@ -8266,18 +8275,22 @@ impl Client {
             // no registry guard, so no reacquire deadlock. A
             // failed read is not a missing roster: the entry
             // stays queued and nothing is deleted unchecked.
-            let backend = self.persistence_manager.backend();
-            let mut current = None;
-            for key in self.device_registry_lookup_keys(&entry.user.user).await {
-                match backend.get_devices(&key).await {
-                    Ok(Some(row)) => {
+            let current = if self
+                .paired_device_registry_keys(&entry.user.user, Some(entry.user.server))
+                .is_some()
+            {
+                self.load_durable_paired_roster(&entry.user).await?
+            } else {
+                let backend = self.persistence_manager.backend();
+                let mut current = None;
+                for key in self.device_registry_lookup_keys(&entry.user.user).await {
+                    if let Some(row) = backend.get_devices(&key).await? {
                         current = Some(row);
                         break;
                     }
-                    Ok(None) => {}
-                    Err(error) => return Err(DeviceSyncError::from(error)),
                 }
-            }
+                current
+            };
             // The read awaited; an account change during it
             // must not let this drain delete current state.
             if let Some(scope) = scope
