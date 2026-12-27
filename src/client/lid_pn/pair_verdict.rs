@@ -175,5 +175,21 @@ mod tests {
             assert_eq!(client.pair_verdict(pn, next).await, PairVerdict::Current);
             current = next;
         }
+        // A durable row naming another owner for the cached LID
+        // vetoes the pair even when it is older than the cache.
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: current.into(),
+                phone_number: "15555550131".into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(pn, current).await,
+            PairVerdict::Conflict
+        );
     }
 }

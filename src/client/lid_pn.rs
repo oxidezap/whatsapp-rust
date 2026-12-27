@@ -1197,13 +1197,6 @@ impl Client {
             if !still_selected {
                 return Ok(PersistedMappingBatch::default());
             }
-            // Admission checked the scope before the verdict
-            // reads; a connection that retired during them must
-            // not start the write.
-            if let Some(scope) = &scope {
-                self.ensure_cold_lid_scope_current(scope)
-                    .map_err(|_| ScopedLearnError::Stale)?;
-            }
         }
         if mode.is_resume_only() {
             // Repair only the still-current reciprocal pair; a
@@ -1309,6 +1302,15 @@ impl Client {
                     token_repairs.push((phone.clone(), lid.clone()));
                 }
             }
+        }
+        // Admission checked the scope before the verdict, resume
+        // and token-repair reads; a connection that retired during
+        // them must not start the first write. Past this point the
+        // admitted write completes (record, then persist), so the
+        // tiers never split on a mid-write retirement.
+        if let Some(scope) = &scope {
+            self.ensure_cold_lid_scope_current(scope)
+                .map_err(|_| ScopedLearnError::Stale)?;
         }
         let BatchRecordOutcome {
             entries,

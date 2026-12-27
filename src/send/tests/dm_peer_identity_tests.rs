@@ -368,3 +368,68 @@ async fn self_chat_uses_own_phone_without_a_cached_mapping() {
     assert_eq!(node.attrs().optional_jid("to"), Some(lid));
     assert_eq!(node.attrs().optional_jid("peer_recipient_pn"), Some(phone));
 }
+
+/// Post-cold identity gate, repeated over outcomes: a consistent
+/// pair passes, a server LID the wire did not pick fails, and a
+/// failed lookup over a vetoed pair fails instead of addressing it.
+#[tokio::test]
+async fn dm_identity_gate_rejects_conflicting_lids_after_cold_lookup() {
+    let client = crate::test_utils::create_test_client().await;
+    let pn = Jid::pn("15555550140");
+    let lid = Jid::lid("100000000000140");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let (device, account_revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&device, account_revision);
+    for outcome in [
+        ColdLidOutcome::Resolved(lid.user.clone()),
+        ColdLidOutcome::Failed,
+        ColdLidOutcome::AnsweredNoLid,
+    ] {
+        client
+            .ensure_dm_identity_consistent(&pn, &lid, &outcome, &scope)
+            .await
+            .unwrap();
+    }
+    // Server answered a different LID than the wire picked: the
+    // learn declined, so the retired cached identity must not send.
+    let err = client
+        .ensure_dm_identity_consistent(
+            &pn,
+            &lid,
+            &ColdLidOutcome::Resolved("100000000000141".into()),
+            &scope,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SendError::Preparation(_)), "{err:?}");
+    // Durable row reassigns the LID to another phone: a failed
+    // lookup now leaves only the vetoed pair.
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+            lid: lid.user.to_string(),
+            phone_number: "15555550141".into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    for outcome in [ColdLidOutcome::Failed, ColdLidOutcome::AnsweredNoLid] {
+        let err = client
+            .ensure_dm_identity_consistent(&pn, &lid, &outcome, &scope)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SendError::Preparation(_)), "{err:?}");
+    }
+}

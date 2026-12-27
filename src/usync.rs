@@ -4565,6 +4565,21 @@ impl Client {
         }
         let alias_for =
             |user: &Jid| staged_mapping(&proposed, user).or_else(|| staged_mapping(&current, user));
+        // A historical one-way edge contradicts staging only while
+        // nothing rebinds the user: a proposed mapping for the user
+        // is exactly the rebind that replaces the historical edge,
+        // and its own anchor/reciprocal checks decide it. Without a
+        // proposal, an alias that moved on makes this list stale.
+        let historical_contradiction = |user: &Jid| {
+            // Only a positive pointer elsewhere contradicts: a
+            // reverse cache miss (`alias_for(alias)` is `None`) is
+            // absence of evidence, not evidence the alias moved on.
+            staged_mapping(&proposed, user).is_none()
+                && staged_mapping(&one_way, user).is_some_and(|alias| {
+                    alias_for(alias).is_some_and(|back| back != user)
+                        || staged_mapping(&one_way, alias).is_some_and(|back| back != user)
+                })
+        };
         for mapping in &response.lid_mappings {
             let pn = Jid::pn(mapping.phone_number.as_str());
             let lid = Jid::lid(mapping.lid.as_str());
@@ -4612,8 +4627,7 @@ impl Client {
                 continue;
             };
             if alias_for(&user).is_some_and(|alias| alias_for(alias) != Some(&user))
-                || staged_mapping(&one_way, &user)
-                    .is_some_and(|alias| alias_for(alias) != Some(&user))
+                || historical_contradiction(&user)
             {
                 accounts.reject(&user);
             }
@@ -4683,6 +4697,10 @@ impl Client {
                 // a primary retirement and a stale type flip. Mirror
                 // it: terminal for non-group calls, reject for groups.
                 let unsigned_user = list.user.with_device(0);
+                if historical_contradiction(&unsigned_user) {
+                    accounts.reject(&unsigned_user);
+                    continue;
+                }
                 if !self.signal_cache.identity_continuity.unchanged_primary_for(
                     identities.authentication_epoch,
                     std::iter::once(unsigned_user.user.as_str())
@@ -4754,8 +4772,10 @@ impl Client {
                 continue;
             };
             let user = list.user.with_device(0);
-            if let Some(alias) = alias_for(&user)
-                && alias_for(alias) != Some(&user)
+            // Hosted lists never enter `identities.prepared`, so the
+            // historical check must run here too, not only there.
+            if alias_for(&user).is_some_and(|alias| alias_for(alias) != Some(&user))
+                || historical_contradiction(&user)
             {
                 accounts.reject(&user);
             }

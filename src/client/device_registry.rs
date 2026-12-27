@@ -291,6 +291,24 @@ impl wacore::stats::HeapSize for DmDevicesMemo {
     }
 }
 
+/// A registry roster plus which key answered. An exact hit is the
+/// queried user's own roster and needs no pair proof; an alias hit
+/// was relabeled from the counterpart namespace, so consumers that
+/// address the queried namespace must prove the pair still owns
+/// both sides before using it.
+pub(crate) enum RegistryRoster {
+    Exact(Vec<Jid>),
+    Alias(Vec<Jid>),
+}
+
+impl RegistryRoster {
+    pub(crate) fn into_devices(self) -> Vec<Jid> {
+        match self {
+            Self::Exact(devices) | Self::Alias(devices) => devices,
+        }
+    }
+}
+
 pub(crate) struct DeviceRegistryProbe {
     pub(crate) devices: Vec<Jid>,
     pending: Vec<(Jid, UserLookupKeys)>,
@@ -828,27 +846,33 @@ impl Client {
 
         // Local registry first; network warm only on miss to avoid
         // unnecessary LID-migration side effects from get_user_devices
-        let mut recipient_cached = self.get_devices_from_registry(recipient_bare).await;
-        if recipient_cached.is_none() {
+        let mut recipient_roster = self.get_devices_from_registry_keyed(recipient_bare).await;
+        if recipient_roster.is_none() {
             if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
                 // The bare-JID fallback below can drop companion devices, so
                 // leave a trace when the warmup that would prevent it fails.
                 warn!("device-list warmup for {} failed: {e:#}", to.observe());
             }
-            recipient_cached = self.get_devices_from_registry(recipient_bare).await;
+            recipient_roster = self.get_devices_from_registry_keyed(recipient_bare).await;
         }
-        // The registry lookup follows the cached alias, so a
-        // roster found through it is only usable when the pair
-        // still owns both namespaces; a superseded or conflicting
-        // pair must not relabel the old roster under this LID.
-        if recipient_cached.is_some()
+        // An alias hit relabels the counterpart roster under this
+        // LID, so a positively vetoed pair must not use it. An
+        // exact hit is this LID's own roster, and a transient
+        // verdict read (`Unknown`) is not a veto: neither may
+        // strip known companion devices from the send.
+        if matches!(recipient_roster, Some(RegistryRoster::Alias(_)))
             && recipient_bare.server.is_lid_family()
             && to.server.is_pn_family()
-            && self.pair_verdict(&to.user, &recipient_bare.user).await
-                != crate::client::PairVerdict::Current
+            && matches!(
+                self.pair_verdict(&to.user, &recipient_bare.user).await,
+                crate::client::PairVerdict::Conflict
+                    | crate::client::PairVerdict::Absent
+                    | crate::client::PairVerdict::Superseded { .. }
+            )
         {
-            recipient_cached = None;
+            recipient_roster = None;
         }
+        let mut recipient_cached = recipient_roster.map(RegistryRoster::into_devices);
         if recipient_cached.is_none()
             && recipient_bare.server.is_lid_family()
             && to.server.is_pn_family()
@@ -4035,6 +4059,17 @@ impl Client {
     /// then the backend database.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.get_devices_from_registry", level = "trace", skip_all, fields(peer = %jid.observe())))]
     pub(crate) async fn get_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
+        self.get_devices_from_registry_keyed(jid)
+            .await
+            .map(RegistryRoster::into_devices)
+    }
+
+    /// [`Self::get_devices_from_registry`] with hit provenance; see
+    /// [`RegistryRoster`].
+    pub(crate) async fn get_devices_from_registry_keyed(
+        &self,
+        jid: &Jid,
+    ) -> Option<RegistryRoster> {
         // Use the borrowed `&str` keys directly: both the in-process cache and the
         // backend take `&str`, so going through `get_lookup_keys` (which re-owns
         // the already-cloned keys into a `Vec<String>`) just churns per member on
@@ -4051,7 +4086,11 @@ impl Client {
                 // on `None`; returning `Some([])` would shadow that warmup and the
                 // bare-JID fallback, leaving a corrupted empty row unhealed.
                 if !devices.is_empty() {
-                    return Some(devices);
+                    return Some(if key == jid.user.as_str() {
+                        RegistryRoster::Exact(devices)
+                    } else {
+                        RegistryRoster::Alias(devices)
+                    });
                 }
             }
         }
@@ -4069,9 +4108,14 @@ impl Client {
             )
             .await
         {
-            Ok(records) => records
-                .first()
-                .map(|record| Self::reconstruct_device_jids(jid, record)),
+            Ok(records) => records.first().map(|record| {
+                let devices = Self::reconstruct_device_jids(jid, record);
+                if record.user.as_ref() == jid.user.as_str() {
+                    RegistryRoster::Exact(devices)
+                } else {
+                    RegistryRoster::Alias(devices)
+                }
+            }),
             Err(error) => {
                 warn!("get_devices_from_registry: DB lookup failed: {error}");
                 None

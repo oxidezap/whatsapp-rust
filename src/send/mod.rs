@@ -196,6 +196,11 @@ pub enum SendInternalError {
     ProvenPeerSessionMissingRemoteIdentity,
     #[error("peer identity changed after proof validation")]
     PeerIdentityChangedAfterProof,
+    /// Cache, durable and server evidence disagree on the DM
+    /// recipient's LID, so no single identity can be addressed
+    /// consistently; nothing was sent.
+    #[error("DM recipient PN/LID identity is conflicting")]
+    DmRecipientIdentityConflict,
     #[error("LID not set, cannot send to group")]
     MissingOwnLidForGroup,
     #[error("connection changed while preparing group message")]
@@ -2094,10 +2099,13 @@ pub(crate) fn build_edit_message(
 /// downstream is `AnsweredNoLid` against `Failed`: an answered query with
 /// no mapping is server truth, a failed one is a transient and keeps the
 /// historical PN fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ColdLidOutcome {
-    /// The answer carried a LID for the queried number.
-    Resolved,
+    /// The answer carried this LID for the queried number. Carried
+    /// because learning it can decline (a clock-rollback cache entry
+    /// outranks the write), so the send must prove the wire picked
+    /// the server's LID instead of the retired cached one.
+    Resolved(wacore_binary::CompactString),
     /// The server answered and returned no LID for the queried number.
     AnsweredNoLid,
     /// The query itself failed, so nothing is known.
@@ -4106,6 +4114,23 @@ impl Client {
         unreached: &[Jid],
     ) -> Option<(Jid, Vec<Jid>)> {
         let recipient_bare = self.resolve_dm_wire_jid(chat).await;
+        // A repair must not address a pair the verdict vetoes; the
+        // original send's identity gate has no say here.
+        if chat.server.is_pn_family()
+            && recipient_bare.server.is_lid_family()
+            && matches!(
+                self.pair_verdict(&chat.user, &recipient_bare.user).await,
+                crate::client::PairVerdict::Conflict
+                    | crate::client::PairVerdict::Absent
+                    | crate::client::PairVerdict::Superseded { .. }
+            )
+        {
+            log::warn!(
+                "phash mismatch for {}: recipient identity conflict, skipping repair",
+                chat.observe()
+            );
+            return None;
+        }
         let fresh = match self
             .resolve_dm_devices_memoized(
                 chat,
@@ -6187,6 +6212,63 @@ impl Client {
         Ok(None)
     }
 
+    /// Single identity gate after a cold lookup: the LID this send
+    /// will encrypt to (the wire LID, or the cached LID behind a PN
+    /// wire address on an unmigrated account) must be the server's
+    /// answer when it gave one, and must not be positively vetoed
+    /// by the cache/durable verdict. A failed or empty lookup after
+    /// a conflict therefore fails typed instead of addressing a
+    /// rejected identity; a transient verdict read (`Unknown`) is
+    /// not a veto. Warm sends skip this: their verdict already ran
+    /// in `adopt_superseded_durable_pair`.
+    #[inline(never)]
+    async fn ensure_dm_identity_consistent(
+        &self,
+        to: &Jid,
+        recipient_bare: &Jid,
+        outcome: &ColdLidOutcome,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<(), SendError> {
+        use futures::FutureExt as _;
+        let lid = if recipient_bare.server.is_lid_family() {
+            recipient_bare.user.clone()
+        } else {
+            let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
+            futures::pin_mut!(read);
+            let cached = futures::select_biased! {
+                error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                    return Err(error);
+                }
+                cached = read.as_mut() => cached,
+            };
+            self.ensure_cold_lid_scope_ref_current(scope)?;
+            match cached {
+                Some(lid) => lid,
+                // No LID anywhere: the PN fallback the outcome
+                // already decided on (answered-empty gates later).
+                None => return Ok(()),
+            }
+        };
+        if let ColdLidOutcome::Resolved(server_lid) = outcome
+            && lid.as_str() != server_lid.as_str()
+        {
+            return Err(SendInternalError::DmRecipientIdentityConflict.into());
+        }
+        let verdict = self.pair_verdict(&to.user, &lid).fuse();
+        futures::pin_mut!(verdict);
+        let verdict = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                return Err(error);
+            }
+            verdict = verdict.as_mut() => verdict,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        match verdict {
+            crate::client::PairVerdict::Current | crate::client::PairVerdict::Unknown => Ok(()),
+            _ => Err(SendInternalError::DmRecipientIdentityConflict.into()),
+        }
+    }
+
     /// Precedence verdict and scoped adoption for one cached DM
     /// hit, boxed by the caller so its state stays out of the send
     /// branch future frame. Returns whether the caller must
@@ -6212,9 +6294,16 @@ impl Client {
             verdict = verdict.as_mut() => verdict,
         };
         self.ensure_cold_lid_scope_ref_current(scope)?;
-        if verdict == crate::client::PairVerdict::Unknown && !persisted {
-            // An unvalidated storage-only pair must not
-            // reach the wire; re-resolve from the server.
+        if matches!(
+            verdict,
+            crate::client::PairVerdict::Conflict | crate::client::PairVerdict::Absent
+        ) || (verdict == crate::client::PairVerdict::Unknown && !persisted)
+        {
+            // A positively vetoed pair, or an unvalidated
+            // storage-only one, must not reach the wire;
+            // re-resolve from the server. The post-lookup
+            // identity gate fails the send if that cannot
+            // establish a consistent pair either.
             return Ok(true);
         }
         if let crate::client::PairVerdict::Superseded { lid: newer } = verdict {
@@ -6259,11 +6348,17 @@ impl Client {
             // retired LID cached, and encryption would keep it
             // while the wire moves. Require the cache to name
             // the adopted LID before continuing.
-            let adopted = self
-                .lid_pn_cache
-                .get_current_lid(&to.user)
-                .await
-                .is_some_and(|current| current.as_str() == newer.as_str());
+            let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
+            futures::pin_mut!(read);
+            let adopted = futures::select_biased! {
+                error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                    return Err(error);
+                }
+                current = read.as_mut() => {
+                    current.is_some_and(|current| current.as_str() == newer.as_str())
+                }
+            };
+            self.ensure_cold_lid_scope_ref_current(scope)?;
             if verdict != crate::client::PairVerdict::Current || !adopted {
                 return Ok(true);
             }
@@ -6319,7 +6414,11 @@ impl Client {
                             return Err(error);
                         }
                         _ = flight.released.recv().fuse() =>
-                            *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
+                            flight
+                                .result
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone(),
                     };
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                     if let Some(outcome) = published {
@@ -6358,7 +6457,8 @@ impl Client {
                 let resolved = resp
                     .lid_mappings
                     .iter()
-                    .any(|mapping| mapping.phone_number == to.user);
+                    .find(|mapping| mapping.phone_number == to.user)
+                    .map(|mapping| wacore_binary::CompactString::from(mapping.lid.as_str()));
                 for mapping in &resp.lid_mappings {
                     // Scoped admission inside the worker revalidates
                     // after its lock queue wait, before recording.
@@ -6388,10 +6488,9 @@ impl Client {
                     // of learning on under the new account or connection.
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                 }
-                Ok(if resolved {
-                    ColdLidOutcome::Resolved
-                } else {
-                    ColdLidOutcome::AnsweredNoLid
+                Ok(match resolved {
+                    Some(lid) => ColdLidOutcome::Resolved(lid),
+                    None => ColdLidOutcome::AnsweredNoLid,
                 })
             }
             Err(e) => {
@@ -6522,6 +6621,12 @@ impl Client {
                     recipient = read.as_mut() => recipient,
                 }
             };
+
+            if let Some(outcome) = &cold_lid_outcome {
+                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+                Box::pin(self.ensure_dm_identity_consistent(to, &recipient_bare, outcome, &scope))
+                    .await?;
+            }
 
             let stanza_to = dm_stanza_to(&recipient_bare, to);
 

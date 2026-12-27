@@ -173,7 +173,7 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
     .await;
     assert_eq!(
         query.await.expect("query task").expect("cold query"),
-        ColdLidOutcome::Resolved
+        ColdLidOutcome::Resolved(PEER_LID.into())
     );
 
     // Answered with no LID.
