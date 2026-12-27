@@ -229,11 +229,13 @@ impl Client {
         &self,
         jid: &Jid,
         candidate: RosterCandidate,
-    ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
+    ) -> Result<(Option<Vec<Jid>>, RosterReadAuthority), DeviceSyncError> {
         match candidate {
-            RosterCandidate::Ready(devices) => Ok((Some(devices), true)),
-            RosterCandidate::Uncertain(devices) => Ok((Some(devices), false)),
-            RosterCandidate::Missing => Ok((None, true)),
+            RosterCandidate::Ready(devices) => Ok((Some(devices), RosterReadAuthority::Native)),
+            RosterCandidate::Uncertain(devices) => {
+                Ok((Some(devices), RosterReadAuthority::Uncertain))
+            }
+            RosterCandidate::Missing => Ok((None, RosterReadAuthority::Native)),
             RosterCandidate::Alias {
                 pn,
                 lid,
@@ -241,21 +243,25 @@ impl Client {
                 fallback,
             } => {
                 let scope = ColdFetchScope::capture(self);
-                let roster = race_scope_shutdown(&scope, async {
+                let (roster, authority) = race_scope_shutdown(&scope, async {
                     let verdict = self.pair_verdict(&pn, &lid).await;
                     scope.ensure_current(self)?;
-                    let roster = if verdict == crate::client::PairVerdict::Current {
-                        Some(devices)
-                    } else if fallback.is_some() {
+                    if verdict == crate::client::PairVerdict::Current {
+                        return Ok::<_, DeviceSyncError>((
+                            Some(devices),
+                            RosterReadAuthority::Alias(VerifiedRosterAlias { pn, lid }),
+                        ));
+                    }
+                    let roster = if fallback.is_some() {
                         fallback
                     } else {
                         self.get_native_devices_from_registry(jid).await
                     };
-                    Ok::<_, DeviceSyncError>(roster)
+                    Ok((roster, RosterReadAuthority::Uncertain))
                 })
                 .await??;
                 scope.ensure_current(self)?;
-                Ok((roster, false))
+                Ok((roster, authority))
             }
         }
     }
@@ -466,6 +472,14 @@ impl Client {
         &self,
         jid: &Jid,
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
+        let (devices, authority) = self.read_registry_roster(jid).await?;
+        Ok((devices, matches!(authority, RosterReadAuthority::Native)))
+    }
+
+    pub(super) async fn read_registry_roster(
+        &self,
+        jid: &Jid,
+    ) -> Result<(Option<Vec<Jid>>, RosterReadAuthority), DeviceSyncError> {
         if let Some(lookup) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
             let scope = ColdFetchScope::capture(self);
             let visible = race_scope_shutdown(
@@ -478,7 +492,12 @@ impl Client {
                 .record
                 .filter(|record| !record.devices.is_empty())
                 .map(|record| Self::reconstruct_device_jids(jid, &record));
-            return Ok((devices, visible.certain));
+            let authority = if visible.certain {
+                RosterReadAuthority::Native
+            } else {
+                RosterReadAuthority::Uncertain
+            };
+            return Ok((devices, authority));
         }
         // Use the borrowed `&str` keys directly: both the in-process cache and the
         // backend take `&str`, so going through `get_lookup_keys` (which re-owns
@@ -530,11 +549,11 @@ impl Client {
             Ok(records) => records,
             Err(error) => {
                 warn!("get_devices_from_registry: DB lookup failed: {error}");
-                return Ok((None, false));
+                return Ok((None, RosterReadAuthority::Uncertain));
             }
         };
         let Some(record) = records.first() else {
-            return Ok((None, true));
+            return Ok((None, RosterReadAuthority::Native));
         };
         let mut classifier = RosterClassifier::default();
         let candidate = classifier

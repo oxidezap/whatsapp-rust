@@ -409,6 +409,17 @@ pub(crate) enum DmRecipientRoster {
     NativePhone,
 }
 
+struct VerifiedRosterAlias {
+    pn: String,
+    lid: String,
+}
+
+enum RosterReadAuthority {
+    Native,
+    Alias(VerifiedRosterAlias),
+    Uncertain,
+}
+
 /// Per-recipient DM fan-out snapshot for mapping-aware routes.
 /// Valid while the sending identity is unchanged AND the device-topology
 /// generation is unchanged (or every change since it provably missed
@@ -427,6 +438,7 @@ pub(crate) struct DmDevicesMemo {
     /// topology log's touched users against this set.
     pub(crate) members: MemberIndex,
     pub(crate) devices: Arc<wacore::send::ResolvedDmDevices>,
+    alias: Option<Box<VerifiedRosterAlias>>,
 }
 
 impl wacore::stats::HeapSize for DmDevicesMemo {
@@ -435,6 +447,9 @@ impl wacore::stats::HeapSize for DmDevicesMemo {
             + self.own_lid.as_ref().map_or(0, |lid| lid.heap_bytes())
             + self.members.heap_bytes()
             + self.devices.heap_bytes()
+            + self.alias.as_deref().map_or(0, |alias| {
+                size_of::<VerifiedRosterAlias>() + alias.pn.capacity() + alias.lid.capacity()
+            })
     }
 }
 
@@ -883,8 +898,11 @@ impl Client {
             && let Some(memo) = self.dm_devices_memo.get(recipient_bare).await
             && memo.own_pn == *own_jid
             && memo.own_lid.as_ref() == own_lid
+            && self
+                .dm_roster_alias_is_current(memo.alias.as_deref())
+                .await?
         {
-            // Re-read after the await above: a device-list update can land
+            // Re-read after the awaits above: a device-list update can land
             // while the memo is being loaded, and validating the hit against
             // the pre-await snapshot would serve the pre-write fan-out, which
             // is exactly the missed-device case this memo must never cause.
@@ -911,7 +929,7 @@ impl Client {
             }
         }
 
-        let (devices, complete) = self
+        let (devices, authority) = self
             .resolve_dm_devices_uncached(
                 to,
                 recipient_bare,
@@ -928,9 +946,22 @@ impl Client {
         // failed) falls back to the bare recipient jid or silently drops our
         // companions. Memoizing it would turn one failed warm-up into a
         // permanently degraded chat, so only a complete one is stored.
-        if complete && let Some(generation) = generation {
+        if let Some(generation) = generation
+            && !matches!(&authority, RosterReadAuthority::Uncertain)
+        {
+            let alias = match authority {
+                RosterReadAuthority::Alias(alias) => Some(Box::new(alias)),
+                _ => None,
+            };
             let members = self
-                .dm_memo_members(to, recipient_bare, own_jid, own_lid, resolved.devices())
+                .dm_memo_members(
+                    to,
+                    recipient_bare,
+                    own_jid,
+                    own_lid,
+                    resolved.devices(),
+                    alias.as_deref(),
+                )
                 .await;
             self.dm_devices_memo
                 .insert(
@@ -941,6 +972,7 @@ impl Client {
                         own_lid: own_lid.cloned(),
                         members,
                         devices: Arc::clone(&resolved),
+                        alias,
                     }),
                 )
                 .await;
@@ -948,13 +980,28 @@ impl Client {
         Ok(resolved)
     }
 
+    async fn dm_roster_alias_is_current(
+        &self,
+        alias: Option<&VerifiedRosterAlias>,
+    ) -> Result<bool, crate::usync::DeviceSyncError> {
+        let Some(alias) = alias else {
+            return Ok(true);
+        };
+        // A durable remap can bypass the in-process topology generation.
+        let scope = crate::usync::ColdFetchScope::capture(self);
+        let verdict =
+            crate::usync::race_scope_shutdown(&scope, self.pair_verdict(&alias.pn, &alias.lid))
+                .await?;
+        scope.ensure_current(self)?;
+        Ok(verdict == crate::client::PairVerdict::Current)
+    }
+
     /// The DM memo's recompute body: all known recipient devices plus our own
     /// companions. WAWebSendUserMsgJob reads the local device table only on
     /// the send path; WAWebDBDeviceListFanout excludes hosted devices.
     ///
-    /// The second return value is whether this is a COMPLETE resolution, i.e.
-    /// every registry lookup it needed answered. A partial one is degraded
-    /// (bare-jid fallback, or missing companions) and must not be memoized.
+    /// Only complete fan-out has authority to enter the memo. Carry any
+    /// recipient alias used to resolve it so each reuse can revalidate ownership.
     #[inline(never)]
     fn resolve_dm_devices_uncached<'a>(
         &'a self,
@@ -964,8 +1011,10 @@ impl Client {
         own_lid: Option<&'a Jid>,
         freshness: crate::cache::Freshness,
         recipient_roster: DmRecipientRoster,
-    ) -> wacore::runtime::BoxFuture<'a, Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError>>
-    {
+    ) -> wacore::runtime::BoxFuture<
+        'a,
+        Result<(Vec<Jid>, RosterReadAuthority), crate::usync::DeviceSyncError>,
+    > {
         Box::pin(async move {
             #[cfg(test)]
             self.dm_devices_memo_recomputes
@@ -988,10 +1037,9 @@ impl Client {
             };
 
             // Local registry first; network warm only on miss.
-            let (mut recipient_cached, mut certain) = match recipient_roster {
+            let (mut recipient_cached, mut authority) = match recipient_roster {
                 DmRecipientRoster::MappingAware => {
-                    self.get_devices_from_registry_checked(recipient_bare)
-                        .await?
+                    self.read_registry_roster(recipient_bare).await?
                 }
                 DmRecipientRoster::NativePhone => {
                     let devices = if fresh_native.is_some() {
@@ -1006,14 +1054,14 @@ impl Client {
                         scope.ensure_current(self)?;
                         devices
                     };
-                    (devices, true)
+                    (devices, RosterReadAuthority::Native)
                 }
             };
             if recipient_cached.is_none()
                 && matches!(recipient_roster, DmRecipientRoster::MappingAware)
             {
                 // A bare-JID fallback can drop companion devices.
-                (recipient_cached, certain) =
+                (recipient_cached, authority) =
                     self.warm_and_read_dm_roster(to, recipient_bare).await?;
             }
             if recipient_cached.is_none()
@@ -1045,7 +1093,7 @@ impl Client {
                 .await?;
                 scope.ensure_current(self)?;
                 if recipient_cached.is_some() {
-                    certain = false;
+                    authority = RosterReadAuthority::Uncertain;
                 }
             }
 
@@ -1057,18 +1105,20 @@ impl Client {
             let (own_cached, own_certain) = if own_lookup_skipped {
                 (None, true)
             } else {
-                let (mut cached, mut own_certain) =
-                    self.get_devices_from_registry_checked(own_jid).await?;
+                let (mut cached, mut own_authority) = self.read_registry_roster(own_jid).await?;
                 if cached.is_none() {
-                    (cached, own_certain) = self.warm_and_read_dm_roster(own_jid, own_jid).await?;
+                    (cached, own_authority) =
+                        self.warm_and_read_dm_roster(own_jid, own_jid).await?;
                 }
-                (cached, own_certain)
+                (cached, matches!(own_authority, RosterReadAuthority::Native))
             };
 
-            let complete = certain
-                && own_certain
-                && recipient_cached.is_some()
-                && (own_lookup_skipped || own_cached.is_some());
+            if !own_certain
+                || recipient_cached.is_none()
+                || (!own_lookup_skipped && own_cached.is_none())
+            {
+                authority = RosterReadAuthority::Uncertain;
+            }
 
             // Build device list. In 1:1 user DMs, hosted devices (:99@hosted / :99@hosted.lid)
             // are included in the fanout for WhatsApp Business Coexistence (WA Web:
@@ -1110,7 +1160,7 @@ impl Client {
             // Same-namespace dedup only (see `is_self_dm_recipient`).
             wacore::types::jid::sort_dedup_by_device(&mut all_dm_jids);
 
-            Ok((all_dm_jids, complete))
+            Ok((all_dm_jids, authority))
         })
     }
 
@@ -1119,7 +1169,7 @@ impl Client {
         &self,
         requested: &Jid,
         registry_jid: &Jid,
-    ) -> Result<(Option<Vec<Jid>>, bool), crate::usync::DeviceSyncError> {
+    ) -> Result<(Option<Vec<Jid>>, RosterReadAuthority), crate::usync::DeviceSyncError> {
         let _ = self
             .get_user_devices(std::slice::from_ref(requested))
             .await
@@ -1129,7 +1179,7 @@ impl Client {
                     requested.observe()
                 );
             });
-        self.get_devices_from_registry_checked(registry_jid).await
+        self.read_registry_roster(registry_jid).await
     }
 
     /// Every identifier a topology change relevant to this fan-out could be
@@ -1145,6 +1195,7 @@ impl Client {
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         devices: &[Jid],
+        alias: Option<&VerifiedRosterAlias>,
     ) -> MemberIndex {
         let mut members = MemberIndex::builder(devices.len() + 6);
         // The skip below is control flow, so it dedups on the identifiers
@@ -1179,6 +1230,10 @@ impl Client {
             if let Some(lid) = self.lid_pn_cache.get_current_lid(user).await {
                 members.insert(&lid);
             }
+        }
+        if let Some(alias) = alias {
+            members.insert(&alias.pn);
+            members.insert(&alias.lid);
         }
         members.build()
     }
