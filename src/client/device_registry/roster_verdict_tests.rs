@@ -493,6 +493,55 @@ async fn paired_registry_reads_release_the_guard_on_disconnect() {
 }
 
 #[tokio::test]
+async fn lid_group_memo_projects_the_published_sender_phone() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, _) = crate::test_utils::create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103197");
+    let lid = Jid::lid("100000000000198");
+    let replacement = Jid::lid("100000000000199");
+    let peer = Jid::lid("100000000000200");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    setup_device_record(&client, &phone.user, &[0, 4]).await;
+    setup_device_record(&client, &peer.user, &[0]).await;
+    let info = Arc::new(GroupRoutingInfo::new(
+        vec![peer, phone.clone()],
+        AddressingMode::Lid,
+    ));
+    let group: Jid = "120363000000000097@g.us".parse().unwrap();
+
+    let first = client
+        .resolve_group_devices_memoized(&group, &info, &phone)
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(first.devices(), &lid.user), [0, 4]);
+    let warm = client
+        .resolve_group_devices_memoized(&group, &info, &phone)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &warm));
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(replacement.clone())))
+        .await;
+    let updated = client
+        .resolve_group_devices_memoized(&group, &info, &phone)
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(updated.devices(), &replacement.user), [0, 4]);
+    assert!(device_ids_of(updated.devices(), &lid.user).is_empty());
+}
+
+#[tokio::test]
 async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     use crate::store::commands::DeviceCommand;
     use std::sync::atomic::{AtomicBool, Ordering};

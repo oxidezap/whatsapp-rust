@@ -278,9 +278,57 @@ impl Client {
     }
 }
 
+struct GroupSenderProjection {
+    phone: Jid,
+    lid: Jid,
+    account_revision: u64,
+}
+
+impl GroupSenderProjection {
+    fn capture(
+        client: &Client,
+        info: &wacore::client::context::GroupRoutingInfo,
+        sender: &Jid,
+    ) -> Option<Self> {
+        let published = client.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        let (phone, lid) = device.pn.as_ref().zip(device.lid.as_ref())?;
+        if sender != phone
+            && (sender != lid
+                || !info
+                    .participants
+                    .iter()
+                    .any(|jid| jid.is_same_chat_as(phone)))
+        {
+            return None;
+        }
+        Some(Self {
+            phone: phone.clone(),
+            lid: lid.clone(),
+            account_revision: published.account_revision(),
+        })
+    }
+
+    fn is_current(&self, client: &Client, sender: &Jid) -> bool {
+        if sender != &self.phone && sender != &self.lid {
+            return false;
+        }
+        let published = client.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        published.account_revision() == self.account_revision
+            && device.pn.as_ref() == Some(&self.phone)
+            && device.lid.as_ref() == Some(&self.lid)
+    }
+}
+
+struct GroupDeviceResolution {
+    devices: wacore::send::ResolvedGroupDevices,
+    complete: bool,
+    sender_projection: Option<GroupSenderProjection>,
+}
+
 /// Per-group device-list snapshot for `resolve_group_devices_memoized`.
-/// Valid while the producing `GroupRoutingInfo` Arc is still the cached one AND the
-/// device-topology generation is unchanged.
+/// Its metadata, topology and any authenticated sender projection remain bound.
 pub(crate) struct GroupDevicesMemo {
     /// Weak identity of the producing GroupRoutingInfo: pointer equality is ABA-safe
     /// because the Weak keeps the allocation alive, while the heavy data
@@ -293,13 +341,20 @@ pub(crate) struct GroupDevicesMemo {
     /// tests the topology log's touched users against this set.
     pub(crate) members: MemberIndex,
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
+    sender_projection: Option<Box<GroupSenderProjection>>,
 }
 
 impl wacore::stats::HeapSize for GroupDevicesMemo {
     fn heap_bytes(&self) -> usize {
         // The Weak keeps only the GroupRoutingInfo allocation header alive; the memo
         // does not retain its payload.
-        self.members.heap_bytes() + self.devices.heap_bytes()
+        self.members.heap_bytes()
+            + self.devices.heap_bytes()
+            + self.sender_projection.as_deref().map_or(0, |sender| {
+                size_of::<GroupSenderProjection>()
+                    + sender.phone.heap_bytes()
+                    + sender.lid.heap_bytes()
+            })
     }
 }
 
@@ -448,11 +503,9 @@ impl Client {
 
     /// Resolve a group's full (LID-converted) device list, memoized per group.
     ///
-    /// The input set is a pure function of `group_info` (participants + LID
-    /// normalization), so the memo is valid exactly while BOTH hold:
-    /// the same `GroupRoutingInfo` snapshot (`Arc` identity — any metadata refresh or
-    /// membership change produces a new `Arc`) and an unchanged
-    /// `device_topology_generation` (any registry/mapping write bumps it).
+    /// A memo binds the routing snapshot, the device topology, and any
+    /// projection of the authenticated sender. Metadata replacement,
+    /// relevant topology writes, or a retired sender projection cause a miss.
     /// On a warm repeat send this turns the per-member cache fan-out
     /// (2 lookups per participant) into one memo hit.
     pub(crate) async fn resolve_group_devices_memoized(
@@ -492,6 +545,13 @@ impl Client {
             if !std::ptr::eq(memo.group_info.as_ptr(), Arc::as_ptr(group_info)) {
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissGroupInfo);
+            } else if memo
+                .sender_projection
+                .as_deref()
+                .is_some_and(|sender| !sender.is_current(self, own_sending_jid))
+            {
+                self.device_memo_counters
+                    .record_group_devices(Outcome::MissTopology);
             } else if memo_generation == generation {
                 // Refcount bump: the snapshot is immutable, so a hit shares
                 // it instead of cloning the device Vec.
@@ -521,7 +581,11 @@ impl Client {
                 .record_group_devices(Outcome::MissAbsent);
         }
 
-        let (devices, complete) = self
+        let GroupDeviceResolution {
+            devices,
+            complete,
+            sender_projection,
+        } = self
             .resolve_group_devices_checked(
                 group_info,
                 own_sending_jid,
@@ -551,6 +615,10 @@ impl Client {
             }
         }
         members.insert(&own_sending_jid.user);
+        if let Some(sender) = &sender_projection {
+            members.insert(&sender.phone.user);
+            members.insert(&sender.lid.user);
+        }
         if devices.devices().len() / 2 >= group_info.participants.len().max(1) {
             for devices_for_user in devices
                 .devices()
@@ -574,6 +642,7 @@ impl Client {
                     generation: AtomicU64::new(generation),
                     members,
                     devices: Arc::clone(&devices),
+                    sender_projection: sender_projection.map(Box::new),
                 }),
             )
             .await;
@@ -592,7 +661,7 @@ impl Client {
     ) -> Result<wacore::send::ResolvedGroupDevices, crate::usync::DeviceSyncError> {
         self.resolve_group_devices_checked(group_info, own_sending_jid, freshness)
             .await
-            .map(|(devices, _)| devices)
+            .map(|resolved| resolved.devices)
     }
 
     /// As [`Self::resolve_group_devices_uncached`], plus whether every member
@@ -605,15 +674,22 @@ impl Client {
         group_info: &'a wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &'a Jid,
         freshness: crate::cache::Freshness,
-    ) -> wacore::runtime::BoxFuture<
-        'a,
-        Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError>,
-    > {
+    ) -> wacore::runtime::BoxFuture<'a, Result<GroupDeviceResolution, crate::usync::DeviceSyncError>>
+    {
         Box::pin(async move {
             let is_lid_mode =
                 group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
+            let sender_projection = if is_lid_mode {
+                GroupSenderProjection::capture(self, group_info, own_sending_jid)
+            } else {
+                None
+            };
+            let (wire_sender, own_phone) = match &sender_projection {
+                Some(sender) => (&sender.lid, Some(&sender.phone)),
+                None => (own_sending_jid, None),
+            };
             let (jids_to_resolve, mut lid_audience) =
-                LidGroupAudience::plan(group_info, own_sending_jid, is_lid_mode);
+                LidGroupAudience::plan(group_info, wire_sender, own_phone, is_lid_mode);
 
             let (mut devices, mut complete) = match freshness {
                 crate::cache::Freshness::CachePreferred => {
@@ -641,7 +717,18 @@ impl Client {
                     lid_audience.as_mut(),
                 )
                 .await?;
-            Ok((devices, complete && certain))
+            drop(lid_audience);
+            if sender_projection
+                .as_ref()
+                .is_some_and(|sender| !sender.is_current(self, own_sending_jid))
+            {
+                return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
+            Ok(GroupDeviceResolution {
+                devices,
+                complete: complete && certain,
+                sender_projection,
+            })
         })
     }
 
@@ -11981,6 +12068,7 @@ mod tests {
             generation: AtomicU64::new(0),
             members: member_index.build(),
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(devices)),
+            sender_projection: None,
         }
         // `group_info` drops here on purpose: the memo retains only the
         // allocation header behind its `Weak`, which is the point of the Weak

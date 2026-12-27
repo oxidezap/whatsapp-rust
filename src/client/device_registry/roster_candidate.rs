@@ -8,12 +8,15 @@ impl<'a> LidGroupAudience<'a> {
     pub(super) fn plan(
         group_info: &'a wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &'a Jid,
+        own_phone: Option<&Jid>,
         is_lid_mode: bool,
     ) -> (Vec<Jid>, Option<Self>) {
         let mut lid_audience = is_lid_mode.then(LidGroupAudience::default);
         let mut jids_to_resolve = Vec::with_capacity(group_info.participants.len() + 1);
         for member in &group_info.participants {
-            let pinned_lid = if is_lid_mode && member.server.is_pn_family() {
+            let pinned_lid = if own_phone.is_some_and(|phone| member.is_same_chat_as(phone)) {
+                Some(&own_sending_jid.user)
+            } else if is_lid_mode && member.server.is_pn_family() {
                 group_info.lid_user_for_phone_user(&member.user)
             } else {
                 None
