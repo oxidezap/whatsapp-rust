@@ -1361,16 +1361,21 @@ impl Client {
             Err(_) => return true,
         };
 
+        // A u64 past i64::MAX must not wrap into a negative stored timestamp.
+        let Ok(token_timestamp) = i64::try_from(candidate.tc_token_timestamp) else {
+            return true;
+        };
+
         if let Err(e) = self
             .persist_tc_token_owned(
                 jid.clone(),
                 Some((
                     wacore::types::byte_roles::TcToken::from_vec(candidate.tc_token.into_vec()),
-                    candidate.tc_token_timestamp as i64,
+                    token_timestamp,
                 )),
                 candidate
                     .tc_token_sender_timestamp
-                    .map(|timestamp| timestamp as i64),
+                    .and_then(|timestamp| i64::try_from(timestamp).ok()),
                 false,
             )
             .await

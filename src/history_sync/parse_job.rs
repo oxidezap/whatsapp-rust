@@ -101,3 +101,117 @@ mod tests {
         assert_eq!(after.now, 200);
     }
 }
+
+#[cfg(test)]
+mod tctoken_range_tests {
+    use super::super::TcTokenCandidate;
+
+    #[tokio::test]
+    async fn history_sync_tctoken_ignores_out_of_range_token_timestamp() {
+        let client =
+            crate::test_utils::create_test_client_with_name("history_tctoken_oob_token").await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .store_received_tc_token(
+                "555000997",
+                &wacore::types::byte_roles::TcToken::from_vec(b"synthetic-existing".to_vec()),
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        for raw in [u64::MAX, 1u64 << 63, i64::MAX as u64 + 1] {
+            let stored_ok = client
+                .store_tc_token_candidate(TcTokenCandidate {
+                    id: "555000997@lid".into(),
+                    tc_token: smallvec::smallvec![0xEE],
+                    tc_token_timestamp: raw,
+                    tc_token_sender_timestamp: None,
+                })
+                .await;
+            assert!(stored_ok, "an ignored candidate must not fail the copy");
+            let stored = backend.get_tc_token("555000997").await.unwrap().unwrap();
+            assert_eq!(
+                stored.token,
+                wacore::types::byte_roles::TcToken::from_vec(b"synthetic-existing".to_vec()),
+                "out-of-range tc_token_timestamp={raw} must not replace the stored token"
+            );
+            assert_eq!(stored.token_timestamp, 1_700_000_000);
+        }
+        let fresh =
+            crate::test_utils::create_test_client_with_name("history_tctoken_oob_fresh").await;
+        assert!(
+            fresh
+                .store_tc_token_candidate(TcTokenCandidate {
+                    id: "555000994@lid".into(),
+                    tc_token: smallvec::smallvec![0xEE],
+                    tc_token_timestamp: u64::MAX,
+                    tc_token_sender_timestamp: None,
+                })
+                .await
+        );
+        assert!(
+            fresh
+                .persistence_manager
+                .backend()
+                .get_tc_token("555000994")
+                .await
+                .unwrap()
+                .is_none(),
+            "an out-of-range history-sync token timestamp must not be stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_sync_tctoken_drops_out_of_range_sender_timestamp() {
+        let client =
+            crate::test_utils::create_test_client_with_name("history_tctoken_oob_sender").await;
+        let backend = client.persistence_manager.backend();
+
+        let stored_ok = client
+            .store_tc_token_candidate(TcTokenCandidate {
+                id: "555000996@lid".into(),
+                tc_token: smallvec::smallvec![0x11],
+                tc_token_timestamp: 1_700_000_100,
+                tc_token_sender_timestamp: Some(u64::MAX),
+            })
+            .await;
+        assert!(stored_ok);
+
+        let stored = backend.get_tc_token("555000996").await.unwrap().unwrap();
+        assert_eq!(
+            stored.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![0x11])
+        );
+        assert_eq!(stored.token_timestamp, 1_700_000_100);
+        assert_eq!(
+            stored.sender_timestamp, None,
+            "out-of-range sender timestamp must not be stored as a wrapped negative"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_sync_tctoken_keeps_in_range_timestamps() {
+        let client =
+            crate::test_utils::create_test_client_with_name("history_tctoken_in_range").await;
+        let backend = client.persistence_manager.backend();
+
+        assert!(
+            client
+                .store_tc_token_candidate(TcTokenCandidate {
+                    id: "555000995@lid".into(),
+                    tc_token: smallvec::smallvec![0x22],
+                    tc_token_timestamp: i64::MAX as u64,
+                    tc_token_sender_timestamp: Some(1_700_000_200),
+                })
+                .await
+        );
+        let stored = backend.get_tc_token("555000995").await.unwrap().unwrap();
+        assert_eq!(
+            stored.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![0x22])
+        );
+        assert_eq!(stored.token_timestamp, i64::MAX);
+        assert_eq!(stored.sender_timestamp, Some(1_700_000_200));
+    }
+}
