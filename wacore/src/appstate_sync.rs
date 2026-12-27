@@ -1324,7 +1324,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
                 .await?;
         }
-        contact_mapping::persist(persistence, collection, mutations).await?;
+        contact_mapping::persist(persistence.as_ref(), collection, mutations).await?;
         let directory = if collection == WAPatchName::Regular.as_str()
             && (replace
                 || mutations.iter().any(|m| {
