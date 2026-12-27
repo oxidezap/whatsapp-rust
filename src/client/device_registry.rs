@@ -948,9 +948,10 @@ impl Client {
             && let Some(memo) = self.dm_devices_memo.get(recipient_bare).await
             && memo.own_pn == *own_jid
             && memo.own_lid.as_ref() == own_lid
-            && self
-                .dm_roster_alias_is_current(memo.alias.as_deref())
-                .await?
+            && match memo.alias.as_deref() {
+                Some(alias) => self.dm_roster_alias_is_current(alias).await?,
+                None => true,
+            }
         {
             // Re-read after the awaits above: a device-list update can land
             // while the memo is being loaded, and validating the hit against
@@ -1030,20 +1031,21 @@ impl Client {
         Ok(resolved)
     }
 
-    async fn dm_roster_alias_is_current(
-        &self,
-        alias: Option<&RosterAlias>,
-    ) -> Result<bool, crate::usync::DeviceSyncError> {
-        let Some(alias) = alias else {
-            return Ok(true);
-        };
-        // A durable remap can bypass the in-process topology generation.
-        let scope = crate::usync::ColdFetchScope::capture(self);
-        let verdict =
-            crate::usync::race_scope_shutdown(&scope, self.pair_verdict(&alias.pn, &alias.lid))
-                .await?;
-        scope.ensure_current(self)?;
-        Ok(verdict == crate::client::PairVerdict::Current)
+    #[inline(never)]
+    fn dm_roster_alias_is_current<'a>(
+        &'a self,
+        alias: &'a RosterAlias,
+    ) -> wacore::runtime::BoxFuture<'a, Result<bool, crate::usync::DeviceSyncError>> {
+        // The durable proof has its own frame so ordinary DM sends do
+        // not carry a cold storage read in their inline state.
+        Box::pin(async move {
+            let scope = crate::usync::ColdFetchScope::capture(self);
+            let verdict =
+                crate::usync::race_scope_shutdown(&scope, self.pair_verdict(&alias.pn, &alias.lid))
+                    .await?;
+            scope.ensure_current(self)?;
+            Ok(verdict == crate::client::PairVerdict::Current)
+        })
     }
 
     /// The DM memo's recompute body: all known recipient devices plus our own
@@ -1494,7 +1496,7 @@ impl Client {
     /// user only pn->lid, so the known namespace removes the blind second
     /// probe (one `lid_pn_cache` lookup per member instead of two, on every
     /// group send). Other namespaces keep the two-probe fallback.
-    async fn resolve_lookup_keys_for_jid(&self, jid: &Jid) -> UserLookupKeys {
+    pub(crate) async fn resolve_lookup_keys_for_jid(&self, jid: &Jid) -> UserLookupKeys {
         if let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
             return keys;
         }
