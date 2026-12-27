@@ -2860,14 +2860,15 @@ impl Client {
             return Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into());
         };
         if let Some((lid, phone)) = own_route {
-            let (_, current_revision) = self
-                .persistence_manager
-                .get_device_snapshot_and_account_revision();
-            if current_revision != account_revision {
+            let published = self.persistence_manager.lock_published_snapshot();
+            if published.account_revision() != account_revision
+                || published.device().lid.as_ref() != Some(lid)
+                || published.device().pn.as_ref() != Some(phone)
+            {
                 return Err(not_connected_error());
             }
             for device in &mut result.devices {
-                if device.is_same_chat_as(phone) {
+                if device.server.is_pn_family() && device.user == phone.user {
                     *device = lid.with_device_hosting(device.device, device.is_hosted());
                 }
             }
