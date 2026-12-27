@@ -493,6 +493,34 @@ impl Client {
         Ok((conversions, false))
     }
 
+    #[inline(never)]
+    pub(super) async fn classify_cached_roster(
+        &self,
+        jid: &Jid,
+        lookup: &UserLookupKeys,
+        native_lid_checked: bool,
+    ) -> RosterCandidate {
+        let mut classifier = RosterClassifier::default();
+        let keys = lookup
+            .all_keys()
+            .filter(|key| !native_lid_checked || *key != jid.user.as_str());
+        for key in keys {
+            let devices = self
+                .device_registry_cache
+                .get(key)
+                .await
+                .map(|record| Self::reconstruct_device_jids(jid, &record));
+            if let Some(candidate) = classifier.push(lookup, jid, key, devices) {
+                return candidate;
+            }
+            // Probe behind an alias only after its owner fails validation.
+            if classifier.has_alias() {
+                break;
+            }
+        }
+        classifier.finish()
+    }
+
     /// Look up device JIDs from the device registry (cache + DB) for a single user.
     ///
     /// Returns `None` if no record exists. On DB hit, re-populates the
@@ -543,23 +571,7 @@ impl Client {
         // every group send. `lookup` owns the key Strings for the duration here.
         let lookup = self.resolve_lookup_keys_for_jid(jid).await;
 
-        // L1: device_registry_cache (in-process, fast)
-        let mut classifier = RosterClassifier::default();
-        let mut candidate = None;
-        for key in lookup.all_keys() {
-            let devices = self
-                .device_registry_cache
-                .get(key)
-                .await
-                .map(|record| Self::reconstruct_device_jids(jid, &record));
-            candidate = classifier.push(&lookup, jid, key, devices);
-            // As in the batch probe, the native fallback behind an
-            // alias roster is read only on rejection.
-            if candidate.is_some() || classifier.has_alias() {
-                break;
-            }
-        }
-        let candidate = candidate.unwrap_or_else(|| classifier.finish());
+        let candidate = self.classify_cached_roster(jid, &lookup, false).await;
         if !matches!(candidate, RosterCandidate::Missing) {
             return self.resolve_roster_candidate(jid, candidate).await;
         }
