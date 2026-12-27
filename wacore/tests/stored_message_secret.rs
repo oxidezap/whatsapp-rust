@@ -6,7 +6,7 @@ use wacore::store::traits::{MessageSecret, MsgSecretEntry, MsgSecretStore, Store
 async fn named_read_unknown_known_merge_and_retention() {
     let backend = InMemoryBackend::new();
     backend
-        .put_msg_secret("c", "s", "unknown", &[177; 32])
+        .put_msg_secret("c", "s", "unknown", &MessageSecret::from_bytes([177; 32]))
         .await
         .unwrap();
     let unknown = backend
@@ -23,7 +23,7 @@ async fn named_read_unknown_known_merge_and_retention() {
                 chat: "c".into(),
                 sender: "s".into(),
                 msg_id: "known".into(),
-                secret: [177; 32],
+                secret: MessageSecret::from_bytes([177; 32]),
                 message_ts,
                 expires_at,
             }])

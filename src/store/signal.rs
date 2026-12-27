@@ -246,7 +246,7 @@ impl IdentityKeyStore for Device {
         let existing_identity_opt = self.get_identity(address).await?;
 
         self.backend
-            .put_identity(address_str, *key_bytes)
+            .put_identity(address_str, crate::IdentityKeyBytes::from_bytes(*key_bytes))
             .await
             .map_err(|e| SignalProtocolError::BackendError("backend put_identity", Box::new(e)))?;
 
@@ -280,8 +280,8 @@ impl IdentityKeyStore for Device {
             .map_err(|e| SignalProtocolError::BackendError("backend get_identity", Box::new(e)))?;
 
         match identity_bytes {
-            Some(bytes) if !bytes.is_empty() => {
-                let public_key = PublicKey::from_djb_public_key_bytes(&bytes)?;
+            Some(bytes) => {
+                let public_key = PublicKey::from_djb_public_key_bytes(bytes.as_slice())?;
                 Ok(Some(IdentityKey::new(public_key)))
             }
             _ => Ok(None),
@@ -367,7 +367,7 @@ impl SignedPreKeyStore for Device {
             let record = record_helpers::new_signed_pre_key_record(
                 self.signed_pre_key_id,
                 &self.signed_pre_key,
-                self.signed_pre_key_signature,
+                self.signed_pre_key_signature.into_bytes(),
                 self.backend.instance_clock().map_or_else(
                     || wacore::time::now_utc().as_secs(),
                     |clock| {

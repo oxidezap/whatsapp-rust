@@ -14,7 +14,6 @@ use crate::secret_enc_addon::{
 };
 
 const GCM_IV_SIZE: usize = 12;
-const MESSAGE_SECRET_SIZE: usize = 32;
 
 fn comment_addon_ctx<'a>(
     parent_msg_id: &'a str,
@@ -33,17 +32,11 @@ fn comment_addon_ctx<'a>(
 /// Returns `(payload_with_tag, iv)`.
 pub fn encrypt_comment_with_secret(
     inner: &wa::Message,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     commenter_jid: &str,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), AddonError> {
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(AddonError::InvalidSecretSize {
-            expected: MESSAGE_SECRET_SIZE,
-            got: message_secret.len(),
-        });
-    }
     let plaintext = waproto::codec::message_to_vec(inner);
     encrypt_addon(
         &plaintext,
@@ -57,17 +50,11 @@ pub fn encrypt_comment_with_secret(
 pub fn decrypt_comment_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     commenter_jid: &str,
 ) -> Result<wa::Message, AddonError> {
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(AddonError::InvalidSecretSize {
-            expected: MESSAGE_SECRET_SIZE,
-            got: message_secret.len(),
-        });
-    }
     let plaintext = decrypt_addon(
         enc_payload,
         iv,
@@ -81,7 +68,8 @@ pub fn decrypt_comment_with_secret(
 mod tests {
     use super::*;
 
-    const SECRET: [u8; 32] = [0x24; 32];
+    const SECRET: crate::types::message_secret::MessageSecret =
+        crate::types::message_secret::MessageSecret::from_bytes([0x24; 32]);
     const PARENT_ID: &str = "3EB0POST";
     const AUTHOR: &str = "111111111111111@lid";
     const COMMENTER: &str = "222222222222222@lid";
@@ -125,14 +113,6 @@ mod tests {
                 &enc, &iv, &SECRET, PARENT_ID, AUTHOR, COMMENTER
             )
             .is_err()
-        );
-    }
-
-    #[test]
-    fn invalid_secret_size_rejected() {
-        let inner = body("x");
-        assert!(
-            encrypt_comment_with_secret(&inner, &[0u8; 31], PARENT_ID, AUTHOR, COMMENTER).is_err()
         );
     }
 }

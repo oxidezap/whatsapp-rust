@@ -31,7 +31,7 @@ async fn test_digest_key_hash_matches_server() -> anyhow::Result<()> {
         "Server digest: reg_id={}, prekey_count={}, hash={}",
         response.reg_id,
         response.prekey_ids.len(),
-        hex::encode(&response.hash),
+        hex::encode(response.hash.as_slice()),
     );
 
     assert!(
@@ -53,8 +53,12 @@ async fn test_digest_key_hash_matches_server() -> anyhow::Result<()> {
         "Registration ID should match"
     );
 
-    let identity_pub = device.identity_key.public_key.public_key_bytes();
-    let skey_pub = device.signed_pre_key.public_key.public_key_bytes();
+    let identity_pub = wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+        *device.identity_key.public_key.public_key_bytes(),
+    );
+    let skey_pub = wacore::types::byte_roles::SignedPreKeyPublicKey::from_bytes(
+        *device.signed_pre_key.public_key.public_key_bytes(),
+    );
     let skey_sig = &device.signed_pre_key_signature;
 
     // Load the public key for each prekey the server references
@@ -74,21 +78,25 @@ async fn test_digest_key_hash_matches_server() -> anyhow::Result<()> {
     }
 
     let pubkey_refs: Vec<&[u8]> = prekey_pubkeys.iter().map(|v| v.as_slice()).collect();
-    let local_hash =
-        wacore::prekeys::compute_key_bundle_digest(identity_pub, skey_pub, skey_sig, &pubkey_refs);
+    let local_hash = wacore::prekeys::compute_key_bundle_digest(
+        &identity_pub,
+        &skey_pub,
+        skey_sig,
+        &pubkey_refs,
+    );
 
     assert_eq!(
         local_hash,
         response.hash,
         "Local hash ({}) must match server hash ({})",
-        hex::encode(&local_hash),
-        hex::encode(&response.hash),
+        hex::encode(local_hash.as_slice()),
+        hex::encode(response.hash.as_slice()),
     );
 
     info!(
         "Digest key validation passed: {} prekeys, hash={}",
         response.prekey_ids.len(),
-        hex::encode(&local_hash),
+        hex::encode(local_hash.as_slice()),
     );
 
     tc.disconnect().await;

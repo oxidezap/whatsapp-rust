@@ -1923,13 +1923,15 @@ impl Client {
                     .map(|bytes| {
                         let device = self.persistence_manager.get_device_snapshot();
                         let own = device.pn.as_ref().ok_or("missing primary account")?;
-                        let identity: &[u8; 32] = device.identity_key.public_key.public_key_bytes();
+                        let identity = wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                            *device.identity_key.public_key.public_key_bytes(),
+                        );
                         let profile = self
                             .primary_mobile_session()
                             .ok_or("missing primary session profile")?
                             .self_identity_profile();
                         wacore::mobile::primary::validate_primary_account_identity_with_profile(
-                            bytes, identity, own, profile,
+                            bytes, &identity, own, profile,
                         )
                         .map(Box::new)
                         .map_err(|_| "invalid primary success device identity")
@@ -4524,11 +4526,11 @@ mod tests {
                 .persistence_manager
                 .backend()
                 .set_sync_key(
-                    &[0, 0, 0, 0, 0, 1],
+                    &crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
                     crate::store::traits::AppStateSyncKey {
-                        key_data: vec![7; 32],
-                        fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                            &fingerprint,
+                        key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
+                        fingerprint: crate::AppStateKeyFingerprint::from_vec(
+                            waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                         ),
                         timestamp: 1000,
                     },
@@ -4612,7 +4614,7 @@ mod tests {
     #[tokio::test]
     async fn primary_with_a_durable_key_becomes_ready_without_companion_bootstrap() {
         let client = primary_startup_client().await;
-        let key_id = [0, 0, 0, 0, 0, 1];
+        let key_id = crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]);
         let mut fingerprint = waproto::whatsapp::message::AppStateSyncKeyFingerprint::default();
         fingerprint.raw_id = Some(7);
         fingerprint.current_index = Some(0);
@@ -4623,9 +4625,9 @@ mod tests {
             .set_sync_key(
                 &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![7; 32],
-                    fingerprint: waproto::codec::app_state_sync_key_fingerprint_to_vec(
-                        &fingerprint,
+                    key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
+                    fingerprint: crate::AppStateKeyFingerprint::from_vec(
+                        waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                     ),
                     timestamp: 1000,
                 },

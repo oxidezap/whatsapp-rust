@@ -430,9 +430,9 @@ pub enum HatchSecureMediaType {
 pub struct HatchSecureMedia {
     pub media_type: HatchSecureMediaType,
     pub direct_path: String,
-    pub media_key: Vec<u8>,
-    pub file_enc_sha256: Vec<u8>,
-    pub file_sha256: Vec<u8>,
+    pub media_key: crate::download::MediaKey,
+    pub file_enc_sha256: crate::download::FileEncSha256,
+    pub file_sha256: crate::download::FileSha256,
     pub mime_type: Option<String>,
     pub sidecar_b64: Option<String>,
     pub file_length: Option<u64>,
@@ -447,15 +447,15 @@ impl Downloadable for HatchSecureMedia {
     }
 
     fn media_key(&self) -> Option<&[u8]> {
-        Some(self.media_key.as_slice())
+        Some(self.media_key.as_bytes())
     }
 
     fn file_enc_sha256(&self) -> Option<&[u8]> {
-        Some(self.file_enc_sha256.as_slice())
+        Some(self.file_enc_sha256.as_bytes())
     }
 
     fn file_sha256(&self) -> Option<&[u8]> {
-        Some(self.file_sha256.as_slice())
+        Some(self.file_sha256.as_bytes())
     }
 
     fn file_length(&self) -> Option<u64> {
@@ -641,9 +641,10 @@ fn parse_hatch_secure_media(value: &Value) -> Option<HatchSecureMedia> {
     let file_sha256 = STANDARD
         .decode(read_non_empty_str(obj, "file_sha256_b64")?)
         .ok()?;
-    if media_key.len() != 32 || file_enc_sha256.len() != 32 || file_sha256.len() != 32 {
-        return None;
-    }
+    let media_key = crate::download::MediaKey::try_from(media_key.as_slice()).ok()?;
+    let file_enc_sha256 =
+        crate::download::FileEncSha256::try_from(file_enc_sha256.as_slice()).ok()?;
+    let file_sha256 = crate::download::FileSha256::try_from(file_sha256.as_slice()).ok()?;
     let mime_type = read_non_empty_str(obj, "mime_type").map(str::to_owned);
     let sidecar_b64 = read_non_empty_str(obj, "sidecar_b64").map(str::to_owned);
     let file_length = obj.get("file_length").and_then(Value::as_u64);

@@ -1,6 +1,7 @@
 //! Native call builders and the shared lifecycle used by injected hosts. Signal sessions stay
 //! host-owned; media runs through the registry's selected backend. Native group extensions
 //! retain their Client access, while direct audio and video calls use the same host-neutral startup and handle.
+use wacore::types::byte_roles::CallKey;
 
 use std::future::Future;
 #[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
@@ -246,7 +247,7 @@ async fn build_direct_spec(
         key,
         &self_lid,
         &peer_lid,
-        call_key,
+        CallKey::from_vec(call_key),
         relay,
     )
     .map_err(|e| CallError::Setup(e.to_string()))?;
@@ -2210,7 +2211,7 @@ async fn publish_group_epoch_ciphertexts(
                     call_creator: &update.call_creator,
                     transaction_id: update.transaction_id,
                     device_key,
-                    device_identity: encrypted.device_identity.as_deref(),
+                    device_identity: encrypted.device_identity.as_ref(),
                 },
                 sender_role,
             )
@@ -2267,7 +2268,7 @@ async fn place_call(
     video: Option<VideoEndpoints>,
 ) -> Result<CallHandle, CallError> {
     let epoch = client.call_state().epoch();
-    let call_key = rand::random::<[u8; 32]>();
+    let call_key = CallKey::from_vec(rand::random::<[u8; 32]>().to_vec());
     let plaintext = encode_call_key(&call_key);
     let keys =
         super::direct_client::encrypt_known_call_keys(client, devices, ring_devices, &plaintext)
@@ -2280,7 +2281,7 @@ async fn place_call(
         own_lid,
         audio,
         video,
-        call_key.to_vec(),
+        call_key,
         keys,
         epoch,
     )
@@ -2289,10 +2290,10 @@ async fn place_call(
     Ok(handle)
 }
 
-fn encode_call_key(call_key: &[u8]) -> Vec<u8> {
+fn encode_call_key(call_key: &CallKey) -> Vec<u8> {
     let mut message = wa::Message::default();
     let mut call = wa::message::Call::default();
-    call.call_key = Some(call_key.to_vec());
+    call.call_key = Some(call_key.as_slice().to_vec());
     message.call = waproto::protobuf::MessageField::some(call);
     MessageUtils::encode_and_pad(&message)
 }
@@ -2325,7 +2326,7 @@ async fn start_direct_outgoing(
             "resolved call peer must be a LID user JID",
         ));
     }
-    let call_key = rand::random::<[u8; 32]>();
+    let call_key = CallKey::from_vec(rand::random::<[u8; 32]>().to_vec());
     let keys = client
         .prepare_keys(&peer, &encode_call_key(&call_key))
         .await?;
@@ -2338,7 +2339,7 @@ async fn start_direct_outgoing(
         &own_lid,
         audio,
         video,
-        call_key.to_vec(),
+        call_key,
         keys,
         epoch,
     )
@@ -2354,7 +2355,7 @@ async fn place_call_prepared(
     own_lid: &Jid,
     audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
-    call_key: Vec<u8>,
+    call_key: CallKey,
     keys: DirectCallKeys,
     epoch: u64,
 ) -> Result<CallHandle, CallError> {
@@ -2383,12 +2384,12 @@ async fn place_call_prepared(
         to: peer,
         call_creator,
         device_keys: &device_keys,
-        privacy_token: privacy_token.as_deref(),
+        privacy_token: privacy_token.as_ref(),
         capability: Some(offer_capability(
             wacore::types::call::CallMedia::from_is_video(video.is_some()),
             audio.config().format,
         )),
-        device_identity: device_identity.as_deref(),
+        device_identity: device_identity.as_ref(),
         id: Some(&offer_stanza_id),
         // Keep the addressed `<destination>` shape for a multi-device callee even if encryption
         // failures left a single surviving key, so that key stays tied to its device.
@@ -2945,7 +2946,7 @@ pub(crate) struct PendingOutgoing {
     generation: u64,
     self_lid: String,
     peer_lid: String,
-    call_key: Vec<u8>,
+    call_key: CallKey,
     audio: AudioEndpoints,
     /// `.video()` endpoints for a video-from-the-start call; `None` for audio-only.
     video: Option<VideoEndpoints>,
@@ -3030,7 +3031,7 @@ fn relay_endpoint_from_config(
         // a call is not worth failing over a byte that is not. A relay that then refuses the
         // credential says so in the ICE check, which is a far more legible failure than "the
         // integrity key was not UTF-8".
-        ice_pwd: String::from_utf8_lossy(&config.integrity_key).into_owned(),
+        ice_pwd: String::from_utf8_lossy(config.integrity_key.as_slice()).into_owned(),
     })
 }
 
@@ -5969,9 +5970,9 @@ mod tests {
 
     fn sample_relay() -> RelayData {
         RelayData {
-            relay_key_ascii: Some(b"relay-key".to_vec()),
+            relay_key_ascii: Some(crate::VoipIntegrityKey::from_vec(b"relay-key".to_vec())),
             warp_mi_tag_len: Some(4),
-            relay_tokens: vec![vec![0xAB; 16]],
+            relay_tokens: vec![crate::RelayToken::from_vec(vec![0xAB; 16])],
             endpoints: vec![RelayEndpoint {
                 relay_id: 1,
                 relay_name: "gru1c02".into(),
@@ -8059,7 +8060,7 @@ mod tests {
             key,
             "111111111111111:0@lid",
             "222222222222222:0@lid",
-            (0u8..32).collect(),
+            CallKey::from_vec((0u8..32).collect()),
             &sample_relay(),
         )
         .expect("sample spec");
@@ -8096,7 +8097,7 @@ mod tests {
             key,
             "111111111111111:0@lid",
             "222222222222222:0@lid",
-            (0u8..32).collect(),
+            CallKey::from_vec((0u8..32).collect()),
             &sample_relay(),
         )
         .expect("sample spec");
@@ -8132,7 +8133,7 @@ mod tests {
             key.clone(),
             "111111111111111:0@lid",
             "222222222222222:0@lid",
-            (0u8..32).collect(),
+            CallKey::from_vec((0u8..32).collect()),
             &sample_relay(),
         )
         .expect("sample spec");
@@ -8288,7 +8289,7 @@ mod tests {
             "CID-ICE",
             "111:0@lid",
             "222:0@lid",
-            vec![7u8; 32],
+            CallKey::from_vec(vec![7u8; 32]),
             &sample_relay(),
         )
         .expect("config");
@@ -8296,9 +8297,10 @@ mod tests {
         config.relay_port = 3480;
         // Deliberately different, because the two are separate indexed sets and building the
         // ufrag from the allocate token is a call the relay refuses at the first ICE check.
-        config.relay_token = vec![0x11, 0x22, 0x33];
-        config.auth_token = vec![0xaa, 0xbb, 0xcc];
-        config.integrity_key = b"EBESExQVFhcYGRobHB0eHw==".to_vec();
+        config.relay_token = crate::RelayToken::from_vec(vec![0x11, 0x22, 0x33]);
+        config.auth_token = crate::VoipAuthToken::from_vec(vec![0xaa, 0xbb, 0xcc]);
+        config.integrity_key =
+            crate::VoipIntegrityKey::from_vec(b"EBESExQVFhcYGRobHB0eHw==".to_vec());
 
         let endpoint = relay_endpoint_from_config(&config).expect("endpoint");
         assert_eq!(endpoint.addr.to_string(), "198.51.100.9:3480");
@@ -8615,7 +8617,7 @@ mod tests {
             key,
             "111111111111111:0@lid",
             "222222222222222:0@lid",
-            (0u8..32).collect(),
+            CallKey::from_vec((0u8..32).collect()),
             &sample_relay(),
         )
         .expect("sample spec");
@@ -10737,10 +10739,10 @@ mod tests {
         }
         let snapshot = client.persistence_manager().get_device_snapshot();
         let binding = wacore::store::MobileSessionBinding::new(
-            [1; 32],
+            crate::EnvironmentHash::from_bytes([1; 32]),
             snapshot.mobile_identity_hash(),
             wacore::store::StoredMobilePlatform::Android,
-            Vec::new(),
+            crate::MobileRegistrationContext::from_vec(Vec::new()),
             None,
         )
         .unwrap();
@@ -11113,7 +11115,7 @@ mod tests {
             .put_tc_token(
                 "333333333333333",
                 &TcTokenEntry {
-                    token: vec![0xAB, 0xCD, 0xEF],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![0xAB, 0xCD, 0xEF]),
                     token_timestamp: wacore::time::now_secs(),
                     sender_timestamp: None,
                 },
@@ -15241,9 +15243,9 @@ mod control_only_tests {
     fn sample_relay() -> RelayData {
         use wacore::voip_control::relay_parse::{RelayAddress, RelayEndpoint};
         RelayData {
-            relay_key_ascii: Some(b"relay-key".to_vec()),
+            relay_key_ascii: Some(crate::VoipIntegrityKey::from_vec(b"relay-key".to_vec())),
             warp_mi_tag_len: Some(4),
-            relay_tokens: vec![vec![0xAB; 16]],
+            relay_tokens: vec![crate::RelayToken::from_vec(vec![0xAB; 16])],
             endpoints: vec![RelayEndpoint {
                 relay_id: 1,
                 relay_name: "gru1c02".into(),
@@ -15356,7 +15358,7 @@ mod control_only_tests {
                         .direction(CallDirection::Outgoing)
                         .self_lid("1:0@lid".into())
                         .peer_lid("2:0@lid".into())
-                        .call_key(vec![0u8; 32])
+                        .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
                         .ssrc(1)
                         .audio(
                             MediaAudioSpec::builder()
@@ -15364,11 +15366,11 @@ mod control_only_tests {
                                 .io(MediaAudioIo::Pcm)
                                 .build()
                         )
-                        .relay_token(vec![])
-                        .auth_token(vec![])
+                        .relay_token(crate::RelayToken::from_vec(vec![]))
+                        .auth_token(crate::VoipAuthToken::from_vec(vec![]))
                         .relay_ip("127.0.0.1".into())
                         .relay_port(3478)
-                        .integrity_key(vec![])
+                        .integrity_key(crate::VoipIntegrityKey::from_vec(vec![]))
                         .warp_mi_tag_len(4)
                         .enable_media(false)
                         .enable_video(false)
@@ -15559,7 +15561,7 @@ mod control_only_tests {
             .direction(CallDirection::Incoming)
             .self_lid("111111111111111:0@lid".into())
             .peer_lid("333333333333333:0@lid".into())
-            .call_key(vec![0u8; 32])
+            .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -15567,11 +15569,11 @@ mod control_only_tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![])
-            .auth_token(vec![])
+            .relay_token(crate::RelayToken::from_vec(vec![]))
+            .auth_token(crate::VoipAuthToken::from_vec(vec![]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(vec![])
+            .integrity_key(crate::VoipIntegrityKey::from_vec(vec![]))
             .warp_mi_tag_len(4)
             .enable_media(false)
             .enable_video(false)

@@ -12,6 +12,7 @@ use waproto::whatsapp::ADVEncryptionType;
 
 use crate::libsignal::protocol::PublicKey;
 use crate::store::traits::DeviceInfo;
+use crate::types::byte_roles::IdentityKeyBytes;
 
 const ADV_PREFIX_LEN: usize = 2;
 
@@ -108,8 +109,8 @@ pub enum AdvValidation {
 /// Callers must supply the fetched device's JID, preserving its hosting identity.
 pub fn validate_adv_with_identity_key(
     device_identity_bytes: &[u8],
-    fetched_identity_key: &[u8; 32],
-    account_identity_fallback: Option<&[u8; 32]>,
+    fetched_identity_key: &IdentityKeyBytes,
+    account_identity_fallback: Option<&IdentityKeyBytes>,
     device_jid: &Jid,
 ) -> AdvValidation {
     let Ok(signed) =
@@ -139,19 +140,19 @@ pub fn validate_adv_with_identity_key(
     let account_key: &[u8] = match signed.account_signature_key {
         Some(k) if !k.is_empty() => k,
         _ => match account_identity_fallback {
-            Some(f) => f.as_slice(),
+            Some(f) => f.as_bytes() as &[u8],
             None => return AdvValidation::NoAccountKey,
         },
     };
     // A self-consistent certificate must not replace an already trusted primary.
     if let Some(trusted) = account_identity_fallback
-        && account_key != trusted.as_slice()
+        && account_key != trusted.as_bytes() as &[u8]
     {
         return AdvValidation::Invalid;
     }
     let (Ok(account_pub), Ok(device_pub)) = (
         PublicKey::from_djb_public_key_bytes(account_key),
-        PublicKey::from_djb_public_key_bytes(fetched_identity_key),
+        PublicKey::from_djb_public_key_bytes(fetched_identity_key.as_bytes()),
     ) else {
         return AdvValidation::Invalid;
     };
@@ -233,7 +234,7 @@ impl VerifiedKeyIndexList {
 
 fn verify_key_index_list_inner(
     signed_bytes: &[u8],
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<VerifiedKeyIndexList> {
     let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
     verify_key_index_list_from_view(&signed, account_identity)
@@ -241,11 +242,11 @@ fn verify_key_index_list_inner(
 
 fn verify_key_index_list_from_view(
     signed: &waproto::whatsapp::ADVSignedKeyIndexListView<'_>,
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<VerifiedKeyIndexList> {
     let details = signed.details?;
     let signature: &[u8; 64] = signed.account_signature?.try_into().ok()?;
-    let public = PublicKey::from_djb_public_key_bytes(account_identity).ok()?;
+    let public = PublicKey::from_djb_public_key_bytes(account_identity.as_bytes()).ok()?;
     let mut message = AdvSigBuffer::with_capacity(2 + details.len());
     message.extend_from_slice(&[6, 2]);
     message.extend_from_slice(details);
@@ -270,7 +271,7 @@ fn verify_key_index_list_from_view(
 /// authenticate them. Hosted callers explicitly select the envelope key instead.
 pub fn verify_key_index_list(
     signed_bytes: &[u8],
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<DecodedKeyIndex> {
     verify_key_index_list_inner(signed_bytes, account_identity).map(|verified| verified.decoded)
 }
@@ -279,16 +280,16 @@ pub fn verify_key_index_list(
 /// from the same authenticated parse.
 pub fn verify_key_index_list_typed(
     signed_bytes: &[u8],
-    account_identity: &[u8; 32],
+    account_identity: &IdentityKeyBytes,
 ) -> Option<VerifiedKeyIndexList> {
     verify_key_index_list_inner(signed_bytes, account_identity)
 }
 
 fn verify_hosted_key_index_list_inner(
     signed_bytes: &[u8],
-) -> Option<(VerifiedKeyIndexList, [u8; 32])> {
+) -> Option<(VerifiedKeyIndexList, IdentityKeyBytes)> {
     let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
-    let identity: [u8; 32] = signed.account_signature_key?.try_into().ok()?;
+    let identity = IdentityKeyBytes::try_from(signed.account_signature_key?).ok()?;
     let verified = verify_key_index_list_from_view(&signed, &identity)?;
     Some((verified, identity))
 }
@@ -298,7 +299,9 @@ fn verify_hosted_key_index_list_inner(
 /// WA Web `WAWebHandleAdvKeyIndexResultApi` selects this trust policy only
 /// when the returned device list contains `isHosted`. A valid result authorizes
 /// saving this account identity. Never use it as fallback for an ordinary list.
-pub fn verify_hosted_key_index_list(signed_bytes: &[u8]) -> Option<(DecodedKeyIndex, [u8; 32])> {
+pub fn verify_hosted_key_index_list(
+    signed_bytes: &[u8],
+) -> Option<(DecodedKeyIndex, IdentityKeyBytes)> {
     verify_hosted_key_index_list_inner(signed_bytes)
         .map(|(verified, identity)| (verified.decoded, identity))
 }
@@ -307,7 +310,7 @@ pub fn verify_hosted_key_index_list(signed_bytes: &[u8]) -> Option<(DecodedKeyIn
 /// signed account type from the same authenticated parse.
 pub fn verify_hosted_key_index_list_typed(
     signed_bytes: &[u8],
-) -> Option<(VerifiedKeyIndexList, [u8; 32])> {
+) -> Option<(VerifiedKeyIndexList, IdentityKeyBytes)> {
     verify_hosted_key_index_list_inner(signed_bytes)
 }
 
@@ -430,7 +433,7 @@ mod tests {
         // WAWebAdvKeyIndexSignatureVerify [730918,731530) verifies details and
         // signature with its explicit key; the ordinary decoder [731532,733849)
         // never compares accountSignatureKey. Metadata cannot veto valid trust.
-        signed.account_signature_key = Some(id32(&foreign).to_vec());
+        signed.account_signature_key = Some(id32(&foreign).as_bytes().to_vec());
         assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&account)).is_some());
         assert!(verify_key_index_list(&signed.encode_to_vec(), &id32(&foreign)).is_none());
         assert!(verify_hosted_key_index_list(&signed.encode_to_vec()).is_none());
@@ -469,7 +472,7 @@ mod tests {
         };
         sign(&mut signed);
         let (_, key) = verify_hosted_key_index_list(&signed.encode_to_vec()).unwrap();
-        assert_eq!(key.as_slice(), account.public_key.public_key_bytes());
+        assert_eq!(key.as_bytes(), account.public_key.public_key_bytes());
         let valid = signed.clone();
         for missing in [None, Some(vec![]), Some(vec![1; 31]), Some(vec![1; 33])] {
             signed = valid.clone();
@@ -536,7 +539,7 @@ mod tests {
         let mut canonical = Vec::new();
         field(&mut canonical, 1, &first);
         field(&mut canonical, 2, &first_signature);
-        field(&mut canonical, 3, &account_key);
+        field(&mut canonical, 3, account_key.as_bytes());
         cases.push((canonical.clone(), Some(7), Some(7)));
 
         let mut duplicate_details = canonical.clone();
@@ -547,9 +550,9 @@ mod tests {
         cases.push((duplicate_details, None, None));
 
         let mut duplicate_key = canonical.clone();
-        field(&mut duplicate_key, 3, &foreign_key);
+        field(&mut duplicate_key, 3, foreign_key.as_bytes());
         cases.push((duplicate_key.clone(), Some(7), None));
-        field(&mut duplicate_key, 3, &account_key);
+        field(&mut duplicate_key, 3, account_key.as_bytes());
         cases.push((duplicate_key, Some(7), Some(7)));
 
         let mut unknown = canonical.clone();
@@ -572,7 +575,7 @@ mod tests {
         put_varint(first.len() as u64, &mut overlong_tag);
         overlong_tag.extend_from_slice(&first);
         field(&mut overlong_tag, 2, &first_signature);
-        field(&mut overlong_tag, 3, &account_key);
+        field(&mut overlong_tag, 3, account_key.as_bytes());
         cases.push((overlong_tag, Some(7), Some(7)));
 
         let mut modified_details = first.clone();
@@ -581,12 +584,12 @@ mod tests {
         let mut signed_different_bytes = Vec::new();
         field(&mut signed_different_bytes, 1, &modified_details);
         field(&mut signed_different_bytes, 2, &first_signature);
-        field(&mut signed_different_bytes, 3, &account_key);
+        field(&mut signed_different_bytes, 3, account_key.as_bytes());
         cases.push((signed_different_bytes, None, None));
         let mut signed_exact_bytes = Vec::new();
         field(&mut signed_exact_bytes, 1, &modified_details);
         field(&mut signed_exact_bytes, 2, &sign(&modified_details));
-        field(&mut signed_exact_bytes, 3, &account_key);
+        field(&mut signed_exact_bytes, 3, account_key.as_bytes());
         cases.push((signed_exact_bytes, Some(7), Some(7)));
 
         for (wire, ordinary, hosted) in cases {
@@ -993,8 +996,8 @@ mod tests {
         signed_identity_opts(account, device, details, hosted, true)
     }
 
-    fn id32(kp: &KeyPair) -> [u8; 32] {
-        *kp.public_key.public_key_bytes()
+    fn id32(kp: &KeyPair) -> IdentityKeyBytes {
+        IdentityKeyBytes::from_bytes(*kp.public_key.public_key_bytes())
     }
 
     #[test]
@@ -1108,7 +1111,12 @@ mod tests {
                     AdvValidation::Invalid
                 };
                 assert_eq!(
-                    validate_adv_with_identity_key(&signed.encode_to_vec(), &[0; 32], None, &jid),
+                    validate_adv_with_identity_key(
+                        &signed.encode_to_vec(),
+                        &IdentityKeyBytes::from_bytes([0; 32]),
+                        None,
+                        &jid
+                    ),
                     expected,
                     "account_len={account_len} device_len={device_len}"
                 );

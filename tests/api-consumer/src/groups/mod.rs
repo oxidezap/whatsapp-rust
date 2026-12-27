@@ -51,13 +51,14 @@
 //! ```
 
 use wacore::iq::groups::{GroupCreateOptions, GroupParticipantOptions};
+use wacore::types::byte_roles::TcToken;
 use wacore_binary::jid::Jid;
 
 /// Constructors and builders are available without the Tokio runtime crate.
 pub fn inputs(jid: Jid) -> (GroupCreateOptions, GroupParticipantOptions) {
     let participant: GroupParticipantOptions = GroupParticipantOptions::builder()
         .jid(jid)
-        .privacy(vec![1, 2, 3])
+        .privacy(TcToken::from_vec(vec![1, 2, 3]))
         .build();
     let options: GroupCreateOptions = GroupCreateOptions::builder()
         .subject("Fixture group")
@@ -116,7 +117,7 @@ mod tests {
             ..
         } = participant;
         assert_eq!(actual, jid);
-        assert_eq!(privacy, Some(vec![1, 2, 3]));
+        assert_eq!(privacy, Some(TcToken::from_vec(vec![1, 2, 3])));
     }
 
     #[test]
@@ -148,7 +149,8 @@ mod tests {
             wacore::iq::groups::GroupCreationKind::Community(_)
         ));
 
-        let member = GroupParticipantOptions::new(Jid::pn("15550000002")).with_privacy(vec![4, 5]);
+        let member = GroupParticipantOptions::new(Jid::pn("15550000002"))
+            .with_privacy(TcToken::from_vec(vec![4, 5]));
         let mut options = GroupCreateOptions::new("Fixture group").with_participant(member);
         // Explicit absence remains possible for advanced hosts.
         options.member_link_mode = None;

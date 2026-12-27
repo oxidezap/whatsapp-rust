@@ -218,7 +218,7 @@ fn expand_struct(
             let field_ident = &info.field_ident;
             Some(quote! {
                 if let Some(bytes) = self.#field_ident {
-                    builder = builder.bytes(bytes);
+                    builder = builder.bytes(::core::convert::AsRef::<[u8]>::as_ref(&bytes).to_vec());
                 }
             })
         }
@@ -264,7 +264,23 @@ fn expand_struct(
                 }
                 FieldInfo::Child(info) => child_parser(info, &tag, error_ty),
                 FieldInfo::Content(_) => {
-                    quote! { ::wacore::protocol::derive_support::optional_content_bytes(node) }
+                    quote! {
+                        ::wacore::protocol::derive_support::optional_content_bytes(node)
+                            .map(|bytes| {
+                                let actual = bytes.len();
+                                ::core::convert::TryFrom::try_from(bytes).map_err(|_| {
+                                    <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                                        #tag,
+                                        ::wacore::protocol::ProtocolNodeError::InvalidLength {
+                                            tag: #tag,
+                                            expected: actual,
+                                            actual,
+                                        },
+                                    )
+                                })
+                            })
+                            .transpose()?
+                    }
                 }
             };
             quote! { #field_ident: #parser }

@@ -759,10 +759,11 @@ async fn run_loopback() -> Result<()> {
     let mut dec = WaOpusDecoder::new()?;
 
     // A throwaway callKey; same LID both ways so the loopback round-trips.
-    let call_key: [u8; 32] = rand::random();
+    let call_key =
+        wacore::types::byte_roles::CallKey::from_vec(rand::random::<[u8; 32]>().to_vec());
     let lid = "10000000000000:0@lid";
     let params = MediaPipelineParams {
-        call_key: &call_key,
+        key_material: wacore::voip::e2e_srtp::SrtpKeyMaterial::Call(&call_key),
         self_lid: lid,
         peer_lid: lid,
         ssrc: SSRC,

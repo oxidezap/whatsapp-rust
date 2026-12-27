@@ -6,6 +6,10 @@
 //! - [`AppSyncStore`]: WhatsApp app state synchronization
 //! - [`ProtocolStore`]: WhatsApp Web protocol alignment (SKDM, LID mapping, device registry)
 //! - [`DeviceStore`]: Device persistence operations
+use crate::types::byte_roles::{
+    AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, GroupRetirementToken, IdentityKeyBytes,
+    TcToken,
+};
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
@@ -15,13 +19,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use wacore_appstate::processor::AppStateMutationMAC;
+use wacore_appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
 use wacore_binary::Jid;
 use waproto::whatsapp::ADVEncryptionType;
-
-/// Inline protocol-sized message secret. The array makes invalid lengths
-/// unrepresentable without a heap allocation or pointer indirection per row.
-pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
 
 /// Whether a stored prekey has been uploaded to the server yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,8 +283,8 @@ impl StoredMessageSecret {
 /// App state synchronization key for WhatsApp's app state protocol.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppStateSyncKey {
-    pub key_data: Vec<u8>,
-    pub fingerprint: Vec<u8>,
+    pub key_data: AppStateKeyData,
+    pub fingerprint: AppStateKeyFingerprint,
     pub timestamp: i64,
 }
 
@@ -316,7 +316,7 @@ pub struct LidPnMappingSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TcTokenEntry {
     /// Raw token bytes received from the server.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Unix timestamp (seconds) when the token was received.
     pub token_timestamp: i64,
     /// Unix timestamp (seconds) when we last issued our token to this contact.
@@ -334,7 +334,7 @@ pub struct MsgSecretEntry {
     /// Message identifier. `Arc<str>` keeps entry clones used by buffered
     /// persistence cheap without changing the serialized representation.
     pub msg_id: Arc<str>,
-    pub secret: MessageSecretBytes,
+    pub secret: MessageSecret,
     /// Absolute unix-seconds retention deadline. `0` means never expire.
     /// Computed by the caller from the parent message's event time plus a
     /// per-add-on-kind horizon (see `MsgSecretRetention`). The store prunes
@@ -371,7 +371,7 @@ impl MsgSecretEntry {
         chat: &Jid,
         sender: &Jid,
         msg_id: &str,
-        secret: MessageSecretBytes,
+        secret: MessageSecret,
         expires_at: i64,
         message_ts: i64,
     ) -> Self {
@@ -655,7 +655,7 @@ mod msg_secret_entry_tests {
             &jid("5511987650001@s.whatsapp.net"),
             &jid("5511987650001:33@s.whatsapp.net"),
             "3EB0AABBCCDDEEFF0011",
-            [7u8; 32],
+            crate::types::message_secret::MessageSecret::from_bytes([7u8; 32]),
             0,
             0,
         );
@@ -677,7 +677,7 @@ mod msg_secret_entry_tests {
             &jid("120363021033254949@g.us"),
             &jid("5511987650001:2@s.whatsapp.net"),
             "M1",
-            [0u8; 32],
+            crate::types::message_secret::MessageSecret::from_bytes([0u8; 32]),
             123,
             456,
         );
@@ -697,7 +697,7 @@ mod msg_secret_entry_tests {
             &chat,
             &jid("100000012345678@s.whatsapp.net"),
             "",
-            [0u8; 32],
+            crate::types::message_secret::MessageSecret::from_bytes([0u8; 32]),
             0,
             0,
         );
@@ -839,13 +839,16 @@ pub trait SignalStore: Send + Sync {
     // --- Identity Operations ---
 
     /// Store an identity key for a remote address.
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()>;
+    async fn put_identity(&self, address: &str, key: IdentityKeyBytes) -> Result<()>;
 
     /// Store multiple identity keys in a single batch operation.
     /// Default implementation falls back to individual `put_identity` calls.
     /// Addresses are `Arc<str>` so callers (the flush path) pass shared keys
     /// without allocating a `String` per entry.
-    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+    async fn put_identities_batch(
+        &self,
+        identities: &[(Arc<str>, IdentityKeyBytes)],
+    ) -> Result<()> {
         for (address, key) in identities {
             self.put_identity(address, *key).await?;
         }
@@ -853,14 +856,14 @@ pub trait SignalStore: Send + Sync {
     }
 
     /// Load an identity key for a remote address (always 32 bytes).
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>>;
+    async fn load_identity(&self, address: &str) -> Result<Option<IdentityKeyBytes>>;
 
     /// Load only the stored identities for the requested addresses.
     /// Returns `None` when the backend does not provide a batch read.
     async fn load_identities_batch(
         &self,
         _addresses: &[Arc<str>],
-    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+    ) -> Result<Option<Vec<(Arc<str>, IdentityKeyBytes)>>> {
         Ok(None)
     }
 
@@ -1177,7 +1180,7 @@ pub struct DirectoryWrite {
 /// discard the vector even on error or cancellation.
 pub enum AppStateCommit<'a> {
     Patch {
-        removed_index_macs: &'a [Vec<u8>],
+        removed_index_macs: &'a [AppStateIndexMac],
         added: &'a [AppStateMutationMAC],
     },
     Snapshot {
@@ -1277,10 +1280,10 @@ pub trait AppSyncStore: Send + Sync {
     }
 
     /// Get an app state sync key by ID.
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
+    async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
 
     /// Set an app state sync key.
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()>;
+    async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
 
     /// Get the app state version for a collection, or `None` if it has never
     /// synced.
@@ -1310,7 +1313,11 @@ pub trait AppSyncStore: Send + Sync {
     ) -> Result<()>;
 
     /// Get a mutation MAC by index.
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>>;
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &AppStateIndexMac,
+    ) -> Result<Option<AppStateValueMac>>;
 
     /// Batch variant of [`get_mutation_mac`](Self::get_mutation_mac): fetch many previous-MAC values in a
     /// single backend round-trip. The default delegates to per-item lookups;
@@ -1324,10 +1331,13 @@ pub trait AppSyncStore: Send + Sync {
         &self,
         name: &str,
         index_macs: &[[u8; 32]],
-    ) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<std::collections::HashMap<[u8; 32], AppStateValueMac>> {
         let mut out = std::collections::HashMap::with_capacity(index_macs.len());
         for index_mac in index_macs {
-            if let Some(mac) = self.get_mutation_mac(name, index_mac.as_slice()).await? {
+            if let Some(mac) = self
+                .get_mutation_mac(name, &AppStateIndexMac::from_vec(index_mac.to_vec()))
+                .await?
+            {
                 out.insert(*index_mac, mac);
             }
         }
@@ -1335,7 +1345,8 @@ pub trait AppSyncStore: Send + Sync {
     }
 
     /// Delete mutation MACs by their index MACs.
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()>;
+    async fn delete_mutation_macs(&self, name: &str, index_macs: &[AppStateIndexMac])
+    -> Result<()>;
 
     /// Persist one applied patch as a unit: the collection's new version, the
     /// index MACs the patch removed and the MACs it added.
@@ -1356,7 +1367,7 @@ pub trait AppSyncStore: Send + Sync {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
     ) -> Result<()>;
 
@@ -1366,7 +1377,7 @@ pub trait AppSyncStore: Send + Sync {
     async fn clear_mutation_macs(&self, name: &str) -> Result<()>;
 
     /// Get the most recently stored app state sync key ID.
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>>;
+    async fn get_latest_sync_key_id(&self) -> Result<Option<AppStateKeyId>>;
 
     /// Atomically commit a patch alongside materialized chat label mutations for
     /// the `regular` collection. Backends without dedicated label tables may use
@@ -1375,7 +1386,7 @@ pub trait AppSyncStore: Send + Sync {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
         _label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
@@ -1718,7 +1729,11 @@ pub trait ProtocolStore: Send + Sync {
     /// for the group. The default reports unsupported so callers can
     /// distinguish stores without durable confirmation from stores that
     /// confirm no intent.
-    async fn put_group_retirement_intent(&self, _group_jid: &str, _token: &[u8; 16]) -> Result<()> {
+    async fn put_group_retirement_intent(
+        &self,
+        _group_jid: &str,
+        _token: &GroupRetirementToken,
+    ) -> Result<()> {
         Err(crate::store::error::StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "group retirement intent unsupported",
@@ -1727,7 +1742,10 @@ pub trait ProtocolStore: Send + Sync {
 
     /// The pending retirement intent token for `group_jid`, if any. The
     /// default reports unsupported, never a durable confirmation.
-    async fn group_retirement_intent(&self, _group_jid: &str) -> Result<Option<[u8; 16]>> {
+    async fn group_retirement_intent(
+        &self,
+        _group_jid: &str,
+    ) -> Result<Option<GroupRetirementToken>> {
         Err(crate::store::error::StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "group retirement intent unsupported",
@@ -1741,7 +1759,7 @@ pub trait ProtocolStore: Send + Sync {
     async fn clear_group_retirement_intent(
         &self,
         _group_jid: &str,
-        _token: &[u8; 16],
+        _token: &GroupRetirementToken,
     ) -> Result<bool> {
         Err(crate::store::error::StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -1820,7 +1838,7 @@ pub trait ProtocolStore: Send + Sync {
     async fn store_received_tc_token(
         &self,
         jid: &str,
-        token: &[u8],
+        token: &TcToken,
         token_timestamp: i64,
     ) -> Result<()>;
 
@@ -2421,7 +2439,7 @@ pub trait MsgSecretStore: Send + Sync {
         chat: &str,
         sender: &str,
         msg_id: &str,
-        secret: &[u8; crate::reporting_token::MESSAGE_SECRET_SIZE],
+        secret: &MessageSecret,
     ) -> Result<()> {
         self.put_msg_secrets(vec![MsgSecretEntry {
             chat: Arc::from(chat),
@@ -2455,19 +2473,18 @@ pub trait MsgSecretStore: Send + Sync {
         msg_id: &str,
     ) -> Result<Option<StoredMessageSecret>>;
 
-    /// Explicit byte-only interoperability projection. Prefer
-    /// [`Self::get_stored_msg_secret`] when the parent time matters. Even this
-    /// projection validates the persisted bytes through the named read.
+    /// Secret-only projection. Prefer [`Self::get_stored_msg_secret`] when
+    /// the parent time matters.
     async fn get_msg_secret(
         &self,
         chat: &str,
         sender: &str,
         msg_id: &str,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<MessageSecret>> {
         Ok(self
             .get_stored_msg_secret(chat, sender, msg_id)
             .await?
-            .map(|stored| stored.secret.into_bytes().to_vec()))
+            .map(|stored| stored.secret))
     }
 
     /// Delete rows whose non-zero `expires_at` is at or before
@@ -2690,11 +2707,7 @@ impl WasaRootState {
                     }
                     history.known.insert(entry.id.clone(), sender_jid.clone());
                     history.retired.remove(&entry.id);
-                    upsert_secrets.push((
-                        sender_jid.clone(),
-                        entry.id.clone(),
-                        entry.secret.clone(),
-                    ));
+                    upsert_secrets.push((sender_jid.clone(), entry.id.clone(), entry.secret));
                     if entry.is_active
                         && selected
                             .as_ref()
@@ -2732,7 +2745,7 @@ impl WasaRootState {
                             root_id: id.to_owned(),
                             sender_jid: sender_jid.clone(),
                         }),
-                        Some(secret.clone()),
+                        Some(*secret),
                     ),
                     None => (None, None),
                 };
@@ -2793,9 +2806,9 @@ impl WasaRootState {
                 WasaTransitionOutcome {
                     accepted: true,
                     new_state: Some(new_state),
-                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), secret.clone())],
+                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), *secret)],
                     retire_secrets,
-                    active_secret: Some(secret.clone()),
+                    active_secret: Some(*secret),
                 }
             }
         }

@@ -3,10 +3,10 @@
 use crate::libsignal::crypto::{
     CryptoProviderError, RustCryptoProvider, SymmetricCryptoProvider, aes_256_gcm_decrypt,
 };
-use crate::reporting_token::{
-    MESSAGE_SECRET_SIZE, REPORTING_FIELDS, extract_reporting_token_content,
-};
+use crate::reporting_token::{REPORTING_FIELDS, extract_reporting_token_content};
 use serde::Serialize;
+
+use crate::types::message_secret::MessageSecret;
 use wacore_binary::{Node, NodeRef, builder::NodeBuilder};
 use waproto::whatsapp::{
     self as wa, message::conditional_reveal_message::ConditionalRevealMessageType,
@@ -134,7 +134,7 @@ pub struct ScheduledMessage<'a> {
     id: &'a str,
     iv: &'a [u8; IV_LEN],
     ciphertext: &'a [u8],
-    outer_secret: Option<&'a [u8]>,
+    outer_secret: Option<MessageSecret>,
 }
 
 impl<'a> ScheduledMessage<'a> {
@@ -177,15 +177,13 @@ impl<'a> ScheduledMessage<'a> {
             &mut plaintext,
         )?;
         let mut message = waproto::codec::message_decode(&plaintext)?;
-        if let Some(secret) = self
-            .outer_secret
-            .filter(|secret| secret.len() == MESSAGE_SECRET_SIZE)
+        if let Some(secret) = self.outer_secret
             && crate::reporting_token::extract_message_secret(&message).is_none()
         {
             message
                 .message_context_info
                 .get_or_insert_default()
-                .message_secret = Some(secret.to_vec());
+                .message_secret = Some(secret.as_bytes().to_vec());
         }
         Ok(message)
     }
@@ -206,7 +204,7 @@ pub struct SealedScheduledMessage {
     pub message: wa::Message,
     pub reveal_key: ScheduledRevealKey,
     pub reporting_content: Option<Vec<u8>>,
-    pub message_secret: [u8; MESSAGE_SECRET_SIZE],
+    pub message_secret: MessageSecret,
 }
 
 /// Encode the inner message once. Reporting covers the plaintext, while
@@ -219,13 +217,13 @@ pub fn seal(
     use rand::RngExt;
 
     let context = message.message_context_info.get_or_insert_default();
-    let message_secret: [u8; MESSAGE_SECRET_SIZE] = match context.message_secret.as_deref() {
-        Some(bytes) => bytes
-            .try_into()
-            .map_err(|_| ScheduledCryptoError::MessageSecret)?,
+    let message_secret: MessageSecret = match context.message_secret.as_deref() {
+        Some(bytes) => {
+            MessageSecret::try_from(bytes).map_err(|_| ScheduledCryptoError::MessageSecret)?
+        }
         None => {
-            let secret: [u8; MESSAGE_SECRET_SIZE] = rng.random();
-            context.message_secret = Some(secret.to_vec());
+            let secret = MessageSecret::from_bytes(rng.random());
+            context.message_secret = Some(secret.as_bytes().to_vec());
             secret
         }
     };
@@ -244,7 +242,7 @@ pub fn seal(
     )?;
 
     let mut context = wa::MessageContextInfo::default();
-    context.message_secret = Some(message_secret.to_vec());
+    context.message_secret = Some(message_secret.as_bytes().to_vec());
     if reporting_content.is_some() {
         context.reporting_token_version = Some(crate::reporting_token::REPORTING_TOKEN_VERSION);
     }
@@ -324,7 +322,7 @@ mod tests {
         message
             .message_context_info
             .get_or_insert_default()
-            .message_secret = Some(vec![7; MESSAGE_SECRET_SIZE]);
+            .message_secret = Some(vec![7; 32]);
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
         let sealed = seal(message.clone(), "test-id".into(), &mut rng).unwrap();
         let envelope = ScheduledMessage::from_message(&sealed.message).unwrap();
@@ -332,7 +330,7 @@ mod tests {
         assert_eq!(envelope.open(&sealed.reveal_key).unwrap(), message);
         assert_eq!(
             crate::reporting_token::extract_message_secret(&sealed.message),
-            Some([7u8; MESSAGE_SECRET_SIZE].as_slice())
+            Some(MessageSecret::from_bytes([7u8; 32]))
         );
         assert_eq!(
             sealed.reporting_content,

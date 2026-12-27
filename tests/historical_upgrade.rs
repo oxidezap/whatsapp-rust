@@ -74,7 +74,7 @@ impl Peer {
             None,
             device.signed_pre_key_id.into(),
             device.signed_pre_key.public_key,
-            device.signed_pre_key_signature.to_vec(),
+            device.signed_pre_key_signature.as_bytes().to_vec(),
             IdentityKey::new(device.identity_key.public_key),
         )
         .unwrap()
@@ -154,17 +154,21 @@ async fn produce(dir: &Path) {
             .await;
         peer.manager.flush().await.unwrap();
         let mut key = AppStateSyncKey::default();
-        key.key_data = vec![id as u8; 32];
-        key.fingerprint = vec![id as u8; 4];
+        key.key_data = whatsapp_rust::AppStateKeyData::from_vec(vec![id as u8; 32]);
+        key.fingerprint = whatsapp_rust::AppStateKeyFingerprint::from_vec(vec![id as u8; 4]);
         key.timestamp = 1700000000 + i64::from(id);
-        peer.store.set_sync_key(&[id as u8], key).await.unwrap();
+        peer.store
+            .set_sync_key(&whatsapp_rust::AppStateKeyId::from_vec(vec![id as u8]), key)
+            .await
+            .unwrap();
         let mut state = HashState::default();
         state.version = 9;
-        state.hash = [id as u8; 128];
+        state.hash = wacore::appstate::hash::AppStateLtHash::from_bytes([id as u8; 128]);
         state.mac_trust = wacore::appstate::hash::MacTrust::MismatchFatal;
-        state
-            .index_value_map
-            .insert("synthetic-index".into(), vec![id as u8; 32]);
+        state.index_value_map.insert(
+            "synthetic-index".into(),
+            wacore::appstate::processor::AppStateValueMac::from_vec(vec![id as u8; 32]),
+        );
         peer.store.set_version("regular", state).await.unwrap();
         let mut message = waproto::whatsapp::Message::default();
         message.conversation = Some(format!("synthetic-payload-{id}"));
@@ -331,14 +335,22 @@ async fn consume(dir: &Path) {
             ] {
                 assert_eq!(current[field], old[field], "device {id}, field {field}");
             }
-            let key = peer.store.get_sync_key(&[id as u8]).await.unwrap().unwrap();
-            assert_eq!(key.key_data, vec![id as u8; 32]);
-            assert_eq!(key.fingerprint, vec![id as u8; 4]);
+            let key = peer
+                .store
+                .get_sync_key(&whatsapp_rust::AppStateKeyId::from_vec(vec![id as u8]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(key.key_data.as_slice(), &[id as u8; 32]);
+            assert_eq!(key.fingerprint.as_slice(), &[id as u8; 4]);
             let state = peer.store.get_version("regular").await.unwrap().unwrap();
             assert_eq!(state.version, 9);
             assert_eq!(state.hash, [id as u8; 128]);
             assert!(state.mac_trust.is_mismatch_fatal());
-            assert_eq!(state.index_value_map["synthetic-index"], vec![id as u8; 32]);
+            assert_eq!(
+                state.index_value_map["synthetic-index"].as_slice(),
+                &[id as u8; 32]
+            );
             let payload = std::fs::read(dir.join(format!("payload-{id}.bin"))).unwrap();
             assert_eq!(
                 peer.store

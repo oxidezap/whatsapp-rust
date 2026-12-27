@@ -19,9 +19,9 @@ pub(super) enum DeviceListEvidence {
 
 pub(super) struct StagedAccount {
     pub(super) user: Jid,
-    pub(super) identity: Option<[u8; 32]>,
-    pub(super) prepared: Option<[u8; 32]>,
-    pub(super) desired: Option<[u8; 32]>,
+    pub(super) identity: Option<IdentityKeyBytes>,
+    pub(super) prepared: Option<IdentityKeyBytes>,
+    pub(super) desired: Option<IdentityKeyBytes>,
     pub(super) rejected: bool,
     pub(super) empty: bool,
     pub(super) device_list: DeviceListEvidence,
@@ -130,7 +130,7 @@ pub(super) fn staged_mapping<'a>(
 }
 
 #[inline(never)]
-pub(super) fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<[u8; 32]> {
+pub(super) fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<IdentityKeyBytes> {
     keys.row(user).and_then(|row| row.identity)
 }
 

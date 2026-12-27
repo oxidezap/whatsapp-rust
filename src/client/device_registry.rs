@@ -7000,9 +7000,12 @@ mod tests {
         details.valid_indexes = vec![7, 9];
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 200,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = make_device_element(7, Some(7));
         assert!(
@@ -7071,9 +7074,12 @@ mod tests {
         details.valid_indexes = vec![7];
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 200,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = make_device_element(7, Some(7));
         store
@@ -7170,9 +7176,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 300,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -7327,7 +7336,7 @@ mod tests {
         current_index: u32,
         valid_indexes: Vec<u32>,
         account_type: Option<waproto::whatsapp::ADVEncryptionType>,
-    ) -> Vec<u8> {
+    ) -> wacore::types::byte_roles::SignedKeyIndexBytes {
         crate::test_utils::seed_adv_primary(client, &Jid::pn(user)).await;
         crate::test_utils::seed_adv_primary(client, &Jid::new(user, Server::Hosted)).await;
         let mut details = waproto::whatsapp::ADVKeyIndexList::default();
@@ -7372,7 +7381,9 @@ mod tests {
         let key_index_info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
             signed_bytes: Some(
-                make_signed_key_index_bytes(&client, "15551234567", 1, 0, vec![7], None).await,
+                make_signed_key_index_bytes(&client, "15551234567", 1, 0, vec![7], None)
+                    .await
+                    .into_vec(),
             ),
         };
         let mut elem = make_device_element(5, Some(7));
@@ -7420,7 +7431,7 @@ mod tests {
         let signed = make_signed_key_index_bytes(&client, "15551234567", 2, 0, vec![7], None).await;
         let key_index_info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(signed),
+            signed_bytes: Some(signed.into_vec()),
         };
         let elem = make_device_element(19, Some(7));
         client
@@ -7471,7 +7482,7 @@ mod tests {
         let signed = make_signed_key_index_bytes(&client, "15551234567", 2, 10, vec![], None).await;
         let key_index_info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(signed),
+            signed_bytes: Some(signed.into_vec()),
         };
         let elem = make_device_element(19, Some(3));
         client
@@ -8674,7 +8685,7 @@ mod tests {
         );
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(signed),
+            signed_bytes: Some(signed.into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(9),
@@ -8787,9 +8798,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -8895,9 +8909,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -8966,9 +8983,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -9026,9 +9046,12 @@ mod tests {
             details.account_type = Some(ty);
             wacore::stanza::devices::KeyIndexInfo {
                 timestamp: node_ts,
-                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                    waproto::codec::adv_key_index_list_to_vec(&details),
-                )),
+                signed_bytes: Some(
+                    crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    )
+                    .into_vec(),
+                ),
             }
         }
 
@@ -9250,9 +9273,12 @@ mod tests {
             details.account_type = Some(Type::E2EE);
             let missing = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 300,
-                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                    waproto::codec::adv_key_index_list_to_vec(&details),
-                )),
+                signed_bytes: Some(
+                    crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    )
+                    .into_vec(),
+                ),
             };
             assert!(
                 client
@@ -9309,9 +9335,12 @@ mod tests {
         details.account_type = Some(Type::E2EE);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: i64::MAX,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -9381,9 +9410,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 4_000_000_000,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(9),
@@ -9437,9 +9469,12 @@ mod tests {
             details.account_type = Some(ty);
             wacore::stanza::devices::KeyIndexInfo {
                 timestamp: ts as i64,
-                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                    waproto::codec::adv_key_index_list_to_vec(&details),
-                )),
+                signed_bytes: Some(
+                    crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    )
+                    .into_vec(),
+                ),
             }
         }
 
@@ -9657,9 +9692,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 200,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(9),
@@ -9725,9 +9763,12 @@ mod tests {
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 200,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(9),
@@ -10244,7 +10285,9 @@ mod tests {
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 100,
             signed_bytes: Some(
-                make_signed_key_index_bytes(&client, user, 1, 4, vec![4], None).await,
+                make_signed_key_index_bytes(&client, user, 1, 4, vec![4], None)
+                    .await
+                    .into_vec(),
             ),
         };
         client

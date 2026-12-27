@@ -4296,10 +4296,10 @@ mod tests {
             .await;
         let snapshot = client.persistence_manager.get_device_snapshot();
         let binding = wacore::store::MobileSessionBinding::new(
-            [1; 32],
+            wacore::types::byte_roles::EnvironmentHash::from_bytes([1; 32]),
             snapshot.mobile_identity_hash(),
             wacore::store::StoredMobilePlatform::Android,
-            vec![],
+            wacore::types::byte_roles::MobileRegistrationContext::default(),
             None,
         )
         .expect("synthetic primary binding");

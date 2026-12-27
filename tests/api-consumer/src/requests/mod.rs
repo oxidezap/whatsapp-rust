@@ -141,7 +141,7 @@ pub fn boxed<'a>(client: &'a Client, chat: &'a Jid) -> BoxedSend<'a> {
         let encrypted = client.edit_message_encrypted_raw(
             &created.send_result().to,
             created.send_result().message_id.as_str(),
-            created.secret().as_bytes(),
+            created.secret(),
             update,
         );
         encrypted.await

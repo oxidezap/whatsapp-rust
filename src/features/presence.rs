@@ -61,7 +61,10 @@ impl<'a> Presence<'a> {
         Self::subscription_node_with_token(jid, token)
     }
 
-    fn subscription_node_with_token(jid: &Jid, token: Option<Vec<u8>>) -> Node {
+    fn subscription_node_with_token(
+        jid: &Jid,
+        token: Option<wacore::types::byte_roles::TcToken>,
+    ) -> Node {
         let builder = NodeBuilder::new("presence")
             .attr("type", "subscribe")
             .attr("to", jid);

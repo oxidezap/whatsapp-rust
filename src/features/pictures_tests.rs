@@ -509,7 +509,9 @@ fn picture_lookup_request_wire_size_route_timeout_and_advanced_options() {
         ProfilePictureType::Preview,
     )
     .common_gid(Some(&shared));
-    let spec = request.spec(Some(vec![1, 2, 3]));
+    let spec = request.spec(Some(wacore::types::byte_roles::TcToken::from_vec(vec![
+        1, 2, 3,
+    ])));
     assert!(spec.common_gid.is_none());
     let Some(NodeContent::Nodes(nodes)) = spec.build_iq().content else {
         panic!("content")

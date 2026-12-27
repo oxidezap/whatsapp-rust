@@ -70,7 +70,8 @@ fn bench_content_extraction_extended(bencher: divan::Bencher) {
 // Key derivation benchmark
 #[divan::bench]
 fn bench_key_derivation() {
-    let secret = [0x42u8; MESSAGE_SECRET_SIZE];
+    let secret =
+        wacore::types::message_secret::MessageSecret::from_bytes([0x42u8; MESSAGE_SECRET_SIZE]);
     let stanza_id = "3EB0E0E5F2D4F618589C0B";
     let sender_jid = "5511999887766@s.whatsapp.net";
     let remote_jid = "5511888776655@s.whatsapp.net";
@@ -94,7 +95,7 @@ struct FullGenSetup {
     msg: wa::Message,
     sender: Jid,
     remote: Jid,
-    secret: [u8; MESSAGE_SECRET_SIZE],
+    secret: wacore::types::message_secret::MessageSecret,
 }
 
 fn setup_full_gen_simple() -> FullGenSetup {
@@ -102,7 +103,9 @@ fn setup_full_gen_simple() -> FullGenSetup {
         msg: create_simple_message(),
         sender: create_test_jid("sender"),
         remote: create_test_jid("remote"),
-        secret: [0xAAu8; MESSAGE_SECRET_SIZE],
+        secret: wacore::types::message_secret::MessageSecret::from_bytes(
+            [0xAAu8; MESSAGE_SECRET_SIZE],
+        ),
     }
 }
 
@@ -111,7 +114,9 @@ fn setup_full_gen_extended() -> FullGenSetup {
         msg: create_extended_message(),
         sender: create_test_jid("sender"),
         remote: create_test_jid("remote"),
-        secret: [0xAAu8; MESSAGE_SECRET_SIZE],
+        secret: wacore::types::message_secret::MessageSecret::from_bytes(
+            [0xAAu8; MESSAGE_SECRET_SIZE],
+        ),
     }
 }
 

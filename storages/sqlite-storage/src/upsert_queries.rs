@@ -798,7 +798,7 @@ fn write_msg_secrets<'b>(
                     &entry.chat,
                     &entry.sender,
                     &entry.msg_id,
-                    &entry.secret,
+                    entry.secret.as_bytes(),
                     &entry.expires_at,
                     &entry.message_ts,
                 )?;

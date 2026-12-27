@@ -3788,8 +3788,13 @@ async fn runtime_cache_config_propagates_nondefault_settings() {
     struct StubResolver;
     #[async_trait::async_trait]
     impl crate::cache_config::OriginalMessageResolver for StubResolver {
-        async fn resolve_msg_secret(&self, _: &str, _: &str, _: &str) -> Option<[u8; 32]> {
-            Some([0xABu8; 32])
+        async fn resolve_msg_secret(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Option<crate::MessageSecret> {
+            Some(crate::MessageSecret::from_bytes([0xABu8; 32]))
         }
     }
 
@@ -6003,7 +6008,7 @@ async fn startup_maintenance_sweeps_expired_secrets_without_a_connection() {
                 chat: "19045550180@s.whatsapp.net".into(),
                 sender: "19045550180@s.whatsapp.net".into(),
                 msg_id: "STARTUP_NEVER".into(),
-                secret: [1u8; 32],
+                secret: crate::MessageSecret::from_bytes([1u8; 32]),
                 expires_at: 0,
                 message_ts: 0,
             },
@@ -6011,7 +6016,7 @@ async fn startup_maintenance_sweeps_expired_secrets_without_a_connection() {
                 chat: "19045550180@s.whatsapp.net".into(),
                 sender: "19045550180@s.whatsapp.net".into(),
                 msg_id: "STARTUP_FUTURE".into(),
-                secret: [2u8; 32],
+                secret: crate::MessageSecret::from_bytes([2u8; 32]),
                 expires_at: now + 86_400,
                 message_ts: 0,
             },
@@ -6019,7 +6024,7 @@ async fn startup_maintenance_sweeps_expired_secrets_without_a_connection() {
                 chat: "19045550180@s.whatsapp.net".into(),
                 sender: "19045550180@s.whatsapp.net".into(),
                 msg_id: "STARTUP_EXPIRED".into(),
-                secret: [3u8; 32],
+                secret: crate::MessageSecret::from_bytes([3u8; 32]),
                 expires_at: now - 86_400,
                 message_ts: 0,
             },
@@ -7701,7 +7706,8 @@ mod ensure_sessions_concurrency {
             crate::test_utils::answer_iq(&client, &id, &response).await;
             let outcome = task.await.unwrap().unwrap();
             assert_eq!(outcome.bundles.len(), if explicit_primary { 3 } else { 2 });
-            let expected = *keys.identity.public_key().public_key_bytes();
+            let expected =
+                crate::IdentityKeyBytes::from_bytes(*keys.identity.public_key().public_key_bytes());
             assert_eq!(
                 client.cached_adv_account_identity(&primary).await.unwrap(),
                 Some(expected)
@@ -7821,7 +7827,9 @@ mod ensure_sessions_concurrency {
             raw.load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*keys.identity.public_key().public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *keys.identity.public_key().public_key_bytes()
+            ))
         );
         assert_eq!(transport.sent().len(), 1);
         client.signal_shutdown_sync();
@@ -7865,7 +7873,9 @@ mod ensure_sessions_concurrency {
         assert!(result.is_err());
         assert_eq!(
             client.cached_adv_account_identity(&primary).await.unwrap(),
-            Some(*newer.public_key.public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *newer.public_key.public_key_bytes()
+            ))
         );
         assert!(
             !client
@@ -8010,7 +8020,9 @@ mod ensure_sessions_concurrency {
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*keys.identity.public_key().public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *keys.identity.public_key().public_key_bytes()
+            ))
         );
         let next = primary.with_device(3);
         let running = client.clone();

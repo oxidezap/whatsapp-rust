@@ -280,7 +280,7 @@ mod tests {
             .build()
     }
 
-    async fn adv_secret(client: &Arc<Client>) -> [u8; 32] {
+    async fn adv_secret(client: &Arc<Client>) -> crate::AdvSecretKey {
         client
             .persistence_manager
             .get_device_snapshot()

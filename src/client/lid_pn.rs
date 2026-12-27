@@ -2144,7 +2144,10 @@ impl Client {
                         // retirement during the lock wait writes
                         // neither side and a paired publication
                         // cannot land between check and mutation.
-                        let expected: Option<&[u8; 32]> = identity_data.as_ref().try_into().ok();
+                        let expected = wacore::types::byte_roles::IdentityKeyBytes::try_from(
+                            identity_data.as_ref(),
+                        )
+                        .ok();
                         enum Disposition {
                             Migrated,
                             Discarded,
@@ -2164,7 +2167,7 @@ impl Client {
                                 .move_identity_to_known_alias_guarded(
                                     pn_proto,
                                     lid_proto,
-                                    expected,
+                                    &expected,
                                     || self.cold_lid_scope_admission(scope),
                                 )
                                 .await
@@ -2755,7 +2758,7 @@ mod tests {
                 .await;
             raw.store_received_tc_token(
                 phone,
-                b"synthetic-ack-token",
+                &wacore::types::byte_roles::TcToken::from_vec(b"synthetic-ack-token".to_vec()),
                 client.runtime.wall_time_secs(),
             )
             .await
@@ -2834,8 +2837,9 @@ mod tests {
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
         let phone = "12025550163";
         let lid = "100000000000263";
-        let token = b"synthetic-cancelled-migration";
-        raw.store_received_tc_token(phone, token, client.runtime.wall_time_secs())
+        let token =
+            wacore::types::byte_roles::TcToken::from_vec(b"synthetic-cancelled-migration".to_vec());
+        raw.store_received_tc_token(phone, &token, client.runtime.wall_time_secs())
             .await
             .unwrap();
         let caller = {
@@ -2873,11 +2877,12 @@ mod tests {
         let client = create_test_client().await;
         let phone = "12025550164";
         let lid = "100000000000264";
-        let token = b"synthetic-single-migration";
+        let token =
+            wacore::types::byte_roles::TcToken::from_vec(b"synthetic-single-migration".to_vec());
         client
             .persistence_manager
             .backend()
-            .store_received_tc_token(phone, token, client.runtime.wall_time_secs())
+            .store_received_tc_token(phone, &token, client.runtime.wall_time_secs())
             .await
             .unwrap();
         client
@@ -2886,7 +2891,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             client.lookup_tc_token_for_jid(&Jid::lid(lid)).await,
-            Some(token.to_vec())
+            Some(token.clone())
         );
         client.signal_shutdown_sync();
     }
@@ -2909,7 +2914,7 @@ mod tests {
             .unwrap();
         raw.store_received_tc_token(
             phone,
-            b"synthetic-repair-error",
+            &wacore::types::byte_roles::TcToken::from_vec(b"synthetic-repair-error".to_vec()),
             client.runtime.wall_time_secs(),
         )
         .await
@@ -2928,7 +2933,7 @@ mod tests {
         assert!(raw.get_tc_token(phone).await.unwrap().is_none());
         assert_eq!(
             raw.get_tc_token(lid).await.unwrap().unwrap().token,
-            b"synthetic-repair-error"
+            wacore::types::byte_roles::TcToken::from_vec(b"synthetic-repair-error".to_vec())
         );
         client.signal_shutdown_sync();
     }
@@ -2954,7 +2959,7 @@ mod tests {
             .unwrap();
         raw.store_received_tc_token(
             phone,
-            b"synthetic-repair-cancel",
+            &wacore::types::byte_roles::TcToken::from_vec(b"synthetic-repair-cancel".to_vec()),
             client.runtime.wall_time_secs(),
         )
         .await
@@ -2986,7 +2991,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             raw.get_tc_token(lid).await.unwrap().unwrap().token,
-            b"synthetic-repair-cancel"
+            wacore::types::byte_roles::TcToken::from_vec(b"synthetic-repair-cancel".to_vec())
         );
         client.signal_shutdown_sync();
     }
@@ -3007,14 +3012,22 @@ mod tests {
                 backend
                     .store_received_tc_token(
                         phone,
-                        b"synthetic-legacy-pn",
+                        &wacore::types::byte_roles::TcToken::from_vec(
+                            b"synthetic-legacy-pn".to_vec(),
+                        ),
                         if case == "expired_pn" { 1 } else { now - 30 },
                     )
                     .await
                     .unwrap();
                 if case == "newer_lid" {
                     backend
-                        .store_received_tc_token(lid, b"synthetic-newer-lid", now)
+                        .store_received_tc_token(
+                            lid,
+                            &wacore::types::byte_roles::TcToken::from_vec(
+                                b"synthetic-newer-lid".to_vec(),
+                            ),
+                            now,
+                        )
                         .await
                         .unwrap();
                 }
@@ -3045,8 +3058,12 @@ mod tests {
                     }
                     let expected = match case {
                         "expired_pn" => None,
-                        "newer_lid" => Some(b"synthetic-newer-lid".to_vec()),
-                        _ => Some(b"synthetic-legacy-pn".to_vec()),
+                        "newer_lid" => Some(wacore::types::byte_roles::TcToken::from_vec(
+                            b"synthetic-newer-lid".to_vec(),
+                        )),
+                        _ => Some(wacore::types::byte_roles::TcToken::from_vec(
+                            b"synthetic-legacy-pn".to_vec(),
+                        )),
                     };
                     assert_eq!(
                         client.lookup_tc_token_for_jid(&Jid::lid(lid)).await,
@@ -3570,7 +3587,11 @@ mod tests {
             .await;
         client.flush_signal_cache_batch_safe().await.unwrap();
         backend
-            .store_received_tc_token(phone, b"test-token", 100)
+            .store_received_tc_token(
+                phone,
+                &wacore::types::byte_roles::TcToken::from_vec(b"test-token".to_vec()),
+                100,
+            )
             .await
             .unwrap();
 
@@ -3590,7 +3611,7 @@ mod tests {
                 .unwrap()
                 .expect("token must move despite the registry failure")
                 .token,
-            b"test-token"
+            wacore::types::byte_roles::TcToken::from_vec(b"test-token".to_vec())
         );
         assert!(
             client
@@ -3820,7 +3841,11 @@ mod tests {
             .await
             .unwrap();
         backend
-            .store_received_tc_token(phone, b"tok-secret", 100)
+            .store_received_tc_token(
+                phone,
+                &wacore::types::byte_roles::TcToken::from_vec(b"tok-secret".to_vec()),
+                100,
+            )
             .await
             .unwrap();
 
@@ -3844,7 +3869,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the explicit relearn must repair the token");
-        assert_eq!(token.token, b"tok-secret");
+        assert_eq!(token.token.as_slice(), b"tok-secret");
         client.signal_shutdown_sync();
     }
 
@@ -5548,7 +5573,12 @@ mod tests {
                 .with_device(0)
                 .to_protocol_address();
             // Durable only: the migration must reach the backend read.
-            raw.put_identity(source.as_str(), [7; 32]).await.unwrap();
+            raw.put_identity(
+                source.as_str(),
+                crate::IdentityKeyBytes::from_bytes([7; 32]),
+            )
+            .await
+            .unwrap();
             // Warm the other family's absent slots while reads succeed,
             // so the armed failure is the only skip in the failing
             // family and cannot hide behind the other family's counts.
@@ -5588,7 +5618,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 raw.load_identity(source.as_str()).await.unwrap(),
-                Some([7; 32]),
+                Some(crate::IdentityKeyBytes::from_bytes([7; 32])),
                 "the PN identity must stay put"
             );
             assert_eq!(raw.load_identity(destination.as_str()).await.unwrap(), None);
@@ -5608,7 +5638,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 raw.load_identity(destination.as_str()).await.unwrap(),
-                Some([7; 32]),
+                Some(crate::IdentityKeyBytes::from_bytes([7; 32])),
                 "the retry moves the identity"
             );
             assert_eq!(raw.load_identity(source.as_str()).await.unwrap(), None);
@@ -6449,7 +6479,7 @@ mod tests {
         let client: Arc<Client> = create_test_client().await;
         let pn = "5500000002222";
         let lid = "133333333333333";
-        let token = b"tc-token-bytes".to_vec();
+        let token = wacore::types::byte_roles::TcToken::from_vec(b"tc-token-bytes".to_vec());
         client
             .learn_lid_pn_mapping_fast(lid, pn, LearningSource::Other, true)
             .await;
@@ -6484,18 +6514,29 @@ mod tests {
 
         let backend = client.persistence_manager.backend();
         backend
-            .store_received_tc_token(pn, b"older", 1_700_000_000)
+            .store_received_tc_token(
+                pn,
+                &wacore::types::byte_roles::TcToken::from_vec(b"older".to_vec()),
+                1_700_000_000,
+            )
             .await
             .unwrap();
         backend
-            .store_received_tc_token(lid, b"newer", 1_700_000_500)
+            .store_received_tc_token(
+                lid,
+                &wacore::types::byte_roles::TcToken::from_vec(b"newer".to_vec()),
+                1_700_000_500,
+            )
             .await
             .unwrap();
 
         client.migrate_tc_token_on_lid_discovery(pn, lid).await;
 
         let kept = backend.get_tc_token(lid).await.unwrap().expect("LID row");
-        assert_eq!(kept.token, b"newer".to_vec());
+        assert_eq!(
+            kept.token,
+            wacore::types::byte_roles::TcToken::from_vec(b"newer".to_vec())
+        );
         assert_eq!(kept.token_timestamp, 1_700_000_500);
     }
 
@@ -6585,7 +6626,7 @@ mod tests {
         assert_eq!(backend.load_identity(pn_addr.as_str()).await.unwrap(), None);
         assert_eq!(
             backend.load_identity(lid_addr.as_str()).await.unwrap(),
-            Some([8; 32]),
+            Some(crate::IdentityKeyBytes::from_bytes([8; 32])),
             "the destination identity must win and the cleanup must be durable"
         );
     }

@@ -33,10 +33,17 @@ struct ExternalSignalStore {
 }
 #[async_trait]
 impl SignalStore for ExternalSignalStore {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+    async fn put_identity(
+        &self,
+        address: &str,
+        key: whatsapp_rust::IdentityKeyBytes,
+    ) -> Result<()> {
         self.inner.put_identity(address, key).await
     }
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
+    async fn load_identity(
+        &self,
+        address: &str,
+    ) -> Result<Option<whatsapp_rust::IdentityKeyBytes>> {
         self.inner.load_identity(address).await
     }
     async fn delete_identity(&self, address: &str) -> Result<()> {
@@ -59,7 +66,12 @@ impl SignalStore for ExternalSignalStore {
         self.sessions.lock().unwrap().remove(address);
         Ok(())
     }
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: PreKeyUploadState) -> Result<()> {
+    async fn store_prekey(
+        &self,
+        id: u32,
+        record: &[u8],
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         self.inner.store_prekey(id, record, uploaded).await
     }
     async fn load_prekey(&self, id: u32) -> Result<Option<Bytes>> {
@@ -198,7 +210,10 @@ fn adapter_distinguishes_missing_prekeys_from_malformed_persisted_records() {
     futures::executor::block_on(async {
         let backend = Arc::new(InMemoryBackend::new());
         // An empty protobuf decodes but lacks the required key material.
-        backend.store_prekey(41, b"", PreKeyUploadState::Pending).await.unwrap();
+        backend
+            .store_prekey(41, b"", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         let manager = Arc::new(PersistenceManager::new(backend).await.unwrap());
         let adapter = SignalProtocolStoreAdapter::new(manager, Arc::new(SignalStoreCache::new()));
         let corrupt = adapter

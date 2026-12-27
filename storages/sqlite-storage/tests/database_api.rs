@@ -122,7 +122,12 @@ async fn shared_accounts_and_selected_administration() {
     for (store, bytes) in [(&a, b"first".as_slice()), (&b, b"second".as_slice())] {
         store.put_session("15550000001.1", bytes).await.unwrap();
         store
-            .put_identity("15550000001.1", [store.device_id() as u8; 32])
+            .put_identity(
+                "15550000001.1",
+                wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                    [store.device_id() as u8; 32],
+                ),
+            )
             .await
             .unwrap();
         store
@@ -398,8 +403,8 @@ async fn retirement_intent_survives_reopen_and_purge_clears_it() {
     let fixture = Fixture::new();
     let jid = "120363000000000001@g.us";
     let other = "120363000000000099@g.us";
-    let token_a = [0xABu8; 16];
-    let token_b = [0xCDu8; 16];
+    let token_a = wacore::types::byte_roles::GroupRetirementToken::from_bytes([0xABu8; 16]);
+    let token_b = wacore::types::byte_roles::GroupRetirementToken::from_bytes([0xCDu8; 16]);
     {
         let store_a = SqliteStore::open(&fixture.url()).await.unwrap();
         store_a.create().await.unwrap();

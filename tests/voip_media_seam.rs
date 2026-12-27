@@ -12,9 +12,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use whatsapp_rust::voip_control::{
-    CallDirection, GroupCallUpdate, MediaAudioFormat, MediaAudioIo, MediaAudioSpec,
+    CallDirection, CallKey, GroupCallUpdate, MediaAudioFormat, MediaAudioIo, MediaAudioSpec,
     MediaCloseReason, MediaCommand, MediaEvent, MediaOpenContext, MediaSessionKey,
-    MediaSessionSpec, MediaSetupError, MediaStats, VoipMediaBackend, VoipMediaSession,
+    MediaSessionSpec, MediaSetupError, MediaStats, RelayToken, VoipAuthToken, VoipIntegrityKey,
+    VoipMediaBackend, VoipMediaSession,
 };
 
 struct StubSession {
@@ -123,7 +124,7 @@ fn spec(key: MediaSessionKey) -> MediaSessionSpec {
         .direction(CallDirection::Outgoing)
         .self_lid("1@lid".to_string())
         .peer_lid("2@lid".to_string())
-        .call_key(vec![0x5A; 32])
+        .call_key(CallKey::from_vec(vec![0x5A; 32]))
         .ssrc(1)
         .audio(
             MediaAudioSpec::builder()
@@ -131,11 +132,11 @@ fn spec(key: MediaSessionKey) -> MediaSessionSpec {
                 .io(MediaAudioIo::Pcm)
                 .build(),
         )
-        .relay_token(vec![0xA5; 16])
-        .auth_token(vec![0xC3; 16])
+        .relay_token(RelayToken::from_vec(vec![0xA5; 16]))
+        .auth_token(VoipAuthToken::from_vec(vec![0xC3; 16]))
         .relay_ip("127.0.0.1".to_string())
         .relay_port(3478)
-        .integrity_key(vec![0x3C; 16])
+        .integrity_key(VoipIntegrityKey::from_vec(vec![0x3C; 16]))
         .warp_mi_tag_len(10)
         .enable_media(true)
         .enable_video(false)

@@ -188,14 +188,16 @@ pub(super) struct Occurrence {
     pub projection: Bytes,
 }
 pub(super) struct PendingJournal {
-    generation: [u8; 16],
+    generation: wacore::types::byte_roles::PendingJournalGeneration,
     pub occurrences: SmallVec<[Occurrence; 1]>,
     backing: Option<Bytes>,
 }
 impl Default for PendingJournal {
     fn default() -> Self {
         Self {
-            generation: rand::random(),
+            generation: wacore::types::byte_roles::PendingJournalGeneration::from_bytes(
+                rand::random(),
+            ),
             occurrences: SmallVec::new(),
             backing: None,
         }
@@ -211,7 +213,9 @@ impl PendingJournal {
             // index and must not be merged into an indexed occurrence group.
             let message = waproto::codec::message_decode(&bytes)?;
             return Ok(Self {
-                generation: rand::random(),
+                generation: wacore::types::byte_roles::PendingJournalGeneration::from_bytes(
+                    rand::random(),
+                ),
                 occurrences: smallvec![Occurrence {
                     producer: None,
 
@@ -233,7 +237,9 @@ impl PendingJournal {
             bytes,
             offset: MAGIC.len(),
         };
-        let generation: [u8; 16] = cursor.take(16)?.as_ref().try_into()?;
+        let generation = wacore::types::byte_roles::PendingJournalGeneration::from_bytes(
+            cursor.take(16)?.as_ref().try_into()?,
+        );
         let count = cursor.number()?;
         if count == 0 || count > cursor.remaining() / if grouped { 30 } else { 13 } {
             return Err(RawPendingError::InvalidOccurrenceCount);
@@ -443,7 +449,7 @@ impl PendingJournal {
             bytes: bytes.clone(),
             offset: MAGIC.len(),
         };
-        if cursor.take(16)?.as_ref() != self.generation
+        if cursor.take(16)?.as_ref() != self.generation.as_bytes()
             || cursor.number()? != self.occurrences.len()
         {
             return Ok(false);
@@ -515,7 +521,7 @@ impl PendingJournal {
             .sum();
         let mut out = Vec::with_capacity(length - saved);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&self.generation);
+        out.extend_from_slice(self.generation.as_bytes());
         out.extend_from_slice(&u32::try_from(self.occurrences.len())?.to_le_bytes());
         for occurrence in &self.occurrences {
             out.push(u8::from(occurrence.producer.is_some()));
@@ -1000,7 +1006,7 @@ mod tests {
         for edit in 0..4 {
             let mut edited = PendingJournal::decode(bytes.clone()).unwrap();
             match edit {
-                0 => edited.generation[0] ^= 1,
+                0 => edited.generation.as_mut_bytes()[0] ^= 1,
                 1 => edited.occurrences[0].producer = Some(StanzaOrigin::new()),
                 2 => edited.occurrences[0].index = Some(1),
                 _ => edited.occurrences[0].projection = Bytes::from_static(b"new projection"),

@@ -54,7 +54,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) noop_group_delete: Arc<AtomicBool>,
     pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
-    pub(crate) identity_gate_key: Option<[u8; 32]>,
+    pub(crate) identity_gate_key: Option<crate::IdentityKeyBytes>,
     pub(crate) gate_once: bool,
     /// Matching calls to let through before the gate parks one, for a
     /// method an earlier step of the same flow also calls.
@@ -600,7 +600,7 @@ async fn message_secret_worker_keeps_its_lease_after_client_drop() {
             chat: Arc::from("15550000001@s.whatsapp.net"),
             sender: Arc::from("15550000002@s.whatsapp.net"),
             msg_id: Arc::from("synthetic-secret"),
-            secret: [7; 32],
+            secret: MessageSecret::from_bytes([7; 32]),
             expires_at: 0,
             message_ts: 1,
         })

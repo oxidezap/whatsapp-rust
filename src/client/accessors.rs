@@ -917,8 +917,11 @@ impl Client {
                         + binding
                             .registration_checkpoint
                             .as_ref()
-                            .map_or(0, Vec::capacity)
-                        + binding.primary_state.as_ref().map_or(0, Vec::capacity);
+                            .map_or(0, |value| value.capacity())
+                        + binding
+                            .primary_state
+                            .as_ref()
+                            .map_or(0, |value| value.capacity());
                     CollectionStats::new(1, u64::try_from(bytes).unwrap_or(u64::MAX))
                 });
         #[cfg(feature = "mobile-core")]

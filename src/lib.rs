@@ -419,6 +419,7 @@ pub use features::{
     BusinessAgent, ChatAssignment, ChatAssignments, ChatAssignmentsReadiness, ChatAssignmentsView,
 };
 pub use features::{ChatLabelChange, GuardedLabels, LabelWriteOutcome};
+pub use types::byte_role_exports::*;
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
 ///
@@ -441,17 +442,12 @@ pub use wacore::types::message_secret::{InvalidMessageSecret, MessageSecret};
 pub use wacore::{
     iq::privacy as privacy_settings, proto_helpers, sticker_pack, store::traits, webp,
 };
-pub use wacore_binary::CompactString;
-pub use wacore_binary::OwnedNodeRef;
-pub use wacore_binary::builder::NodeBuilder;
-pub use wacore_binary::{Jid, Server};
+pub use wacore_binary::{CompactString, Jid, OwnedNodeRef, Server, builder::NodeBuilder};
 
 // Whole-crate re-exports so a git consumer needs a single dependency:
 // every `wacore::…`/`wacore_binary::…`/`waproto::…` path is reachable as
 // `whatsapp_rust::wacore::…` (etc.) without declaring the sibling crates.
-pub use wacore;
-pub use wacore_binary;
-pub use waproto;
+pub use {wacore, wacore_binary, waproto};
 
 // Third-party re-exports: these crates' types appear in the public API, so
 // consumers must name them; a direct dependency would have to version-match

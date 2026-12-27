@@ -207,7 +207,7 @@ pub struct GroupEncRekeyParams<'a> {
     pub call_creator: &'a Jid,
     pub transaction_id: u32,
     pub device_key: &'a OfferDeviceKey,
-    pub device_identity: Option<&'a [u8]>,
+    pub device_identity: Option<&'a crate::types::byte_roles::DeviceIdentityBytes>,
 }
 
 /// Build the eager preparation response for an invitation into an active group call.
@@ -856,7 +856,7 @@ pub fn build_group_enc_rekey_for_role(
     if let Some(identity) = device_identity {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(identity.to_vec())
+                .bytes(identity.as_slice().to_vec())
                 .build(),
         );
     }
@@ -2089,8 +2089,13 @@ mod tests {
         assert_eq!(update.participants[0].devices[0].pid, Some(22));
         let relay = update.relay.expect("relay");
         assert_eq!(relay.self_pid, Some(11));
-        assert_eq!(relay.key, b"relay-key");
-        assert_eq!(relay.tokens, [b"token".to_vec()]);
+        assert_eq!(relay.key.as_slice(), b"relay-key");
+        assert_eq!(
+            relay.tokens,
+            [crate::types::byte_roles::RelayToken::from_vec(
+                b"token".to_vec()
+            )]
+        );
         assert_eq!(relay.endpoints[0].ipv4.as_deref(), Some("1.2.3.4"));
         assert_eq!(relay.endpoints[0].port, Some(8080));
     }
@@ -2626,14 +2631,14 @@ mod tests {
         };
         let creator = jid("100001", 0);
         let target = jid("200002", 2);
-        let identity = [7, 8, 9];
+        let identity = crate::types::byte_roles::DeviceIdentityBytes::from_vec(vec![7, 8, 9]);
         for enc_type in ["pkmsg", "msg"] {
             let key = OfferDeviceKey {
                 device_jid: target.clone(),
                 ciphertext: vec![4, 5, 6],
                 enc_type: enc_type.into(),
             };
-            for supplied in [None, Some(identity.as_slice())] {
+            for supplied in [None, Some(&identity)] {
                 let params = GroupEncRekeyParams {
                     call_id: "CID",
                     id: "REQ",
@@ -2667,7 +2672,11 @@ mod tests {
                         .and_then(|node| node.content_bytes());
                     assert_eq!(
                         encoded_identity,
-                        if policy == Omit { None } else { supplied }
+                        if policy == Omit {
+                            None
+                        } else {
+                            supplied.map(|identity| identity.as_slice())
+                        }
                     );
                 }
             }
@@ -2697,7 +2706,7 @@ mod tests {
             "a pre-key envelope is unusable without the sender's ADV identity"
         );
 
-        let identity = [7, 8, 9];
+        let identity = crate::types::byte_roles::DeviceIdentityBytes::from_vec(vec![7, 8, 9]);
         let node = build_group_enc_rekey(&GroupEncRekeyParams {
             call_id: "CID",
             id: "REQ",

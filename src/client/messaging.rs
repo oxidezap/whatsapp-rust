@@ -397,7 +397,7 @@ impl Client {
             return Box::pin(self.edit_message_encrypted_inner(
                 to.clone(),
                 id,
-                secret.as_bytes(),
+                secret,
                 *request.content,
                 Some(creator),
                 stanza_id,
@@ -510,15 +510,15 @@ impl Client {
         &self,
         to: impl Into<Jid>,
         original_id: impl Into<String>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         new_content: wa::Message,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         let id = crate::MessageId::try_from(original_id.into())?;
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         self.edit_message_encrypted_inner(
             to.into(),
             id.into_string(),
-            secret.as_bytes(),
+            &secret,
             new_content,
             None,
             None,
@@ -531,7 +531,7 @@ impl Client {
         &self,
         to: Jid,
         original_id: String,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         new_content: wa::Message,
         original_creator: Option<&Jid>,
         request_id: Option<String>,
@@ -549,16 +549,6 @@ impl Client {
                 },
             ));
         }
-        if message_secret.len() != 32 {
-            return Err(SendError::InvalidRequest(
-                crate::error::InvalidSendRequest::InvalidArgument(
-                    crate::error::InvalidArgument::MessageSecretLength {
-                        got: message_secret.len(),
-                    },
-                ),
-            ));
-        }
-
         let self_jid = if to.is_group() {
             self.get_own_jid_for_group(&to).await?.to_non_ad()
         } else {
@@ -932,7 +922,7 @@ fn build_secret_message_edit_at(
     participant: Option<String>,
     creator_jid_str: &str,
     self_jid_str: &str,
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     new_content: wa::Message,
     timestamp_ms: i64,
 ) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
@@ -993,7 +983,7 @@ fn build_secret_message_edit_at(
         });
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(message_secret.to_vec());
+            proto.message_secret = Some(message_secret.as_slice().to_vec());
             proto
         });
         proto
@@ -1007,7 +997,7 @@ fn build_secret_message_edit(
     participant: Option<String>,
     creator_jid_str: &str,
     self_jid_str: &str,
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     new_content: wa::Message,
 ) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
     build_secret_message_edit_at(
@@ -1025,28 +1015,6 @@ fn build_secret_message_edit(
 #[cfg(test)]
 mod secret_message_edit_tests {
     use super::*;
-
-    #[test]
-    fn secret_message_edit_preserves_invalid_secret_error() {
-        let to: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
-        let error = build_secret_message_edit(
-            &to,
-            "ORIGINAL",
-            None,
-            "15550000002@s.whatsapp.net",
-            "15550000002@s.whatsapp.net",
-            &[0; 3],
-            wa::Message::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            wacore::secret_enc_addon::AddonError::InvalidSecretSize {
-                expected: 32,
-                got: 3
-            }
-        ));
-    }
 
     #[tokio::test]
     async fn ordinary_edit_inner_frame_is_bounded_and_preserves_login_validation() {
@@ -1073,7 +1041,7 @@ mod secret_message_edit_tests {
         let to = Jid::pn("15550000001");
         let creator = "100000000000001@lid";
         let editor = "15550000002@s.whatsapp.net";
-        let secret = [0x33; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33; 32]);
         for variant in 0..8 {
             let mut content = wa::Message::default();
             match variant {
@@ -1175,7 +1143,7 @@ mod secret_message_edit_tests {
 
     #[test]
     fn secret_message_edit_roundtrip() {
-        let secret = [0x33u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33u8; 32]);
         let to: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
         let self_str = "5511999999999@s.whatsapp.net";
         let new_content = {
@@ -1206,7 +1174,7 @@ mod secret_message_edit_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(&secret[..])
+            Some(secret.as_slice())
         );
 
         // The recipient decrypts with the original message's secret + same ctx.
@@ -1232,7 +1200,7 @@ mod secret_message_edit_tests {
 
     #[test]
     fn secret_message_edit_wrong_secret_fails_to_decrypt() {
-        let secret = [0x33u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x33u8; 32]);
         let to: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
         let self_str = "5511999999999@s.whatsapp.net";
         let envelope =
@@ -1252,7 +1220,7 @@ mod secret_message_edit_tests {
             wacore::message_edit::decrypt_message_edit(
                 sem.enc_payload.as_deref().unwrap(),
                 sem.enc_iv.as_deref().unwrap(),
-                &[0x00u8; 32],
+                &crate::MessageSecret::from_bytes([0x00; 32]),
                 &ctx,
             )
             .is_err()

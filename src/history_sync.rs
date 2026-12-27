@@ -13,6 +13,7 @@ use wacore::store::traits::MsgSecretEntry;
 use wacore::sync_engine::history::{
     HistoryAdmission, HistoryPublication, HistoryReceiptPoint, HistoryRecovery,
 };
+use wacore::types::byte_roles::OnDemandHistoryDigest;
 use wacore_binary::{Jid, JidExt as _};
 
 use sha2::{Digest as _, Sha256};
@@ -130,7 +131,7 @@ fn encode_history_sync_notification(
     DetachedHistorySyncNotification,
     Vec<u8>,
     crate::sync_task::HistorySyncTaskTracker,
-    Option<[u8; 32]>,
+    Option<OnDemandHistoryDigest>,
 ) {
     // Generated models discard unknown fields. Retain the original wire,
     // merging repeated singular submessages by concatenation, not re-encoding.
@@ -141,7 +142,7 @@ fn encode_history_sync_notification(
         }
         encoded.extend_from_slice(&fragment);
     }
-    let digest = hasher.map(|hasher| hasher.finalize().into());
+    let digest = hasher.map(|hasher| OnDemandHistoryDigest::from_bytes(hasher.finalize().into()));
     (notification, encoded, tracker, digest)
 }
 
@@ -336,7 +337,7 @@ impl HistorySecretSeedCollector {
         };
 
         let secret = match <&[u8; HISTORY_MSG_SECRET_SIZE]>::try_from(record.secret) {
-            Ok(secret) => *secret,
+            Ok(secret) => wacore::store::traits::MessageSecret::from_bytes(*secret),
             Err(_) => return,
         };
         let chat_id = Arc::clone(chat_non_ad_id);
@@ -424,13 +425,13 @@ impl Client {
             .map(|registration| registration.hook())
     }
 
-    pub(crate) fn completed_on_demand_contains(&self, digest: &[u8; 32]) -> bool {
+    pub(crate) fn completed_on_demand_contains(&self, digest: &OnDemandHistoryDigest) -> bool {
         self.history_sync_durability_registration
             .get()
             .is_some_and(|registration| registration.completed_on_demand_contains(digest))
     }
 
-    pub(crate) fn record_completed_on_demand(&self, digest: [u8; 32]) {
+    pub(crate) fn record_completed_on_demand(&self, digest: OnDemandHistoryDigest) {
         if let Some(registration) = self.history_sync_durability_registration.get() {
             registration.record_completed_on_demand(digest);
         }
@@ -592,7 +593,7 @@ impl Client {
         Option<(
             DetachedHistorySyncNotification,
             crate::sync_task::HistorySyncTaskTracker,
-            Option<[u8; 32]>,
+            Option<OnDemandHistoryDigest>,
         )>,
         HistorySyncError,
     > {
@@ -1364,7 +1365,7 @@ impl Client {
             .persist_tc_token_owned(
                 jid.clone(),
                 Some((
-                    candidate.tc_token.into_vec(),
+                    wacore::types::byte_roles::TcToken::from_vec(candidate.tc_token.into_vec()),
                     candidate.tc_token_timestamp as i64,
                 )),
                 candidate
@@ -1977,7 +1978,10 @@ mod tests {
                 // moving call dispatch ahead of harvest must fail this fixture.
                 let client = self.client.upgrade().unwrap();
                 let snapshot = client.persistence_manager.get_device_snapshot();
-                assert_eq!(snapshot.nct_salt.as_deref(), Some(&[17; 32][..]));
+                assert_eq!(
+                    snapshot.nct_salt.as_ref().map(|salt| salt.as_slice()),
+                    Some(&[17; 32][..])
+                );
             }
             wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
         }
@@ -2127,7 +2131,8 @@ mod tests {
                 .persistence_manager
                 .get_device_snapshot()
                 .nct_salt
-                .as_deref(),
+                .as_ref()
+                .map(|salt| salt.as_slice()),
             Some(&[17; 32][..])
         );
         assert_eq!(
@@ -2538,7 +2543,8 @@ mod tests {
                 .persistence_manager
                 .get_device_snapshot()
                 .nct_salt
-                .as_deref(),
+                .as_ref()
+                .map(|salt| salt.as_slice()),
             Some(&[17; 32][..])
         );
     }
@@ -3007,7 +3013,8 @@ mod tests {
                 .persistence_manager
                 .get_device_snapshot()
                 .nct_salt
-                .as_deref(),
+                .as_ref()
+                .map(|salt| salt.as_slice()),
             Some(salt.as_slice())
         );
         assert_eq!(history_receipts(&transport, "HIST_BLOCKING").await, 1);
@@ -3526,7 +3533,7 @@ mod tests {
 
         let chat = "5511777776666@s.whatsapp.net";
         let parent_id = "HIST_PARENT";
-        let secret = vec![0x44u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
         let history_sync = {
             let mut proto_value = wa::HistorySync::default();
             proto_value.sync_type = wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP;
@@ -3550,7 +3557,7 @@ mod tests {
                             proto_value.conversation = Some("historical".to_string());
                             proto_value
                         });
-                        proto_value.message_secret = Some(secret.clone());
+                        proto_value.message_secret = Some(secret.as_slice().to_vec());
                         proto_value
                     });
                     proto_value.msg_order_id = Some(1);
@@ -3690,7 +3697,7 @@ mod tests {
 
         let chat = "867051314767696@bot";
         let parent_id = "HIST_BOT_PARENT";
-        let secret = vec![0x61u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x61u8; 32]);
         let history_sync = {
             let mut proto_value = wa::HistorySync::default();
             proto_value.sync_type = wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP;
@@ -3714,7 +3721,7 @@ mod tests {
                             proto_value.conversation = Some("bot historical".to_string());
                             proto_value
                         });
-                        proto_value.message_secret = Some(secret.clone());
+                        proto_value.message_secret = Some(secret.as_slice().to_vec());
                         proto_value
                     });
                     proto_value.msg_order_id = Some(1);
@@ -3744,7 +3751,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(primary, Some(secret.clone()));
+        assert_eq!(primary, Some(secret));
         assert_eq!(alias, Some(secret));
     }
 
@@ -3874,7 +3881,7 @@ mod tests {
                 .get_msg_secret(chat, chat, "RECENT_TEXT")
                 .await
                 .unwrap(),
-            Some(vec![0x22u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x22u8; 32])),
             "a recent text secret must be seeded"
         );
     }
@@ -3902,7 +3909,7 @@ mod tests {
                 .get_msg_secret(chat, chat, "OLD_POLL")
                 .await
                 .unwrap(),
-            Some(vec![0x33u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x33u8; 32])),
             "a poll parent within the 90d horizon must be seeded even past 30d"
         );
     }
@@ -3930,7 +3937,7 @@ mod tests {
                 .get_msg_secret(chat, chat, "ANCIENT")
                 .await
                 .unwrap(),
-            Some(vec![0x44u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x44u8; 32])),
             "Full seeds everything regardless of age"
         );
     }
@@ -4139,7 +4146,7 @@ mod tests {
                 .get_msg_secret(group, participant, "BOT_PROMPT")
                 .await
                 .unwrap(),
-            Some(vec![0x88u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x88u8; 32])),
             "BotOnly must seed a group bot prompt (botMetadata = bot context)"
         );
         assert_eq!(
@@ -4191,7 +4198,7 @@ mod tests {
         ] {
             assert_eq!(
                 backend.get_msg_secret(group, sender, msg_id).await.unwrap(),
-                Some(vec![secret; 32]),
+                Some(crate::MessageSecret::from_bytes([secret; 32])),
                 "{msg_id} must be filed under its own participant"
             );
         }
@@ -4231,7 +4238,7 @@ mod tests {
         let stored = backend.get_tc_token("555000999").await.unwrap().unwrap();
         assert_eq!(
             stored.token,
-            vec![0xAB, 0xCD],
+            wacore::types::byte_roles::TcToken::from_vec(vec![0xAB, 0xCD]),
             "history-sync token must replace the placeholder despite its older timestamp"
         );
         assert_eq!(stored.token_timestamp, 1000);
@@ -4258,7 +4265,10 @@ mod tests {
             .await;
 
         let stored = backend.get_tc_token("555000998").await.unwrap().unwrap();
-        assert_eq!(stored.token, vec![0x01]);
+        assert_eq!(
+            stored.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![0x01])
+        );
         assert_eq!(stored.sender_timestamp, Some(1500));
     }
 
@@ -4282,7 +4292,7 @@ mod tests {
             chat: "5511777776666@s.whatsapp.net".into(),
             sender: "5511777776666@s.whatsapp.net".into(),
             msg_id: "M".into(),
-            secret: [0x44; 32],
+            secret: crate::MessageSecret::from_bytes([0x44; 32]),
             expires_at: 0,
             message_ts: 0,
         };

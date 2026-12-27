@@ -5,7 +5,7 @@ use whatsapp_rust::features::{
     ProfileError as FeatureProfileError,
 };
 use whatsapp_rust::wacore_binary::Jid;
-use whatsapp_rust::{Client, GroupError, NewsletterError, ProfileError};
+use whatsapp_rust::{Client, GroupError, NewsletterError, ProfileError, ProfilePictureBytes};
 
 fn mutation_calls<'a>(
     client: &'a Client,
@@ -13,11 +13,14 @@ fn mutation_calls<'a>(
     channel: &'a Jid,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
     Box::pin(async move {
-        client.profile().set_profile_picture(vec![1]).await?;
+        client
+            .profile()
+            .set_profile_picture(ProfilePictureBytes::from_vec(vec![1]))
+            .await?;
         client.profile().remove_profile_picture().await?;
         client
             .groups()
-            .set_profile_picture(group.clone(), vec![1])
+            .set_profile_picture(group.clone(), ProfilePictureBytes::from_vec(vec![1]))
             .await?;
         client.groups().remove_profile_picture(group).await?;
         client.newsletter().set_picture(channel, &[1]).await?;

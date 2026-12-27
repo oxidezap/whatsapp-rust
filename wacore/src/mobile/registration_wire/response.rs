@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use super::{RESPONSE_LIMIT, RegistrationEndpointPath, RegistrationWireError, VerificationMethod};
 use crate::mobile::RegistrationConsentRequirement;
+use crate::types::byte_roles::{CaptchaAudio, CaptchaImage};
 
 #[derive(Clone, PartialEq, Eq, crate::WireEnum)]
 pub enum RegistrationResponseStatus {
@@ -57,8 +58,8 @@ impl<'de> Deserialize<'de> for UniqueObject {
 
 /// Decoded caller-visible challenge inputs, never an automatically solved CAPTCHA.
 pub struct RegistrationChallenge {
-    pub image: Option<Vec<u8>>,
-    pub audio: Option<Vec<u8>>,
+    pub image: Option<CaptchaImage>,
+    pub audio: Option<CaptchaAudio>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -336,8 +337,8 @@ impl RegistrationResponse {
             Some(Value::Number(value)) if value.as_u64().is_some() => Some(value.to_string()),
             _ => return Err(RegistrationWireError::InvalidResponseField("login".into())),
         };
-        let image = challenge(string(&mut object, "image_blob")?)?;
-        let audio = challenge(string(&mut object, "audio_blob")?)?;
+        let image = challenge(string(&mut object, "image_blob")?)?.map(CaptchaImage::from_vec);
+        let audio = challenge(string(&mut object, "audio_blob")?)?.map(CaptchaAudio::from_vec);
         let challenge =
             (image.is_some() || audio.is_some()).then_some(RegistrationChallenge { image, audio });
         let mut waits = RegistrationWaitHints::default();
@@ -622,7 +623,10 @@ mod tests {
             r.decision(RegistrationEndpointPath::Register),
             RegistrationResponseDecision::ChallengeRequired
         );
-        assert_eq!(r.challenge().unwrap().image.as_deref(), Some(&b"image"[..]));
+        assert_eq!(
+            r.challenge().unwrap().image.as_ref().map(|i| i.as_slice()),
+            Some(&b"image"[..])
+        );
         assert_eq!(r.waits().seconds_for(VerificationMethod::Sms), Some(9));
         assert_eq!(r.waits().maximum_seconds(), Some(12));
         let r = RegistrationResponse::parse(br#"{"status":"fail","reason":"two_factor_required"}"#)

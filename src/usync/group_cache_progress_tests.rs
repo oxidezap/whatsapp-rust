@@ -997,7 +997,8 @@ async fn group_refresh_omission_and_refusal_keep_previous_records() {
     // The reply carries `refused` with an unverifiable signature.
     let generation = client.device_topology.current();
     let mut response = signed_group_response(&[refused.clone(), third.clone()]);
-    response.device_lists[0].key_index_bytes = Some(vec![0xff; 16]);
+    response.device_lists[0].key_index_bytes =
+        Some(crate::SignedKeyIndexBytes::from_vec(vec![0xff; 16]));
     let devices = client
         .try_process_group_device_list_response(
             &response,

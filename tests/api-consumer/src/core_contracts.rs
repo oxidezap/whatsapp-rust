@@ -52,7 +52,7 @@ pub fn snapshot_record_count(snapshot: &PatchSnapshot) -> usize {
 
 pub fn prepare_snapshot_for_publication(
     snapshot: PatchSnapshot,
-    keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
+    keys: &HashMap<wacore::types::byte_roles::AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     mac_validation: wacore::appstate::MacValidation,
     collection: &str,
 ) -> Result<(PatchSnapshot, HashState, ProcessedSnapshot), AppStateError> {

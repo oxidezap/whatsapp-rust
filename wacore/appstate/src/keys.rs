@@ -3,14 +3,70 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use std::sync::LazyLock;
 
+macro_rules! expanded_key_role {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(transparent)]
+        pub struct $name([u8; 32]);
+
+        impl $name {
+            pub fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+
+            pub fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+
+            pub fn into_bytes(self) -> [u8; 32] {
+                self.0
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(<redacted>)"))
+            }
+        }
+
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+    };
+}
+
+expanded_key_role!(
+    AppStateIndexKey,
+    "Expanded app-state sub-key for index MACs."
+);
+expanded_key_role!(
+    AppStateValueEncryptionKey,
+    "Expanded app-state sub-key for value encryption."
+);
+expanded_key_role!(
+    AppStateValueMacKey,
+    "Expanded app-state sub-key for value MACs."
+);
+expanded_key_role!(
+    AppStateSnapshotMacKey,
+    "Expanded app-state sub-key for snapshot MACs."
+);
+expanded_key_role!(
+    AppStatePatchMacKey,
+    "Expanded app-state sub-key for patch MACs."
+);
+
 /// ExpandedAppStateKeys corresponds 1:1 with whatsmeow's ExpandedAppStateKeys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedAppStateKeys {
-    pub index: [u8; 32],
-    pub value_encryption: [u8; 32],
-    pub value_mac: [u8; 32],
-    pub snapshot_mac: [u8; 32],
-    pub patch_mac: [u8; 32],
+    pub index: AppStateIndexKey,
+    pub value_encryption: AppStateValueEncryptionKey,
+    pub value_mac: AppStateValueMacKey,
+    pub snapshot_mac: AppStateSnapshotMacKey,
+    pub patch_mac: AppStatePatchMacKey,
 }
 
 /// App-state key expansion runs HKDF with no salt, so its extract step is always
@@ -37,11 +93,11 @@ pub fn expand_app_state_keys(key_data: &[u8]) -> ExpandedAppStateKeys {
         arr
     };
     ExpandedAppStateKeys {
-        index: take32(0),
-        value_encryption: take32(32),
-        value_mac: take32(64),
-        snapshot_mac: take32(96),
-        patch_mac: take32(128),
+        index: AppStateIndexKey::from_bytes(take32(0)),
+        value_encryption: AppStateValueEncryptionKey::from_bytes(take32(32)),
+        value_mac: AppStateValueMacKey::from_bytes(take32(64)),
+        snapshot_mac: AppStateSnapshotMacKey::from_bytes(take32(96)),
+        patch_mac: AppStatePatchMacKey::from_bytes(take32(128)),
     }
 }
 
@@ -59,11 +115,11 @@ mod tests {
                 .expand(b"WhatsApp Mutation Keys", &mut expected)
                 .expect("hkdf expand");
             let got = expand_app_state_keys(&key);
-            assert_eq!(got.index, expected[0..32]);
-            assert_eq!(got.value_encryption, expected[32..64]);
-            assert_eq!(got.value_mac, expected[64..96]);
-            assert_eq!(got.snapshot_mac, expected[96..128]);
-            assert_eq!(got.patch_mac, expected[128..160]);
+            assert_eq!(got.index.as_bytes(), &expected[0..32]);
+            assert_eq!(got.value_encryption.as_bytes(), &expected[32..64]);
+            assert_eq!(got.value_mac.as_bytes(), &expected[64..96]);
+            assert_eq!(got.snapshot_mac.as_bytes(), &expected[96..128]);
+            assert_eq!(got.patch_mac.as_bytes(), &expected[128..160]);
         }
     }
 

@@ -680,7 +680,7 @@ mod tests {
             .direction(CallDirection::Outgoing)
             .self_lid("1:0@lid".into())
             .peer_lid("2:0@lid".into())
-            .call_key(vec![0u8; 32])
+            .call_key(crate::types::byte_roles::CallKey::from_vec(vec![0u8; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -688,11 +688,11 @@ mod tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![])
-            .auth_token(vec![])
+            .relay_token(crate::types::byte_roles::RelayToken::from_vec(vec![]))
+            .auth_token(crate::types::byte_roles::VoipAuthToken::from_vec(vec![]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(vec![])
+            .integrity_key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![]))
             .warp_mi_tag_len(4)
             .enable_media(false)
             .enable_video(false)

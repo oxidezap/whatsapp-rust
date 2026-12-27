@@ -2324,7 +2324,7 @@ where
 
 async fn app_state_keys_available(
     backend: &dyn crate::store::traits::Backend,
-    key_ids: &[Vec<u8>],
+    key_ids: &[crate::AppStateKeyId],
 ) -> bool {
     for key_id in key_ids {
         if backend.get_sync_key(key_id).await.ok().flatten().is_none() {
@@ -2336,7 +2336,7 @@ async fn app_state_keys_available(
 
 async fn remove_available_app_state_keys(
     backend: &dyn crate::store::traits::Backend,
-    missing: &mut Vec<Vec<u8>>,
+    missing: &mut Vec<crate::AppStateKeyId>,
 ) {
     let mut index = 0;
     while index < missing.len() {
@@ -6329,7 +6329,7 @@ impl Client {
             // KeyNotFound on the snapshot key. If the share doesn't land in time, skip
             // this batch instead of aborting; it re-syncs on a later cycle once the key
             // arrives (process_patch_lists is all-or-nothing on a missing key anyway).
-            let mut missing_all: Vec<Vec<u8>> = Vec::new();
+            let mut missing_all: Vec<crate::AppStateKeyId> = Vec::new();
             let mut prepared_lists = Vec::with_capacity(patch_lists.len());
             // End owning-list temporaries before suspending on boxed operations.
             let mut patch_lists = patch_lists.into_iter();
@@ -7281,7 +7281,11 @@ impl Client {
     /// deduped request means an earlier one is still in flight, so the key may yet land
     /// here, and a re-verify that fails can't be masked by treating "request sent" as
     /// success or by a wake from an unrelated key share.
-    async fn request_keys_and_wait(&self, mut missing: Vec<Vec<u8>>, timeout: Duration) -> bool {
+    async fn request_keys_and_wait(
+        &self,
+        mut missing: Vec<crate::AppStateKeyId>,
+        timeout: Duration,
+    ) -> bool {
         if missing.is_empty() {
             return true;
         }
@@ -7336,7 +7340,7 @@ impl Client {
     /// Total failure removes stamps; partial fanout gets a short retry deadline.
     async fn request_missing_keys_with_dedup(
         &self,
-        missing: &[Vec<u8>],
+        missing: &[crate::AppStateKeyId],
         retry_after: Duration,
     ) -> AppStateKeyRequestSchedule {
         if missing.is_empty() {
@@ -7350,10 +7354,10 @@ impl Client {
         let requested_retry_at = now + retry_after;
         guard.retain(|_, retry_at| now < *retry_at);
 
-        let mut to_request: Option<Vec<&[u8]>> = None;
+        let mut to_request: Option<Vec<&crate::AppStateKeyId>> = None;
         let mut next_retry_at = requested_retry_at;
         for key_id in missing {
-            if let Some(retry_at) = guard.get_mut(key_id.as_slice()) {
+            if let Some(retry_at) = guard.get_mut(key_id) {
                 if *retry_at > requested_retry_at {
                     *retry_at = requested_retry_at;
                 }
@@ -7362,7 +7366,7 @@ impl Client {
                 guard.insert(key_id.clone(), requested_retry_at);
                 to_request
                     .get_or_insert_with(|| Vec::with_capacity(missing.len()))
-                    .push(key_id.as_slice());
+                    .push(key_id);
             }
         }
         drop(guard);
@@ -7439,7 +7443,7 @@ impl Client {
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.request_keys", level = "debug", skip_all, fields(count = raw_key_ids.len()), err(Debug)))]
     async fn request_app_state_keys(
         &self,
-        raw_key_ids: &[&[u8]],
+        raw_key_ids: &[&crate::AppStateKeyId],
         fanout_timeout: Duration,
     ) -> Result<AppStateKeyRequestDelivery, AppStateSyncFailure> {
         if raw_key_ids.is_empty() {
@@ -7450,7 +7454,7 @@ impl Client {
             .iter()
             .map(|k| {
                 let mut proto = wa::message::AppStateSyncKeyId::default();
-                proto.key_id = Some(k.to_vec());
+                proto.key_id = Some(k.as_slice().to_vec());
                 proto
             })
             .collect();
@@ -8101,13 +8105,14 @@ impl Client {
         // snapshot path repairs exactly this with a key share, and skipping it
         // here would leave the one escalation that exists to unstick a
         // collection stuck on a key nobody ever asked for.
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen: HashSet<crate::AppStateKeyId> = HashSet::new();
         let mut missing_keys = Vec::new();
         for record in &recovery.mutation_records {
             let Some(key_id) = record.key_id.as_deref() else {
                 continue;
             };
-            if !seen.insert(key_id.to_vec()) {
+            let key_id = crate::AppStateKeyId::from_vec(key_id.to_vec());
+            if !seen.insert(key_id.clone()) {
                 continue;
             }
             // Only a key that is genuinely absent. Any other store error means
@@ -8115,9 +8120,9 @@ impl Client {
             // second wait and a message nobody needed -- the apply below reports
             // the real failure.
             if let Err(wacore::appstate_sync::AppStateSyncError::KeyNotFound(_)) =
-                proc.get_app_state_key(key_id).await
+                proc.get_app_state_key(&key_id).await
             {
-                missing_keys.push(key_id.to_vec());
+                missing_keys.push(key_id);
             }
         }
         if !missing_keys.is_empty() {
@@ -9708,10 +9713,11 @@ impl Client {
                         AppStateDispatchOutcome::Skipped("empty-salt")
                     } else {
                         debug!(target: "Client/AppState", "Stored NCT salt via app state sync ({} bytes)", salt.len());
-                        Box::pin(
-                            self.persistence_manager
-                                .process_command(DeviceCommand::SetNctSalt(Some(salt.clone()))),
-                        )
+                        Box::pin(self.persistence_manager.process_command(
+                            DeviceCommand::SetNctSalt(Some(
+                                wacore::types::byte_roles::NctSalt::from_vec(salt.clone()),
+                            )),
+                        ))
                         .await;
                         AppStateDispatchOutcome::Event("NctSaltStored")
                     }
@@ -11078,7 +11084,7 @@ mod tests {
     async fn key_arrival_finishes_before_a_slow_fanout() {
         let client = crate::test_utils::create_test_client_with_name("appstate_slow_peer").await;
         let backend = client.persistence_manager.backend();
-        let key_id = vec![7, 8, 9, 10];
+        let key_id = crate::AppStateKeyId::from_vec(vec![7, 8, 9, 10]);
         let listener = client.initial_keys_synced_notifier.listen();
         let notifier = client.initial_keys_synced_notifier.clone();
         let writer = backend.clone();
@@ -11090,7 +11096,7 @@ mod tests {
                 .set_sync_key(
                     &stored_id,
                     crate::store::traits::AppStateSyncKey {
-                        key_data: vec![7; 32],
+                        key_data: crate::AppStateKeyData::from_vec(vec![7; 32]),
                         ..Default::default()
                     },
                 )
@@ -11176,7 +11182,7 @@ mod tests {
     #[tokio::test]
     async fn active_key_wait_shortens_a_passive_dedup_stamp() {
         let client = crate::test_utils::create_test_client_with_name("appstate_retry_stamp").await;
-        let key_id = vec![1, 2, 3, 4];
+        let key_id = crate::AppStateKeyId::from_vec(vec![1, 2, 3, 4]);
         client.app_state_key_requests.lock().await.insert(
             key_id.clone(),
             wacore::time::Instant::now() + APP_STATE_KEY_REQUEST_DEDUP,
@@ -11254,14 +11260,17 @@ mod send_patch_response_tests {
     /// syncs a collection that never completed one instead of building on it,
     /// and these tests are about what the send does with the server's answer to
     /// a patch, not about reaching that state.
-    pub(super) async fn seed_collection(client: &Arc<Client>, collection: &str) -> Vec<u8> {
+    pub(super) async fn seed_collection(
+        client: &Arc<Client>,
+        collection: &str,
+    ) -> crate::AppStateKeyId {
         let backend = client.persistence_manager.backend();
-        let key_id = b"send-patch-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec());
         backend
             .set_sync_key(
                 &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5u8; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                     ..Default::default()
                 },
             )
@@ -11613,12 +11622,12 @@ mod send_patch_response_tests {
                     Ordering::SeqCst,
                 );
                 let backend = client.persistence_manager.backend();
-                let key_id = b"primary-incoming-patch";
+                let key_id = crate::AppStateKeyId::from_vec(b"primary-incoming-patch".to_vec());
                 backend
                     .set_sync_key(
-                        key_id,
+                        &key_id,
                         crate::store::traits::AppStateSyncKey {
-                            key_data: vec![5; 32],
+                            key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                             ..Default::default()
                         },
                     )
@@ -11637,7 +11646,7 @@ mod send_patch_response_tests {
                     b"[\"setting_pushName\"]",
                     &value,
                     &keys,
-                    key_id,
+                    key_id.as_slice(),
                     &[7; 16],
                     1,
                 );
@@ -11894,9 +11903,9 @@ mod send_patch_response_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"send-patch-key",
+                &crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5u8; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                     ..Default::default()
                 },
             )
@@ -24169,16 +24178,16 @@ mod sync_outcome_tests {
     /// bytes are self-contained, so a second client with the same
     /// key material and starting state applies them identically.
     async fn assignment_patch_chain(groups: Vec<Vec<wa::SyncdMutation>>) -> Vec<Vec<u8>> {
-        let key_id: &[u8] = b"assign-two-patch";
+        let key_id = crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec());
         let (builder, btransport) = crate::test_utils::create_iq_test_client().await;
         crate::test_utils::authenticate_iq_test_client(&builder);
         builder
             .persistence_manager
             .backend()
             .set_sync_key(
-                key_id,
+                &key_id,
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -24298,9 +24307,9 @@ mod sync_outcome_tests {
         crate::test_utils::authenticate_iq_test_client(&client);
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -24435,9 +24444,9 @@ mod sync_outcome_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -24658,9 +24667,9 @@ mod sync_outcome_tests {
         let backend = client.persistence_manager.backend();
         backend
             .set_sync_key(
-                b"assign-two-patch",
+                &crate::AppStateKeyId::from_vec(b"assign-two-patch".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5; 32]),
                     ..Default::default()
                 },
             )
@@ -24809,7 +24818,7 @@ mod sync_outcome_tests {
         let peer = "peer@s.whatsapp.net";
         let state1 = HashState {
             version: 1,
-            hash: [7; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
@@ -25031,7 +25040,7 @@ mod sync_outcome_tests {
             None,
             Some(HashState {
                 version: 42,
-                hash: [7; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             }),
@@ -26349,7 +26358,7 @@ mod critical_bootstrap_tests {
             .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M1", &msg, None)
             .await
             .expect("restart hydration should succeed");
-        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        let wrapped = waproto::codec::message_decode(wrapped.as_slice()).unwrap();
         let sem = wrapped.secret_encrypted_message.as_option().unwrap();
         assert_eq!(
             sem.target_message_key
@@ -26529,7 +26538,7 @@ mod critical_bootstrap_tests {
             .encrypt_wasa_message(&bot, "REPLAY", &prompt, None)
             .await
             .unwrap();
-        let envelope = waproto::codec::message_decode(&envelope).unwrap();
+        let envelope = waproto::codec::message_decode(envelope.as_slice()).unwrap();
         assert_eq!(
             envelope
                 .secret_encrypted_message

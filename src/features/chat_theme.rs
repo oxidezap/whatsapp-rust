@@ -1,5 +1,6 @@
 //! Shared chat themes: set or clear the theme everyone in a DM or group
 //! sees (wallpaper + bubble color scheme).
+use wacore::types::byte_roles::ProfilePictureBytes;
 
 use thiserror::Error;
 use wacore::download::MediaType;
@@ -102,7 +103,7 @@ impl<'a> ChatThemes<'a> {
     pub async fn set_custom_image(
         &self,
         chat: impl Into<Jid>,
-        image: Vec<u8>,
+        image: ProfilePictureBytes,
         color_scheme_id: Option<String>,
         dim_level: Option<f32>,
     ) -> Result<SendResult, ChatThemeError> {
@@ -114,20 +115,14 @@ impl<'a> ChatThemes<'a> {
         }
         // Validate everything knowable before uploading, so a malformed
         // request does not leave an orphaned upload behind.
-        ChatTheme::new(
-            color_scheme_id.clone(),
-            Some(ChatWallpaper::Custom {
-                direct_path: "pending-upload".into(),
-                media_key: vec![0; 32],
-                file_enc_sha256: vec![0; 32],
-                file_sha256: vec![0; 32],
-                dim_level,
-            }),
-        )
-        .validate()?;
+        ChatTheme::validate_custom_image(color_scheme_id.as_deref(), dim_level)?;
         let upload = self
             .client
-            .upload(image, MediaType::ChatWallpaperImage, UploadOptions::new())
+            .upload(
+                image.into_vec(),
+                MediaType::ChatWallpaperImage,
+                UploadOptions::new(),
+            )
             .await?;
         let theme = ChatTheme::new(
             color_scheme_id,
@@ -199,7 +194,12 @@ mod tests {
         let themes = client.chat_themes();
         let chat: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
         let error = themes
-            .set_custom_image(chat.clone(), vec![1, 2, 3], None, Some(2.0))
+            .set_custom_image(
+                chat.clone(),
+                ProfilePictureBytes::from_vec(vec![1, 2, 3]),
+                None,
+                Some(2.0),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -207,7 +207,7 @@ mod tests {
             ChatThemeError::Validation(ChatThemeValidationError::InvalidDimLevel(2.0))
         ));
         let error = themes
-            .set_custom_image(chat, Vec::new(), None, None)
+            .set_custom_image(chat, ProfilePictureBytes::from_vec(Vec::new()), None, None)
             .await
             .unwrap_err();
         assert!(matches!(error, ChatThemeError::InvalidRequest(_)));

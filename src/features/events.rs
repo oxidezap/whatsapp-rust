@@ -89,7 +89,7 @@ impl<'a> Events<'a> {
         let chat_jid = target.message().chat();
         let event_msg_id = target.message().id().as_str();
         let event_creator_jid = target.creator();
-        let message_secret = target.secret().as_bytes();
+        let message_secret = target.secret();
         let my_jid = self.client.pn().ok_or(SendError::NotLoggedIn)?;
         let my_base = my_jid.to_non_ad();
 
@@ -151,12 +151,12 @@ impl<'a> Events<'a> {
         chat_jid: impl Into<Jid>,
         event_msg_id: &str,
         event_creator_jid: &Jid,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         response: EventResponseType,
         extra_guest_count: Option<i32>,
     ) -> Result<SendResult, SendError> {
         let chat = chat_jid.into();
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         let own = self.client.pn().ok_or(SendError::NotLoggedIn)?.to_non_ad();
         let message = crate::MessageRef::new(
             &chat,

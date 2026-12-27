@@ -367,7 +367,7 @@ fn roster_result_node(user: &Jid) -> Node {
                                 .build(),
                             NodeBuilder::new("key-index-list")
                                 .attr("ts", "1700000000")
-                                .bytes(signature)
+                                .bytes(signature.into_vec())
                                 .build(),
                         ])
                         .build()])

@@ -18,9 +18,9 @@ async fn staged_historical_lid_contradiction_requires_same_account_proof() {
     use wacore::usync::{UserDeviceList, UsyncDevice, UsyncLidMapping};
 
     fn hosted_list(user: Jid, account: &KeyPair) -> UserDeviceList {
+        let fixture = signed_key_index_bytes(vec![1], 1);
         let mut signed =
-            waproto::codec::adv_signed_key_index_list_decode(&signed_key_index_bytes(vec![1], 1))
-                .unwrap();
+            waproto::codec::adv_signed_key_index_list_decode(fixture.as_slice()).unwrap();
         let details = signed.details.as_ref().unwrap();
         signed.account_signature = Some(
             account
@@ -40,7 +40,9 @@ async fn staged_historical_lid_contradiction_requires_same_account_proof() {
                 UsyncDevice::new(99, Some(1)).with_hosting(true),
             ],
             phash: None,
-            key_index_bytes: Some(waproto::codec::adv_signed_key_index_list_to_vec(&signed)),
+            key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
+                waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+            )),
         }
     }
 
@@ -62,9 +64,11 @@ async fn staged_historical_lid_contradiction_requires_same_account_proof() {
     let phone = Jid::pn("12025550183");
     let old_lid = Jid::lid("100000000000183");
     let current_lid = Jid::lid("100000000000184");
-    let trusted = *crate::test_utils::adv_test_account()
-        .public_key
-        .public_key_bytes();
+    let trusted = IdentityKeyBytes::from_bytes(
+        *crate::test_utils::adv_test_account()
+            .public_key
+            .public_key_bytes(),
+    );
     let foreign = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
 
     // Strict: hosted row for the historical LID, foreign key.

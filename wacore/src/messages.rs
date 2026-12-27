@@ -403,8 +403,10 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
 
@@ -434,12 +436,16 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::encode_own_device_plaintext_with_mci_len(
-                content,
-                extra_context,
-                mci_field_len,
-                destination_jid,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(
+                Self::encode_own_device_plaintext_with_mci_len(
+                    content,
+                    extra_context,
+                    mci_field_len,
+                    destination_jid,
+                ),
             ),
         }
     }
@@ -477,8 +483,10 @@ impl MessageUtils {
         }
 
         DmPlaintexts {
-            recipient: Self::pad_message_v2(recipient),
-            own_devices,
+            recipient: crate::types::byte_roles::RecipientPlaintext::from_vec(
+                Self::pad_message_v2(recipient),
+            ),
+            own_devices: crate::types::byte_roles::OwnDevicesPlaintext::from_vec(own_devices),
         }
     }
 
@@ -1213,10 +1221,10 @@ pub fn has_only_sender_key_distribution_top_level_fields(
 /// shared message content. See [`MessageUtils::encode_dm_plaintexts`].
 pub struct DmPlaintexts {
     /// Plaintext encrypted to the recipient's devices (the message itself).
-    pub recipient: Vec<u8>,
+    pub recipient: crate::types::byte_roles::RecipientPlaintext,
     /// Plaintext encrypted to our own other devices (the message wrapped in a
     /// DeviceSentMessage), equivalent to `encode_and_pad(wrap_device_sent(..))`.
-    pub own_devices: Vec<u8>,
+    pub own_devices: crate::types::byte_roles::OwnDevicesPlaintext,
 }
 
 // Protobuf field numbers spliced by `encode_dm_plaintexts`, sourced from the
@@ -3409,8 +3417,8 @@ mod device_sent_tests {
         // field contributes lands before it.
         let prefix = by_jid.own_devices.len().min(by_string.own_devices.len()) - 16;
         assert_eq!(
-            by_jid.own_devices[..prefix],
-            by_string.own_devices[..prefix],
+            by_jid.own_devices.as_slice()[..prefix],
+            by_string.own_devices.as_slice()[..prefix],
             "the DSM bytes must not depend on how the destination was named"
         );
     }
@@ -3501,21 +3509,21 @@ mod device_sent_tests {
             ),
         ] {
             assert_eq!(
-                produced.own_devices[..prefix],
-                reference.own_devices[..prefix],
+                produced.own_devices.as_slice()[..prefix],
+                reference.own_devices.as_slice()[..prefix],
                 "a destination held in {name} must name itself exactly as &str does"
             );
         }
     }
     use super::*;
 
-    fn msg_with_secret(secret: &[u8]) -> wa::Message {
+    fn msg_with_secret(secret: &crate::types::message_secret::MessageSecret) -> wa::Message {
         {
             let mut proto = wa::Message::default();
             proto.conversation = Some("hi".into());
             proto.message_context_info = {
                 let mut proto = wa::MessageContextInfo::default();
-                proto.message_secret = Some(secret.to_vec());
+                proto.message_secret = Some(secret.as_bytes().to_vec());
                 proto
             }
             .into();
@@ -3525,7 +3533,7 @@ mod device_sent_tests {
 
     #[test]
     fn wrap_hoists_context_to_outer_on_wire() {
-        let secret = [7u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([7u8; 32]);
         let wrapped = wrap_device_sent(msg_with_secret(&secret), "1@s.whatsapp.net".into());
 
         let bytes = wrapped.encode_to_vec();
@@ -3536,7 +3544,7 @@ mod device_sent_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(secret.as_slice())
+            Some(secret.as_bytes().as_slice())
         );
         let inner = decoded
             .device_sent_message
@@ -3594,7 +3602,7 @@ mod device_sent_tests {
 
     #[test]
     fn wrap_then_unwrap_round_trips_secret() {
-        let secret = [9u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([9u8; 32]);
         let wrapped = wrap_device_sent(msg_with_secret(&secret), "1@s.whatsapp.net".into());
         let unwrapped = unwrap_device_sent(wrapped);
 
@@ -3604,7 +3612,7 @@ mod device_sent_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(secret.as_slice())
+            Some(secret.as_bytes().as_slice())
         );
     }
 
@@ -3630,12 +3638,12 @@ mod device_sent_tests {
         } = MessageUtils::encode_dm_plaintexts(&message, None, dest);
 
         assert_eq!(
-            decode_padded(&recipient),
+            decode_padded(recipient.as_slice()),
             recipient_old,
             "recipient mismatch"
         );
         assert_eq!(
-            decode_padded(&own_devices),
+            decode_padded(own_devices.as_slice()),
             dsm_old,
             "own-device DSM mismatch"
         );
@@ -3664,7 +3672,12 @@ mod device_sent_tests {
             dest,
         );
         // with message_context_info (reporting-token path: secret hoisted to wrapper)
-        assert_splice_matches(msg_with_secret(&[42u8; 32]), dest);
+        assert_splice_matches(
+            msg_with_secret(&crate::types::message_secret::MessageSecret::from_bytes(
+                [42u8; 32],
+            )),
+            dest,
+        );
         // extended text + nested context_info (forwarded) AND top-level mci
         assert_splice_matches(
             {
@@ -3914,10 +3927,12 @@ mod device_sent_tests {
 
     /// The reporting context the send path injects (message_secret +
     /// reporting_token_version), matching `prepare_message_with_context`.
-    fn reporting_context(secret: &[u8; 32]) -> wa::MessageContextInfo {
+    fn reporting_context(
+        secret: &crate::types::message_secret::MessageSecret,
+    ) -> wa::MessageContextInfo {
         {
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(secret.to_vec());
+            proto.message_secret = Some(secret.as_bytes().to_vec());
             proto.reporting_token_version = Some(crate::reporting_token::REPORTING_TOKEN_VERSION);
             proto
         }
@@ -3931,7 +3946,7 @@ mod device_sent_tests {
     #[test]
     fn splice_with_reporting_context_matches_prepare() {
         let dest = "5511999998888:3@s.whatsapp.net";
-        let secret = [0x5Au8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x5Au8; 32]);
         let extra = reporting_context(&secret);
 
         for message in context_test_shapes() {
@@ -3948,12 +3963,12 @@ mod device_sent_tests {
             } = MessageUtils::encode_dm_plaintexts(&message, Some(&extra), dest);
 
             assert_eq!(
-                decode_padded(&recipient),
+                decode_padded(recipient.as_slice()),
                 recipient_ref,
                 "recipient mismatch for {message:?}"
             );
             assert_eq!(
-                decode_padded(&own_devices),
+                decode_padded(own_devices.as_slice()),
                 dsm_ref,
                 "own-device DSM mismatch for {message:?}"
             );
@@ -3970,7 +3985,9 @@ mod device_sent_tests {
     #[test]
     fn recipient_only_encode_matches_dm_recipient_without_top_level_mci() {
         let dest = "5511999998888:3@s.whatsapp.net";
-        let reporting_ctx = reporting_context(&[0x5Au8; 32]);
+        let reporting_ctx = reporting_context(
+            &crate::types::message_secret::MessageSecret::from_bytes([0x5Au8; 32]),
+        );
 
         let shapes = [
             {
@@ -4002,7 +4019,7 @@ mod device_sent_tests {
                     MessageUtils::encode_dm_plaintexts(&message, extra, dest).recipient;
                 assert_eq!(
                     decode_padded(&recipient_only),
-                    decode_padded(&dm_recipient),
+                    decode_padded(dm_recipient.as_slice()),
                     "recipient-only encode diverged from encode_dm_plaintexts ({message:?}, extra={extra:?})"
                 );
             }
@@ -4017,7 +4034,9 @@ mod device_sent_tests {
     #[test]
     fn from_encoded_encoders_match_reencoding_without_top_level_mci() {
         let dest = "5511999998888:3@s.whatsapp.net";
-        let reporting_ctx = reporting_context(&[0x5Au8; 32]);
+        let reporting_ctx = reporting_context(
+            &crate::types::message_secret::MessageSecret::from_bytes([0x5Au8; 32]),
+        );
 
         let unpad = |b: &[u8]| MessageUtils::unpad_message_ref(b, 2).unwrap().to_vec();
 
@@ -4063,13 +4082,13 @@ mod device_sent_tests {
                 let from_encoded = MessageUtils::dm_plaintexts_from_encoded(&content, extra, dest);
                 let reencoded = MessageUtils::encode_dm_plaintexts(&message, extra, dest);
                 assert_eq!(
-                    unpad(&from_encoded.recipient),
-                    unpad(&reencoded.recipient),
+                    unpad(from_encoded.recipient.as_slice()),
+                    unpad(reencoded.recipient.as_slice()),
                     "dm_plaintexts_from_encoded recipient diverged ({message:?}, extra={extra:?})"
                 );
                 assert_eq!(
-                    unpad(&from_encoded.own_devices),
-                    unpad(&reencoded.own_devices),
+                    unpad(from_encoded.own_devices.as_slice()),
+                    unpad(reencoded.own_devices.as_slice()),
                     "dm_plaintexts_from_encoded own_devices diverged ({message:?}, extra={extra:?})"
                 );
             }
@@ -4081,7 +4100,7 @@ mod device_sent_tests {
     /// `None` it must equal plain `encode_and_pad`.
     #[test]
     fn group_encode_with_context_matches_prepare() {
-        let secret = [0x33u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x33u8; 32]);
         let extra = reporting_context(&secret);
 
         for message in context_test_shapes() {

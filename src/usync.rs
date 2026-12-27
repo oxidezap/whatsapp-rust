@@ -1,6 +1,7 @@
 //! User device list synchronization.
 //!
 //! Device list IQ specification is defined in `wacore::iq::usync`.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use crate::client::{Client, SignalMaintenance};
 use crate::request::IqError;
@@ -812,7 +813,7 @@ impl DeviceListApplyMode {
 
 #[derive(Clone, Copy)]
 enum PreparedAccountIdentity {
-    Trusted([u8; 32]),
+    Trusted(IdentityKeyBytes),
     /// Keep a rejected group contact out of this publication even if trust changes.
     Rejected,
 }
@@ -830,7 +831,7 @@ struct DeviceListAuthentication {
 #[derive(Clone)]
 struct VerifiedDeviceListEnvelope {
     verified: wacore::adv::VerifiedKeyIndexList,
-    key: [u8; 32],
+    key: IdentityKeyBytes,
     /// Staging's stored signed bound when this row was classified stale
     /// for a non-group call. Carried so the planner can discard the row
     /// without the mapping staging filtered out.
@@ -1353,8 +1354,8 @@ struct AdvIdentityReactions(std::sync::Mutex<Vec<DeferredAdvIdentityChange>>);
 
 struct DeferredAdvIdentityChange {
     user: Jid,
-    previous: [u8; 32],
-    current: [u8; 32],
+    previous: IdentityKeyBytes,
+    current: IdentityKeyBytes,
 }
 
 /// Borrow the admission lifetime without sharing the non-Sync save guard.
@@ -1385,8 +1386,8 @@ impl AdvIdentityReactions {
                         crate::types::events::IdentityChange::builder()
                             .user(user.to_non_ad())
                             .implicit(true)
-                            .previous_identity_key(previous)
-                            .current_identity_key(current)
+                            .previous_identity_key(previous.into_bytes())
+                            .current_identity_key(current.into_bytes())
                             .build(),
                     )
                 });
@@ -1407,7 +1408,7 @@ impl AdvIdentityReactions {
 
 struct RecoveredAccountIdentity {
     user: Jid,
-    identity: [u8; 32],
+    identity: IdentityKeyBytes,
     snapshot: AdvRecoverySnapshot,
 }
 
@@ -1415,7 +1416,7 @@ struct AdvRecoverySnapshot {
     primary_epoch: Option<u64>,
     observed_alias: Option<Jid>,
     publication_alias: Option<Jid>,
-    identities: Vec<(Jid, Option<[u8; 32]>)>,
+    identities: Vec<(Jid, Option<IdentityKeyBytes>)>,
 }
 
 impl AdvRecoverySnapshot {
@@ -1484,11 +1485,11 @@ pub(crate) struct DeviceListEvictionAliasChanged;
 struct AdvIdentityUpdate<'a> {
     authentication_epoch: Option<u64>,
     user: &'a Jid,
-    identity: [u8; 32],
-    previous_identity: Option<[u8; 32]>,
+    identity: IdentityKeyBytes,
+    previous_identity: Option<IdentityKeyBytes>,
     identities: Vec<(
         wacore::libsignal::protocol::ProtocolAddress,
-        Option<[u8; 32]>,
+        Option<IdentityKeyBytes>,
     )>,
     previous_record: Option<wacore::store::traits::DeviceListRecord>,
     reset_primary_session: bool,
@@ -2725,7 +2726,7 @@ impl Client {
         // publish an alias or treat the signed envelope as authority on its own.
         let backend = self.persistence_manager.backend();
         let prior = backend.get_devices(&phone.user).await.ok()?;
-        let bytes = list.key_index_bytes.as_deref()?;
+        let bytes = list.key_index_bytes.as_ref()?.as_slice();
         let anchor = wacore::types::jid::adv_account_jid(phone).to_protocol_address();
         let key = self
             .signal_cache
@@ -2733,8 +2734,8 @@ impl Client {
             .await
             .ok()
             .flatten()?;
-        let verified =
-            wacore::adv::verify_key_index_list_typed(bytes, key.as_ref().try_into().ok()?)?;
+        let key = IdentityKeyBytes::try_from(key.as_ref()).ok()?;
+        let verified = wacore::adv::verify_key_index_list_typed(bytes, &key)?;
         if wacore::adv::effective_adv_account_type(verified.account_type())
             != waproto::whatsapp::ADVEncryptionType::E2EE
         {
@@ -3078,7 +3079,7 @@ impl Client {
             if list.devices.iter().any(|device| device.is_hosted) {
                 continue;
             }
-            let Some(bytes) = list.key_index_bytes.as_deref() else {
+            let Some(bytes) = list.key_index_bytes.as_ref().map(|bytes| bytes.as_slice()) else {
                 continue;
             };
             let (identity, slots_differ) = {
@@ -3330,7 +3331,7 @@ impl Client {
                 .device_lists
                 .iter()
                 .find(|list| list.user == *user)
-                .and_then(|list| list.key_index_bytes.as_deref())
+                .and_then(|list| list.key_index_bytes.as_ref().map(|bytes| bytes.as_slice()))
             else {
                 return Err(error);
             };
@@ -4691,7 +4692,7 @@ impl Client {
                                 .get_identity(address, self.persistence_manager.backend_ref())
                                 .await?
                                 .as_deref()
-                                == expected.as_ref().map(|key| key.as_slice());
+                                == expected.as_ref().map(|key| key.as_bytes() as &[u8]);
                         }
                     }
                     for (user, prepared) in identities.prepared {
@@ -5092,7 +5093,7 @@ impl Client {
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
             let cleanup_record = cleanup_records.next().flatten();
-            let Some(bytes) = list.key_index_bytes.as_deref() else {
+            let Some(bytes) = list.key_index_bytes.as_ref().map(|bytes| bytes.as_slice()) else {
                 // An unsigned row carries no signature to verify, so
                 // the epoch check the hosted branch performs below is
                 // the only thing standing between a reply begun before
@@ -5822,7 +5823,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
     ) -> Result<bool, AdvBootstrapPersistenceError> {
         self.persist_adv_bootstrap_identity_in_epoch(
             primary,
@@ -5835,7 +5836,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity_in_epoch(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
         epoch: Option<u64>,
     ) -> Result<bool, AdvBootstrapPersistenceError> {
         self.persist_adv_bootstrap_identity_with_alias_in_epoch(primary, key, epoch, None, None)
@@ -5848,7 +5849,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity_with_alias_in_epoch(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
         epoch: Option<u64>,
         queried_alias: Option<Jid>,
         scope: Option<DeviceRefreshScope>,
@@ -5888,7 +5889,7 @@ impl Client {
     pub(crate) async fn persist_adv_bootstrap_identity_inner_with_alias(
         &self,
         primary: &Jid,
-        key: &[u8; 32],
+        key: &IdentityKeyBytes,
         epoch: Option<u64>,
         queried_alias: Option<&Jid>,
         scope: Option<&DeviceRefreshScope>,
@@ -6021,7 +6022,7 @@ impl Client {
             .persist_identity_and_alias_in_epoch_guarded(
                 &primary.to_protocol_address(),
                 alias.as_ref(),
-                key,
+                *key,
                 backend.as_ref(),
                 epoch,
                 &admit,
@@ -6502,7 +6503,7 @@ impl Client {
             .signal_cache
             .persist_identities_if_equal_in_epoch(
                 &update.identities,
-                &update.identity,
+                update.identity,
                 backend,
                 self.runtime.as_ref(),
                 update.authentication_epoch,
@@ -6757,7 +6758,11 @@ impl Client {
                 .and_then(Option::as_ref);
             let proof_signed_bound = proof.and_then(|proof| proof.signed_bound);
             let mut verified_identity = None;
-            let verified_key_index = if let Some(bytes) = user_list.key_index_bytes.as_deref() {
+            let verified_key_index = if let Some(bytes) = user_list
+                .key_index_bytes
+                .as_ref()
+                .map(|bytes| bytes.as_slice())
+            {
                 let decoded =
                     if let Some(stale_proof) = proof.filter(|proof| proof.signed_bound.is_some()) {
                         // Staging verified this row and classified it stale;
@@ -8872,7 +8877,10 @@ mod tests {
     }
 
     /// Sign fictitious key-index details with the shared test account.
-    pub(super) fn signed_key_index_bytes(valid_indexes: Vec<u32>, current_index: u32) -> Vec<u8> {
+    pub(super) fn signed_key_index_bytes(
+        valid_indexes: Vec<u32>,
+        current_index: u32,
+    ) -> wacore::types::byte_roles::SignedKeyIndexBytes {
         let key_index = {
             let mut proto_ = waproto::whatsapp::ADVKeyIndexList::default();
             proto_.raw_id = Some(1);
@@ -8892,7 +8900,8 @@ mod tests {
         for user in &mut response.device_lists {
             crate::test_utils::seed_adv_primary(client, &user.user).await;
             if let Some(bytes) = &user.key_index_bytes {
-                if let Ok(signed) = waproto::codec::adv_signed_key_index_list_decode(bytes)
+                if let Ok(signed) =
+                    waproto::codec::adv_signed_key_index_list_decode(bytes.as_slice())
                     && let Some(details) = signed.details
                     && waproto::codec::adv_key_index_list_decode(&details).is_ok()
                 {
@@ -8933,7 +8942,8 @@ mod tests {
             }
             if user.devices.iter().any(|device| device.is_hosted)
                 && let Some(bytes) = user.key_index_bytes.as_mut()
-                && let Ok(mut signed) = waproto::codec::adv_signed_key_index_list_decode(bytes)
+                && let Ok(mut signed) =
+                    waproto::codec::adv_signed_key_index_list_decode(bytes.as_slice())
             {
                 signed.account_signature_key = Some(
                     crate::test_utils::adv_test_account()
@@ -8941,7 +8951,9 @@ mod tests {
                         .public_key_bytes()
                         .to_vec(),
                 );
-                *bytes = waproto::codec::adv_signed_key_index_list_to_vec(&signed);
+                *bytes = crate::SignedKeyIndexBytes::from_vec(
+                    waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+                );
             }
         }
         response
@@ -8968,14 +8980,17 @@ mod tests {
     }
 
     /// Build the standard primary-plus-companion ADV response fixture.
-    pub(super) fn adv_wire_response(user: &Jid, signature: Vec<u8>) -> wacore_binary::Node {
+    pub(super) fn adv_wire_response(
+        user: &Jid,
+        signature: crate::SignedKeyIndexBytes,
+    ) -> wacore_binary::Node {
         adv_wire_response_with_device(user, signature, 2)
     }
 
     /// Build a signed-list fixture with one chosen companion device.
     pub(super) fn adv_wire_response_with_device(
         user: &Jid,
-        signature: Vec<u8>,
+        signature: crate::SignedKeyIndexBytes,
         companion: u16,
     ) -> wacore_binary::Node {
         adv_wire_response_with_hosting(user, signature, companion, false)
@@ -8984,7 +8999,7 @@ mod tests {
     /// Build a wire fixture that preserves a companion's hosted addressing.
     pub(super) fn adv_wire_response_with_hosting(
         user: &Jid,
-        signature: Vec<u8>,
+        signature: crate::SignedKeyIndexBytes,
         companion: u16,
         hosted: bool,
     ) -> wacore_binary::Node {
@@ -9011,7 +9026,7 @@ mod tests {
                                     .build(),
                                 NodeBuilder::new("key-index-list")
                                     .attr("ts", "1700000000")
-                                    .bytes(signature)
+                                    .bytes(signature.into_vec())
                                     .build(),
                             ])
                             .build()])
@@ -9209,7 +9224,12 @@ mod tests {
                     .optional_string("id")
                     .unwrap()
                     .into_owned();
-                answer_iq(&client, &id, &adv_wire_response(&user, vec![0xff])).await;
+                answer_iq(
+                    &client,
+                    &id,
+                    &adv_wire_response(&user, crate::SignedKeyIndexBytes::from_vec(vec![0xff])),
+                )
+                .await;
                 let retry = decode_sent_iq(&transport, 1).await;
                 let node = retry.get();
                 let requested = node
@@ -9231,7 +9251,7 @@ mod tests {
                 let signature = if recover {
                     signed_key_index_bytes(vec![1], 1)
                 } else {
-                    vec![0xff]
+                    crate::SignedKeyIndexBytes::from_vec(vec![0xff])
                 };
                 answer_iq(&client, &id, &adv_wire_response(&user, signature)).await;
                 let result = operation.await.unwrap();
@@ -9447,7 +9467,7 @@ mod tests {
 
             let info = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 2_000_000_000,
-                signed_bytes: Some(signed_for(second_wire, vec![1, 2])),
+                signed_bytes: Some(signed_for(second_wire, vec![1, 2]).into_vec()),
             };
             let elem = wacore::stanza::devices::DeviceElement {
                 jid: user.with_device(9),
@@ -9506,7 +9526,7 @@ mod tests {
                 &details,
             ))
         };
-        let response_with = |user: &Jid, signed: Vec<u8>| DeviceListResponse {
+        let response_with = |user: &Jid, signed: crate::SignedKeyIndexBytes| DeviceListResponse {
             device_lists: vec![wacore::usync::UserDeviceList {
                 user: user.clone(),
                 devices: vec![
@@ -10557,9 +10577,12 @@ mod tests {
             details.account_type = Some(Type::E2EE);
             let info = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 150,
-                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                    waproto::codec::adv_key_index_list_to_vec(&details),
-                )),
+                signed_bytes: Some(
+                    crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    )
+                    .into_vec(),
+                ),
             };
             let elem = wacore::stanza::devices::DeviceElement {
                 jid: pn.with_device(9),
@@ -11299,7 +11322,7 @@ mod tests {
             let valid: &[u32] = if fanout_device == 9 { &[7, 9] } else { &[7] };
             let info = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 2_000_000_000,
-                signed_bytes: Some(signed_divergent_key_index(incoming_wire, 1, valid)),
+                signed_bytes: Some(signed_divergent_key_index(incoming_wire, 1, valid).into_vec()),
             };
             let elem = wacore::stanza::devices::DeviceElement {
                 jid: user.with_device(fanout_device),
@@ -11398,7 +11421,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7, 9])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7, 9]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: user.with_device(9),
@@ -11539,7 +11562,7 @@ mod tests {
         wire: waproto::whatsapp::ADVEncryptionType,
         raw_id: u32,
         valid_indexes: &[u32],
-    ) -> Vec<u8> {
+    ) -> crate::SignedKeyIndexBytes {
         let mut details = waproto::whatsapp::ADVKeyIndexList::default();
         details.raw_id = Some(raw_id);
         details.timestamp = Some(2_000_000_000);
@@ -11924,8 +11947,9 @@ mod tests {
                 &details,
             ))
         };
-        let response_with =
-            |devices: Vec<wacore::usync::UsyncDevice>, signed: Vec<u8>| DeviceListResponse {
+        let response_with = |devices: Vec<wacore::usync::UsyncDevice>,
+                             signed: crate::SignedKeyIndexBytes| {
+            DeviceListResponse {
                 device_lists: vec![wacore::usync::UserDeviceList {
                     user: user.clone(),
                     devices,
@@ -11933,7 +11957,8 @@ mod tests {
                     key_index_bytes: Some(signed),
                 }],
                 lid_mappings: Vec::new(),
-            };
+            }
+        };
         let dev = |id: u16, key: Option<u32>| wacore::usync::UsyncDevice::new(id, key);
 
         client
@@ -12152,7 +12177,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: lid.with_device(7),
@@ -12265,7 +12290,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2000,
-            signed_bytes: Some(signed_custom(Type::E2EE, 2, &[1])),
+            signed_bytes: Some(signed_custom(Type::E2EE, 2, &[1]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: user.with_device(7),
@@ -12526,15 +12551,16 @@ mod tests {
                 &details,
             ))
         };
-        let b_row = |key_index: u32, signed: Vec<u8>| wacore::usync::UserDeviceList {
-            user: user_b.clone(),
-            devices: vec![
-                wacore::usync::UsyncDevice::new(0, None),
-                wacore::usync::UsyncDevice::new(7, Some(key_index)),
-            ],
-            phash: None,
-            key_index_bytes: Some(signed),
-        };
+        let b_row =
+            |key_index: u32, signed: crate::SignedKeyIndexBytes| wacore::usync::UserDeviceList {
+                user: user_b.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(key_index)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed),
+            };
         client
             .process_device_list_response(
                 &DeviceListResponse {
@@ -13062,7 +13088,10 @@ mod tests {
                                     .build(),
                                 NodeBuilder::new("key-index-list")
                                     .attr("ts", "1700000000")
-                                    .bytes(signed_divergent_key_index(wire, 1, &valid_indexes))
+                                    .bytes(
+                                        signed_divergent_key_index(wire, 1, &valid_indexes)
+                                            .into_vec(),
+                                    )
                                     .build(),
                             ])
                             .build()])
@@ -13535,7 +13564,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -13643,7 +13672,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -14074,7 +14103,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -14823,7 +14852,7 @@ mod tests {
                     );
                     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
                     let mut signed = waproto::codec::adv_signed_key_index_list_decode(
-                        &signed_key_index_bytes(vec![1], 1),
+                        signed_key_index_bytes(vec![1], 1).as_slice(),
                     )
                     .unwrap();
                     let details = signed.details.as_ref().unwrap();
@@ -14851,9 +14880,9 @@ mod tests {
                                 UsyncDevice::new(99, Some(1)).with_hosting(hosted),
                             ],
                             phash: None,
-                            key_index_bytes: Some(
+                            key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
                                 waproto::codec::adv_signed_key_index_list_to_vec(&signed),
-                            ),
+                            )),
                         }],
                         lid_mappings: vec![],
                     };
@@ -14870,7 +14899,10 @@ mod tests {
                         .collect();
                     if hosted && valid {
                         assert_eq!(changes.len(), 1);
-                        assert_eq!(changes[0].previous_identity_key, trusted);
+                        assert_eq!(
+                            changes[0].previous_identity_key,
+                            trusted.map(IdentityKeyBytes::into_bytes)
+                        );
                         assert_eq!(
                             changes[0].current_identity_key,
                             Some(*account.public_key.public_key_bytes())
@@ -14882,7 +14914,9 @@ mod tests {
                         );
                         assert_eq!(
                             client.cached_adv_account_identity(&user).await.unwrap(),
-                            Some(*account.public_key.public_key_bytes())
+                            Some(IdentityKeyBytes::from_bytes(
+                                *account.public_key.public_key_bytes()
+                            ))
                         );
                         assert!(!has_session(&client, &session).await);
                         assert_eq!(
@@ -14915,7 +14949,9 @@ mod tests {
                                 .load_identity(user.to_protocol_address().as_str())
                                 .await
                                 .unwrap(),
-                            Some(*account.public_key.public_key_bytes())
+                            Some(IdentityKeyBytes::from_bytes(
+                                *account.public_key.public_key_bytes()
+                            ))
                         );
                     } else {
                         assert!(changes.is_empty());
@@ -15028,11 +15064,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 stored,
-                Some(
+                Some(IdentityKeyBytes::from_bytes(
                     *crate::test_utils::adv_test_account()
                         .public_key
                         .public_key_bytes()
-                )
+                ))
             );
             client.signal_shutdown_sync();
         }
@@ -15152,7 +15188,9 @@ mod tests {
         assert!(error.to_string().contains("paired primary identity"));
         assert_eq!(
             client.cached_adv_account_identity(&user).await.unwrap(),
-            Some(*paired.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *paired.public_key.public_key_bytes()
+            ))
         );
         assert!(client.load_device_record_for_jid(&user).await.is_none());
         client.signal_shutdown_sync();
@@ -15251,7 +15289,9 @@ mod tests {
             assert!(error.to_string().contains("paired primary identity"));
             assert_eq!(
                 client.cached_adv_account_identity(&hosted).await.unwrap(),
-                Some(*paired.public_key.public_key_bytes())
+                Some(IdentityKeyBytes::from_bytes(
+                    *paired.public_key.public_key_bytes()
+                ))
             );
             assert!(
                 client
@@ -15285,9 +15325,10 @@ mod tests {
             .await;
         crate::test_utils::seed_adv_primary(&client, &other).await;
         let session = seed_fresh_session(&client, &user.with_device(7)).await;
-        let mut signed =
-            waproto::codec::adv_signed_key_index_list_decode(&signed_key_index_bytes(vec![1], 1))
-                .unwrap();
+        let mut signed = waproto::codec::adv_signed_key_index_list_decode(
+            signed_key_index_bytes(vec![1], 1).as_slice(),
+        )
+        .unwrap();
         signed.account_signature_key = Some(
             crate::test_utils::adv_test_account()
                 .public_key
@@ -15303,15 +15344,15 @@ mod tests {
                         UsyncDevice::new(99, Some(1)).with_hosting(true),
                     ],
                     phash: None,
-                    key_index_bytes: Some(waproto::codec::adv_signed_key_index_list_to_vec(
-                        &signed,
+                    key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
+                        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
                     )),
                 },
                 UserDeviceList {
                     user: other,
                     devices: vec![UsyncDevice::new(0, None)],
                     phash: None,
-                    key_index_bytes: Some(vec![255]),
+                    key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(vec![255])),
                 },
             ],
             lid_mappings: vec![],
@@ -15324,7 +15365,9 @@ mod tests {
         );
         assert_eq!(
             client.cached_adv_account_identity(&user).await.unwrap(),
-            Some(*old.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *old.public_key.public_key_bytes()
+            ))
         );
         assert!(has_session(&client, &session).await);
         assert!(client.load_device_record_for_jid(&user).await.is_none());
@@ -15356,7 +15399,7 @@ mod tests {
                 adv_wire_response(
                     &users[0],
                     if bad {
-                        vec![0xff]
+                        crate::SignedKeyIndexBytes::from_vec(vec![0xff])
                     } else {
                         signed_key_index_bytes(vec![1], 1)
                     },
@@ -15511,7 +15554,7 @@ mod tests {
                             &users[0]
                         },
                         if frame == 0 {
-                            vec![0xff]
+                            crate::SignedKeyIndexBytes::from_vec(vec![0xff])
                         } else {
                             signed_key_index_bytes(vec![1], 1)
                         },
@@ -15705,14 +15748,17 @@ mod tests {
                 let mut replies = Vec::new();
                 if frame == 0 {
                     replies.push(
-                        adv_wire_response(&queried, vec![0xff])
-                            .get_optional_child("usync")
-                            .unwrap()
-                            .get_optional_child("list")
-                            .unwrap()
-                            .get_optional_child("user")
-                            .unwrap()
-                            .clone(),
+                        adv_wire_response(
+                            &queried,
+                            crate::SignedKeyIndexBytes::from_vec(vec![0xff]),
+                        )
+                        .get_optional_child("usync")
+                        .unwrap()
+                        .get_optional_child("list")
+                        .unwrap()
+                        .get_optional_child("user")
+                        .unwrap()
+                        .clone(),
                     );
                 } else if targeted {
                     let valid = adv_wire_response(&lid, signed_key_index_bytes(vec![1], 1));
@@ -15816,7 +15862,7 @@ mod tests {
                     .unwrap()
                     .into_owned();
                 let response = if frame == 0 {
-                    adv_wire_response(&user, vec![0xff])
+                    adv_wire_response(&user, crate::SignedKeyIndexBytes::from_vec(vec![0xff]))
                 } else {
                     NodeBuilder::new("iq")
                         .attr("type", "result")
@@ -16044,8 +16090,12 @@ mod tests {
             .unwrap();
         let valid = signed_key_index_bytes(vec![1], 1);
         let mut tampered = valid.clone();
-        tampered[0] ^= 1;
-        for signature in [None, Some(vec![0xff]), Some(tampered)] {
+        tampered.as_mut_slice()[0] ^= 1;
+        for signature in [
+            None,
+            Some(crate::SignedKeyIndexBytes::from_vec(vec![0xff])),
+            Some(tampered),
+        ] {
             let response = DeviceListResponse {
                 device_lists: vec![UserDeviceList {
                     user: user.clone(),
@@ -16167,7 +16217,10 @@ mod tests {
         use wacore::usync::{UserDeviceList, UsyncDevice};
 
         for (bytes, devices) in [
-            (Some(vec![0xff]), vec![UsyncDevice::new(7, Some(3))]),
+            (
+                Some(crate::SignedKeyIndexBytes::from_vec(vec![0xff])),
+                vec![UsyncDevice::new(7, Some(3))],
+            ),
             (
                 Some(signed_key_index_bytes(Vec::new(), 10)),
                 vec![UsyncDevice::new(7, Some(3))],
@@ -18122,7 +18175,7 @@ mod tests {
                                 .build(),
                             NodeBuilder::new("key-index-list")
                                 .attr("ts", "1700000000")
-                                .bytes(signature.clone())
+                                .bytes(signature.clone().into_vec())
                                 .build(),
                         ])
                         .build()])
@@ -18310,9 +18363,10 @@ mod tests {
             .await;
 
         // Same signer, new raw_id: the reply rotates the roster.
-        let signed_now =
-            waproto::codec::adv_signed_key_index_list_decode(&signed_key_index_bytes(vec![1], 1))
-                .unwrap();
+        let signed_now = waproto::codec::adv_signed_key_index_list_decode(
+            signed_key_index_bytes(vec![1], 1).as_slice(),
+        )
+        .unwrap();
         let mut details =
             waproto::codec::adv_key_index_list_decode(signed_now.details.as_ref().unwrap())
                 .unwrap();
@@ -19875,7 +19929,7 @@ mod tests {
                             NodeBuilder::new("device-list").children(devices).build(),
                             NodeBuilder::new("key-index-list")
                                 .attr("ts", "1700000000")
-                                .bytes(signed_key_index_bytes(vec![1], 1))
+                                .bytes(signed_key_index_bytes(vec![1], 1).into_vec())
                                 .build(),
                         ])
                         .build()])
@@ -20088,7 +20142,7 @@ mod tests {
                             .build(),
                         NodeBuilder::new("key-index-list")
                             .attr("ts", "1700000000")
-                            .bytes(signed_key_index_bytes(vec![1], 1))
+                            .bytes(signed_key_index_bytes(vec![1], 1).into_vec())
                             .build(),
                     ])
                     .build()])

@@ -244,7 +244,7 @@ impl<'a> Contacts<'a> {
 
         // Attach per-user tctokens so the status/about of privacy-restricted
         // contacts is returned, matching WA Web's USyncStatusProtocol.getUserElement.
-        let mut tc_tokens: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut tc_tokens: HashMap<String, wacore::types::byte_roles::TcToken> = HashMap::new();
         if self
             .client
             .ab_props()

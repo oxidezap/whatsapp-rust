@@ -693,13 +693,13 @@ async fn handle_primary_hello(
     };
 
     // Extract primary's identity public key (32 bytes, unencrypted)
-    let primary_identity_pub: [u8; 32] = match reg_node
+    let primary_identity_pub = match reg_node
         .get_optional_child_by_tag(&["primary_identity_pub"])
         .and_then(|n| match n.content.as_ref() {
             Some(NodeContentRef::Bytes(b)) if b.len() == 32 => b.as_ref().try_into().ok(),
             _ => None,
         }) {
-        Some(arr) => arr,
+        Some(arr) => crate::IdentityKeyBytes::from_bytes(arr),
         None => {
             warn!(
                 target: "Client/PairCode",
@@ -854,7 +854,7 @@ async fn run_stage_two(
     pair_code: String,
     ephemeral_keypair: KeyPair,
     primary_wrapped_ephemeral: Vec<u8>,
-    primary_identity_pub: [u8; 32],
+    primary_identity_pub: crate::IdentityKeyBytes,
     attempt: u32,
     shutdown: wacore::runtime::ShutdownSignal,
 ) {
@@ -1169,7 +1169,7 @@ async fn replace_adv_secret_key(client: &Arc<Client>) {
     client
         .persistence_manager
         .process_command(crate::store::commands::DeviceCommand::SetAdvSecretKey(
-            adv_secret_key,
+            wacore::types::byte_roles::AdvSecretKey::from_bytes(adv_secret_key),
         ))
         .await;
     // The QR payload embeds this key, and a code already on screen would now
@@ -1719,7 +1719,7 @@ mod tests {
         };
     }
 
-    fn adv(client: &Arc<Client>) -> [u8; 32] {
+    fn adv(client: &Arc<Client>) -> crate::AdvSecretKey {
         client
             .persistence_manager
             .get_device_snapshot()
@@ -2785,7 +2785,7 @@ mod tests {
             "ABCD1234".to_string(),
             KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()),
             vec![7u8; 80],
-            [9u8; 32],
+            crate::IdentityKeyBytes::from_bytes([9u8; 32]),
             1,
             client.connection_shutdown_signal(),
         )
@@ -2818,7 +2818,7 @@ mod tests {
             "ABCD1234".to_string(),
             KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()),
             vec![7u8; 80],
-            [9u8; 32],
+            crate::IdentityKeyBytes::from_bytes([9u8; 32]),
             1,
             shutdown,
         )
