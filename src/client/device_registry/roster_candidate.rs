@@ -289,13 +289,10 @@ impl Client {
                 .into_iter();
             scope.ensure_current(self)?;
             for (user, counterpart) in batch.iter().zip(counterparts) {
-                if let Some(counterpart) = counterpart {
-                    match verdicts.next() {
-                        Some(crate::client::PairVerdict::Current) => {
-                            conversions.insert((*user).into(), counterpart);
-                        }
-                        _ => {}
-                    }
+                if let Some(counterpart) = counterpart
+                    && verdicts.next() == Some(crate::client::PairVerdict::Current)
+                {
+                    conversions.insert((*user).into(), counterpart);
                 }
             }
         }

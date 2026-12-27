@@ -250,13 +250,14 @@ async fn group_roster_relabel_requires_current_pair() {
         })
         .await
         .unwrap();
+    setup_device_record(&client, old_lid, &[0, 8]).await;
     let devices = resolve().await;
-    assert!(
-        devices
-            .iter()
-            .all(|device| device.user != old_lid && device.user != pn),
-        "superseded pair: roster must not ride under the old LID or PN, got {devices:?}"
+    assert_eq!(
+        device_ids_of(&devices, old_lid),
+        vec![0, 8],
+        "the listed LID keeps its native roster after the phone alias moves"
     );
+    assert!(device_ids_of(&devices, pn).is_empty());
     assert_eq!(device_ids_of(&devices, &own_lid.user), vec![0]);
 
     client

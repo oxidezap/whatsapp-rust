@@ -30,6 +30,10 @@ impl Client {
             (Ok(by_pn), Ok(by_lid)) => (by_pn, by_lid),
             _ => return PairVerdict::Unknown,
         };
+        let generation = self.lid_pn_cache.mutation_generation();
+        let cache_unchanged = || {
+            generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
+        };
         let (cached, reverse) = futures::join!(
             self.lid_pn_cache.get_entry_by_phone(pn),
             self.lid_pn_cache.get_phone_number(lid),
@@ -56,6 +60,9 @@ impl Client {
         } else {
             None
         };
+        if !cache_unchanged() {
+            return PairVerdict::Unknown;
+        }
         if let Some(row) = &by_pn
             && row.lid != lid
         {
@@ -101,6 +108,9 @@ impl Client {
             {
                 return PairVerdict::Conflict;
             }
+            if !cache_unchanged() {
+                return PairVerdict::Unknown;
+            }
             return PairVerdict::Superseded {
                 lid: row.lid.clone(),
             };
@@ -128,6 +138,9 @@ impl Client {
                     return PairVerdict::Conflict;
                 }
                 _ => {}
+            }
+            if !cache_unchanged() {
+                return PairVerdict::Unknown;
             }
             return PairVerdict::RetiredPhone {
                 current: owner.phone_number.clone(),

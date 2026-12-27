@@ -563,29 +563,12 @@ impl Client {
         freshness: crate::cache::Freshness,
     ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
         let is_lid_mode = group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
-        let mut jids_to_resolve: Vec<Jid> = group_info
-            .participants
-            .iter()
-            .map(|jid| {
-                if is_lid_mode
-                    && jid.is_lid()
-                    && let Some(pn) = group_info.phone_jid_for_lid_user(&jid.user)
-                {
-                    return pn.to_non_ad();
-                }
-                jid.to_non_ad()
-            })
-            .collect();
+        // A LID member's native roster remains authoritative even if the
+        // phone alias in the snapshot now resolves to a different member.
+        let mut jids_to_resolve: Vec<Jid> =
+            group_info.participants.iter().map(Jid::to_non_ad).collect();
         if !crate::send::includes_sender(&group_info.participants, own_sending_jid) {
-            let own = if is_lid_mode
-                && own_sending_jid.is_lid()
-                && let Some(pn) = group_info.phone_jid_for_lid_user(&own_sending_jid.user)
-            {
-                pn.to_non_ad()
-            } else {
-                own_sending_jid.to_non_ad()
-            };
-            jids_to_resolve.push(own);
+            jids_to_resolve.push(own_sending_jid.to_non_ad());
         }
 
         let (mut devices, mut complete) = match freshness {

@@ -1607,6 +1607,12 @@ pub(crate) struct DmDeltaResend<'a> {
     pub(crate) unreached: Vec<Jid>,
 }
 
+struct DmRepairTargets {
+    recipient: Jid,
+    uncovered: Vec<Jid>,
+    cold_outcome: Option<ColdLidOutcome>,
+}
+
 /// Result of a successfully sent message.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -2933,6 +2939,13 @@ impl Client {
         match resolved {
             Ok(mut devices) => {
                 if is_lid_mode {
+                    if let Some(phone) = group_info.phone_jid_for_lid_user(&own_sending_jid.user) {
+                        for device in &mut devices {
+                            if device.is_pn() && device.user == phone.user {
+                                *device = own_sending_jid.with_device(device.device);
+                            }
+                        }
+                    }
                     let (converted, _, unknown) = self
                         .phone_devices_into_current_group_lids(group_info, devices)
                         .await?;
@@ -2945,11 +2958,15 @@ impl Client {
                         .filter(|participant| participant.server.is_lid_family())
                         .map(|participant| participant.user.as_str())
                         .collect();
-                    if devices.iter().any(|device| {
-                        !device.server.is_lid_family()
-                            || (device.user != own_sending_jid.user
-                                && !audience.contains(device.user.as_str()))
-                    }) {
+                    if devices
+                        .iter()
+                        .filter(|device| !device.is_hosted())
+                        .any(|device| {
+                            !device.server.is_lid_family()
+                                || (device.user != own_sending_jid.user
+                                    && !audience.contains(device.user.as_str()))
+                        })
+                    {
                         return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
                     }
                 }
@@ -4031,7 +4048,7 @@ impl Client {
         let Some(own_jid) = device_snapshot.pn.as_ref() else {
             return;
         };
-        let Some((recipient_bare, uncovered)) = self
+        let Some(targets) = self
             .resolve_missing_dm_devices(
                 chat,
                 own_jid,
@@ -4056,14 +4073,19 @@ impl Client {
             return;
         };
 
+        let DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome,
+        } = targets;
         let encryption = self.resolve_encryption_jids(&uncovered).await;
         if chat.server.is_pn_family() {
             let scope = self.cold_lid_scope_from_snapshot(&device_snapshot, revision);
             if self
                 .confirm_dm_phone_route(
                     chat,
-                    &recipient_bare,
-                    None,
+                    &recipient,
+                    cold_outcome.as_ref(),
                     &uncovered,
                     &encryption,
                     &scope,
@@ -4142,8 +4164,8 @@ impl Client {
         message_id: &str,
         addressed: &wacore::send::ResolvedDmDevices,
         unreached: &[Jid],
-    ) -> Option<(Jid, Vec<Jid>)> {
-        if chat.server.is_pn_family()
+    ) -> Option<DmRepairTargets> {
+        let cold_outcome = if chat.server.is_pn_family()
             && let Some(lid) = self.lid_pn_cache.get_current_lid(&chat.user).await
         {
             let (snapshot, revision) = self
@@ -4154,14 +4176,17 @@ impl Client {
                 .adopt_superseded_durable_pair(chat, &lid, &scope)
                 .await
                 .ok()?
-                && !matches!(
-                    self.cold_query_lid_for_pn(chat, &scope).await.ok()?,
-                    ColdLidOutcome::Resolved(_),
-                )
             {
-                return None;
+                match self.cold_query_lid_for_pn(chat, &scope).await.ok()? {
+                    outcome @ ColdLidOutcome::Resolved(_) => Some(outcome),
+                    _ => return None,
+                }
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let mut recipient_bare = self.resolve_dm_wire_jid(chat).await;
         let mut refreshes = 0;
         let fresh = loop {
@@ -4212,7 +4237,11 @@ impl Client {
             uncovered.len(),
             message_id = ObservedId::new(message_id)
         );
-        Some((recipient_bare, uncovered))
+        Some(DmRepairTargets {
+            recipient: recipient_bare,
+            uncovered,
+            cold_outcome,
+        })
     }
 
     pub(crate) fn spawn_scheduled_dm_repair(
@@ -4256,7 +4285,7 @@ impl Client {
                 let Some(own) = device.pn.as_ref() else {
                     return;
                 };
-                let Some((recipient_bare, uncovered)) = client
+                let Some(targets) = client
                     .resolve_missing_dm_devices(
                         &waiter.jid,
                         own,
@@ -4272,9 +4301,8 @@ impl Client {
                 if let Err(error) = client
                     .resend_scheduled_dm(
                         &waiter.jid,
-                        &recipient_bare,
                         &message_id,
-                        uncovered,
+                        targets,
                         scheduled,
                         reservation.clone(),
                     )
@@ -4336,9 +4364,8 @@ impl Client {
     async fn resend_scheduled_dm(
         &self,
         chat: &Jid,
-        recipient_bare: &Jid,
         message_id: &str,
-        uncovered: Vec<Jid>,
+        targets: DmRepairTargets,
         scheduled: ScheduledDmRepair,
         reservation: std::sync::Arc<futures::future::AbortHandle>,
     ) -> Result<(), SendError> {
@@ -4354,7 +4381,12 @@ impl Client {
             .persistence_manager
             .get_device_snapshot_and_account_revision();
         let own = device.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
-        let to = dm_stanza_to(recipient_bare, chat);
+        let DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome,
+        } = targets;
+        let to = dm_stanza_to(&recipient, chat);
         let mut eligible = Vec::with_capacity(uncovered.len());
         for target in uncovered {
             if scheduled.identity.unchanged_for(self, &target.user).await {
@@ -4370,8 +4402,8 @@ impl Client {
             let scope = self.cold_lid_scope_from_snapshot(&device, revision);
             self.confirm_dm_phone_route(
                 chat,
-                recipient_bare,
-                None,
+                &recipient,
+                cold_outcome.as_ref(),
                 devices.devices(),
                 &encryption,
                 &scope,
@@ -17831,9 +17863,12 @@ mod tests {
             client
                 .resend_scheduled_dm(
                     &peer,
-                    &peer_lid,
                     id,
-                    vec![missed.clone()],
+                    DmRepairTargets {
+                        recipient: peer_lid.clone(),
+                        uncovered: vec![missed.clone()],
+                        cold_outcome: None,
+                    },
                     repair,
                     Arc::new(futures::future::AbortHandle::new_pair().0),
                 )
@@ -17908,9 +17943,12 @@ mod tests {
         client
             .resend_scheduled_dm(
                 &peer,
-                &peer_lid,
                 id,
-                vec![missed.clone()],
+                DmRepairTargets {
+                    recipient: peer_lid.clone(),
+                    uncovered: vec![missed.clone()],
+                    cold_outcome: None,
+                },
                 repair,
                 Arc::new(futures::future::AbortHandle::new_pair().0),
             )
