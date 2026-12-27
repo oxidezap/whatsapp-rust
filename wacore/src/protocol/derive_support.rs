@@ -177,6 +177,24 @@ pub fn required_child_bytes(
 /// non-byte content is `InvalidContent`.
 #[doc(hidden)]
 #[inline(never)]
+pub fn optional_child_bytes_len(
+    node: &NodeRef<'_>,
+    tag: &'static str,
+    len: usize,
+) -> Result<Option<Vec<u8>>, ProtocolNodeError> {
+    let bytes = optional_child_bytes(node, tag)?;
+    if let Some(bytes) = &bytes
+        && bytes.len() != len
+    {
+        return Err(ProtocolNodeError::InvalidLength {
+            tag,
+            expected: len,
+            actual: bytes.len(),
+        });
+    }
+    Ok(bytes)
+}
+
 pub fn optional_child_bytes(
     node: &NodeRef<'_>,
     tag: &'static str,

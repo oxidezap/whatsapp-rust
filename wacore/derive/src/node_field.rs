@@ -583,7 +583,12 @@ pub(crate) fn child_parser(
             (Some(width), _, _) => quote! {
                 ::wacore::protocol::derive_support::required_child_be_u32(node, #child_name, #width)#map
             },
-            (None, true, _) => quote! {
+            (None, true, Some(len)) => quote! {
+                ::wacore::protocol::derive_support::optional_child_bytes_len(
+                    node, #child_name, #len,
+                )#map
+            },
+            (None, true, None) => quote! {
                 ::wacore::protocol::derive_support::optional_child_bytes(node, #child_name)#map
             },
             (None, false, Some(len)) => quote! {

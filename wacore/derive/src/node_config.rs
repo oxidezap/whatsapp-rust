@@ -553,11 +553,11 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 "missing required `name` in #[child(...)]",
             ));
         };
-        if let Some(value) = equals
+        if let Some(value) = &equals
             && let Some(info) = &mut child_attr
         {
             // A bool field gated on one exact attribute value.
-            info.equals = Some(value);
+            info.equals = Some(value.clone());
             info.attr_type = AttrType::Bool;
         }
         let kind = if let (Some(parse), Some(emit)) = (with_parse, with_emit) {
@@ -606,6 +606,12 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
         } else if dynamic_tags {
             ChildKind::DynamicTags
         } else if bytes {
+            if be_width.is_some() && (bytes_len.is_some() || is_option_type(&field.ty)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "#[child(..., be_u32 = N)] requires a plain u32 field without len",
+                ));
+            }
             ChildKind::Bytes {
                 be_width,
                 optional: is_option_type(&field.ty),
