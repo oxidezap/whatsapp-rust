@@ -7,7 +7,6 @@
 use portable_atomic::{AtomicU64, Ordering};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -115,7 +114,7 @@ impl FlushScope {
         // name the old connection and must not land in this scope.
         let _ = self
             .state
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 Some(
                     ((generation(state).wrapping_add(1) & 0xffff_ffff) << GENERATION_SHIFT)
                         | (state & COUNT_MASK),
@@ -135,7 +134,7 @@ impl FlushScope {
         // as a closed scope.
         if self
             .state
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 if state & CLOSED != 0
                     && (state & SEALED != 0
                         || CHILD_SCOPE.get() != std::ptr::from_ref(self.as_ref()) as usize)
@@ -211,7 +210,7 @@ impl FlushScope {
                 // scope now, and its children must not be refused early.
                 let _ = self
                     .state
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                         (generation(state) == drain_generation && state & CLOSED != 0)
                             .then_some(state | SEALED)
                     });

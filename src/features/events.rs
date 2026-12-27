@@ -89,7 +89,7 @@ impl<'a> Events<'a> {
         let chat_jid = target.message().chat();
         let event_msg_id = target.message().id().as_str();
         let event_creator_jid = target.creator();
-        let message_secret = target.secret().as_bytes();
+        let message_secret = target.secret();
         let my_jid = self.client.pn().ok_or(SendError::NotLoggedIn)?;
         let my_base = my_jid.to_non_ad();
 

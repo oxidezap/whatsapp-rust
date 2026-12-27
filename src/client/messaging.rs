@@ -971,7 +971,7 @@ fn build_secret_message_edit_at(
         });
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(message_secret.to_vec());
+            proto.message_secret = Some(message_secret.as_slice().to_vec());
             proto
         });
         proto

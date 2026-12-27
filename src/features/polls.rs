@@ -136,7 +136,7 @@ impl<'a> Polls<'a> {
         let chat_jid = target.message().chat();
         let poll_msg_id = target.message().id().as_str();
         let poll_creator_jid = target.creator();
-        let message_secret = target.secret().as_bytes();
+        let message_secret = target.secret();
         let my_jid = self.client.pn().ok_or(PollError::NotLoggedIn)?;
         let my_base = my_jid.to_non_ad();
 
@@ -254,7 +254,7 @@ impl<'a> Polls<'a> {
     ) -> Result<Vec<Vec<u8>>, PollError> {
         self.decrypt_vote_raw(
             ciphertext,
-            target.secret().as_bytes(),
+            target.secret(),
             target.message().id().as_str(),
             target.creator(),
             voter_jid,

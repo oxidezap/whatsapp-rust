@@ -7030,7 +7030,7 @@ impl Client {
         };
         let (enc_payload, enc_iv) = wacore::bot_message::encrypt_wasa_message(
             plaintext,
-            secret.as_bytes(),
+            &secret,
             msg_id,
             &own_lid_str,
             &bot_str,
