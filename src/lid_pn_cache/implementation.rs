@@ -13,7 +13,7 @@ use wacore_binary::CompactString;
 
 use crate::cache::Cache;
 use crate::cache_config::{CacheConfig, CacheEntryConfig};
-use crate::cache_store::TypedCache;
+use crate::cache_store::{CacheResult, TypedCache};
 use wacore::types::{LearningSource, LidPnEntry};
 
 /// Namespaces used in the custom store.
@@ -671,6 +671,17 @@ impl LidPnCache {
             .map(|e| CompactString::from(&*e.lid))
     }
 
+    pub(crate) async fn get_current_lid_checked(
+        &self,
+        phone: &str,
+    ) -> CacheResult<Option<CompactString>> {
+        Ok(self
+            .pn_to_entry
+            .get_checked(phone)
+            .await?
+            .map(|entry| CompactString::from(entry.lid.as_ref())))
+    }
+
     /// Current LID, whether the pair is durably persisted, and
     /// whether any owed work is still pending. Pending covers the
     /// registry move and the discovery migration apart from each
@@ -807,6 +818,14 @@ impl LidPnCache {
             .map(|e| e.phone_number.to_string())
     }
 
+    pub(crate) async fn get_phone_number_checked(&self, lid: &str) -> CacheResult<Option<String>> {
+        Ok(self
+            .lid_to_entry
+            .get_checked(lid)
+            .await?
+            .map(|entry| entry.phone_number.to_string()))
+    }
+
     pub(crate) async fn get_phone_number_compact(&self, lid: &str) -> Option<CompactString> {
         self.lid_to_entry
             .get(lid)
@@ -894,6 +913,17 @@ impl LidPnCache {
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
         self.pn_to_entry.get(phone).await.map(|e| e.to_entry())
+    }
+
+    pub(crate) async fn get_entry_by_phone_checked(
+        &self,
+        phone: &str,
+    ) -> CacheResult<Option<LidPnEntry>> {
+        Ok(self
+            .pn_to_entry
+            .get_checked(phone)
+            .await?
+            .map(|entry| entry.to_entry()))
     }
 
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {

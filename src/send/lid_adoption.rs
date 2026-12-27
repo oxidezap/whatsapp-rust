@@ -158,14 +158,14 @@ impl Client {
     ) -> Result<Option<wacore_binary::CompactString>, SendError> {
         use futures::FutureExt as _;
 
-        let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
+        let read = self.lid_pn_cache.get_current_lid_checked(&to.user).fuse();
         futures::pin_mut!(read);
         let forward = futures::select_biased! {
             error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
             forward = read.as_mut() => forward,
         };
         self.ensure_cold_lid_scope_ref_current(scope)?;
-        Ok(forward)
+        forward.map_err(|_| SendInternalError::DmRecipientIdentityConflict.into())
     }
 
     pub(super) async fn scoped_dm_wire_jid(

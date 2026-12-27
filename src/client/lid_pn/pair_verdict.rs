@@ -37,10 +37,12 @@ impl Client {
                     .lid_pn_cache
                     .mapping_writes_unchanged_for(epoch, users.iter().copied())
         };
-        let (cached, reverse) = futures::join!(
-            self.lid_pn_cache.get_entry_by_phone(pn),
-            self.lid_pn_cache.get_phone_number(lid),
-        );
+        let Ok((cached, reverse)) = futures::try_join!(
+            self.lid_pn_cache.get_entry_by_phone_checked(pn),
+            self.lid_pn_cache.get_phone_number_checked(lid),
+        ) else {
+            return PairVerdict::Unknown;
+        };
         let cached_precedence = if let Some(entry) = &cached
             && let Some(candidate) = &by_pn
             && candidate.lid != entry.lid.as_ref()
@@ -75,10 +77,12 @@ impl Client {
             // also covers the old LID having been reassigned: a
             // strictly newer durable replacement still wins.
             let (replacement_reverse, replacement_row) = futures::join!(
-                self.lid_pn_cache.get_phone_number(&row.lid),
+                self.lid_pn_cache.get_phone_number_checked(&row.lid),
                 backend.get_lid_mapping(&row.lid),
             );
-            let Ok(replacement_row) = replacement_row else {
+            let (Ok(replacement_reverse), Ok(replacement_row)) =
+                (replacement_reverse, replacement_row)
+            else {
                 return PairVerdict::Unknown;
             };
             if replacement_reverse
@@ -111,10 +115,13 @@ impl Client {
             let Ok(owner_forward) = backend.get_pn_mapping(&owner.phone_number).await else {
                 return PairVerdict::Unknown;
             };
-            let (current, reverse) = futures::join!(
-                self.lid_pn_cache.get_entry_by_phone(&owner.phone_number),
-                self.lid_pn_cache.get_phone_number(lid),
-            );
+            let Ok((current, reverse)) = futures::try_join!(
+                self.lid_pn_cache
+                    .get_entry_by_phone_checked(&owner.phone_number),
+                self.lid_pn_cache.get_phone_number_checked(lid),
+            ) else {
+                return PairVerdict::Unknown;
+            };
             if !cache_unchanged(&[pn, lid, owner.phone_number.as_str()]) {
                 return PairVerdict::Unknown;
             }
@@ -172,6 +179,86 @@ mod tests {
     use crate::lid_pn_cache::LearningSource;
     use crate::test_utils::create_test_client;
     use wacore::store::traits::LidPnMappingEntry;
+
+    #[derive(Default)]
+    struct MappingReadFault(std::sync::Mutex<Option<&'static str>>);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl crate::cache_store::CacheStore for MappingReadFault {
+        async fn get(
+            &self,
+            namespace: &str,
+            _key: &str,
+        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+            if self
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|blocked| *blocked == namespace)
+            {
+                return Err(std::io::Error::other("synthetic cache read failed").into());
+            }
+            Ok(None)
+        }
+
+        async fn set(
+            &self,
+            _namespace: &str,
+            _key: &str,
+            _value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
+            Ok(())
+        }
+
+        async fn delete(
+            &self,
+            _namespace: &str,
+            _key: &str,
+        ) -> crate::cache_store::CacheResult<()> {
+            Ok(())
+        }
+
+        async fn clear(&self, _namespace: &str) -> crate::cache_store::CacheResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_read_failures_cannot_supply_pair_absence_or_ownership() {
+        use crate::cache_config::{CacheConfig, CacheStores};
+        use std::sync::Arc;
+
+        let store = Arc::new(MappingReadFault::default());
+        let config = CacheConfig::default()
+            .with_cache_stores(CacheStores::default().with_lid_pn_cache(store.clone()));
+        let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+
+        let phone = "15555550189";
+        let lid = "100000000000189";
+        assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Absent);
+        for namespace in ["lid_pn_by_pn", "lid_pn_by_lid"] {
+            *store.0.lock().unwrap() = Some(namespace);
+            assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Unknown);
+        }
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&durable_row(lid, phone, 100))
+            .await
+            .unwrap();
+        assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Unknown);
+        *store.0.lock().unwrap() = None;
+        assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Current);
+    }
 
     /// Precedence verdict cycle, repeated: absent, current after a
     /// learn, superseded by a strictly newer durable row, current
