@@ -3261,8 +3261,16 @@ pub(crate) mod tests {
             .expect("test backend should accept version");
 
         for (version, index_mac, foreign_hash) in [
-            (6u64, [0x21u8; 32], wacore::appstate::hash::AppStateLtHash::from_bytes([0x99u8; 128])),
-            (7, [0x22; 32], wacore::appstate::hash::AppStateLtHash::from_bytes([0x9A; 128])),
+            (
+                6u64,
+                [0x21u8; 32],
+                wacore::appstate::hash::AppStateLtHash::from_bytes([0x99u8; 128]),
+            ),
+            (
+                7,
+                [0x22; 32],
+                wacore::appstate::hash::AppStateLtHash::from_bytes([0x9A; 128]),
+            ),
         ] {
             let mut patch = {
                 let mut proto = wa::SyncdPatch::default();

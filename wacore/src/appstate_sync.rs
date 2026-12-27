@@ -1763,12 +1763,13 @@ impl AppStateProcessor {
                 collection: name.to_string(),
             }
         })?;
-        let hash: crate::appstate::hash::AppStateLtHash = lthash
-            .try_into()
-            .map_err(|_| SnapshotRecoveryError::InvalidLtHashLength {
-                collection: name.to_string(),
-                actual: lthash.len(),
-            })?;
+        let hash: crate::appstate::hash::AppStateLtHash =
+            lthash
+                .try_into()
+                .map_err(|_| SnapshotRecoveryError::InvalidLtHashLength {
+                    collection: name.to_string(),
+                    actual: lthash.len(),
+                })?;
 
         // The keys first, because looking one up may reach the store and the
         // work below may not. Distinct ids only: a collection is usually keyed
