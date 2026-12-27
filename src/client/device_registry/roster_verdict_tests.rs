@@ -225,7 +225,7 @@ async fn group_roster_relabel_requires_current_pair() {
             .is_none()
     );
     let info = GroupRoutingInfo::with_lid_to_pn_map(
-        vec![own_lid.clone(), Jid::lid(old_lid)],
+        vec![own_lid.clone(), Jid::lid(old_lid), Jid::pn(pn)],
         AddressingMode::Lid,
         HashMap::from([(old_lid.into(), Jid::pn(pn))]),
     );
@@ -283,6 +283,30 @@ async fn group_roster_relabel_requires_current_pair() {
         device_ids_of(&resolve().await, new_lid).is_empty(),
         "adopting an alias cannot add a LID to the group's membership"
     );
+}
+
+#[tokio::test]
+async fn lid_group_normalization_rejects_a_missing_named_member() {
+    let client = create_test_client().await;
+    let own_lid = Jid::lid("100000000000186");
+    let member = Jid::lid("100000000000187");
+    let mut audience = LidGroupAudience {
+        lids: HashMap::from([(own_lid.user.as_str(), true), (member.user.as_str(), false)]),
+        ..Default::default()
+    };
+    let error = client
+        .normalize_group_devices_for_addressing_mode(
+            vec![own_lid.clone()],
+            true,
+            Some(&mut audience),
+        )
+        .await
+        .err()
+        .expect("the named member needs a resolved device");
+    assert!(matches!(
+        error.kind(),
+        crate::usync::DeviceSyncErrorKind::UnresolvedGroupAudience
+    ));
 }
 
 #[tokio::test]

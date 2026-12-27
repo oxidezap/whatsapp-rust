@@ -18,6 +18,12 @@ pub(crate) struct DeviceRegistryProbePlan {
     lookups: Vec<Option<UserLookupKeys>>,
 }
 
+#[derive(Default)]
+struct LidGroupAudience<'a> {
+    lids: HashMap<&'a str, bool>,
+    unpinned_phones: HashSet<&'a str>,
+}
+
 const SIGNAL_NAMESPACE_COUNT: usize = 4;
 /// Typed classification for backend errors in logs. Backend source
 /// text can carry arbitrary application strings, so only the variant
@@ -563,12 +569,36 @@ impl Client {
         freshness: crate::cache::Freshness,
     ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
         let is_lid_mode = group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
-        // A LID member's native roster remains authoritative even if the
-        // phone alias in the snapshot now resolves to a different member.
-        let mut jids_to_resolve: Vec<Jid> =
-            group_info.participants.iter().map(Jid::to_non_ad).collect();
-        if !crate::send::includes_sender(&group_info.participants, own_sending_jid) {
+        let mut lid_audience = is_lid_mode.then(LidGroupAudience::default);
+        let mut jids_to_resolve = Vec::with_capacity(group_info.participants.len() + 1);
+        for member in &group_info.participants {
+            let pinned_lid = if is_lid_mode && member.server.is_pn_family() {
+                group_info.lid_user_for_phone_user(&member.user)
+            } else {
+                None
+            };
+            if let Some(audience) = &mut lid_audience {
+                let named_lid = pinned_lid.map(|lid| lid.as_str()).or_else(|| {
+                    member
+                        .server
+                        .is_lid_family()
+                        .then_some(member.user.as_str())
+                });
+                let duplicate = if let Some(lid) = named_lid {
+                    audience.lids.insert(lid, false).is_some()
+                } else {
+                    // Unpinned phones remain subject to addressing-mode filtering.
+                    member.server.is_pn_family()
+                        && !audience.unpinned_phones.insert(member.user.as_str())
+                };
+                if duplicate {
+                    continue;
+                }
+            }
             jids_to_resolve.push(own_sending_jid.to_non_ad());
+        }
+        if let Some(audience) = &mut lid_audience {
+            audience.lids.insert(own_sending_jid.user.as_str(), true);
         }
 
         let (mut devices, mut complete) = match freshness {
@@ -590,31 +620,11 @@ impl Client {
             devices = converted;
             complete &= certain;
         }
-        let lid_audience = is_lid_mode.then(|| {
-            group_info
-                .participants
-                .iter()
-                .flat_map(|member| {
-                    let native = (member.server.user_server(), member.user.as_str());
-                    let mapped = member
-                        .server
-                        .is_pn_family()
-                        .then(|| group_info.lid_user_for_phone_user(&member.user))
-                        .flatten()
-                        .map(|lid| (Server::Lid, lid.as_str()));
-                    std::iter::once(native).chain(mapped)
-                })
-                .chain(std::iter::once((
-                    Server::Lid,
-                    own_sending_jid.user.as_str(),
-                )))
-                .collect::<HashSet<_>>()
-        });
         let (devices, certain) = self
             .normalize_group_devices_for_addressing_mode(
                 devices,
                 is_lid_mode,
-                lid_audience.as_ref(),
+                lid_audience.as_mut(),
             )
             .await?;
         Ok((devices, complete && certain))
@@ -633,7 +643,8 @@ impl Client {
     /// the group query itself carried while they are current; this pass
     /// covers the rest through the global LID↔PN cache, converting only
     /// while the reciprocal pair is still current and dropping what
-    /// remains unconvertible, superseded reciprocal pairs included.
+    /// remains unconvertible, superseded reciprocal pairs included. A named
+    /// LID without a usable wire device stops the send before distribution.
     ///
     /// A converted member also records its verified roster address as a
     /// frozen Signal address (the LID behind a PN wire device): carrying it
@@ -646,7 +657,7 @@ impl Client {
         &self,
         devices: Vec<Jid>,
         is_lid_mode: bool,
-        lid_audience: Option<&HashSet<(Server, &str)>>,
+        mut lid_audience: Option<&mut LidGroupAudience<'_>>,
     ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
         let (conversions, certain) = self
             .current_addressing_conversions(&devices, is_lid_mode)
@@ -655,9 +666,10 @@ impl Client {
         let mut frozen: Vec<(Jid, Jid)> = Vec::new();
         let mut dropped = 0usize;
         for device in devices {
-            let listed_phone = device.server.is_pn_family()
-                && lid_audience
-                    .is_some_and(|audience| audience.contains(&(Server::Pn, device.user.as_str())));
+            let unpinned_phone = device.server.is_pn_family()
+                && lid_audience.as_ref().is_some_and(|audience| {
+                    audience.unpinned_phones.contains(device.user.as_str())
+                });
             // `Some(wire)` survives, `None` drops. Only the PN-mode LID
             // conversion differs from its wire form, so only it records a
             // frozen pair. The LID-mode PN conversion lands on its own
@@ -680,17 +692,22 @@ impl Client {
                 _ if device.server.is_lid_family() == is_lid_mode => Some(device),
                 _ => None,
             };
-            match wire {
-                Some(wire)
-                    if listed_phone
-                        || lid_audience.is_none_or(|audience| {
-                            audience.contains(&(Server::Lid, wire.user.as_str()))
-                        }) =>
-                {
-                    normalized.push(wire);
+            let Some(wire) = wire else {
+                dropped += 1;
+                continue;
+            };
+            if let Some(audience) = lid_audience.as_deref_mut() {
+                if let Some(covered) = audience.lids.get_mut(wire.user.as_str()) {
+                    *covered |= !wire.is_hosted();
+                } else if !unpinned_phone {
+                    dropped += 1;
+                    continue;
                 }
-                _ => dropped += 1,
             }
+            normalized.push(wire);
+        }
+        if lid_audience.is_some_and(|audience| audience.lids.values().any(|covered| !covered)) {
+            return Err(crate::usync::DeviceSyncErrorKind::UnresolvedGroupAudience.into());
         }
         if dropped > 0 {
             warn!(

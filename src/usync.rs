@@ -1203,6 +1203,8 @@ pub(crate) enum DeviceSyncErrorKind {
     EmptyDeviceListForUser(Jid),
     #[error("conflicting account identities in ADV response")]
     ConflictingAccountIdentitiesInResponse,
+    #[error("cannot resolve devices for every member of the group audience")]
+    UnresolvedGroupAudience,
     #[error("conflicting hosted identities in one device-list response")]
     ConflictingHostedIdentitiesInResponse,
     #[error("owned ordinary device sync worker stopped")]
