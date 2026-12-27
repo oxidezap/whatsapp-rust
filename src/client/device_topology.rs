@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use portable_atomic::AtomicU64;
+use wacore::store::traits::DeviceListRecord;
 use wacore_binary::Jid;
 
 use super::member_index::{ChangedMembers, MemberIndex};
@@ -93,10 +94,37 @@ struct TopologyLog {
 #[derive(Default)]
 struct PendingTopology {
     sender_keys: Option<Arc<crate::sender_key_device_cache::PendingColdState>>,
-    paired_roster: Option<Weak<wacore::store::traits::DeviceListRecord>>,
+    paired_roster: Option<Box<PendingPairedRoster>>,
+}
+
+struct PendingPairedRoster {
+    proposed: Weak<DeviceListRecord>,
+    basis: PairedRosterBasis,
+}
+
+enum PairedRosterBasis {
+    Observed(Box<[DeviceListRecord]>),
+    Replaced,
+}
+
+pub(super) enum PairedRosterPrecedence {
+    DurableFirst,
+    PendingFirst,
+    IgnoreCached,
 }
 
 impl TopologyLog {
+    fn retire_paired_roster_where(&mut self, retire: impl FnOnce(&PendingPairedRoster) -> bool) {
+        if let Some(pending) = &mut self.pending
+            && pending.paired_roster.as_deref().is_some_and(retire)
+        {
+            pending.paired_roster = None;
+            if pending.sender_keys.is_none() {
+                self.pending = None;
+            }
+        }
+    }
+
     fn evict_oldest(&mut self) {
         let oldest = self.entries.pop_front().expect("nonempty topology log");
         self.floor = oldest.generation();
@@ -303,57 +331,88 @@ impl DeviceTopology {
     pub(crate) fn mark_paired_roster_write(
         &self,
         _guard: &DeviceRegistryMutationGuard<'_>,
-        roster: Weak<wacore::store::traits::DeviceListRecord>,
+        proposed: Weak<DeviceListRecord>,
+        basis: Box<[DeviceListRecord]>,
     ) {
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
-        log.pending.get_or_insert_with(Box::default).paired_roster = Some(roster);
+        log.pending.get_or_insert_with(Box::default).paired_roster =
+            Some(Box::new(PendingPairedRoster {
+                proposed,
+                basis: PairedRosterBasis::Observed(basis),
+            }));
     }
 
     pub(crate) fn confirm_paired_roster_write(
         &self,
         _guard: &DeviceRegistryMutationGuard<'_>,
-        roster: &Weak<wacore::store::traits::DeviceListRecord>,
+        roster: &Weak<DeviceListRecord>,
     ) {
-        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(pending) = &mut log.pending
-            && pending
-                .paired_roster
-                .as_ref()
-                .is_some_and(|entry| Weak::ptr_eq(entry, roster))
-        {
-            pending.paired_roster = None;
-            if pending.sender_keys.is_none() {
-                log.pending = None;
-            }
-        }
-    }
-
-    pub(crate) fn paired_roster_write_pending(
-        &self,
-        roster: &Arc<wacore::store::traits::DeviceListRecord>,
-    ) -> bool {
         self.log
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .retire_paired_roster_where(|entry| Weak::ptr_eq(&entry.proposed, roster));
+    }
+
+    pub(super) fn paired_roster_precedence(
+        &self,
+        roster: &Arc<DeviceListRecord>,
+        durable: Option<&[DeviceListRecord]>,
+    ) -> PairedRosterPrecedence {
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = log
             .pending
-            .as_ref()
-            .and_then(|pending| pending.paired_roster.as_ref())
-            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(roster)))
+            .as_mut()
+            .and_then(|pending| pending.paired_roster.as_deref_mut())
+            .filter(|entry| std::ptr::eq(entry.proposed.as_ptr(), Arc::as_ptr(roster)))
+        else {
+            return PairedRosterPrecedence::DurableFirst;
+        };
+
+        let PairedRosterBasis::Observed(basis) = &entry.basis else {
+            return PairedRosterPrecedence::IgnoreCached;
+        };
+        if let Some(durable) = durable
+            && (basis.len() != durable.len()
+                || basis.iter().any(|prior| {
+                    !durable
+                        .iter()
+                        .any(|row| super::device_registry::same_device_record(prior, row))
+                }))
+        {
+            // A different saved row retired this proposal, including writes
+            // that preserve the signed timestamp. Do not revive it on a later read.
+            entry.basis = PairedRosterBasis::Replaced;
+            return PairedRosterPrecedence::IgnoreCached;
+        }
+        PairedRosterPrecedence::PendingFirst
+    }
+
+    fn retire_expired_paired_roster(&self) {
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire_paired_roster_where(|entry| entry.proposed.strong_count() == 0);
     }
 
     fn pending_topology_bytes(&self) -> u64 {
+        use wacore::stats::HeapSize;
+
         let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pending) = &log.pending else {
             return 0;
         };
-        let expired_roster = pending
-            .paired_roster
-            .as_ref()
-            .is_some_and(|entry| entry.strong_count() == 0);
-        (size_of::<PendingTopology>()
-            + usize::from(expired_roster)
-                * (size_of::<wacore::store::traits::DeviceListRecord>() + 2 * size_of::<usize>()))
-            as u64
+        let paired_bytes = pending.paired_roster.as_deref().map_or(0, |entry| {
+            let basis_bytes = match &entry.basis {
+                PairedRosterBasis::Observed(basis) => {
+                    size_of_val(&**basis) + basis.iter().map(HeapSize::heap_bytes).sum::<usize>()
+                }
+                PairedRosterBasis::Replaced => 0,
+            };
+            let expired_allocation = usize::from(entry.proposed.strong_count() == 0)
+                * (size_of::<DeviceListRecord>() + 2 * size_of::<usize>());
+            size_of::<PendingPairedRoster>() + basis_bytes + expired_allocation
+        });
+        (size_of::<PendingTopology>() + paired_bytes) as u64
     }
 
     /// Share one mutex across holders and queued acquisitions, retaining
@@ -878,6 +937,7 @@ impl DeviceRegistryCache {
     /// [`Client::run_cache_maintenance`]: crate::client::Client::run_cache_maintenance
     pub(crate) async fn run_pending_tasks(&self) {
         self.cache.run_pending_tasks().await;
+        self.topology.retire_expired_paired_roster();
     }
 
     /// Test-only clone of the backing custom store.

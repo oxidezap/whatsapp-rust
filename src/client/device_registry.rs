@@ -1,6 +1,6 @@
 //! Device registry cache: LID-first storage, bidirectional lookup.
 use super::Client;
-use super::device_topology::DeviceRegistryMutationGuard;
+use super::device_topology::{DeviceRegistryMutationGuard, PairedRosterPrecedence};
 use super::member_index::MemberIndex;
 use log::{debug, info, warn};
 use portable_atomic::AtomicU64;
@@ -1089,8 +1089,16 @@ impl Client {
         Result<(), wacore::store::error::StoreError>,
     ) {
         let keys: Vec<_> = lookup.all_keys().collect();
+        let custom = self.device_registry_cache.is_custom();
+        // Local cache and durable publication evidence belong to the same
+        // read. Host cache callbacks still run outside the registry guard.
+        let local_guard = if publication.is_none() && !custom {
+            Some(self.device_topology.lock_registry().await)
+        } else {
+            None
+        };
         let mut cached = Vec::new();
-        if publication.is_none() || !self.device_registry_cache.is_custom() {
+        if publication.is_none() || !custom {
             for &key in &keys {
                 if let Some(record) = self.device_registry_cache.get(key).await {
                     cached.push(record);
@@ -1098,25 +1106,24 @@ impl Client {
             }
         }
         let backend = self.persistence_manager.backend();
-        let durable = match publication {
-            Some(_) => backend.get_devices_batch(&keys).await,
-            None => {
-                let _guard = self.device_topology.lock_registry().await;
-                backend.get_devices_batch(&keys).await
-            }
+        let durable = if publication.is_some() || local_guard.is_some() {
+            backend.get_devices_batch(&keys).await
+        } else {
+            let _guard = self.device_topology.lock_registry().await;
+            backend.get_devices_batch(&keys).await
         };
         let stored = durable.as_deref().unwrap_or_default();
         let ordered = keys.into_iter().flat_map(|key| {
-            let durable = stored.iter().find(|row| row.user.as_ref() == key);
+            let saved = stored.iter().find(|row| row.user.as_ref() == key);
             let cached = cached.iter().find(|row| row.user.as_ref() == key);
-            // A same-key tie belongs to storage unless the visible row
-            // is a local publication whose durable write has not settled.
-            let rows = if cached
-                .is_some_and(|row| self.device_topology.paired_roster_write_pending(row))
-            {
-                [cached.map(Arc::as_ref), durable]
-            } else {
-                [durable, cached.map(Arc::as_ref)]
+            let precedence = cached.map_or(PairedRosterPrecedence::DurableFirst, |row| {
+                self.device_topology
+                    .paired_roster_precedence(row, durable.as_deref().ok())
+            });
+            let rows = match precedence {
+                PairedRosterPrecedence::DurableFirst => [saved, cached.map(Arc::as_ref)],
+                PairedRosterPrecedence::PendingFirst => [cached.map(Arc::as_ref), saved],
+                PairedRosterPrecedence::IgnoreCached => [saved, None],
             };
             rows.into_iter().flatten().filter(move |record| {
                 matches!(read_kind, PairedRosterRead::AllRecords) || !record.devices.is_empty()
@@ -1661,10 +1668,20 @@ impl Client {
             .await?;
         // Preserve cache-first publication while surfacing a failed cache
         // write for durable reconciliation.
+        let paired_basis = if !self.device_registry_cache.is_custom()
+            && self.registry_lookup_is_paired(&resolved.lookup)
+        {
+            let keys: Vec<_> = resolved.lookup.all_keys().collect();
+            self.persistence_manager
+                .backend_ref()
+                .get_devices_batch(&keys)
+                .await
+                .ok()
+        } else {
+            None
+        };
         let cached = Arc::new(record.clone());
-        let paired_write = (!self.device_registry_cache.is_custom()
-            && self.registry_lookup_is_paired(&resolved.lookup))
-        .then(|| Arc::downgrade(&cached));
+        let paired_write = paired_basis.as_ref().map(|_| Arc::downgrade(&cached));
         let cache_result = self
             .device_registry_cache
             .try_insert(
@@ -1678,10 +1695,13 @@ impl Client {
             )
             .await;
         if cache_result.is_ok()
-            && let Some(roster) = &paired_write
+            && let Some((roster, basis)) = paired_write.as_ref().zip(paired_basis)
         {
-            self.device_topology
-                .mark_paired_roster_write(guard, roster.clone());
+            self.device_topology.mark_paired_roster_write(
+                guard,
+                roster.clone(),
+                basis.into_boxed_slice(),
+            );
         }
         let write_result = self
             .persist_guarded_write_backend(

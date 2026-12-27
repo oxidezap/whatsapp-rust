@@ -499,6 +499,7 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
     let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let storage = Arc::clone(&backend.backend);
     let failing = Arc::new(AtomicBool::new(false));
     backend.fail_before_method = Some(("update_device_list", failing.clone()));
     let (client, _) =
@@ -512,13 +513,19 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     ] {
         client.persistence_manager.process_command(command).await;
     }
+    let idle_bytes = client.device_registry_cache.memory_stats().await.bytes;
     client
         .update_device_list(DeviceListRecord {
             user: lid.user.as_str().into(),
-            devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, None)].into(),
-            timestamp: wacore::time::now_secs(),
-            phash: None,
-            raw_id: None,
+            devices: [
+                DeviceInfo::new(0, None),
+                DeviceInfo::new(7, Some(7)),
+                DeviceInfo::new(8, Some(8)),
+            ]
+            .into(),
+            timestamp: 100,
+            phash: Some(crate::usync::mark_signed_phash(None)),
+            raw_id: Some(1),
         })
         .await
         .unwrap();
@@ -534,5 +541,27 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
         .unwrap();
     assert!(stored.devices.iter().any(|device| device.device_id() == 8));
     let visible = client.get_devices_from_registry(&phone).await.unwrap();
+    assert_eq!(device_ids_of(&visible, &phone.user), [0, 7]);
+
+    let mut replacement = stored;
+    replacement.edit_devices(|devices| devices.retain(|device| device.device_id() == 0));
+    storage.update_device_list(replacement).await.unwrap();
+    let visible = client.get_devices_from_registry(&phone).await.unwrap();
     assert_eq!(device_ids_of(&visible, &phone.user), [0]);
+
+    let guard = client.device_topology.lock_registry().await;
+    client
+        .device_registry_cache
+        .invalidate(&guard, &lid.user)
+        .await;
+    client
+        .device_registry_cache
+        .invalidate(&guard, &phone.user)
+        .await;
+    drop(guard);
+    client.device_registry_cache.run_pending_tasks().await;
+    assert_eq!(
+        client.device_registry_cache.memory_stats().await.bytes,
+        idle_bytes
+    );
 }
