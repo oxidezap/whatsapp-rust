@@ -1,4 +1,5 @@
 use wacore::time::Timestamp;
+use whatsapp_rust::types::events::AppStateSyncOrigin;
 use whatsapp_rust::types::events::{
     LabelAssociationUpdate, LabelEditUpdate, MessageLabelAssociationUpdate,
 };
@@ -10,14 +11,14 @@ fn existing_label_builders_keep_the_optional_timestamp_unset() {
         .label_id("5".into())
         .timestamp(timestamp)
         .action(Box::default())
-        .from_full_sync(false)
+        .sync_origin(AppStateSyncOrigin::Incremental)
         .build();
     let association = LabelAssociationUpdate::builder()
         .label_id("5".into())
         .chat_jid("12025550111@s.whatsapp.net".parse().unwrap())
         .timestamp(timestamp)
         .action(Box::default())
-        .from_full_sync(false)
+        .sync_origin(AppStateSyncOrigin::Incremental)
         .build();
     let message = MessageLabelAssociationUpdate::builder()
         .label_id("5".into())
@@ -25,7 +26,7 @@ fn existing_label_builders_keep_the_optional_timestamp_unset() {
         .message_id("MSGID".into())
         .timestamp(timestamp)
         .action(Box::default())
-        .from_full_sync(false)
+        .sync_origin(AppStateSyncOrigin::Incremental)
         .build();
     assert_eq!(edit.action_timestamp, None);
     assert_eq!(association.action_timestamp, None);
@@ -49,7 +50,7 @@ fn label_builders_accept_carried_and_optional_timestamps() {
             .timestamp(timestamp)
             .action_timestamp(timestamp)
             .action(Box::default())
-            .from_full_sync(true)
+            .sync_origin(AppStateSyncOrigin::FullSync)
             .build();
         let association = LabelAssociationUpdate::builder()
             .label_id("5".into())
@@ -57,7 +58,7 @@ fn label_builders_accept_carried_and_optional_timestamps() {
             .timestamp(timestamp)
             .maybe_action_timestamp(Some(timestamp))
             .action(Box::default())
-            .from_full_sync(true)
+            .sync_origin(AppStateSyncOrigin::FullSync)
             .build();
         let message = MessageLabelAssociationUpdate::builder()
             .label_id("5".into())
@@ -66,7 +67,7 @@ fn label_builders_accept_carried_and_optional_timestamps() {
             .timestamp(timestamp)
             .maybe_action_timestamp(Some(timestamp))
             .action(Box::default())
-            .from_full_sync(true)
+            .sync_origin(AppStateSyncOrigin::FullSync)
             .build();
         assert_eq!(edit.action_timestamp, Some(timestamp));
         assert_eq!(association.action_timestamp, Some(timestamp));

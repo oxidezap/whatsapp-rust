@@ -46,12 +46,13 @@ use flate2::write::ZlibEncoder;
 use wacore::iq::groups::BatchGroupMetadataResult as RawBatchResult;
 use wacore::iq::groups::BatchGroupOverviewResult as RawOverviewBatchResult;
 pub use wacore::iq::groups::{
-    GroupAppealStatus, GroupCreateOptions, GroupDescription, GroupEphemeralSettings,
-    GroupJoinError, GroupMessageReporter, GroupParticipantDetails, GroupParticipantOptions,
-    GroupPictureEntry, GroupProfilePicture, GroupProfilePictureOutcome, GroupSubject,
-    GrowthLockInfo, InviteInfoError, JoinGroupResult, MemberAddMode, MemberLinkMode,
-    MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, ParticipantChangeResponse,
-    ParticipantType, PictureType, ReportedGroupMessage, ReportedGroupMessages,
+    CommunityCreateSettings, GroupAppealStatus, GroupCreateOptions, GroupCreationKind,
+    GroupDescription, GroupEphemeralSettings, GroupJoinError, GroupMessageReporter,
+    GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
+    GroupProfilePictureOutcome, GroupSubject, GrowthLockInfo, InviteInfoError, JoinGroupResult,
+    MemberAddMode, MemberLinkMode, MemberShareHistoryMode, MembershipApprovalMode,
+    MembershipRequest, ParticipantChangeResponse, ParticipantType, PictureType,
+    ReportedGroupMessage, ReportedGroupMessages,
 };
 
 /// Error returned by group operations (metadata queries, participant and
@@ -1359,7 +1360,7 @@ impl GroupParticipant {
     }
 
     pub fn is_super_admin(&self) -> bool {
-        self.participant_type == ParticipantType::SuperAdmin
+        self.participant_type.is_super_admin()
     }
 }
 
@@ -6996,8 +6997,7 @@ impl<'a> Groups<'a> {
     async fn group_history_metadata_and_props(
         &self,
         jid: &Jid,
-        require_has_group_history: bool,
-        allow_non_admin_in_announcement: bool,
+        gate: super::group_history::HistoryShareGate,
     ) -> Result<
         (
             GroupMetadata,
@@ -7020,7 +7020,8 @@ impl<'a> Groups<'a> {
         if metadata.has_capi || metadata.is_parent_group {
             return Err(GroupHistorySkipReason::UnsupportedGroup);
         }
-        if require_has_group_history && !metadata.has_group_history {
+        if gate == super::group_history::HistoryShareGate::DirectAdd && !metadata.has_group_history
+        {
             return Err(GroupHistorySkipReason::SharingDisabled);
         }
 
@@ -7038,19 +7039,28 @@ impl<'a> Groups<'a> {
         let Some(own_participant) = own_participant else {
             return Err(GroupHistorySkipReason::SenderNotAuthorized);
         };
-        let can_share = if allow_non_admin_in_announcement {
-            can_current_user_share_history(
-                own_participant.is_admin(),
-                own_participant.is_super_admin(),
+        let can_share = match gate {
+            super::group_history::HistoryShareGate::DirectAdd => can_current_user_share_history(
+                own_participant.participant_type,
                 metadata.member_share_history_mode,
-            )
-        } else {
-            can_current_user_share_post_join_history(
-                own_participant.is_admin(),
-                own_participant.is_super_admin(),
-                metadata.is_default_sub_group,
-                metadata.member_share_history_mode,
-            )
+            ),
+            super::group_history::HistoryShareGate::PostJoin => {
+                // Same flag precedence as hierarchy normalization, without
+                // requiring a linked parent: the announcement rule keys off
+                // the default-subgroup marker itself.
+                let subgroup = if metadata.is_default_sub_group {
+                    SubgroupKind::Announcement
+                } else if metadata.is_general_chat {
+                    SubgroupKind::General
+                } else {
+                    SubgroupKind::Regular
+                };
+                can_current_user_share_post_join_history(
+                    own_participant.participant_type,
+                    subgroup,
+                    metadata.member_share_history_mode,
+                )
+            }
         };
         if !can_share {
             return Err(GroupHistorySkipReason::SenderNotAuthorized);
@@ -7073,7 +7083,10 @@ impl<'a> Groups<'a> {
         jid: &Jid,
     ) -> Result<(GroupMetadata, GroupHistoryLimits), GroupHistorySkipReason> {
         let (metadata, account_props, group_props) = self
-            .group_history_metadata_and_props(jid, true, true)
+            .group_history_metadata_and_props(
+                jid,
+                super::group_history::HistoryShareGate::DirectAdd,
+            )
             .await?;
         let limits = resolve_group_history_limits(&account_props, &group_props)
             .map_err(group_history_policy_skip_reason)?;
@@ -7085,7 +7098,7 @@ impl<'a> Groups<'a> {
         jid: &Jid,
     ) -> Result<(GroupMetadata, GroupHistoryPostJoinLimits), GroupHistorySkipReason> {
         let (metadata, account_props, group_props) = self
-            .group_history_metadata_and_props(jid, false, false)
+            .group_history_metadata_and_props(jid, super::group_history::HistoryShareGate::PostJoin)
             .await?;
         let limits = resolve_group_history_post_join_limits(&account_props, &group_props)
             .map_err(group_history_policy_skip_reason)?;
@@ -7100,10 +7113,16 @@ impl<'a> Groups<'a> {
     ) -> wacore::runtime::BoxFuture<'s, Result<GroupHistorySendContext, GroupHistorySkipReason>>
     {
         Box::pin(async move {
-            let direct = matches!(kind, GroupHistoryShareKind::DirectAdd);
-            let (metadata, account_props, group_props) = self
-                .group_history_metadata_and_props(jid, direct, direct)
-                .await?;
+            let gate = match kind {
+                GroupHistoryShareKind::DirectAdd => {
+                    super::group_history::HistoryShareGate::DirectAdd
+                }
+                GroupHistoryShareKind::PostJoin { .. } => {
+                    super::group_history::HistoryShareGate::PostJoin
+                }
+            };
+            let (metadata, account_props, group_props) =
+                self.group_history_metadata_and_props(jid, gate).await?;
             let (limits, post_join_window) = match kind {
                 GroupHistoryShareKind::DirectAdd => (
                     resolve_group_history_limits(&account_props, &group_props)
@@ -20407,7 +20426,7 @@ mod tests {
         ab_cache.begin_generation(1).await;
         ab_cache
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (
                         abprops::web::GROUP_HISTORY_SEND_AFTER_JOIN.code,

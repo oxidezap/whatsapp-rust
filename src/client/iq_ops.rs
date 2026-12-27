@@ -143,7 +143,7 @@ impl Client {
             .apply_props_for_generation(
                 generation,
                 interest_revision,
-                response.delta_update,
+                wacore::store::ab_props::PropsUpdate::from_delta_update(response.delta_update),
                 response.experiment_props.into_iter(),
             )
             .await

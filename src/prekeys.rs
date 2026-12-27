@@ -17,7 +17,7 @@ use wacore::iq::prekeys::{
 use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle, PublicKey};
 use wacore::libsignal::store::record_helpers::encode_pre_key_record_to;
 use wacore::store::commands::DeviceCommand;
-use wacore::store::traits::PackedPreKeys;
+use wacore::store::traits::{PackedPreKeys, PreKeyUploadState};
 use wacore_binary::Jid;
 
 pub use wacore::prekeys::PreKeyUtils;
@@ -2742,7 +2742,9 @@ impl Client {
         let key_pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         let mut encoded_record = Vec::new();
         encode_pre_key_record_to(id, &key_pair, &mut encoded_record);
-        backend.store_prekey(id, &encoded_record, false).await?;
+        backend
+            .store_prekey(id, &encoded_record, PreKeyUploadState::Pending)
+            .await?;
         self.persistence_manager
             .process_command(DeviceCommand::SetPreKeyWatermarks {
                 next_pre_key_id: id.saturating_add(1),
@@ -2938,7 +2940,9 @@ impl Client {
             // pkmsg traffic immediately after accepting the upload.
             // Propagate errors — uploading a key we can't store locally would cause
             // decryption failures when the server hands it out.
-            backend.store_packed_prekeys(encoded_batch, false).await?;
+            backend
+                .store_packed_prekeys(encoded_batch, PreKeyUploadState::Pending)
+                .await?;
             fresh_pre_keys = generated;
         }
 
@@ -3432,13 +3436,13 @@ async fn pq_digest_prekey_records(
     async fn kyber(
         backend: &dyn wacore::store::traits::Backend,
         id: u32,
-        last_resort: bool,
+        kind: wacore::store::traits::KyberKeyKind,
     ) -> Result<KyberPreKeyRecord, PrekeyDigestError> {
         let row = backend
             .load_kyber_prekey(id)
             .await
             .map_err(|_| PrekeyDigestError::Storage(id))?
-            .filter(|row| row.last_resort == last_resort)
+            .filter(|row| row.kind == kind)
             .ok_or(PrekeyDigestError::Missing(id))?;
         KyberPreKeyRecord::deserialize(&row.record).map_err(|_| PrekeyDigestError::Invalid(id))
     }
@@ -3452,12 +3456,17 @@ async fn pq_digest_prekey_records(
         classic.push(record.slice_ref(public));
     }
     let last_resort = match response.pq_last_resort_id {
-        Some(id) => Some(kyber(backend, id, true).await?),
+        Some(id) => {
+            Some(kyber(backend, id, wacore::store::traits::KyberKeyKind::LastResort).await?)
+        }
         None => None,
     };
     let mut one_time = Vec::with_capacity(response.pq_prekey_ids.len());
     for &id in &response.pq_prekey_ids {
-        one_time.push((id, kyber(backend, id, false).await?));
+        one_time.push((
+            id,
+            kyber(backend, id, wacore::store::traits::KyberKeyKind::OneTime).await?,
+        ));
     }
     one_time.sort_unstable_by_key(|(id, _)| *id);
 
@@ -3524,7 +3533,9 @@ mod digest_record_tests {
     use bytes::Bytes;
     use wacore::libsignal::protocol::{IdentityKeyPair, KyberPreKeyRecord, Timestamp};
     use wacore::store::InMemoryBackend;
-    use wacore::store::traits::{KyberPreKeyRow, SignalStore as _};
+    use wacore::store::traits::{
+        KyberKeyKind, KyberPreKeyRow, PreKeyUploadState, SignalStore as _,
+    };
 
     fn kyber(identity: &IdentityKeyPair, id: u32, last_resort: bool) -> KyberPreKeyRecord {
         KyberPreKeyRecord::generate(
@@ -3553,8 +3564,8 @@ mod digest_record_tests {
             .map(|record| KyberPreKeyRow {
                 id: record.id().into(),
                 record: record.serialize().into(),
-                last_resort: record.is_last_resort(),
-                uploaded: true,
+                kind: KyberKeyKind::from_last_resort(record.is_last_resort()),
+                upload_state: PreKeyUploadState::Uploaded,
                 created_at_ms: 1,
             })
             .collect();
@@ -4494,7 +4505,11 @@ mod window_tests {
             let kp = KeyPair::generate(&mut rng);
             publics.insert(id, kp.public_key);
             backend(&client)
-                .store_prekey(id, &new_pre_key_record(id, &kp).encode_to_vec(), false)
+                .store_prekey(
+                    id,
+                    &new_pre_key_record(id, &kp).encode_to_vec(),
+                    wacore::store::traits::PreKeyUploadState::Pending,
+                )
                 .await
                 .expect("store");
         }

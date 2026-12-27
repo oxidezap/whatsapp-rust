@@ -120,6 +120,36 @@ impl MediaConnHost {
     }
 }
 
+/// Which transfers a media host serves, from its `<upload>`/`<download>`
+/// children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MediaHostCapabilities {
+    Neither,
+    UploadOnly,
+    DownloadOnly,
+    UploadAndDownload,
+}
+
+impl MediaHostCapabilities {
+    pub fn allows_upload(self) -> bool {
+        matches!(self, Self::UploadOnly | Self::UploadAndDownload)
+    }
+
+    pub fn allows_download(self) -> bool {
+        matches!(self, Self::DownloadOnly | Self::UploadAndDownload)
+    }
+
+    fn from_children(upload: bool, download: bool) -> Self {
+        match (upload, download) {
+            (true, true) => Self::UploadAndDownload,
+            (true, false) => Self::UploadOnly,
+            (false, true) => Self::DownloadOnly,
+            (false, false) => Self::Neither,
+        }
+    }
+}
+
 /// Extended media connection host with all attributes (for server-side responses).
 #[derive(Debug, Clone)]
 pub struct MediaConnHostExtended {
@@ -130,8 +160,7 @@ pub struct MediaConnHostExtended {
     pub ip6: Option<String>,
     pub fallback_ip4: Option<String>,
     pub fallback_ip6: Option<String>,
-    pub upload: bool,
-    pub download: bool,
+    pub capabilities: MediaHostCapabilities,
     pub download_categories: Vec<String>,
     pub download_buckets: Vec<String>,
 }
@@ -147,8 +176,7 @@ impl MediaConnHostExtended {
             ip6: None,
             fallback_ip4: None,
             fallback_ip6: None,
-            upload: false,
-            download: false,
+            capabilities: MediaHostCapabilities::Neither,
             download_categories: Vec::new(),
             download_buckets: Vec::new(),
         }
@@ -171,8 +199,7 @@ impl MediaConnHostExtended {
             fallback_ip6: Some(ip6.clone()),
             ip4: Some(ip4),
             ip6: Some(ip6),
-            upload: true,
-            download: true,
+            capabilities: MediaHostCapabilities::UploadAndDownload,
             download_categories,
             download_buckets,
         }
@@ -210,11 +237,11 @@ impl ProtocolNode for MediaConnHostExtended {
         // Build children nodes if upload/download are enabled
         let mut children = Vec::new();
 
-        if self.upload {
+        if self.capabilities.allows_upload() {
             children.push(NodeBuilder::new("upload").build());
         }
 
-        if self.download {
+        if self.capabilities.allows_download() {
             // Build download categories
             let download_cat_nodes: Vec<Node> = self
                 .download_categories
@@ -283,8 +310,10 @@ impl ProtocolNode for MediaConnHostExtended {
             fallback_ip6: attrs
                 .optional_string("fallback_ip6")
                 .map(|s| s.into_owned()),
-            upload: node.get_optional_child("upload").is_some(),
-            download: node.get_optional_child("download").is_some(),
+            capabilities: MediaHostCapabilities::from_children(
+                node.get_optional_child("upload").is_some(),
+                node.get_optional_child("download").is_some(),
+            ),
             download_categories: node
                 .get_optional_child("download")
                 .and_then(|d| d.children())
@@ -554,8 +583,10 @@ mod tests {
         let parsed = MediaConnHostExtended::try_from_node(&node).unwrap();
         assert_eq!(parsed.hostname, host.hostname);
         assert_eq!(parsed.host_type, HostType::Primary);
-        assert!(parsed.upload);
-        assert!(parsed.download);
+        assert_eq!(
+            parsed.capabilities,
+            MediaHostCapabilities::UploadAndDownload
+        );
         assert_eq!(parsed.download_categories.len(), 2);
         assert_eq!(parsed.download_buckets.len(), 1);
     }

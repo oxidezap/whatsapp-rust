@@ -8,9 +8,10 @@ pub mod bench_retry;
 #[cfg(feature = "bench-harness")]
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
-    AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncPlan, BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight,
-    SyncScope, SyncSettles, fingerprint_id, global_iq_outcome, redact_jid,
+    AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncMode,
+    BatchedSyncOutcome, BatchedSyncPlan, BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome,
+    RebuildSkipPolicy, SyncHolderWait, SyncInFlight, SyncScope, SyncSettles, fingerprint_id,
+    global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{
@@ -1533,6 +1534,21 @@ pub enum ConnectError {
     /// The noise handshake failed after the transport was up.
     #[error("{0}")]
     Handshake(#[from] handshake::HandshakeError),
+}
+
+/// Whether work was spawned from inside an inbound durability hook. The
+/// detached worker loses the hook's poll-scoped marker, so the context is
+/// captured at spawn and carried explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookContext {
+    OutsideHook,
+    InHook,
+}
+
+impl HookContext {
+    pub(crate) fn is_in_hook(self) -> bool {
+        self == Self::InHook
+    }
 }
 
 /// Failures of the background Signal maintenance surface: signed pre-key

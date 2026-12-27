@@ -83,7 +83,7 @@ async fn self_sync_recipient_pair_warms_then_persists_without_inferring_missing_
     client
         .ab_props()
         .apply_props(
-            false,
+            wacore::store::ab_props::PropsUpdate::Full,
             [
                 (
                     wacore::iq::abprops::web::USERNAME_CONTACT_DISPLAY.code,
@@ -649,7 +649,7 @@ async fn group_status_skmsg_reaches_application_with_status_context_and_receipt(
     client
         .ab_props()
         .apply_props(
-            false,
+            wacore::store::ab_props::PropsUpdate::Full,
             [(STATUS_INFRA_1_1_SESSION_SPLIT.code, "3".into())].into_iter(),
         )
         .await;
@@ -849,7 +849,10 @@ async fn status_processing_failure_respects_envelope_nack_guard() {
         let (client, transport) = capturing_client("status_nack_guard").await;
         client
             .ab_props()
-            .apply_props(false, std::iter::empty())
+            .apply_props(
+                wacore::store::ab_props::PropsUpdate::Full,
+                std::iter::empty(),
+            )
             .await;
         let mut enc = NodeBuilder::new("enc")
             .attr("type", "msg")
@@ -1030,7 +1033,10 @@ async fn cold_status_reaction_fetches_props_before_selecting_a_session() {
             // this is known-default state, unlike an uninitialized catalog.
             client
                 .ab_props()
-                .apply_props(false, std::iter::empty())
+                .apply_props(
+                    wacore::store::ab_props::PropsUpdate::Full,
+                    std::iter::empty(),
+                )
                 .await;
         }
         let group: Jid = "120363000000000001@g.us".parse().unwrap();
@@ -1297,7 +1303,10 @@ async fn check_classic_status_fanout(shape: &str) {
     let (client, transport) = capturing_client("classic_status_fanout").await;
     client
         .ab_props()
-        .apply_props(false, std::iter::empty())
+        .apply_props(
+            wacore::store::ab_props::PropsUpdate::Full,
+            std::iter::empty(),
+        )
         .await;
     let (handler, events) = wacore::types::events::ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
@@ -1791,7 +1800,10 @@ async fn check_status_mixed_group_payloads_commit(
             let useful = if session_sibling {
                 client
                     .ab_props()
-                    .apply_props(false, std::iter::empty())
+                    .apply_props(
+                        wacore::store::ab_props::PropsUpdate::Full,
+                        std::iter::empty(),
+                    )
                     .await;
                 let (bundle, receiver) = bobs_prekey_bundle(&client).await;
                 let address = receiver.to_protocol_address();
@@ -2143,7 +2155,10 @@ async fn status_skdm_session_does_not_respond_before_group_recovery() {
                 }
                 client
                     .ab_props()
-                    .apply_props(false, std::iter::empty())
+                    .apply_props(
+                        wacore::store::ab_props::PropsUpdate::Full,
+                        std::iter::empty(),
+                    )
                     .await;
                 let (bundle, receiver) = bobs_prekey_bundle(&client).await;
                 let address = receiver.to_protocol_address();
@@ -2778,7 +2793,10 @@ async fn direct_status_keeps_session_content_durable_before_rejecting_skmsg_cont
         .unwrap();
     client
         .ab_props()
-        .apply_props(false, std::iter::empty())
+        .apply_props(
+            wacore::store::ab_props::PropsUpdate::Full,
+            std::iter::empty(),
+        )
         .await;
     client.enter_drain_mode_for_tests();
     let mut peer = AlicePeer::new("15550000042@s.whatsapp.net").await;
@@ -3000,7 +3018,7 @@ async fn scoped_status_ratchet_survives_pn_to_lid_discovery() {
     client
         .ab_props()
         .apply_props(
-            false,
+            wacore::store::ab_props::PropsUpdate::Full,
             [(STATUS_INFRA_1_1_SESSION_SPLIT.code, "3".into())].into_iter(),
         )
         .await;
@@ -3153,7 +3171,7 @@ async fn status_session_pkmsg_decrypt_uses_only_selected_namespace() {
             client
                 .ab_props()
                 .apply_props(
-                    false,
+                    wacore::store::ab_props::PropsUpdate::Full,
                     [(
                         STATUS_INFRA_1_1_SESSION_SPLIT.code,
                         state.to_string().into(),
@@ -3276,7 +3294,7 @@ async fn status_session_pkmsg_decrypt_uses_only_selected_namespace() {
                     client
                         .ab_props()
                         .apply_props(
-                            false,
+                            wacore::store::ab_props::PropsUpdate::Full,
                             [(STATUS_INFRA_1_1_SESSION_SPLIT.code, "0".into())].into_iter(),
                         )
                         .await;
@@ -3302,7 +3320,7 @@ async fn status_session_pkmsg_decrypt_uses_only_selected_namespace() {
                 client
                     .ab_props()
                     .apply_props(
-                        false,
+                        wacore::store::ab_props::PropsUpdate::Full,
                         [(
                             STATUS_INFRA_1_1_SESSION_SPLIT.code,
                             state.to_string().into(),
@@ -11446,8 +11464,8 @@ async fn pq_anchor_store_failure_defers_the_receive_without_a_nack() {
         .store_kyber_prekeys(&[wacore::store::traits::KyberPreKeyRow {
             id: kyber.id().into(),
             record: kyber.serialize().into(),
-            last_resort: false,
-            uploaded: true,
+            kind: wacore::store::traits::KyberKeyKind::OneTime,
+            upload_state: wacore::store::traits::PreKeyUploadState::Uploaded,
             created_at_ms: 1,
         }])
         .await
@@ -12450,7 +12468,10 @@ async fn check_status_skdm_only_session_receipt(expired_sibling: bool) {
     let (client, transport) = capturing_client("status_skdm_only_ack").await;
     client
         .ab_props()
-        .apply_props(false, std::iter::empty())
+        .apply_props(
+            wacore::store::ab_props::PropsUpdate::Full,
+            std::iter::empty(),
+        )
         .await;
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
@@ -13182,7 +13203,7 @@ async fn enable_receipt_mode_props(client: &Arc<Client>, only: Option<u32>) {
     client
         .ab_props()
         .apply_props(
-            false,
+            wacore::store::ab_props::PropsUpdate::Full,
             props
                 .iter()
                 .filter(|prop| only.is_none_or(|code| code == prop.code))
@@ -20099,7 +20120,7 @@ async fn non_broadcast_status_failures_are_processed_and_nacked() {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(
                     STATUS_E2EE_RECV_OVER_STATUS_STANZA.code,
                     if flag { "1" } else { "0" }.into(),
