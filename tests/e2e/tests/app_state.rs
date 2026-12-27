@@ -351,40 +351,51 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
             .attr("to", requester_lid.to_string()),
     );
     let updated_name = e2e_tests::unique_push_name("key_recovery_update");
-    assert!(matches!(
-        client_b
-            .client
-            .profile()
-            .set_push_name(&updated_name)
-            .await?,
-        whatsapp_rust::PushNameOutcome::Synced
-    ));
+    let outcome = client_b
+        .client
+        .profile()
+        .set_push_name(&updated_name)
+        .await?;
+    assert!(
+        matches!(outcome, whatsapp_rust::PushNameOutcome::Synced),
+        "the push-name patch must commit: {outcome:?}"
+    );
 
     tokio::time::timeout(tokio::time::Duration::from_secs(10), primary_request)
         .await
         .map_err(|_| anyhow::anyhow!("missing-key recovery did not request the primary"))?
         .map_err(|_| anyhow::anyhow!("primary request waiter was canceled"))?;
-    tokio::time::timeout(tokio::time::Duration::from_secs(10), sibling_request)
-        .await
-        .map_err(|_| anyhow::anyhow!("missing-key recovery did not request the sibling"))?
-        .map_err(|_| anyhow::anyhow!("sibling request waiter was canceled"))?;
-    let sibling_share = tokio::time::timeout(tokio::time::Duration::from_secs(10), sibling_share)
-        .await
-        .map_err(|_| anyhow::anyhow!("the sibling did not return an app-state key share"))?
-        .map_err(|_| anyhow::anyhow!("sibling key-share waiter was canceled"))?;
-    let share_target = sibling_share
-        .attrs()
-        .optional_jid("to")
-        .ok_or_else(|| anyhow::anyhow!("sibling key share had no target"))?;
-    assert_eq!(
-        share_target, requester_lid,
-        "the key share must return only to the requesting device"
-    );
+    {
+        let sibling_exchange = async {
+            sibling_request
+                .await
+                .map_err(|_| anyhow::anyhow!("sibling request waiter was canceled"))?;
+            let share = sibling_share
+                .await
+                .map_err(|_| anyhow::anyhow!("sibling key-share waiter was canceled"))?;
+            assert_eq!(
+                share.attrs().optional_jid("to"),
+                Some(requester_lid),
+                "the key share must return only to the requesting device"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let key_ready = client_a.wait_for_sync_key(&key_id, 10);
+        tokio::pin!(key_ready);
+        // A key committed by one peer can cancel the remaining fan-out.
+        tokio::select! {
+            biased;
+            result = sibling_exchange => {
+                result?;
+                key_ready.await?;
+            }
+            result = &mut key_ready => result?,
+        }
+    }
     assert!(
         client_a.client.signal().validate_session(&primary).await?,
         "missing-key recovery must establish the primary session"
     );
-    client_a.wait_for_sync_key(&key_id, 10).await?;
     client_a
         .wait_for_event(10, |event| {
             matches!(event, Event::SelfPushNameUpdated(update) if update.new_name == updated_name)
