@@ -458,7 +458,7 @@ async fn newsletter_reference_operations_reach_transport_with_distinct_ids() {
         .unwrap();
     let vote_id = client
         .newsletter()
-        .send_poll_vote(&target, &[[7; 32]])
+        .send_poll_vote(&target, &[crate::PollOptionHash::from_bytes([7; 32])])
         .await
         .unwrap();
     client

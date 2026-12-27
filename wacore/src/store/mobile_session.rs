@@ -1,5 +1,9 @@
 //! Persistent role binding, retained even when mobile support is disabled.
 use super::error::{Result, StoreError};
+use crate::types::byte_roles::{
+    AdvSecretKey, CompanionInstallationId, EnvironmentHash, MobileIdentityHash, MobilePrimaryState,
+    MobileRegistrationCheckpoint, MobileRegistrationContext, SignedPreKeySignature,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,18 +28,18 @@ pub enum StoredMobileRole {
 #[non_exhaustive]
 pub struct MobileSessionBinding {
     pub schema_version: u32,
-    pub environment_hash: [u8; 32],
-    pub identity_hash: [u8; 32],
+    pub environment_hash: EnvironmentHash,
+    pub identity_hash: MobileIdentityHash,
     pub platform: StoredMobilePlatform,
     pub role: StoredMobileRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_installation: Option<[u8; 32]>,
+    pub companion_installation: Option<CompanionInstallationId>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub companion_bootstrap_complete: bool,
-    pub registration_context: Vec<u8>,
-    pub registration_checkpoint: Option<Vec<u8>>,
+    pub registration_context: MobileRegistrationContext,
+    pub registration_checkpoint: Option<MobileRegistrationCheckpoint>,
     #[serde(default)]
-    pub primary_state: Option<Vec<u8>>,
+    pub primary_state: Option<MobilePrimaryState>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -46,12 +50,12 @@ fn is_false(value: &bool) -> bool {
 #[serde(deny_unknown_fields)]
 struct BindingWire {
     schema_version: u32,
-    environment_hash: [u8; 32],
-    identity_hash: [u8; 32],
+    environment_hash: EnvironmentHash,
+    identity_hash: MobileIdentityHash,
     platform: StoredMobilePlatform,
     role: StoredMobileRole,
     #[serde(default)]
-    companion_installation: Option<[u8; 32]>,
+    companion_installation: Option<CompanionInstallationId>,
     #[serde(default)]
     companion_bootstrap_complete: bool,
     #[serde(deserialize_with = "deserialize_secret_bytes")]
@@ -160,10 +164,10 @@ where
 }
 impl MobileSessionBinding {
     pub fn companion(
-        environment_hash: [u8; 32],
-        identity_hash: [u8; 32],
+        environment_hash: EnvironmentHash,
+        identity_hash: MobileIdentityHash,
         platform: StoredMobilePlatform,
-        installation: [u8; 32],
+        installation: CompanionInstallationId,
     ) -> Result<Self> {
         let value = Self {
             schema_version: 1,
@@ -173,7 +177,7 @@ impl MobileSessionBinding {
             role: StoredMobileRole::Companion,
             companion_installation: Some(installation),
             companion_bootstrap_complete: false,
-            registration_context: Vec::new(),
+            registration_context: MobileRegistrationContext::default(),
             registration_checkpoint: None,
             primary_state: None,
         };
@@ -182,11 +186,11 @@ impl MobileSessionBinding {
     }
 
     pub fn new(
-        environment_hash: [u8; 32],
-        identity_hash: [u8; 32],
+        environment_hash: EnvironmentHash,
+        identity_hash: MobileIdentityHash,
         platform: StoredMobilePlatform,
-        registration_context: Vec<u8>,
-        registration_checkpoint: Option<Vec<u8>>,
+        registration_context: MobileRegistrationContext,
+        registration_checkpoint: Option<MobileRegistrationCheckpoint>,
     ) -> Result<Self> {
         let value = Self {
             schema_version: 1,
@@ -215,7 +219,7 @@ impl MobileSessionBinding {
             StoredMobileRole::Companion
                 if self
                     .companion_installation
-                    .is_none_or(|hash| hash == [0; 32]) =>
+                    .is_none_or(|hash| hash.as_bytes() == &[0; 32]) =>
             {
                 return Err(StoreError::Validation(
                     "missing companion installation binding".into(),
@@ -283,11 +287,15 @@ impl TryFrom<BindingWire> for MobileSessionBinding {
             role: v.role,
             companion_installation: v.companion_installation,
             companion_bootstrap_complete: v.companion_bootstrap_complete,
-            registration_context: std::mem::take(&mut *v.registration_context),
-            registration_checkpoint: v
-                .registration_checkpoint
-                .map(|mut bytes| std::mem::take(&mut *bytes)),
-            primary_state: v.primary_state.map(|mut bytes| std::mem::take(&mut *bytes)),
+            registration_context: MobileRegistrationContext::from_vec(std::mem::take(
+                &mut *v.registration_context,
+            )),
+            registration_checkpoint: v.registration_checkpoint.map(|mut bytes| {
+                MobileRegistrationCheckpoint::from_vec(std::mem::take(&mut *bytes))
+            }),
+            primary_state: v
+                .primary_state
+                .map(|mut bytes| MobilePrimaryState::from_vec(std::mem::take(&mut *bytes))),
         };
         value.validate()?;
         Ok(value)
@@ -344,8 +352,8 @@ pub struct MobileDeviceKeys {
     pub identity_key: crate::libsignal::protocol::KeyPair,
     pub signed_pre_key: crate::libsignal::protocol::KeyPair,
     pub signed_pre_key_id: u32,
-    pub signed_pre_key_signature: [u8; 64],
-    pub adv_secret_key: [u8; 32],
+    pub signed_pre_key_signature: SignedPreKeySignature,
+    pub adv_secret_key: AdvSecretKey,
 }
 impl MobileDeviceKeys {
     pub fn into_device(self, binding: MobileSessionBinding) -> Result<super::Device> {
@@ -369,10 +377,10 @@ mod tests {
     #[test]
     fn primary_json_retains_the_legacy_field_set() {
         let binding = MobileSessionBinding::new(
-            [1; 32],
-            [2; 32],
+            EnvironmentHash::from_bytes([1; 32]),
+            MobileIdentityHash::from_bytes([2; 32]),
             StoredMobilePlatform::Android,
-            vec![1],
+            MobileRegistrationContext::from_vec(vec![1]),
             None,
         )
         .unwrap();
@@ -397,10 +405,10 @@ mod tests {
     fn companion_binding_cannot_carry_primary_registration_or_hosting_state() {
         let keys = super::super::Device::new();
         let binding = MobileSessionBinding::companion(
-            [1; 32],
+            EnvironmentHash::from_bytes([1; 32]),
             keys.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            [3; 32],
+            CompanionInstallationId::from_bytes([3; 32]),
         )
         .unwrap();
         let mut legacy = serde_json::to_value(&binding).unwrap();
@@ -417,10 +425,10 @@ mod tests {
                 .is_err()
         );
         let mut primary = MobileSessionBinding::new(
-            [1; 32],
+            EnvironmentHash::from_bytes([1; 32]),
             keys.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            vec![],
+            MobileRegistrationContext::from_vec(vec![]),
             None,
         )
         .unwrap();
@@ -431,13 +439,13 @@ mod tests {
         assert_eq!(restored, binding);
         assert_eq!(restored.role, StoredMobileRole::Companion);
         let mut wrong = binding.clone();
-        wrong.registration_context.push(1);
+        wrong.registration_context.extend_from_slice(&[1]);
         assert!(wrong.validate().is_err());
         let mut wrong = binding.clone();
-        wrong.registration_checkpoint = Some(vec![1]);
+        wrong.registration_checkpoint = Some(MobileRegistrationCheckpoint::from_vec(vec![1]));
         assert!(wrong.validate().is_err());
         let mut wrong = binding;
-        wrong.primary_state = Some(vec![1]);
+        wrong.primary_state = Some(MobilePrimaryState::from_vec(vec![1]));
         assert!(wrong.validate().is_err());
     }
 
@@ -461,10 +469,10 @@ mod tests {
         }
         let keys = super::super::Device::new();
         let binding = MobileSessionBinding::companion(
-            [1; 32],
+            EnvironmentHash::from_bytes([1; 32]),
             keys.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            [3; 32],
+            CompanionInstallationId::from_bytes([3; 32]),
         )
         .unwrap();
         let mut device = super::super::Device::from_mobile_keys(
@@ -519,10 +527,10 @@ mod tests {
     fn imported_key_material_rejects_signature_and_identity_drift() {
         let device = super::super::Device::new();
         let binding = MobileSessionBinding::new(
-            [1; 32],
+            EnvironmentHash::from_bytes([1; 32]),
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
-            b"retained-registration-secret".to_vec(),
+            MobileRegistrationContext::from_vec(b"retained-registration-secret".to_vec()),
             None,
         )
         .unwrap();
@@ -552,21 +560,21 @@ mod tests {
             b"retained-registration-secret"
         );
         let mut unsigned = keys.clone();
-        unsigned.signed_pre_key_signature = [0; 64];
+        unsigned.signed_pre_key_signature = SignedPreKeySignature::from_bytes([0; 64]);
         assert!(unsigned.into_device(binding.clone()).is_err());
         let mut drifted = binding;
-        drifted.identity_hash = [0; 32];
+        drifted.identity_hash = MobileIdentityHash::from_bytes([0; 32]);
         assert!(keys.into_device(drifted).is_err());
     }
 
     #[test]
     fn strict_binding_deserialization_and_redacted_debug() {
         let binding = MobileSessionBinding::new(
-            [1; 32],
-            [2; 32],
+            EnvironmentHash::from_bytes([1; 32]),
+            MobileIdentityHash::from_bytes([2; 32]),
             StoredMobilePlatform::Android,
-            b"credential-secret".to_vec(),
-            Some(vec![7]),
+            MobileRegistrationContext::from_vec(b"credential-secret".to_vec()),
+            Some(MobileRegistrationCheckpoint::from_vec(vec![7])),
         )
         .unwrap();
         let mut value = serde_json::to_value(&binding).unwrap();
@@ -579,10 +587,10 @@ mod tests {
         assert!(serde_json::from_value::<MobileSessionBinding>(value).is_err());
         assert!(
             MobileSessionBinding::new(
-                [1; 32],
-                [2; 32],
+                EnvironmentHash::from_bytes([1; 32]),
+                MobileIdentityHash::from_bytes([2; 32]),
                 StoredMobilePlatform::Android,
-                vec![0; 65537],
+                MobileRegistrationContext::from_vec(vec![0; 65537]),
                 None
             )
             .is_err()
@@ -606,11 +614,13 @@ mod tests {
     #[test]
     fn credential_fields_keep_optional_defaults_and_reject_partial_records() {
         let binding = MobileSessionBinding::new(
-            [1; 32],
-            [2; 32],
+            EnvironmentHash::from_bytes([1; 32]),
+            MobileIdentityHash::from_bytes([2; 32]),
             StoredMobilePlatform::Android,
-            vec![7; MAX_BINDING_FIELD_BYTES],
-            Some(vec![8; MAX_BINDING_FIELD_BYTES]),
+            MobileRegistrationContext::from_vec(vec![7; MAX_BINDING_FIELD_BYTES]),
+            Some(MobileRegistrationCheckpoint::from_vec(
+                vec![8; MAX_BINDING_FIELD_BYTES],
+            )),
         )
         .unwrap();
         let value = serde_json::to_value(&binding).unwrap();
@@ -673,14 +683,14 @@ mod tests {
     fn json_credentials_keep_geometric_capacity_and_move_without_reallocation() {
         for len in [0, 1, 7, 8, 9, 31, 32, 33, MAX_BINDING_FIELD_BYTES] {
             let mut binding = MobileSessionBinding::new(
-                [1; 32],
-                [2; 32],
+                EnvironmentHash::from_bytes([1; 32]),
+                MobileIdentityHash::from_bytes([2; 32]),
                 StoredMobilePlatform::Android,
-                vec![7; len],
-                (len != 0).then(|| vec![8; len]),
+                MobileRegistrationContext::from_vec(vec![7; len]),
+                (len != 0).then(|| MobileRegistrationCheckpoint::from_vec(vec![8; len])),
             )
             .unwrap();
-            binding.primary_state = (len != 0).then(|| vec![9; len]);
+            binding.primary_state = (len != 0).then(|| MobilePrimaryState::from_vec(vec![9; len]));
             let encoded = serde_json::to_vec(&binding).unwrap();
             let wire: BindingWire = serde_json::from_slice(&encoded).unwrap();
             let context_pointer = wire.registration_context.as_ptr();
@@ -690,26 +700,39 @@ mod tests {
                 .map(|bytes| bytes.as_ptr());
             let primary_pointer = wire.primary_state.as_ref().map(|bytes| bytes.as_ptr());
             let decoded = MobileSessionBinding::try_from(wire).unwrap();
-            assert_eq!(decoded.registration_context.as_ptr(), context_pointer);
+            assert_eq!(
+                decoded.registration_context.as_slice().as_ptr(),
+                context_pointer
+            );
             assert_eq!(
                 decoded
                     .registration_checkpoint
                     .as_ref()
-                    .map(|bytes| bytes.as_ptr()),
+                    .map(|bytes| bytes.as_slice().as_ptr()),
                 checkpoint_pointer
             );
             assert_eq!(
-                decoded.primary_state.as_ref().map(|bytes| bytes.as_ptr()),
+                decoded
+                    .primary_state
+                    .as_ref()
+                    .map(|bytes| bytes.as_slice().as_ptr()),
                 primary_pointer
             );
             assert_eq!(decoded, binding);
-            for bytes in std::iter::once(&decoded.registration_context)
-                .chain(decoded.registration_checkpoint.iter())
-                .chain(decoded.primary_state.iter())
-            {
+            for capacity in [
+                decoded.registration_context.capacity(),
+                decoded
+                    .registration_checkpoint
+                    .as_ref()
+                    .map_or(0, |bytes| bytes.capacity()),
+                decoded
+                    .primary_state
+                    .as_ref()
+                    .map_or(0, |bytes| bytes.capacity()),
+            ] {
                 let geometric_limit = len.next_power_of_two().max(8);
-                assert!(bytes.capacity() <= geometric_limit);
-                assert!(bytes.capacity() <= MAX_BINDING_FIELD_BYTES);
+                assert!(capacity <= geometric_limit);
+                assert!(capacity <= MAX_BINDING_FIELD_BYTES);
             }
 
             let mut malformed = serde_json::to_value(&binding).unwrap();

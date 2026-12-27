@@ -2,6 +2,7 @@ use crate::download::{
     DownloadUtils, FileEncSha256, FileSha256, MediaIv, MediaKey, MediaMacKey, MediaType,
 };
 use crate::libsignal::crypto::{CryptographicHash, CryptographicMac};
+use crate::types::byte_roles::StreamingSidecar;
 use aes::Aes256;
 use aes::cipher::{Block, BlockModeEncrypt, KeyIvInit};
 use rand::RngExt;
@@ -70,7 +71,7 @@ pub struct EncryptedMedia {
     pub file_sha256: FileSha256,
     pub file_enc_sha256: FileEncSha256,
     /// Per-64-KiB HMAC table for progressive playback/seek (audio/video only).
-    pub streaming_sidecar: Option<Vec<u8>>,
+    pub streaming_sidecar: Option<StreamingSidecar>,
 }
 
 pub struct EncryptedMediaInfo {
@@ -79,7 +80,7 @@ pub struct EncryptedMediaInfo {
     pub file_enc_sha256: FileEncSha256,
     pub file_length: u64,
     /// Per-64-KiB HMAC table for progressive playback/seek (audio/video only).
-    pub streaming_sidecar: Option<Vec<u8>>,
+    pub streaming_sidecar: Option<StreamingSidecar>,
 }
 
 // The typed trio is layout-identical to the three `[u8; 32]` fields it
@@ -253,8 +254,9 @@ impl MediaEncryptor {
         let mut info = self.finish_hashes(&mac)?;
         if let Some(mut sidecar) = sidecar {
             sidecar.update(&mac);
-            info.streaming_sidecar =
-                Some(sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec());
+            info.streaming_sidecar = Some(StreamingSidecar::from_vec(
+                sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec(),
+            ));
         }
         Ok(info)
     }
@@ -375,7 +377,7 @@ impl MediaEncryptor {
         let streaming_sidecar = match self.sidecar.take() {
             Some(mut sc) => {
                 sc.push(mac);
-                Some(sc.finish()?)
+                Some(StreamingSidecar::from_vec(sc.finish()?))
             }
             None => None,
         };
@@ -1217,7 +1219,8 @@ mod tests {
             let sidecar = enc.streaming_sidecar.expect("audio sidecar");
             let expected = naive_sidecar(&enc.data_to_upload, &keys);
             assert_eq!(
-                sidecar, expected,
+                sidecar,
+                StreamingSidecar::from_vec(expected),
                 "sidecar mismatch for plaintext len {len}"
             );
             assert_eq!(
@@ -1243,7 +1246,7 @@ mod tests {
             &[&iv.as_bytes()[..], &enc.data_to_upload[..SIDECAR_CHUNK]].concat(),
         )
         .unwrap();
-        assert_eq!(&sidecar[..SIDECAR_MAC_LEN], &first[..]);
+        assert_eq!(&sidecar.as_slice()[..SIDECAR_MAC_LEN], &first[..]);
     }
 
     /// A video sent by the WhatsApp Android app (a generated test pattern, two

@@ -113,7 +113,9 @@ pub(crate) async fn seed_adv_primary(client: &Client, user: &Jid) {
 }
 
 #[cfg(test)]
-pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
+pub(crate) fn sign_adv_key_index(
+    details: Vec<u8>,
+) -> wacore::types::byte_roles::SignedKeyIndexBytes {
     let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
     signed.account_signature = Some(
         adv_test_account()
@@ -126,7 +128,9 @@ pub(crate) fn sign_adv_key_index(details: Vec<u8>) -> Vec<u8> {
             .to_vec(),
     );
     signed.details = Some(details);
-    waproto::codec::adv_signed_key_index_list_to_vec(&signed)
+    wacore::types::byte_roles::SignedKeyIndexBytes::from_vec(
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+    )
 }
 
 #[cfg(test)]
@@ -222,9 +226,9 @@ pub(crate) async fn signed_device_add_parts(
     details.current_index = details.valid_indexes.iter().copied().max();
     let signed = wacore::stanza::devices::KeyIndexInfo {
         timestamp: record.timestamp,
-        signed_bytes: Some(sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(&details)).into_vec(),
+        ),
     };
     (device, Some(signed))
 }
@@ -1594,6 +1598,9 @@ async fn primary_client_with_factory_and_identity_policy(
         RegistrationIdentity, TcpEndpoint,
     };
     use wacore::store::{DeviceCommand, MobileSessionBinding, StoredMobilePlatform};
+    use wacore::types::byte_roles::{
+        IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
+    };
 
     struct NoHandshakeKeys;
     impl crate::MobileEphemeralKeyProvider for NoHandshakeKeys {
@@ -1612,21 +1619,25 @@ async fn primary_client_with_factory_and_identity_policy(
         "synthetic-startup",
         RegistrationEndpoint::for_test_http("http://mock.invalid/registration").unwrap(),
         TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-        MobileTrust::new([1; 32], [2; 32]).unwrap(),
+        MobileTrust::new(
+            MobileRegistrationKey::from_bytes([1; 32]),
+            MobileNoiseRoot::from_bytes([2; 32]),
+        )
+        .unwrap(),
     )
     .unwrap();
     let device = persistence.get_device_snapshot();
     let binding = MobileSessionBinding::new(
-        *environment.binding().as_bytes(),
+        environment.binding().hash(),
         device.mobile_identity_hash(),
         StoredMobilePlatform::Android,
-        vec![],
+        wacore::types::byte_roles::MobileRegistrationContext::default(),
         None,
     )
     .unwrap();
     let identity = RegistrationIdentity::from_public_keys(
-        device.identity_key.public_key.public_key_bytes(),
-        device.noise_key.public_key.public_key_bytes(),
+        &IdentityKeyBytes::from_bytes(*device.identity_key.public_key.public_key_bytes()),
+        &MobileStaticKey::from_bytes(*device.noise_key.public_key.public_key_bytes()),
     );
     if device.mobile_session.is_none() {
         persistence

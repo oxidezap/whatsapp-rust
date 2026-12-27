@@ -14,8 +14,6 @@ use crate::secret_enc_addon::{AddonContext, ModificationType, decrypt_addon, enc
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum ReactionError {
-    #[error("message_secret must be 32 bytes, got {0}")]
-    InvalidSecretSize(usize),
     #[error("{0}")]
     Addon(#[from] crate::secret_enc_addon::AddonError),
     #[error("{0}")]
@@ -25,7 +23,6 @@ pub enum ReactionError {
 debug_as_display!(ReactionError);
 
 const GCM_IV_SIZE: usize = 12;
-const MESSAGE_SECRET_SIZE: usize = 32;
 
 fn reaction_addon_ctx<'a>(
     parent_msg_id: &'a str,
@@ -47,14 +44,11 @@ fn reaction_addon_ctx<'a>(
 pub fn encrypt_reaction_with_secret(
     text: &str,
     sender_timestamp_ms: i64,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     reactor_jid: &str,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), ReactionError> {
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(ReactionError::InvalidSecretSize(message_secret.len()));
-    }
     // WA Web encodes only { text, senderTimestampMs }; the key is envelope-side.
     let inner = {
         let mut proto = ReactionMessage::default();
@@ -78,14 +72,11 @@ pub fn encrypt_reaction_with_secret(
 pub fn decrypt_reaction_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     reactor_jid: &str,
 ) -> Result<ReactionMessage, ReactionError> {
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(ReactionError::InvalidSecretSize(message_secret.len()));
-    }
     let plaintext = decrypt_addon(
         enc_payload,
         iv,
@@ -99,7 +90,8 @@ pub fn decrypt_reaction_with_secret(
 mod tests {
     use super::*;
 
-    const SECRET: [u8; 32] = [0x42; 32];
+    const SECRET: crate::types::message_secret::MessageSecret =
+        crate::types::message_secret::MessageSecret::from_bytes([0x42; 32]);
     const PARENT_ID: &str = "3EB0PARENT";
     const AUTHOR: &str = "111111111111111@lid";
     const REACTOR: &str = "222222222222222@lid";
@@ -141,20 +133,6 @@ mod tests {
         assert!(
             decrypt_reaction_with_secret(&enc, &iv, &SECRET, PARENT_ID, AUTHOR, "333333@lid")
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn invalid_secret_size_rejected() {
-        assert!(matches!(
-            encrypt_reaction_with_secret("x", 1, &[0u8; 16], PARENT_ID, AUTHOR, REACTOR),
-            Err(ReactionError::InvalidSecretSize(16))
-        ));
-        assert!(
-            decrypt_reaction_with_secret(
-                &[0u8; 32], &[0u8; 12], &[0u8; 16], PARENT_ID, AUTHOR, REACTOR
-            )
-            .is_err()
         );
     }
 }

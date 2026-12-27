@@ -234,9 +234,11 @@ mod tests {
         let phone = Jid::pn("12025550160");
         let lid = Jid::lid("100000000000260");
         client.track_presence_subscription(phone.clone());
-        let token = b"synthetic-legacy-token".to_vec();
+        let token =
+            wacore::types::byte_roles::TcToken::from_vec(b"synthetic-legacy-token".to_vec());
         let timestamp = client.runtime.wall_time_secs();
-        let notification = privacy_token_notification(&phone.to_string(), timestamp, token.clone());
+        let notification =
+            privacy_token_notification(&phone.to_string(), timestamp, token.clone().into_vec());
         let handler = {
             let client = client.clone();
             tokio::spawn(async move {
@@ -341,9 +343,13 @@ mod tests {
             let phone = Jid::pn("12025550177");
             let lid = Jid::lid("100000000000277");
             let now = client.runtime.wall_time_secs();
-            raw.store_received_tc_token(&phone.user, b"synthetic-old", now - 1)
-                .await
-                .unwrap();
+            raw.store_received_tc_token(
+                &phone.user,
+                &wacore::types::byte_roles::TcToken::from_vec(b"synthetic-old".to_vec()),
+                now - 1,
+            )
+            .await
+            .unwrap();
             let notification =
                 privacy_token_notification(&phone.to_string(), now, b"synthetic-new".to_vec());
             let handler = {
@@ -427,7 +433,7 @@ mod tests {
             }
             assert_eq!(
                 raw.get_tc_token(&lid.user).await.unwrap().unwrap().token,
-                b"synthetic-new"
+                wacore::types::byte_roles::TcToken::from_vec(b"synthetic-new".to_vec())
             );
             assert!(raw.get_tc_token(&phone.user).await.unwrap().is_none());
             client.signal_shutdown_sync();
@@ -454,7 +460,9 @@ mod tests {
                     .await;
             }
             client.track_presence_subscription(lid.clone());
-            let token = b"synthetic-tracked-lid-token".to_vec();
+            let token = wacore::types::byte_roles::TcToken::from_vec(
+                b"synthetic-tracked-lid-token".to_vec(),
+            );
             let mut notification = NodeBuilder::new("notification")
                 .attr("type", "privacy_token")
                 .attr("from", phone.to_string());
@@ -466,7 +474,7 @@ mod tests {
                     .children([NodeBuilder::new("token")
                         .attr("type", "trusted_contact")
                         .attr("t", client.runtime.wall_time_secs().to_string())
-                        .bytes(token.clone())
+                        .bytes(token.clone().into_vec())
                         .build()])
                     .build()])
                 .build();
@@ -511,7 +519,7 @@ mod tests {
             .backend()
             .store_received_tc_token(
                 &phone.user,
-                b"synthetic-current-pn",
+                &wacore::types::byte_roles::TcToken::from_vec(b"synthetic-current-pn".to_vec()),
                 client.runtime.wall_time_secs(),
             )
             .await
@@ -548,7 +556,10 @@ mod tests {
             .await
             .unwrap()
             .expect("token should be stored");
-        assert_eq!(stored.token, vec![0xAA, 0xBB]);
+        assert_eq!(
+            stored.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![0xAA, 0xBB])
+        );
         assert_eq!(stored.token_timestamp, 1_700_000_000);
         assert_eq!(stored.sender_timestamp, None);
     }
@@ -564,7 +575,7 @@ mod tests {
             .put_tc_token(
                 "880000002",
                 &TcTokenEntry {
-                    token: Vec::new(),
+                    token: wacore::types::byte_roles::TcToken::from_vec(Vec::new()),
                     token_timestamp: 1_700_000_500,
                     sender_timestamp: Some(1_700_000_500),
                 },
@@ -581,7 +592,7 @@ mod tests {
         let stored = backend.get_tc_token("880000002").await.unwrap().unwrap();
         assert_eq!(
             stored.token,
-            vec![0x01, 0x02, 0x03],
+            wacore::types::byte_roles::TcToken::from_vec(vec![0x01, 0x02, 0x03]),
             "real token must replace the placeholder even with an older timestamp"
         );
         assert_eq!(stored.token_timestamp, 1_700_000_000);

@@ -42,7 +42,7 @@ impl Client {
             })
             .cloned()
             .collect();
-        let mut recovered_identities: std::collections::HashMap<Jid, [u8; 32]> =
+        let mut recovered_identities: std::collections::HashMap<Jid, IdentityKeyBytes> =
             std::collections::HashMap::new();
         if !missing_primaries.is_empty() {
             use futures::StreamExt as _;
@@ -110,7 +110,7 @@ impl Client {
             let persisted = self
                 .persist_adv_bootstrap_identity_in_epoch(
                     jid,
-                    identity.public_key().public_key_bytes(),
+                    &IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes()),
                     bootstrap_epoch,
                 )
                 .await;
@@ -178,11 +178,11 @@ impl Client {
         }
         // Re-fetch only companions still lacking an own-slot anchor: an
         // omitted one must not delay the batch; unreadable drops alone.
-        let mut anchors: Vec<(Jid, [u8; 32])> = Vec::new();
+        let mut anchors: Vec<(Jid, IdentityKeyBytes)> = Vec::new();
         // Anchors rescued from an alias slot, per primary: remembering one
         // fills the LID slot, so sibling companions reuse it instead of
         // reading the now-filled slot as a reason to skip the re-fetch.
-        let mut rescued: Vec<(Jid, [u8; 32])> = Vec::new();
+        let mut rescued: Vec<(Jid, IdentityKeyBytes)> = Vec::new();
         for companion in &cold_companions {
             if outcome.bundles.contains_key(companion) {
                 continue;

@@ -1,4 +1,5 @@
 //! Which stored key is an account's trusted primary.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use super::*;
 use wacore::libsignal::protocol::ProtocolAddress;
@@ -7,9 +8,9 @@ use wacore::libsignal::protocol::ProtocolAddress;
 /// is the key stored under `user` and `alias` the one under its counterpart.
 pub(super) fn lid_slot_first(
     user: &Jid,
-    own: Option<[u8; 32]>,
-    alias: Option<[u8; 32]>,
-) -> Option<[u8; 32]> {
+    own: Option<IdentityKeyBytes>,
+    alias: Option<IdentityKeyBytes>,
+) -> Option<IdentityKeyBytes> {
     if user.is_lid() {
         own.or(alias)
     } else {
@@ -23,9 +24,9 @@ pub(super) fn lid_slot_first(
 /// key then its alias'.
 pub(super) fn replaced_identity(
     user: &Jid,
-    slots: &[(ProtocolAddress, Option<[u8; 32]>)],
-    identity: [u8; 32],
-) -> Option<[u8; 32]> {
+    slots: &[(ProtocolAddress, Option<IdentityKeyBytes>)],
+    identity: IdentityKeyBytes,
+) -> Option<IdentityKeyBytes> {
     let stored = |index: usize| slots.get(index).and_then(|(_, key)| *key);
     lid_slot_first(user, stored(0), stored(1)).filter(|previous| *previous != identity)
 }
@@ -41,7 +42,7 @@ impl Client {
     pub(crate) async fn device_list_account_identity(
         &self,
         user: &Jid,
-    ) -> Result<Option<[u8; 32]>, DeviceListIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, DeviceListIdentityError> {
         let primary = self.cached_adv_account_identity(user).await?;
         let Some(alias) = self.device_list_identity_alias(user).await else {
             return Ok(primary);
@@ -131,7 +132,7 @@ impl Client {
     pub(crate) async fn companion_account_identity(
         &self,
         jid: &Jid,
-    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, crate::prekeys::CachedAdvIdentityError> {
         let account = wacore::types::jid::adv_account_jid(jid);
         let own = self.cached_adv_account_identity(jid).await?;
         if own.is_some() && account.is_lid() || own.is_none() && !account.is_lid() {
@@ -148,7 +149,7 @@ impl Client {
         &self,
         jid: &Jid,
         alias: Option<&Jid>,
-    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, crate::prekeys::CachedAdvIdentityError> {
         let account = wacore::types::jid::adv_account_jid(jid);
         let own = self.cached_adv_account_identity(jid).await?;
         if account.is_lid() {

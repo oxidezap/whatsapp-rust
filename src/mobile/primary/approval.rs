@@ -119,16 +119,22 @@ impl MobilePrimaryApi<'_> {
         ) || !bool::from(
             pending
                 .peer_identity
-                .ct_eq(invitation.identity_public_key()),
-        ) || !bool::from(pending.noise_public.ct_eq(invitation.noise_public_key()))
-        {
+                .as_bytes()
+                .ct_eq(invitation.identity_public_key().as_bytes()),
+        ) || !bool::from(
+            pending
+                .noise_public
+                .as_bytes()
+                .ct_eq(invitation.noise_public_key().as_bytes()),
+        ) {
             return Err(PrimaryManagementError::Invalid(
                 "pending invitation mismatch",
             ));
         }
-        let issued =
-            waproto::codec::adv_signed_device_identity_hmac_decode(&pending.issued_identity)
-                .map_err(|_| PrimaryManagementError::Invalid("pending identity envelope"))?;
+        let issued = waproto::codec::adv_signed_device_identity_hmac_decode(
+            pending.issued_identity.as_slice(),
+        )
+        .map_err(|_| PrimaryManagementError::Invalid("pending identity envelope"))?;
         let details = issued
             .details
             .as_deref()
@@ -138,7 +144,7 @@ impl MobilePrimaryApi<'_> {
             .as_deref()
             .ok_or(PrimaryManagementError::Invalid("pending identity envelope"))?;
         let expected = wacore::libsignal::crypto::hmac_sha256_two_part(
-            invitation.adv_secret_key(),
+            invitation.adv_secret_key().as_bytes(),
             details,
             b"",
         );

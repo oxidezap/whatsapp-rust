@@ -7,7 +7,7 @@ use whatsapp_rust::wacore::types::events::InboundMessage;
 use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::{
     Client, EditRequest, MessageId, MessageRef, MessageRefError, NewsletterMessageRef, PinDuration,
-    SendResult, ServerMessageId, StanzaId, async_trait, waproto::whatsapp as wa,
+    PollOptionHash, SendResult, ServerMessageId, StanzaId, async_trait, waproto::whatsapp as wa,
 };
 
 #[async_trait]
@@ -39,7 +39,10 @@ impl MessageOperations for Client {
         self.mark_message_read(target).await?;
         self.mark_message_played(target).await?;
         let _: StanzaId = self.newsletter().send_reaction(post, "👍").await?;
-        let _: StanzaId = self.newsletter().send_poll_vote(post, &[[7; 32]]).await?;
+        let _: StanzaId = self
+            .newsletter()
+            .send_poll_vote(post, &[PollOptionHash::from_bytes([7; 32])])
+            .await?;
         self.newsletter()
             .edit_message(post, wa::Message::text("replacement"))
             .await?;

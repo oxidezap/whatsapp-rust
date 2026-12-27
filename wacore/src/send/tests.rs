@@ -8029,7 +8029,9 @@ mod local_identity_change_on_send {
                     pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override with companion");
@@ -8077,10 +8079,11 @@ mod local_identity_change_on_send {
             );
 
             // Case 2: No companion devices + pre_encoded=None + caller-set message_secret -> secret preserved.
-            let caller_secret = [0x42u8; 32];
+            let caller_secret =
+                crate::types::message_secret::MessageSecret::from_bytes([0x42u8; 32]);
             let mut msg_with_mci = original_msg.clone();
             let mci = msg_with_mci.message_context_info.get_or_insert_default();
-            mci.message_secret = Some(caller_secret.to_vec());
+            mci.message_secret = Some(caller_secret.as_bytes().to_vec());
 
             let mut s2 = MemSessionStore::default();
             let mut i2 = MemIdentityStore {
@@ -8113,7 +8116,9 @@ mod local_identity_change_on_send {
                     pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override without companion");
@@ -8167,7 +8172,9 @@ mod local_identity_change_on_send {
                     pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override with companion and pre_encoded=None");
@@ -8238,7 +8245,9 @@ mod local_identity_change_on_send {
                     pq_fanout: PqFanout::ClassicOnly,
                     session_guard: crate::client::context::SessionLockGuard::none(),
                 },
-                Some(override_encoded.clone()),
+                Some(crate::types::byte_roles::RecipientPlaintext::from_vec(
+                    override_encoded.clone(),
+                )),
             )
             .await
             .expect("override without companion and with pre_encoded");

@@ -64,13 +64,13 @@ async fn check_poll(client: &Arc<Client>, created: &CreatedPoll, group: bool) ->
         .decrypt_vote(cipher, &reference, created.creator())
         .await
         .unwrap();
-    assert_eq!(hashes, vec![compute_option_hash("Yes").to_vec()]);
+    assert_eq!(hashes, vec![compute_option_hash("Yes").as_bytes().to_vec()]);
     assert!(
         client
             .polls()
             .decrypt_vote_raw(
                 cipher,
-                &[0; 32],
+                &MessageSecret::from_bytes([0; 32]),
                 reference.message().id().as_str(),
                 reference.creator(),
                 reference.creator()
@@ -84,7 +84,7 @@ async fn check_poll(client: &Arc<Client>, created: &CreatedPoll, group: bool) ->
             .polls()
             .decrypt_vote_raw(
                 cipher,
-                reference.secret().as_bytes(),
+                reference.secret(),
                 vote.message_id.as_str(),
                 reference.creator(),
                 reference.creator()
@@ -127,7 +127,7 @@ async fn check_event(client: &Arc<Client>, created: &CreatedEvent, group: bool) 
     let decoded = wacore::event::decrypt_event_response_with_secret(
         enc.enc_payload.as_deref().unwrap(),
         enc.enc_iv.as_deref().unwrap(),
-        created.secret().as_bytes(),
+        created.secret(),
         result.message_id.as_str(),
         &created.creator().to_string(),
         &created.creator().to_string(),
@@ -139,7 +139,7 @@ async fn check_event(client: &Arc<Client>, created: &CreatedEvent, group: bool) 
         wacore::event::decrypt_event_response_with_secret(
             enc.enc_payload.as_deref().unwrap(),
             enc.enc_iv.as_deref().unwrap(),
-            &[0; 32],
+            &MessageSecret::from_bytes([0; 32]),
             result.message_id.as_str(),
             &created.creator().to_string(),
             &created.creator().to_string(),
@@ -290,7 +290,7 @@ async fn group_created_references_preserve_pn_lid_and_decrypt_real_wire() {
                 &fixture.group,
                 poll.send_result().message_id.as_str(),
                 poll.creator(),
-                poll.secret().as_bytes(),
+                poll.secret(),
                 &["Yes".to_owned()],
             )
             .await
@@ -302,7 +302,7 @@ async fn group_created_references_preserve_pn_lid_and_decrypt_real_wire() {
                 &fixture.group,
                 event.send_result().message_id.as_str(),
                 event.creator(),
-                event.secret().as_bytes(),
+                event.secret(),
                 EventResponseType::Going,
                 None,
             )
@@ -429,11 +429,11 @@ async fn poll_vote_reference_sender_is_not_the_crypto_creator() {
         .decrypt_vote(ciphertext, &target, created.creator())
         .await
         .unwrap();
-    assert_eq!(hashes, vec![compute_option_hash("Yes").to_vec()]);
+    assert_eq!(hashes, vec![compute_option_hash("Yes").as_bytes().to_vec()]);
     assert!(
         wacore::poll::decrypt_poll_vote_with_secret(
             ciphertext,
-            created.secret().as_bytes(),
+            created.secret(),
             created.send_result().message_id.as_str(),
             &sender.to_non_ad_string(),
             &created.creator().to_non_ad_string(),
@@ -483,10 +483,10 @@ async fn bot_creation_requires_known_crypto_namespace_not_a_pn_fallback() {
         "ordinary send does not claim creation metadata"
     );
     let pn = client.pn().unwrap().to_non_ad_string();
-    let hashes = [compute_option_hash("Yes").to_vec()];
+    let hashes = [compute_option_hash("Yes").as_bytes().to_vec()];
     let (payload, iv) = wacore::poll::encrypt_poll_vote_with_secret(
         &hashes,
-        created.secret().as_bytes(),
+        created.secret(),
         created.send_result().message_id.as_str(),
         &pn,
         &pn,
@@ -498,7 +498,7 @@ async fn bot_creation_requires_known_crypto_namespace_not_a_pn_fallback() {
                 enc_payload: &payload,
                 enc_iv: &iv
             },
-            created.secret().as_bytes(),
+            created.secret(),
             created.send_result().message_id.as_str(),
             &own_lid.to_non_ad_string(),
             &pn,
@@ -512,32 +512,6 @@ async fn bot_creation_requires_known_crypto_namespace_not_a_pn_fallback() {
 async fn malformed_raw_inputs_fail_before_wire_and_debug_has_negative_controls() {
     let (client, transport) = crate::test_utils::create_iq_test_client().await;
     let peer = Jid::pn("15550000001");
-    for length in [0, 31, 33] {
-        assert!(matches!(
-            client
-                .polls()
-                .vote_raw(&peer, "P", &peer, &vec![177; length], &[])
-                .await,
-            Err(crate::PollError::InvalidSecret(_))
-        ));
-        let error = client
-            .events()
-            .respond_raw(
-                &peer,
-                "E",
-                &peer,
-                &vec![177; length],
-                EventResponseType::Going,
-                None,
-            )
-            .await
-            .unwrap_err();
-        let SendError::InvalidSecret(length_error) = &error else {
-            panic!("expected typed length error, got {error:?}");
-        };
-        assert_eq!(length_error.actual, length);
-        assert!(!format!("{error:#?}").contains("177"));
-    }
     assert!(
         client
             .events()
@@ -573,7 +547,7 @@ async fn malformed_raw_inputs_fail_before_wire_and_debug_has_negative_controls()
     };
     assert!(format!("{raw:?}").contains("177"));
     assert!(!format!("{secret:?}").contains("177"));
-    let poll = CreatedPoll::new(raw.clone(), peer.clone(), secret.clone());
+    let poll = CreatedPoll::new(raw.clone(), peer.clone(), secret);
     let event = CreatedEvent::new(raw, peer, secret);
     assert_redacted(&poll, "CreatedPoll");
     assert_redacted(&event, "CreatedEvent");

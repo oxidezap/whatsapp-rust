@@ -3,6 +3,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::{FORM_LIMIT, RegistrationWireError};
+use crate::types::byte_roles::MobileRegistrationKey;
 
 /// A host-generated fresh ephemeral X25519 secret consumed by one encryption.
 /// No Clone/Debug/serde or ambient entropy source is provided.
@@ -16,7 +17,7 @@ impl EphemeralRegistrationKey {
 
     pub fn seal(
         self,
-        server_public_key: &[u8; 32],
+        server_public_key: &MobileRegistrationKey,
         plaintext: &[u8],
     ) -> Result<RegistrationEnvelope, RegistrationWireError> {
         if plaintext.len() > FORM_LIMIT {
@@ -28,7 +29,7 @@ impl EphemeralRegistrationKey {
         let public = private
             .public_key()
             .map_err(|_| RegistrationWireError::Crypto)?;
-        let server = PublicKey::from_djb_public_key_bytes(server_public_key)
+        let server = PublicKey::from_djb_public_key_bytes(server_public_key.as_bytes())
             .map_err(|_| RegistrationWireError::InvalidServerKey)?;
         // The engine also rejects all-zero DH; keep the envelope's typed error
         // and its explicit defensive check before publishing ciphertext.
@@ -80,7 +81,9 @@ mod tests {
             std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
         }
         let secret = bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-        let recipient = bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let recipient = MobileRegistrationKey::from_bytes(bytes(
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+        ));
         let envelope = EphemeralRegistrationKey::from_bytes(secret)
             .seal(&recipient, b"cc=999&in=10000000")
             .unwrap();
@@ -92,7 +95,8 @@ mod tests {
     #[test]
     fn rejects_low_order_recipient_without_publishing_ciphertext() {
         assert!(matches!(
-            EphemeralRegistrationKey::from_bytes([3; 32]).seal(&[0; 32], b"cc=999"),
+            EphemeralRegistrationKey::from_bytes([3; 32])
+                .seal(&MobileRegistrationKey::from_bytes([0; 32]), b"cc=999"),
             Err(RegistrationWireError::InvalidServerKey)
         ));
     }

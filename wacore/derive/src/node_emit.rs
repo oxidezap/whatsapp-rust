@@ -325,7 +325,7 @@ fn standalone_child_setter(info: &ChildFieldInfo) -> proc_macro2::TokenStream {
                 if let Some(bytes) = self.#field_ident {
                     children.push(
                         ::wacore_binary::builder::NodeBuilder::new(#child_name)
-                            .bytes(bytes)
+                            .bytes(::core::convert::AsRef::<[u8]>::as_ref(&bytes).to_vec())
                             .build(),
                     );
                 }
@@ -333,7 +333,7 @@ fn standalone_child_setter(info: &ChildFieldInfo) -> proc_macro2::TokenStream {
             (None, false) => quote! {
                 children.push(
                     ::wacore_binary::builder::NodeBuilder::new(#child_name)
-                        .bytes(self.#field_ident)
+                        .bytes(::core::convert::AsRef::<[u8]>::as_ref(&self.#field_ident).to_vec())
                         .build(),
                 );
             },

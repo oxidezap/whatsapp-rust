@@ -32,7 +32,7 @@ impl Client {
     pub(crate) async fn persist_tc_token_owned(
         &self,
         jid: Jid,
-        received: Option<(Vec<u8>, i64)>,
+        received: Option<(wacore::types::byte_roles::TcToken, i64)>,
         sender_timestamp: Option<i64>,
         notification: bool,
     ) -> Result<TcTokenStorageOutcome, TcTokenStorageError> {
@@ -59,7 +59,7 @@ impl Client {
     async fn persist_tc_token_inner(
         &self,
         mut jid: Jid,
-        received: Option<(Vec<u8>, i64)>,
+        received: Option<(wacore::types::byte_roles::TcToken, i64)>,
         sender_timestamp: Option<i64>,
         notification: bool,
     ) -> Result<TcTokenStorageOutcome, TcTokenStorageError> {
@@ -127,7 +127,13 @@ mod tests {
             let now = client.runtime.wall_time_secs();
             let backend = client.persistence_manager.backend();
             backend
-                .store_received_tc_token(&lid.user, b"synthetic-existing-token", now - 1)
+                .store_received_tc_token(
+                    &lid.user,
+                    &wacore::types::byte_roles::TcToken::from_vec(
+                        b"synthetic-existing-token".to_vec(),
+                    ),
+                    now - 1,
+                )
                 .await
                 .unwrap();
             let mapping = client.lid_pn_cache.lock_mutation().await;
@@ -136,7 +142,10 @@ mod tests {
             // fixture now catches resolving the original PN before that fence.
             let mut writer = std::pin::pin!(client.persist_tc_token_inner(
                 phone.clone(),
-                received.then(|| (b"synthetic-new-token".to_vec(), now)),
+                received.then(|| (
+                    wacore::types::byte_roles::TcToken::from_vec(b"synthetic-new-token".to_vec()),
+                    now
+                )),
                 Some(now),
                 received,
             ));
@@ -169,7 +178,7 @@ mod tests {
             let saved = backend.get_tc_token(&lid.user).await.unwrap().unwrap();
             assert_eq!(saved.sender_timestamp, Some(now));
             assert_eq!(
-                saved.token,
+                saved.token.as_slice(),
                 if received {
                     b"synthetic-new-token".as_slice()
                 } else {
@@ -200,9 +209,15 @@ mod tests {
             let lid = Jid::lid("100000000000281");
             let now = client.runtime.wall_time_secs();
             if existing_lid {
-                raw.store_received_tc_token(&lid.user, b"synthetic-existing-token", now - 1)
-                    .await
-                    .unwrap();
+                raw.store_received_tc_token(
+                    &lid.user,
+                    &wacore::types::byte_roles::TcToken::from_vec(
+                        b"synthetic-existing-token".to_vec(),
+                    ),
+                    now - 1,
+                )
+                .await
+                .unwrap();
             }
             let writer = {
                 let client = client.clone();
@@ -211,7 +226,14 @@ mod tests {
                     client
                         .persist_tc_token_owned(
                             phone,
-                            received.then(|| (b"synthetic-owned-token".to_vec(), now)),
+                            received.then(|| {
+                                (
+                                    wacore::types::byte_roles::TcToken::from_vec(
+                                        b"synthetic-owned-token".to_vec(),
+                                    ),
+                                    now,
+                                )
+                            }),
                             Some(now),
                             false,
                         )
@@ -246,7 +268,7 @@ mod tests {
             let saved = raw.get_tc_token(&lid.user).await.unwrap().unwrap();
             assert_eq!(saved.sender_timestamp, Some(now));
             assert_eq!(
-                saved.token,
+                saved.token.as_slice(),
                 if existing_lid {
                     b"synthetic-existing-token".as_slice()
                 } else if received {

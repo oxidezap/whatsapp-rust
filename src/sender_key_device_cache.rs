@@ -1115,7 +1115,7 @@ mod tests {
                     3,
                     id,
                     0,
-                    &[7u8; 32],
+                    crate::MessageSecret::from_bytes([7u8; 32]).as_bytes(),
                     pair.public_key,
                     Some(pair.private_key),
                 )

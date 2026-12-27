@@ -6,7 +6,7 @@
 use waproto::whatsapp::message::EventResponseMessage;
 
 use crate::secret_enc_addon::{
-    AddonContext, AddonError, MESSAGE_SECRET_SIZE, ModificationType, decrypt_addon, encrypt_addon,
+    AddonContext, AddonError, ModificationType, decrypt_addon, encrypt_addon,
 };
 
 const GCM_IV_SIZE: usize = 12;
@@ -28,17 +28,11 @@ fn event_response_addon_ctx<'a>(
 /// Returns `(payload_with_tag, iv)`.
 pub fn encrypt_event_response_with_secret(
     response: &EventResponseMessage,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     event_creator_jid: &str,
     responder_jid: &str,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), AddonError> {
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(AddonError::InvalidSecretSize {
-            expected: MESSAGE_SECRET_SIZE,
-            got: message_secret.len(),
-        });
-    }
     let plaintext = waproto::codec::event_response_message_to_vec(response);
     encrypt_addon(
         &plaintext,
@@ -54,7 +48,7 @@ pub fn encrypt_event_response_with_secret(
 pub fn decrypt_event_response_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     event_creator_jid: &str,
     responder_jid: &str,
@@ -77,18 +71,12 @@ pub fn decrypt_event_response_with_secret(
 pub fn decrypt_event_response_payload_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     event_creator_jid: &str,
     responder_jid: &str,
 ) -> Result<Vec<u8>, AddonError> {
     // The IV length is validated downstream by decrypt_addon (try_into [u8; 12]).
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(AddonError::InvalidSecretSize {
-            expected: MESSAGE_SECRET_SIZE,
-            got: message_secret.len(),
-        });
-    }
     decrypt_addon(
         enc_payload,
         iv,
@@ -104,7 +92,7 @@ mod tests {
 
     #[test]
     fn event_response_roundtrip() {
-        let secret = [0x55u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x55u8; 32]);
         let resp = {
             let mut proto = EventResponseMessage::default();
             proto.response = Some(EventResponseType::Going);
@@ -151,7 +139,7 @@ mod tests {
     fn event_response_wrong_responder_fails() {
         // A different responder JID derives a different key + AAD, so decryption
         // must fail rather than silently mis-decrypt.
-        let secret = [0x55u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x55u8; 32]);
         let resp = {
             let mut proto = EventResponseMessage::default();
             proto.response = Some(EventResponseType::Maybe);

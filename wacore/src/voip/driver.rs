@@ -2431,14 +2431,16 @@ mod tests {
             direction: CallDirection::Incoming,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "222222222222222:0@lid".into(),
-            call_key: (0u8..32).collect(),
+            call_key: crate::types::byte_roles::CallKey::from_vec((0u8..32).collect()),
             ssrc: 0x5741_0001,
             audio: crate::voip::AudioConfig::MLOW_PCM,
-            relay_token: vec![0xAB; 16],
-            auth_token: vec![0xCD; 8],
+            relay_token: crate::types::byte_roles::RelayToken::from_vec(vec![0xAB; 16]),
+            auth_token: crate::types::byte_roles::VoipAuthToken::from_vec(vec![0xCD; 8]),
             relay_ip: "203.0.113.7".into(),
             relay_port: 3478,
-            integrity_key: b"relay-key".to_vec(),
+            integrity_key: crate::types::byte_roles::VoipIntegrityKey::from_vec(
+                b"relay-key".to_vec(),
+            ),
             warp_mi_tag_len: 4,
             enable_media: true,
             enable_video: false,
@@ -3245,7 +3247,7 @@ mod tests {
         let cfg = config();
         // Mirror: the peer's self LID is our peer LID, so its protect keys match the engine's unprotect.
         let peer_pipe = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: cfg.ssrc,
@@ -3385,7 +3387,7 @@ mod tests {
         // Mirror the peer's pipeline (its self LID is our peer LID) so the RTP it "sends" decrypts and
         // decodes on our side.
         let mut peer_pipe = MediaPipeline::new(&MediaPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: cfg.ssrc,
@@ -3475,7 +3477,7 @@ mod tests {
 
         // Mirrored peer video pipe (its self LID = our peer LID).
         let mut peer_video = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: ssrc::derive_video_participant_ssrc(
@@ -3902,7 +3904,7 @@ mod tests {
 
         // Receives what we send: its peer is us.
         let mut receiver = VideoPipeline::new(&VideoPipelineParams {
-            call_key: &cfg.call_key,
+            key_material: (&cfg.call_key).into(),
             self_lid: &cfg.peer_lid,
             peer_lid: &cfg.self_lid,
             ssrc: ssrc::derive_video_participant_ssrc(

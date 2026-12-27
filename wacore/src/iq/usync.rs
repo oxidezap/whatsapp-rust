@@ -739,7 +739,7 @@ pub struct UserInfoSpec {
     /// the matching `<user>` node for privacy-gated subprotocols (status/about),
     /// matching WA Web's `USyncStatusProtocol.getUserElement` /
     /// `USyncUser.withTcToken`.
-    pub tc_tokens: HashMap<String, Vec<u8>>,
+    pub tc_tokens: HashMap<String, crate::types::byte_roles::TcToken>,
 }
 
 impl UserInfoSpec {
@@ -753,7 +753,10 @@ impl UserInfoSpec {
 
     /// Attach per-user trusted-contact tokens keyed by the query JID's non-ad
     /// string form (see [`UserInfoSpec::tc_tokens`]).
-    pub fn with_tc_tokens(mut self, tc_tokens: HashMap<String, Vec<u8>>) -> Self {
+    pub fn with_tc_tokens(
+        mut self,
+        tc_tokens: HashMap<String, crate::types::byte_roles::TcToken>,
+    ) -> Self {
         self.tc_tokens = tc_tokens;
         self
     }
@@ -1694,7 +1697,10 @@ mod tests {
     fn user_info_attaches_per_user_tctoken() {
         let jid: Jid = "1234567890@s.whatsapp.net".parse().unwrap();
         let mut tokens = HashMap::new();
-        tokens.insert(jid.to_non_ad().to_string(), vec![0xDE, 0xAD]);
+        tokens.insert(
+            jid.to_non_ad().to_string(),
+            crate::types::byte_roles::TcToken::from_vec(vec![0xDE, 0xAD]),
+        );
         let spec = UserInfoSpec::new(vec![jid], "sid").with_tc_tokens(tokens);
 
         let iq = spec.build_iq();

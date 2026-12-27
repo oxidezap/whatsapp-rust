@@ -359,14 +359,15 @@ impl MsgSecretWriteBuffer {
         }
     }
 
-    /// Byte-only projection for the crypto paths that do not use parent time.
-    pub(crate) fn lookup(&self, chat: &str, sender: &str, msg_id: &str) -> Option<(Vec<u8>, i64)> {
-        self.lookup_stored(chat, sender, msg_id).map(|stored| {
-            (
-                stored.secret.into_bytes().to_vec(),
-                stored.message_ts.unwrap_or(0),
-            )
-        })
+    /// Secret-only projection for the crypto paths that do not use parent time.
+    pub(crate) fn lookup(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Option<(crate::MessageSecret, i64)> {
+        self.lookup_stored(chat, sender, msg_id)
+            .map(|stored| (stored.secret, stored.message_ts.unwrap_or(0)))
     }
 
     /// Buffered-first read with the same validated shape as the backend.
@@ -383,12 +384,7 @@ impl MsgSecretWriteBuffer {
                 sender,
                 msg_id,
             })
-            .map(|e| {
-                wacore::store::traits::StoredMessageSecret::new(
-                    wacore::store::traits::MessageSecret::from_bytes(e.secret),
-                    Some(e.message_ts),
-                )
-            })
+            .map(|e| wacore::store::traits::StoredMessageSecret::new(e.secret, Some(e.message_ts)))
     }
 
     /// Signal the drain worker, starting it on first use.
@@ -551,7 +547,9 @@ mod tests {
             chat: Arc::from(chat),
             sender: Arc::from(sender),
             msg_id: Arc::from(id),
-            secret: [secret; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            secret: crate::MessageSecret::from_bytes(
+                [secret; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+            ),
             expires_at: 0,
             message_ts: 7,
         }
@@ -608,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             buf.lookup("g@g.us", "b@s.whatsapp.net", "M2"),
-            Some((vec![0x22; 32], 7)),
+            Some((crate::MessageSecret::from_bytes([0x22; 32]), 7)),
             "force-buffered entry must be readable"
         );
 
@@ -621,7 +619,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("entry must reach the backend after the drain");
-            assert_eq!(stored, vec![byte; 32]);
+            assert_eq!(stored, crate::MessageSecret::from_bytes([byte; 32]));
         }
     }
 
@@ -660,7 +658,7 @@ mod tests {
             .await
             .unwrap()
             .expect("sealed-and-cancelled entry must reach the backend");
-        assert_eq!(stored, vec![0x22; 32]);
+        assert_eq!(stored, crate::MessageSecret::from_bytes([0x22; 32]));
     }
 
     /// The point of the buffer: a queued secret is readable BEFORE any flush
@@ -675,7 +673,7 @@ mod tests {
         // this read is served by the buffer, not the store.
         assert_eq!(
             buf.lookup("g@g.us", "a@s.whatsapp.net", "M1"),
-            Some((vec![0x11; 32], 7)),
+            Some((crate::MessageSecret::from_bytes([0x11; 32]), 7)),
             "queued entry must be visible before the flush"
         );
 
@@ -686,7 +684,10 @@ mod tests {
             .get_msg_secret("g@g.us", "a@s.whatsapp.net", "M1")
             .await
             .expect("backend read");
-        assert_eq!(stored.as_deref(), Some(&[0x11u8; 32][..]));
+        assert_eq!(
+            stored.as_ref().map(|s| s.as_slice()),
+            Some(&[0x11u8; 32][..])
+        );
     }
 
     /// A buffered lookup allocates only the returned `Vec<u8>`; hashing and
@@ -704,11 +705,11 @@ mod tests {
             "the queued secret must be buffered before measuring"
         );
 
-        // The result Vec costs exactly one allocation; an owned lookup key would
-        // add one allocation per component every time.
+        // The typed secret is inline; an owned lookup key would add one
+        // allocation per component every time.
         let min_delta =
             crate::test_alloc::min_allocs(1, || buf.lookup("g@g.us", "a@s.whatsapp.net", "M1"));
-        assert_eq!(min_delta, 1, "only the returned secret Vec may allocate");
+        assert_eq!(min_delta, 0, "lookup must not allocate");
 
         buf.wait_flushed().await;
     }
@@ -727,13 +728,27 @@ mod tests {
         // A DM: chat and sender are the same user, so the row holds two
         // allocations (the shared identifier and the message id).
         let dm = crate::test_alloc::min_allocs(2, || {
-            MsgSecretEntry::new(&chat, &peer_device, "3EB0AABBCCDDEEFF0011", secret, 0, 0)
+            MsgSecretEntry::new(
+                &chat,
+                &peer_device,
+                "3EB0AABBCCDDEEFF0011",
+                crate::MessageSecret::from_bytes(secret),
+                0,
+                0,
+            )
         });
         assert_eq!(dm, 2, "a direct-message row: shared identifier + msg id");
 
         // Outbound: the sender is us, a different user, so it needs its own.
         let outbound = crate::test_alloc::min_allocs(3, || {
-            MsgSecretEntry::new(&chat, &me, "3EB0AABBCCDDEEFF0011", secret, 0, 0)
+            MsgSecretEntry::new(
+                &chat,
+                &me,
+                "3EB0AABBCCDDEEFF0011",
+                crate::MessageSecret::from_bytes(secret),
+                0,
+                0,
+            )
         });
         assert_eq!(outbound, 3, "distinct users cost one identifier each");
     }
@@ -806,7 +821,7 @@ mod tests {
         .expect("refreshing an existing key must not require new capacity");
         assert_eq!(
             buf.lookup("g@g.us", "a@s.whatsapp.net", "M0"),
-            Some((vec![REFRESHED_SECRET; 32], 7))
+            Some((crate::MessageSecret::from_bytes([REFRESHED_SECRET; 32]), 7))
         );
 
         drop(write_guard);
@@ -826,7 +841,10 @@ mod tests {
                 .get_msg_secret("g@g.us", "a@s.whatsapp.net", &format!("M{index}"))
                 .await
                 .expect("backend read");
-            assert_eq!(stored.as_deref(), Some(&[secret; 32][..]));
+            assert_eq!(
+                stored.as_ref().map(|s| s.as_slice()),
+                Some(&[secret; 32][..])
+            );
         }
     }
 
@@ -857,7 +875,11 @@ mod tests {
                 .get_msg_secret("g@g.us", "a@s.whatsapp.net", &format!("M{i}"))
                 .await
                 .expect("backend read");
-            assert_eq!(stored.as_deref(), Some(&[i; 32][..]), "entry M{i}");
+            assert_eq!(
+                stored.as_ref().map(|s| s.as_slice()),
+                Some(&[i; 32][..]),
+                "entry M{i}"
+            );
         }
     }
 
@@ -888,7 +910,11 @@ mod tests {
                 .get_msg_secret("g@g.us", "a@s.whatsapp.net", &format!("T{i}"))
                 .await
                 .expect("backend read");
-            assert_eq!(stored.as_deref(), Some(&[i; 32][..]), "entry T{i}");
+            assert_eq!(
+                stored.as_ref().map(|s| s.as_slice()),
+                Some(&[i; 32][..]),
+                "entry T{i}"
+            );
         }
     }
 
@@ -910,7 +936,7 @@ mod tests {
         buf.finish_batch(&mut stale);
         assert_eq!(
             buf.lookup("g@g.us", "a@s.whatsapp.net", "PARENT"),
-            Some((vec![0x22; 32], 7)),
+            Some((crate::MessageSecret::from_bytes([0x22; 32]), 7)),
             "the refresh must not be removed by the stale batch's cleanup"
         );
 
@@ -921,7 +947,7 @@ mod tests {
             .await
             .expect("backend read");
         assert_eq!(
-            stored.as_deref(),
+            stored.as_ref().map(|s| s.as_slice()),
             Some(&[0x22u8; 32][..]),
             "the refresh must reach the backend"
         );
@@ -969,7 +995,7 @@ mod tests {
         buf.finish_batch(&mut snapshot);
         assert_eq!(
             buf.lookup("g@g.us", "a@s.whatsapp.net", "PARENT"),
-            Some((vec![0x22; 32], 7)),
+            Some((crate::MessageSecret::from_bytes([0x22; 32]), 7)),
             "the recapture (a fresh Arc) survives the prior batch's finish_batch"
         );
         buf.wait_flushed().await;
@@ -979,7 +1005,7 @@ mod tests {
             .await
             .expect("backend read");
         assert_eq!(
-            stored.as_deref(),
+            stored.as_ref().map(|s| s.as_slice()),
             Some(&[0x22u8; 32][..]),
             "the refresh reaches the backend"
         );
@@ -1073,7 +1099,10 @@ mod tests {
             .get_msg_secret("g@g.us", "a@s.whatsapp.net", "LATE")
             .await
             .expect("backend read");
-        assert_eq!(stored.as_deref(), Some(&[0x55u8; 32][..]));
+        assert_eq!(
+            stored.as_ref().map(|s| s.as_slice()),
+            Some(&[0x55u8; 32][..])
+        );
         assert!(buf.wake_tx.get().is_none());
     }
 
@@ -1149,7 +1178,10 @@ mod tests {
             .get_msg_secret("g@g.us", "a@s.whatsapp.net", "SHUTDOWN")
             .await
             .expect("backend read");
-        assert_eq!(stored.as_deref(), Some(&[0x44u8; 32][..]));
+        assert_eq!(
+            stored.as_ref().map(|s| s.as_slice()),
+            Some(&[0x44u8; 32][..])
+        );
     }
 
     /// Entries queued while a flush is in flight are picked up by the same
@@ -1171,7 +1203,11 @@ mod tests {
                 .get_msg_secret("g@g.us", "a@s.whatsapp.net", id)
                 .await
                 .expect("backend read");
-            assert_eq!(stored.as_deref(), Some(&[val; 32][..]), "{id}");
+            assert_eq!(
+                stored.as_ref().map(|s| s.as_slice()),
+                Some(&[val; 32][..]),
+                "{id}"
+            );
         }
         assert_eq!(buf.pending_len(), 0);
     }

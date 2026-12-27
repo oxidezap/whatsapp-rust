@@ -18,7 +18,9 @@ async fn test_set_profile_picture() -> anyhow::Result<()> {
     let response = client
         .client
         .profile()
-        .set_profile_picture(fake_image.clone())
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(
+            fake_image.clone(),
+        ))
         .await?;
     info!("Profile picture set successfully, id={}", response.id);
 
@@ -78,7 +80,11 @@ async fn test_set_profile_picture_then_update() -> anyhow::Result<()> {
     // Set first picture
     let image1 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01];
     info!("Setting first profile picture...");
-    let resp1 = client.client.profile().set_profile_picture(image1).await?;
+    let resp1 = client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image1))
+        .await?;
     info!("First picture set, id={}", resp1.id);
 
     // Drain the PictureUpdate event from first set
@@ -89,7 +95,11 @@ async fn test_set_profile_picture_then_update() -> anyhow::Result<()> {
     // Set second picture (update)
     let image2 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
     info!("Setting second profile picture...");
-    let resp2 = client.client.profile().set_profile_picture(image2).await?;
+    let resp2 = client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image2))
+        .await?;
     info!("Second picture set, id={}", resp2.id);
 
     // IDs should differ since the picture changed
@@ -126,7 +136,11 @@ async fn test_remove_profile_picture() -> anyhow::Result<()> {
     // First set a picture
     let image = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
     info!("Setting profile picture before removal test...");
-    client.client.profile().set_profile_picture(image).await?;
+    client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image))
+        .await?;
 
     // Drain the PictureUpdate event
     let _ = client
@@ -209,7 +223,11 @@ async fn test_get_contact_profile_picture() -> anyhow::Result<()> {
 
     // Client B sets a profile picture
     let image = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x42];
-    let set_resp = client_b.client.profile().set_profile_picture(image).await?;
+    let set_resp = client_b
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image))
+        .await?;
     info!("Client B set picture, id={}", set_resp.id);
 
     // Drain B's own PictureUpdate event
@@ -249,7 +267,11 @@ async fn test_lookup_picture_preview_and_full() -> anyhow::Result<()> {
     let mut client = TestClient::connect("e2e_ppic_types").await?;
 
     let image = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x99];
-    let set_resp = client.client.profile().set_profile_picture(image).await?;
+    let set_resp = client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image))
+        .await?;
     info!("Picture set, id={}", set_resp.id);
 
     // Drain PictureUpdate

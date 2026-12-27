@@ -81,6 +81,25 @@ impl ChatTheme {
         Ok(())
     }
 
+    /// Validate the parts of a custom-image theme known before upload
+    /// supplies the media key and digests.
+    pub fn validate_custom_image(
+        color_scheme_id: Option<&str>,
+        dim_level: Option<f32>,
+    ) -> Result<(), ChatThemeValidationError> {
+        if let Some(id) = color_scheme_id
+            && id.trim().is_empty()
+        {
+            return Err(ChatThemeValidationError::EmptyColorSchemeId);
+        }
+        if let Some(dim) = dim_level
+            && !(dim.is_finite() && (0.0..=1.0).contains(&dim))
+        {
+            return Err(ChatThemeValidationError::InvalidDimLevel(dim));
+        }
+        Ok(())
+    }
+
     /// The wire form, without `setting_timestamp_ms`/`clear_theme`: those
     /// belong to the enclosing setting the send builder assembles.
     pub fn to_proto(&self) -> Result<wa::message::ChatThemeSetting, ChatThemeValidationError> {

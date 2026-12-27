@@ -36,6 +36,7 @@ use wacore::iq::groups::{
 use wacore::iq::mex_operations::update_group_property;
 use wacore::iq::props::GroupPropsSpec;
 use wacore::stanza::groups::GroupParticipantInfo;
+use wacore::types::byte_roles::GroupRetirementToken;
 use wacore::types::message::AddressingMode;
 use wacore_binary::{Jid, JidExt as _};
 use waproto::whatsapp as wa;
@@ -2554,7 +2555,7 @@ pub(crate) enum LoadedGroupMetadata {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BlobId {
-    digest: [u8; 32],
+    digest: crate::GroupMetadataBlobDigest,
     mode: AddressingMode,
 }
 
@@ -2565,7 +2566,7 @@ impl BlobId {
     fn new(bytes: &[u8], mode: AddressingMode) -> Self {
         use sha2::Digest as _;
         Self {
-            digest: sha2::Sha256::digest(bytes).into(),
+            digest: crate::GroupMetadataBlobDigest::from_bytes(sha2::Sha256::digest(bytes).into()),
             mode,
         }
     }
@@ -2644,13 +2645,13 @@ pub(crate) enum PatchableSnapshot {
     /// the store confirmed one, so the forced retirement clears exactly
     /// that record. Remove-only; Add and Promote delete during recovery
     /// as before.
-    RecoveryRequired { token: Option<[u8; 16]> },
+    RecoveryRequired { token: Option<GroupRetirementToken> },
     /// The roster could not be checked or a recovery delete failed.
     /// Remove still retires the key and withholds the ACK for redelivery.
     /// Carries the durable intent token when one was recorded before the
     /// failure, so the forced retirement reuses it instead of recording a
     /// second intent.
-    RecoveryFailed { token: Option<[u8; 16]> },
+    RecoveryFailed { token: Option<GroupRetirementToken> },
 }
 
 /// How thoroughly [`GroupMetadataGuard::try_invalidate_scoped`] must
@@ -3530,8 +3531,8 @@ impl GroupMetadataGuard<'_> {
     /// store reports unsupported. Real errors propagate to the caller.
     async fn record_retirement_intent(
         &self,
-    ) -> Result<Option<[u8; 16]>, wacore::store::error::StoreError> {
-        let token: [u8; 16] = rand::random();
+    ) -> Result<Option<GroupRetirementToken>, wacore::store::error::StoreError> {
+        let token = GroupRetirementToken::from_bytes(rand::random());
         match self
             .client
             .persistence_manager
@@ -3550,7 +3551,7 @@ impl GroupMetadataGuard<'_> {
     /// what a failure means for its own operation.
     async fn record_retirement_intent_logged(
         &self,
-    ) -> Result<Option<[u8; 16]>, wacore::store::error::StoreError> {
+    ) -> Result<Option<GroupRetirementToken>, wacore::store::error::StoreError> {
         match self.record_retirement_intent().await {
             Ok(token) => Ok(token),
             Err(error) => {
@@ -3576,7 +3577,7 @@ impl GroupMetadataGuard<'_> {
 
     async fn retire_recorded_with(
         &self,
-        pre_recorded: Option<[u8; 16]>,
+        pre_recorded: Option<GroupRetirementToken>,
     ) -> Result<(), crate::client::SenderKeyResetError> {
         recovery_state::rotation_remember(self.client, self.jid);
         let mut intent_error = None;
@@ -3656,7 +3657,7 @@ impl GroupMetadataGuard<'_> {
     /// one recorded after it.
     pub(crate) async fn force_retire_sender_key_on_remove_with_token(
         &self,
-        token: Option<[u8; 16]>,
+        token: Option<GroupRetirementToken>,
     ) -> Result<(), crate::client::SenderKeyResetError> {
         self.retire_recorded_with(token).await
     }
@@ -8561,7 +8562,7 @@ impl<'a> Groups<'a> {
     pub async fn set_profile_picture(
         &self,
         group_jid: impl Into<Jid>,
-        image_data: Vec<u8>,
+        image_data: wacore::types::byte_roles::ProfilePictureBytes,
     ) -> Result<SetProfilePictureResponse, GroupError> {
         if image_data.is_empty() {
             return Err(GroupError::EmptyPicture);
@@ -8750,7 +8751,10 @@ impl<'a> Groups<'a> {
     }
 
     /// Returns the tc_token if present and not expired.
-    async fn lookup_valid_token(&self, token_key: &str) -> Option<Vec<u8>> {
+    async fn lookup_valid_token(
+        &self,
+        token_key: &str,
+    ) -> Option<wacore::types::byte_roles::TcToken> {
         use wacore::iq::tctoken::is_tc_token_expired_with_at;
         let tc_config = self.client.tc_token_config().await;
         let backend = self.client.persistence_manager.backend();
@@ -15920,7 +15924,7 @@ mod tests {
             .await
             .unwrap();
         backend
-            .put_group_retirement_intent(&key, &[5; 16])
+            .put_group_retirement_intent(&key, &GroupRetirementToken::from_bytes([5; 16]))
             .await
             .unwrap();
         drop(recovery_state::UnconfirmedChange(Some((&client, &group))));

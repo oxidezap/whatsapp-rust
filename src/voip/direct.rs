@@ -1,4 +1,5 @@
 //! Host capabilities for direct-call control. Signal and connection ownership remain with the host.
+use wacore::types::byte_roles::DeviceIdentityBytes;
 
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ const ANSWER_TRANSITION_LANES: usize = 16;
 pub struct DirectCallKeys {
     pub device_keys: Vec<OfferDeviceKey>,
     pub ring_devices: Vec<Jid>,
-    pub device_identity: Option<Vec<u8>>,
+    pub device_identity: Option<DeviceIdentityBytes>,
 }
 
 /// How thoroughly an offered identity is learned. A stale offline replay
@@ -75,7 +76,10 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         enc_type: EncType,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, CallError>;
-    async fn read_token(&self, peer: &Jid) -> Result<Option<Vec<u8>>, CallError>;
+    async fn read_token(
+        &self,
+        peer: &Jid,
+    ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError>;
     async fn issue_token(&self, peer: &Jid);
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.

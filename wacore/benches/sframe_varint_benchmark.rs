@@ -45,8 +45,8 @@ const PEER_LID: &str = "222222222222222:0@lid";
 /// to ~150 bytes). GCM cost scales with this; the header parse does not.
 const PAYLOAD_LEN: usize = 96;
 
-fn call_key() -> Vec<u8> {
-    (0u8..32).collect()
+fn call_key() -> wacore::types::byte_roles::CallKey {
+    wacore::types::byte_roles::CallKey::from_vec((0u8..32).collect())
 }
 
 // ---------------------------------------------------------------------------

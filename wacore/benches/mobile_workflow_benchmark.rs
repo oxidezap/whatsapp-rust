@@ -10,6 +10,9 @@ use wacore::mobile::{
     RegistrationEndpoint, RegistrationIdentity, RegistrationOperation, RegistrationOutcome,
     RegistrationPolicy, RegistrationRunId, RegistrationWorkflow, TcpEndpoint,
 };
+use wacore::types::byte_roles::{
+    IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey, MobileStaticKey,
+};
 
 #[global_allocator]
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
@@ -32,12 +35,19 @@ impl Fixture {
             RegistrationEndpoint::new("https://registration.example.invalid/v2")
                 .expect("synthetic endpoint"),
             TcpEndpoint::new("mobile.example.invalid", 443).expect("synthetic destination"),
-            MobileTrust::new([1; 32], [2; 32]).expect("synthetic public trust"),
+            MobileTrust::new(
+                MobileRegistrationKey::from_bytes([1; 32]),
+                MobileNoiseRoot::from_bytes([2; 32]),
+            )
+            .expect("synthetic public trust"),
         )
         .expect("synthetic environment");
         Self {
             environment: environment.binding(),
-            identity: RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]),
+            identity: RegistrationIdentity::from_public_keys(
+                &IdentityKeyBytes::from_bytes([3; 32]),
+                &MobileStaticKey::from_bytes([4; 32]),
+            ),
             run_id: RegistrationRunId::from_bytes([5; 32]),
             policy: RegistrationPolicy::new(4, 1_000).expect("bounded policy"),
         }

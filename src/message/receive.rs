@@ -1,4 +1,5 @@
 //! Core incoming-message pipeline: classify, decrypt and process.
+use wacore::types::byte_roles::IdentityKeyBytes;
 
 use super::*;
 use crate::client::PermitSuspension;
@@ -354,7 +355,7 @@ impl Client {
         &self,
         sender: &Jid,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
     ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_at_address(
             sender,
@@ -371,7 +372,7 @@ impl Client {
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
     ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_inner(
             sender,
@@ -420,7 +421,9 @@ impl Client {
             let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) else {
                 continue;
             };
-            let identity = *message.identity_key().public_key().public_key_bytes();
+            let identity = IdentityKeyBytes::from_bytes(
+                *message.identity_key().public_key().public_key_bytes(),
+            );
             drop(message);
             let validation = self
                 .validate_incoming_companion_identity_inner(
@@ -443,7 +446,7 @@ impl Client {
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
-        identity: &[u8; 32],
+        identity: &IdentityKeyBytes,
         account_locked: bool,
     ) -> Result<(), CompanionValidationError> {
         let backend = self
@@ -452,7 +455,7 @@ impl Client {
             .backend
             .clone();
         match self.signal_cache.get_identity(address, &*backend).await? {
-            Some(known) if known.as_ref() == identity => return Ok(()),
+            Some(known) if known.as_ref() == identity.as_bytes() as &[u8] => return Ok(()),
             None => {
                 let ordinary = sender.to_protocol_address();
                 if address != &ordinary
@@ -460,7 +463,7 @@ impl Client {
                         .signal_cache
                         .get_identity(&ordinary, &*backend)
                         .await?
-                        .is_some_and(|known| known.as_ref() == identity)
+                        .is_some_and(|known| known.as_ref() == identity.as_bytes() as &[u8])
                 {
                     return Ok(());
                 }
@@ -532,7 +535,9 @@ impl Client {
             .filter(|payload| payload.enc_type == EncType::PreKeyMessage)
         {
             if let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) {
-                let identity = *message.identity_key().public_key().public_key_bytes();
+                let identity = IdentityKeyBytes::from_bytes(
+                    *message.identity_key().public_key().public_key_bytes(),
+                );
                 let validation = self
                     .validate_incoming_companion_identity_inner(
                         sender,
@@ -4228,7 +4233,7 @@ impl Client {
         &self,
         lid: &Jid,
         pn: &str,
-    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
+    ) -> Result<Option<IdentityKeyBytes>, crate::prekeys::CachedAdvIdentityError> {
         if let Some(identity) = self.cached_adv_account_identity(lid).await? {
             return Ok(Some(identity));
         }
@@ -4513,7 +4518,7 @@ mod adv_tests {
 
     /// Real parsable Signal envelopes and a valid ADV certificate; crypto
     /// failure is sufficient for the lock-lifetime test and changes no trust.
-    fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, [u8; 32]) {
+    fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, IdentityKeyBytes) {
         use wacore::libsignal::protocol::{IdentityKey, KeyPair};
         let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         let identity = IdentityKey::new(device.public_key);
@@ -4553,7 +4558,7 @@ mod adv_tests {
                 diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             }],
             certificate,
-            *device.public_key.public_key_bytes(),
+            IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes()),
         )
     }
 
@@ -4568,7 +4573,7 @@ mod adv_tests {
         let (warm_payloads, warm_certificate, warm_identity) = companion_payload_fixture();
         client
             .signal_cache
-            .put_identity(&warm.to_protocol_address(), &warm_identity)
+            .put_identity(&warm.to_protocol_address(), warm_identity.as_bytes())
             .await;
         let generation = client.connection_generation.load(Ordering::Acquire);
         let incoming = {
@@ -4755,7 +4760,9 @@ mod adv_tests {
         );
         assert_eq!(
             client.cached_adv_account_identity(&sender).await.unwrap(),
-            Some(*replacement.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *replacement.public_key.public_key_bytes()
+            ))
         );
         client.signal_shutdown_sync();
     }
@@ -4844,14 +4851,17 @@ mod adv_tests {
         let sender = Jid::pn_device("15550000002", 7);
         let ordinary = sender.to_protocol_address();
         let status = wacore::types::jid::status_session_address(&ordinary).unwrap();
-        let identity = [7; 32];
+        let identity = IdentityKeyBytes::from_bytes([7; 32]);
         assert!(
             client
                 .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
                 .await
                 .is_err()
         );
-        client.signal_cache.put_identity(&ordinary, &identity).await;
+        client
+            .signal_cache
+            .put_identity(&ordinary, identity.as_bytes())
+            .await;
         assert!(
             client
                 .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
@@ -4866,7 +4876,10 @@ mod adv_tests {
                 .is_err(),
             "a conflicting scoped key must not fall back to a stale ordinary key"
         );
-        client.signal_cache.put_identity(&status, &identity).await;
+        client
+            .signal_cache
+            .put_identity(&status, identity.as_bytes())
+            .await;
         client.signal_cache.delete_identity(&ordinary).await;
         assert!(
             client
@@ -4891,7 +4904,7 @@ mod adv_tests {
         let device = wacore::libsignal::protocol::KeyPair::generate(&mut rand::make_rng::<
             rand::rngs::StdRng,
         >());
-        let identity: [u8; 32] = *device.public_key.public_key_bytes();
+        let identity = IdentityKeyBytes::from_bytes(*device.public_key.public_key_bytes());
         assert!(
             client
                 .validate_incoming_companion_identity(&sender, None, &identity)
@@ -4916,13 +4929,17 @@ mod adv_tests {
         );
         assert!(
             client
-                .validate_incoming_companion_identity(&sender, Some(&certificate), &[0; 32])
+                .validate_incoming_companion_identity(
+                    &sender,
+                    Some(&certificate),
+                    &IdentityKeyBytes::from_bytes([0; 32])
+                )
                 .await
                 .is_err()
         );
         client
             .signal_cache
-            .put_identity(&sender.to_protocol_address(), &identity)
+            .put_identity(&sender.to_protocol_address(), identity.as_bytes())
             .await;
         assert!(
             client

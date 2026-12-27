@@ -843,9 +843,9 @@ pub struct OfferParams<'a> {
     pub to: &'a Jid,
     pub call_creator: &'a Jid,
     pub device_keys: &'a [OfferDeviceKey],
-    pub privacy_token: Option<&'a [u8]>,
+    pub privacy_token: Option<&'a crate::types::byte_roles::TcToken>,
     pub capability: Option<&'a [u8]>,
-    pub device_identity: Option<&'a [u8]>,
+    pub device_identity: Option<&'a crate::types::byte_roles::DeviceIdentityBytes>,
     /// Stanza `id` on the `<call>` wrapper. Required for the server to ack-correlate the offer; the
     /// initiator's relay arrives in that `<ack type=offer>` reply, so without an id there is no ack
     /// to wait on. Pure builder, so the I/O layer supplies the generated id.
@@ -872,7 +872,11 @@ pub struct OfferParams<'a> {
 pub fn build_offer(p: &OfferParams<'_>) -> Node {
     let mut children: Vec<Node> = Vec::new();
     if let Some(privacy) = p.privacy_token {
-        children.push(NodeBuilder::new("privacy").bytes(privacy.to_vec()).build());
+        children.push(
+            NodeBuilder::new("privacy")
+                .bytes(privacy.as_slice().to_vec())
+                .build(),
+        );
     }
     children.extend(p.audio_rates.iter().map(|rate| audio_opus(rate)));
     if p.media.is_video() {
@@ -903,7 +907,7 @@ pub fn build_offer(p: &OfferParams<'_>) -> Node {
     if let Some(di) = p.device_identity {
         children.push(
             NodeBuilder::new("device-identity")
-                .bytes(di.to_vec())
+                .bytes(di.as_slice().to_vec())
                 .build(),
         );
     }
@@ -1788,7 +1792,10 @@ mod tests {
         assert_eq!(peer_device.capability, CAPABILITY_OFFER);
         let rd = media.relay.as_ref().expect("the <relay> must be parsed");
         assert_eq!(rd.warp_mi_tag_len, Some(4));
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb]);
+        assert_eq!(
+            rd.relay_tokens[0],
+            crate::types::byte_roles::RelayToken::from_vec(vec![0xaa, 0xbb])
+        );
         assert_eq!(rd.endpoints[0].relay_name, "gru1c02");
     }
 
@@ -2933,9 +2940,13 @@ mod tests {
             to: &peer,
             call_creator: &creator,
             device_keys: std::slice::from_ref(&dk),
-            privacy_token: Some(&[0xaa, 0xbb]),
+            privacy_token: Some(&crate::types::byte_roles::TcToken::from_vec(vec![
+                0xaa, 0xbb,
+            ])),
             capability: Some(&CAPABILITY_OFFER),
-            device_identity: Some(&[0xcc]),
+            device_identity: Some(&crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                vec![0xcc],
+            )),
             id: Some("OFFER-STANZA-ID"),
             addressing: OfferAddressing::SingleDevice,
             media: CallMedia::Audio,

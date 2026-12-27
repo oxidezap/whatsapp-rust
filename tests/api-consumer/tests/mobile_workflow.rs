@@ -12,6 +12,7 @@ use whatsapp_rust::mobile::{
     RegistrationIdentity, RegistrationOperation, RegistrationOutcome, RegistrationPolicy,
     RegistrationRunId, RegistrationStage, RegistrationWorkflow,
 };
+use whatsapp_rust::{IdentityKeyBytes, MobileStaticKey};
 
 wasm_bindgen_test_configure!(run_in_browser);
 
@@ -33,7 +34,10 @@ async fn browser_registration_persists_identity_through_supplied_ports() {
 }
 
 fn identity() -> RegistrationIdentity {
-    RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32])
+    RegistrationIdentity::from_public_keys(
+        &IdentityKeyBytes::from_bytes([3; 32]),
+        &MobileStaticKey::from_bytes([4; 32]),
+    )
 }
 
 fn new_workflow(environment: &MobileEnvironment, run: u8) -> RegistrationWorkflow {

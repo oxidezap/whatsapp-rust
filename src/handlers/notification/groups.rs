@@ -1410,7 +1410,7 @@ pub(crate) fn handle_newsletter_notification(client: &Arc<Client>, node: Arc<Own
                     .into_iter()
                     .map(|v| {
                         NewsletterLiveUpdatePollVote::builder()
-                            .option_hash(v.option_hash)
+                            .option_hash(v.option_hash.into_bytes())
                             .count(v.count)
                             .build()
                     })
@@ -1903,13 +1903,19 @@ mod tests {
             version.version = Some(2);
             version
         });
-        patch.snapshot_mac = Some(state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+        patch.snapshot_mac =
+            Some(state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
         patch.key_id = waproto::protobuf::MessageField::some({
             let mut key = waproto::whatsapp::KeyId::default();
             key.id = Some(key_id.to_vec());
             key
         });
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            2,
+        ));
         NodeBuilder::new("iq")
             .attr("type", "result")
             .attr("id", request_id.to_owned())
@@ -1948,7 +1954,7 @@ mod tests {
             Result<crate::client::BatchedSyncOutcome, crate::client::AppStateSyncFailure>,
         >,
         holder_id: String,
-        key_id: Vec<u8>,
+        key_id: crate::AppStateKeyId,
         keys: wacore::appstate::keys::ExpandedAppStateKeys,
     }
 
@@ -1977,14 +1983,14 @@ mod tests {
                 .await
                 .expect("the test backend should accept a version");
         }
-        let key_id = b"server-sync-test-key".to_vec();
+        let key_id = crate::AppStateKeyId::from_vec(b"server-sync-test-key".to_vec());
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
         backend
             .set_sync_key(
                 &key_id,
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: master.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2100,7 +2106,7 @@ mod tests {
         use crate::client::batch_result;
 
         let response = if answer_at_announced {
-            patch_answer_at_v2(&held.holder_id, &held.key_id, &held.keys)
+            patch_answer_at_v2(&held.holder_id, held.key_id.as_slice(), &held.keys)
         } else {
             batch_result(&held.holder_id, &[("regular", None)])
         };

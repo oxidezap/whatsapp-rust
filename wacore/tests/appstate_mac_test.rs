@@ -49,7 +49,7 @@ fn snapshot_and_patch_mac_roundtrip() {
         wa::syncd_mutation::SyncdOperation::SET,
         &content1,
         key_id,
-        &keys.value_mac,
+        keys.value_mac.as_bytes(),
     );
     let mut value_blob1 = content1.clone();
     value_blob1.extend_from_slice(&value_mac1);
@@ -61,7 +61,7 @@ fn snapshot_and_patch_mac_roundtrip() {
         wa::syncd_mutation::SyncdOperation::SET,
         &content2,
         key_id,
-        &keys.value_mac,
+        keys.value_mac.as_bytes(),
     );
     let mut value_blob2 = content2.clone();
     value_blob2.extend_from_slice(&value_mac2);
@@ -91,7 +91,7 @@ fn snapshot_and_patch_mac_roundtrip() {
     state.version = 1;
 
     // Compute snapshot MAC for this state
-    let snapshot_mac = state.generate_snapshot_mac("regular_high", &keys.snapshot_mac);
+    let snapshot_mac = state.generate_snapshot_mac("regular_high", keys.snapshot_mac.as_bytes());
 
     // Now build a patch referencing snapshot MAC and containing same mutations to compute patch MAC
     let patch = {
@@ -113,7 +113,12 @@ fn snapshot_and_patch_mac_roundtrip() {
         proto
     };
 
-    let patch_mac = generate_patch_mac(&patch, "regular_high", &keys.patch_mac, state.version);
+    let patch_mac = generate_patch_mac(
+        &patch,
+        "regular_high",
+        keys.patch_mac.as_bytes(),
+        state.version,
+    );
 
     // Basic invariants
     assert_ne!(
@@ -135,7 +140,7 @@ fn snapshot_and_patch_mac_roundtrip() {
     let altered_patch_mac = generate_patch_mac(
         &altered_patch,
         "regular_high",
-        &keys.patch_mac,
+        keys.patch_mac.as_bytes(),
         state.version,
     );
     assert_ne!(

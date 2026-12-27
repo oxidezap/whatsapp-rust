@@ -72,11 +72,17 @@ async fn mutate(client: &Client, route: Route, data: Option<Vec<u8>>) -> anyhow:
     let group = Jid::group("15550000001-7");
     let channel: Jid = "120363000000000001@newsletter".parse().unwrap();
     match (route, data) {
-        (Route::Own, Some(data)) => Ok(client.profile().set_profile_picture(data).await?.id),
+        (Route::Own, Some(data)) => Ok(client
+            .profile()
+            .set_profile_picture(crate::ProfilePictureBytes::from_vec(data))
+            .await?
+            .id),
         (Route::Own, None) => Ok(client.profile().remove_profile_picture().await?.id),
-        (Route::Group, Some(data)) => {
-            Ok(client.groups().set_profile_picture(group, data).await?.id)
-        }
+        (Route::Group, Some(data)) => Ok(client
+            .groups()
+            .set_profile_picture(group, crate::ProfilePictureBytes::from_vec(data))
+            .await?
+            .id),
         (Route::Group, None) => Ok(client.groups().remove_profile_picture(group).await?.id),
         (Route::Channel, data) => {
             let metadata = match data {

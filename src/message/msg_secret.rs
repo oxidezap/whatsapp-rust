@@ -241,7 +241,7 @@ impl Client {
             chat,
             sender,
             msg_id,
-            *secret,
+            wacore::store::traits::MessageSecret::from_bytes(*secret),
             expires_at,
             message_ts.and_then(|t| i64::try_from(t).ok()).unwrap_or(0),
         ))
@@ -427,10 +427,7 @@ impl Client {
         // timestamp yields `0` here, which the check reads as unknown and
         // leaves permissive.
         let (secret, parent_ts) = match store_secret {
-            Some(stored) => (
-                stored.secret.into_bytes().to_vec(),
-                stored.message_ts.unwrap_or(0),
-            ),
+            Some(stored) => (stored.secret, stored.message_ts.unwrap_or(0)),
             None => {
                 let alternate = fallback_original_sender
                     .as_ref()
@@ -444,7 +441,7 @@ impl Client {
                     )
                     .await
                 {
-                    Some(found) => (found.secret.to_vec(), found.message_ts_or_zero()),
+                    Some(found) => (found.secret, found.message_ts_or_zero()),
                     None => return Ok(None),
                 }
             }
@@ -891,7 +888,7 @@ impl Client {
                     )
                     .await
                 {
-                    Some(found) => found.secret.to_vec(),
+                    Some(found) => found.secret,
                     None => {
                         // For a group bot invocation initiated by our PRIMARY
                         // device, the messageSecret lives in the bot-addressed
@@ -1160,7 +1157,7 @@ impl Client {
         chat_for_lookup: &str,
         primary_sender: &Jid,
         target_id: &str,
-    ) -> Result<Option<Vec<u8>>, crate::store::error::StoreError> {
+    ) -> Result<Option<crate::MessageSecret>, crate::store::error::StoreError> {
         let Some(alternate) = self.alternate_msg_secret_jid(primary_sender).await? else {
             return Ok(None);
         };
@@ -1184,7 +1181,7 @@ impl Client {
         &self,
         chat: &Jid,
         target_key: &wa::MessageKey,
-    ) -> Result<(Jid, Vec<u8>), crate::send::SendError> {
+    ) -> Result<(Jid, crate::MessageSecret), crate::send::SendError> {
         use crate::send::SendError;
         use wacore_binary::JidExt;
 
@@ -1363,7 +1360,7 @@ impl Client {
                             target_id,
                         )
                         .await
-                        .map(|found| found.secret.to_vec())
+                        .map(|found| found.secret)
                     {
                         Some(s) => s,
                         None => {
@@ -1638,7 +1635,7 @@ mod wasa_live_root_tests {
             .encrypt_wasa_message(&bot, "M-RECOVERED", &prompt, None)
             .await
             .unwrap();
-        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        let wrapped = waproto::codec::message_decode(wrapped.as_slice()).unwrap();
         assert_eq!(
             wrapped
                 .secret_encrypted_message
@@ -1665,7 +1662,7 @@ mod wasa_live_root_tests {
             .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-PN-LID", &out_msg, None)
             .await
             .expect("stored sender_jid must hydrate even after LID is set");
-        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        let wrapped = waproto::codec::message_decode(wrapped.as_slice()).unwrap();
         assert_eq!(
             wrapped
                 .secret_encrypted_message
@@ -1887,7 +1884,7 @@ mod wasa_live_root_tests {
                 "12020700001@g.us",
                 "10000000001@lid",
                 "RECOVERED-ALTERNATE",
-                &[7u8; 32],
+                &crate::MessageSecret::from_bytes([7u8; 32]),
             )
             .await
             .unwrap();
@@ -1958,7 +1955,7 @@ mod wasa_live_root_tests {
                 "12020700001@g.us",
                 "10000000002@lid",
                 "IDENTITY-CHANGE",
-                &[9u8; 32],
+                &crate::MessageSecret::from_bytes([9u8; 32]),
             )
             .await
             .unwrap();

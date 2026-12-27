@@ -119,7 +119,10 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                             client_clone
                                 .persistence_manager
                                 .modify_device(|device| {
-                                    device.edge_routing_info = Some(routing_bytes);
+                                    device.edge_routing_info =
+                                        Some(wacore::types::byte_roles::EdgeRoutingInfo::from_vec(
+                                            routing_bytes,
+                                        ));
                                 })
                                 .await;
                         }))

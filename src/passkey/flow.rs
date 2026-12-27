@@ -10,6 +10,7 @@
 //! The handshake state machine (`ShortcakeSession`) drives against a
 //! `ShortcakeIo` seam rather than the concrete [`Client`], so the full IQ
 //! sequence is unit-testable with a scripted stand-in.
+use wacore::types::byte_roles::CredentialId;
 
 use crate::client::Client;
 use crate::client::subsystem::Subsystem;
@@ -319,17 +320,17 @@ fn child_payload(nr: &NodeRef<'_>, tag: &str) -> Option<Vec<u8>> {
 
 /// Pure so the wire shape (child tags + conditional proof) is unit-testable.
 fn build_prologue_node(
-    credential_id: Vec<u8>,
-    webauthn_assertion: Vec<u8>,
+    credential_id: CredentialId,
+    webauthn_assertion: wacore::types::byte_roles::PasskeyAssertionJson,
     prologue_payload: Vec<u8>,
     handoff_proof: Option<PairingHandoffProof>,
 ) -> Node {
     let mut children = vec![
         NodeBuilder::new(TAG_CREDENTIAL_ID)
-            .bytes(credential_id)
+            .bytes(credential_id.into_vec())
             .build(),
         NodeBuilder::new(TAG_WEBAUTHN_ASSERTION)
-            .bytes(webauthn_assertion)
+            .bytes(webauthn_assertion.into_vec())
             .build(),
         NodeBuilder::new(TAG_PROLOGUE_PAYLOAD)
             .bytes(prologue_payload)
@@ -400,7 +401,9 @@ impl ShortcakeIo for Client {
 
     async fn commit_adv_secret(&self, secret: AdvSecret) {
         self.persistence_manager
-            .process_command(DeviceCommand::SetAdvSecretKey(secret.into_bytes()))
+            .process_command(DeviceCommand::SetAdvSecretKey(
+                wacore::types::byte_roles::AdvSecretKey::from_bytes(secret.into_bytes()),
+            ))
             .await;
     }
 }
@@ -557,7 +560,7 @@ async fn drive_passkey_request(client: &Arc<Client>, options_json: String) {
         snapshot.account.is_some() || snapshot.pn.is_some() || snapshot.lid.is_some();
     let handoff_key = if previously_linked {
         ShortcakeUtils::derive_pairing_handoff_hmac_key(&AdvSecret::from_bytes(
-            snapshot.adv_secret_key,
+            snapshot.adv_secret_key.into_bytes(),
         ))
         .inspect_err(|e| warn!("failed to derive pairing-handoff key: {e}"))
         .ok()
@@ -773,8 +776,10 @@ mod tests {
         // A re-link: pass a handoff key so the prologue carries the proof.
         let handoff_key = HandoffKey::from_bytes([0x55u8; 32]);
         let assertion = Assertion {
-            assertion_json: br#"{"type":"public-key"}"#.to_vec(),
-            credential_id: b"cred-id".to_vec(),
+            assertion_json: crate::passkey::PasskeyAssertionJson::from_vec(
+                br#"{"type":"public-key"}"#.to_vec(),
+            ),
+            credential_id: CredentialId::from_vec(b"cred-id".to_vec()),
         };
 
         let mut session = ShortcakeSession::open(&io, assertion, Some(handoff_key))
@@ -1074,8 +1079,8 @@ mod tests {
     #[test]
     fn prologue_node_wire_shape() {
         let node = build_prologue_node(
-            b"cred-id".to_vec(),
-            b"{\"type\":\"public-key\"}".to_vec(),
+            CredentialId::from_vec(b"cred-id".to_vec()),
+            crate::passkey::PasskeyAssertionJson::from_vec(b"{\"type\":\"public-key\"}".to_vec()),
             b"prologue-proto".to_vec(),
             Some(PairingHandoffProof::from_bytes([0x42; 32])),
         );
@@ -1092,7 +1097,12 @@ mod tests {
             Some(&[0x42u8; 32][..])
         );
 
-        let fresh = build_prologue_node(b"c".to_vec(), b"a".to_vec(), b"p".to_vec(), None);
+        let fresh = build_prologue_node(
+            CredentialId::from_vec(b"c".to_vec()),
+            crate::passkey::PasskeyAssertionJson::from_vec(b"a".to_vec()),
+            b"p".to_vec(),
+            None,
+        );
         assert!(
             fresh
                 .as_node_ref()

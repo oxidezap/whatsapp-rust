@@ -4,12 +4,13 @@ use divan::black_box;
 use std::sync::OnceLock;
 use wacore::adv::{verify_hosted_key_index_list, verify_key_index_list};
 use wacore::libsignal::protocol::KeyPair;
+use wacore::types::byte_roles::IdentityKeyBytes;
 use waproto::protobuf::{Message as _, encoding::put_varint};
 use waproto::whatsapp::{ADVKeyIndexList, ADVSignedKeyIndexList};
 
 struct Fixture {
     wire: Vec<u8>,
-    account: [u8; 32],
+    account: IdentityKeyBytes,
     count: usize,
 }
 
@@ -44,7 +45,7 @@ fn fixture(case: &str) -> &'static Fixture {
                 }
                 Fixture {
                     wire,
-                    account: account_key,
+                    account: IdentityKeyBytes::from_bytes(account_key),
                     count,
                 }
             })

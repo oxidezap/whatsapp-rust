@@ -12,6 +12,7 @@
 //! spec across this boundary. Events need no translation: the public event type is the engine's own
 //! event type under its seam name. `wacore/tests/voip_control_boundary.rs` guards
 //! this facade with `voip` disabled.
+pub use crate::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use std::sync::Arc;
 
@@ -367,17 +368,17 @@ pub struct MediaSessionSpec {
     pub self_lid: String,
     pub peer_lid: String,
     /// The 32-byte callKey. Secret.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
     pub ssrc: u32,
     pub audio: MediaAudioSpec,
     /// The STUN `RELAY-TOKEN` attribute. Secret.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The `<auth_token>` used to build a synthetic SDP `ice-ufrag`. Secret.
-    pub auth_token: Vec<u8>,
+    pub auth_token: VoipAuthToken,
     pub relay_ip: String,
     pub relay_port: u16,
     /// The relay `<key>` (ASCII) used as the STUN MESSAGE-INTEGRITY key. Secret.
-    pub integrity_key: Vec<u8>,
+    pub integrity_key: VoipIntegrityKey,
     pub warp_mi_tag_len: usize,
     pub enable_media: bool,
     pub enable_video: bool,
@@ -417,7 +418,7 @@ pub struct MediaDirectPeer {
     pub user_jid: Jid,
     pub device_jid: Jid,
     /// The direct-call callKey. Secret.
-    pub call_key: Vec<u8>,
+    pub call_key: CallKey,
 }
 
 impl core::fmt::Debug for MediaDirectPeer {
@@ -1032,7 +1033,7 @@ mod tests {
             .direction(CallDirection::Incoming)
             .self_lid("1:0@lid".into())
             .peer_lid("2:0@lid".into())
-            .call_key(vec![0xAB; 32])
+            .call_key(CallKey::from_vec(vec![0xAB; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -1040,11 +1041,11 @@ mod tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![0xCD; 8])
-            .auth_token(vec![0xEF; 8])
+            .relay_token(RelayToken::from_vec(vec![0xCD; 8]))
+            .auth_token(VoipAuthToken::from_vec(vec![0xEF; 8]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(vec![b'k'; 20])
+            .integrity_key(VoipIntegrityKey::from_vec(vec![b'k'; 20]))
             .warp_mi_tag_len(4)
             .enable_media(true)
             .enable_video(false)
@@ -1080,7 +1081,7 @@ mod tests {
         let peer = MediaDirectPeer::builder()
             .user_jid(Jid::new("1", wacore_binary::Server::Lid))
             .device_jid(Jid::new("1", wacore_binary::Server::Lid))
-            .call_key(vec![0x11; 32])
+            .call_key(CallKey::from_vec(vec![0x11; 32]))
             .build();
         let rendered = format!("{peer:?}");
         assert!(rendered.contains("[redacted]"));

@@ -7,6 +7,7 @@
 //! dynamic) come with the waproto voip schemas.
 //!
 //! wacrg spec: stun-relay (REL-02), relay-candidates (REL-01).
+use crate::types::byte_roles::{RelayToken, VoipIntegrityKey};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
@@ -289,9 +290,9 @@ fn normalized_pids(participant_pids: &[u32]) -> Vec<u32> {
 /// Inputs for a group relay Allocate with participant subscriptions.
 pub struct WasmGroupStunAllocateRequest<'a> {
     pub transaction_id: &'a [u8; 12],
-    pub relay_token: &'a [u8],
+    pub relay_token: &'a RelayToken,
     pub endpoint_xor: &'a [u8; 6],
-    pub integrity_key: &'a [u8],
+    pub integrity_key: &'a VoipIntegrityKey,
     pub stream_ssrcs: &'a [u32; 9],
     pub app_data_ssrc: u32,
     pub hbh_fec_ssrcs: &'a [u32; 2],
@@ -311,7 +312,7 @@ pub fn build_wasm_group_stun_allocate_request(
             &[0, 0]
         },
     );
-    let mut attrs = stun_attr(ATTR_RELAY_TOKEN, request.relay_token);
+    let mut attrs = stun_attr(ATTR_RELAY_TOKEN, request.relay_token.as_slice());
     if !pids.is_empty() {
         attrs.extend_from_slice(&stun_attr(
             ATTR_SENDER_SUBSCRIPTIONS_V2,
@@ -340,7 +341,7 @@ pub fn build_wasm_group_stun_allocate_request(
         MSG_ALLOCATE_REQUEST,
         request.transaction_id,
         &attrs,
-        Some(request.integrity_key),
+        Some(request.integrity_key.as_slice()),
         false,
     )
 }
@@ -349,13 +350,13 @@ pub fn build_wasm_group_stun_allocate_request(
 /// Descriptors must carry this call's derived SSRCs rather than values captured from another call.
 pub fn build_wasm_stun_allocate_request(
     transaction_id: &[u8; 12],
-    relay_token: &[u8],
+    relay_token: &RelayToken,
     endpoint_xor: &[u8; 6],
-    integrity_key: &[u8],
+    integrity_key: &VoipIntegrityKey,
     call_id: &str,
     self_participant_id: &str,
 ) -> Vec<u8> {
-    let mut attrs = stun_attr(ATTR_RELAY_TOKEN, relay_token);
+    let mut attrs = stun_attr(ATTR_RELAY_TOKEN, relay_token.as_slice());
     attrs.extend_from_slice(&stun_attr(
         STUN_ATTR_STREAM_DESCRIPTORS,
         &create_wasm_stream_descriptors(call_id, self_participant_id),
@@ -368,7 +369,7 @@ pub fn build_wasm_stun_allocate_request(
         MSG_ALLOCATE_REQUEST,
         transaction_id,
         &attrs,
-        Some(integrity_key),
+        Some(integrity_key.as_slice()),
         false,
     )
 }
@@ -580,13 +581,13 @@ pub fn create_apk_stream_descriptors(ssrc: u32) -> Vec<u8> {
 /// APK Allocate: 0x4000 token + 0x4025 sender subs + 0x4024 stream desc + MI.
 pub fn build_android_stun_allocate_request(
     transaction_id: &[u8; 12],
-    relay_token: &[u8],
+    relay_token: &RelayToken,
     ssrc: u32,
     pid: Option<u32>,
-    integrity_key: &[u8],
+    integrity_key: &VoipIntegrityKey,
     include_fingerprint: bool,
 ) -> Vec<u8> {
-    let mut attrs = stun_attr(ATTR_RELAY_TOKEN, relay_token);
+    let mut attrs = stun_attr(ATTR_RELAY_TOKEN, relay_token.as_slice());
     attrs.extend_from_slice(&stun_attr(
         ATTR_SENDER_SUBSCRIPTIONS_V2,
         &create_apk_sender_subscriptions(ssrc, pid),
@@ -599,7 +600,7 @@ pub fn build_android_stun_allocate_request(
         MSG_ALLOCATE_REQUEST,
         transaction_id,
         &attrs,
-        Some(integrity_key),
+        Some(integrity_key.as_slice()),
         include_fingerprint,
     )
 }
@@ -717,9 +718,9 @@ mod tests {
     #[test]
     fn attr_and_endpoint_match_kat() {
         let k = kats();
-        let token = hexd(&k, &["stun", "relayToken"]);
+        let token = RelayToken::from_vec(hexd(&k, &["stun", "relayToken"]));
         assert_eq!(
-            hex::encode(stun_attr(ATTR_RELAY_TOKEN, &token)),
+            hex::encode(stun_attr(ATTR_RELAY_TOKEN, token.as_slice())),
             k["stun"]["attr_token"].as_str().unwrap()
         );
         let ep = encode_xor_relay_endpoint("157.240.226.133", 3478).unwrap();
@@ -735,15 +736,27 @@ mod tests {
     fn encode_request_mi_and_fingerprint_match_kat() {
         let k = kats();
         let tx = tx12(&k);
-        let token = hexd(&k, &["stun", "relayToken"]);
-        let mi_key = hexd(&k, &["stun", "miKey"]);
-        let attrs = stun_attr(ATTR_RELAY_TOKEN, &token);
-        let minimal = encode_stun_request(MSG_ALLOCATE_REQUEST, &tx, &attrs, Some(&mi_key), false);
+        let token = RelayToken::from_vec(hexd(&k, &["stun", "relayToken"]));
+        let mi_key = VoipIntegrityKey::from_vec(hexd(&k, &["stun", "miKey"]));
+        let attrs = stun_attr(ATTR_RELAY_TOKEN, token.as_slice());
+        let minimal = encode_stun_request(
+            MSG_ALLOCATE_REQUEST,
+            &tx,
+            &attrs,
+            Some(mi_key.as_slice()),
+            false,
+        );
         assert_eq!(
             hex::encode(&minimal),
             k["stun"]["minimalMi"].as_str().unwrap()
         );
-        let with_fp = encode_stun_request(MSG_ALLOCATE_REQUEST, &tx, &attrs, Some(&mi_key), true);
+        let with_fp = encode_stun_request(
+            MSG_ALLOCATE_REQUEST,
+            &tx,
+            &attrs,
+            Some(mi_key.as_slice()),
+            true,
+        );
         assert_eq!(hex::encode(&with_fp), k["stun"]["withFp"].as_str().unwrap());
     }
 
@@ -837,8 +850,8 @@ mod tests {
     fn wasm_allocate_carries_dynamic_stream_descriptors() {
         let k = kats();
         let tx = tx12(&k);
-        let token = hexd(&k, &["stun", "relayToken"]);
-        let mi_key = hexd(&k, &["stun", "miKey"]);
+        let token = RelayToken::from_vec(hexd(&k, &["stun", "relayToken"]));
+        let mi_key = VoipIntegrityKey::from_vec(hexd(&k, &["stun", "miKey"]));
         let ep = encode_xor_relay_endpoint("157.240.226.133", 3478).unwrap();
         let call_id = "CALL-ID-0001";
         let participant = crate::voip::ssrc::format_e2e_srtp_participant_id("12345:0@lid");
@@ -889,9 +902,9 @@ mod tests {
         let endpoint = [0x2c, 0x84, 0xbc, 0xe2, 0xb5, 0xc7];
         let packet = build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
             transaction_id: &tx,
-            relay_token: &[1, 2, 3],
+            relay_token: &RelayToken::from_vec(vec![1, 2, 3]),
             endpoint_xor: &endpoint,
-            integrity_key: b"0123456789abcdef",
+            integrity_key: &VoipIntegrityKey::from_vec(b"0123456789abcdef".to_vec()),
             stream_ssrcs: &stream_ssrcs,
             app_data_ssrc: 0xb31d_ed3e,
             hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
@@ -923,9 +936,9 @@ mod tests {
 
         let one_pid = build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
             transaction_id: &tx,
-            relay_token: &[1, 2, 3],
+            relay_token: &RelayToken::from_vec(vec![1, 2, 3]),
             endpoint_xor: &endpoint,
-            integrity_key: b"0123456789abcdef",
+            integrity_key: &VoipIntegrityKey::from_vec(b"0123456789abcdef".to_vec()),
             stream_ssrcs: &stream_ssrcs,
             app_data_ssrc: 0xb31d_ed3e,
             hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
@@ -939,9 +952,9 @@ mod tests {
 
         let no_pids = build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
             transaction_id: &tx,
-            relay_token: &[1, 2, 3],
+            relay_token: &RelayToken::from_vec(vec![1, 2, 3]),
             endpoint_xor: &endpoint,
-            integrity_key: b"0123456789abcdef",
+            integrity_key: &VoipIntegrityKey::from_vec(b"0123456789abcdef".to_vec()),
             stream_ssrcs: &stream_ssrcs,
             app_data_ssrc: 0xb31d_ed3e,
             hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
@@ -1102,8 +1115,8 @@ mod tests {
     fn android_allocate_carries_three_attrs() {
         let k = kats();
         let tx = tx12(&k);
-        let token = hexd(&k, &["stun", "relayToken"]);
-        let mi_key = hexd(&k, &["stun", "miKey"]);
+        let token = RelayToken::from_vec(hexd(&k, &["stun", "relayToken"]));
+        let mi_key = VoipIntegrityKey::from_vec(hexd(&k, &["stun", "miKey"]));
         let ssrc = k["inputs"]["ssrc"].as_u64().unwrap() as u32;
         let pkt = build_android_stun_allocate_request(&tx, &token, ssrc, None, &mi_key, false);
         let attrs = parse_stun_attributes(&pkt);

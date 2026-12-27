@@ -77,7 +77,7 @@ impl<'a> MessageEditContext<'a> {
 /// carries the new content; it gets serialised and encrypted in one shot.
 pub fn encrypt_message_edit(
     inner_message: &waproto::whatsapp::Message,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &MessageEditContext<'_>,
 ) -> Result<(Vec<u8>, [u8; IV_SIZE])> {
     let plaintext = waproto::codec::message_to_vec(inner_message);
@@ -97,7 +97,7 @@ pub fn encrypt_message_edit(
 pub fn decrypt_secret_encrypted(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     modification_type: ModificationType,
     ctx: &MessageEditContext<'_>,
 ) -> Result<waproto::whatsapp::Message> {
@@ -124,7 +124,7 @@ pub fn decrypt_secret_encrypted(
 pub fn decrypt_message_edit(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &MessageEditContext<'_>,
 ) -> Result<waproto::whatsapp::Message> {
     decrypt_secret_encrypted(
@@ -145,7 +145,7 @@ pub fn decrypt_message_edit(
 pub fn decrypt_secret_encrypted_with_fallback(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     modification_type: ModificationType,
     primary: &MessageEditContext<'_>,
     fallback: Option<&MessageEditContext<'_>>,
@@ -170,7 +170,7 @@ pub fn decrypt_secret_encrypted_with_fallback(
 pub fn decrypt_message_edit_with_fallback(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     primary: &MessageEditContext<'_>,
     fallback: Option<&MessageEditContext<'_>>,
 ) -> Result<waproto::whatsapp::Message> {
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_roundtrip_text() {
-        let secret = [0x07u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "AC1234567890ABCDEF",
             original_sender_jid: "5511999999999@s.whatsapp.net",
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_roundtrip_with_lid_jids() {
-        let secret = [0x42u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x42u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "AC1191FE0A25A0E319BEA72064819280",
             original_sender_jid: "260661598801930@lid",
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn wrong_editor_jid_fails() {
         // GCM tag should fail when the editor JID feeding HKDF differs.
-        let secret = [0x07u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "AC1",
             original_sender_jid: "a@s.whatsapp.net",
@@ -283,8 +283,21 @@ mod tests {
             original_sender_jid: "a@s.whatsapp.net",
             editor_jid: "a@s.whatsapp.net",
         };
-        let (enc, iv) = encrypt_message_edit(&make_inner_edit("x"), &[0x07u8; 32], &ctx).unwrap();
-        assert!(decrypt_message_edit(&enc, &iv, &[0x08u8; 32], &ctx).is_err());
+        let (enc, iv) = encrypt_message_edit(
+            &make_inner_edit("x"),
+            &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+            &ctx,
+        )
+        .unwrap();
+        assert!(
+            decrypt_message_edit(
+                &enc,
+                &iv,
+                &crate::types::message_secret::MessageSecret::from_bytes([0x08u8; 32]),
+                &ctx
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -294,10 +307,31 @@ mod tests {
             original_sender_jid: "a@s.whatsapp.net",
             editor_jid: "a@s.whatsapp.net",
         };
-        let (enc, _iv) = encrypt_message_edit(&make_inner_edit("x"), &[0x07u8; 32], &ctx).unwrap();
+        let (enc, _iv) = encrypt_message_edit(
+            &make_inner_edit("x"),
+            &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+            &ctx,
+        )
+        .unwrap();
         // WA Web enforces 12-byte IV; we surface a typed error here.
-        assert!(decrypt_message_edit(&enc, &[0u8; 11], &[0x07u8; 32], &ctx).is_err());
-        assert!(decrypt_message_edit(&enc, &[0u8; 16], &[0x07u8; 32], &ctx).is_err());
+        assert!(
+            decrypt_message_edit(
+                &enc,
+                &[0u8; 11],
+                &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+                &ctx
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_message_edit(
+                &enc,
+                &[0u8; 16],
+                &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+                &ctx
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -306,7 +340,7 @@ mod tests {
         use waproto::protobuf::Message as _;
 
         // A POLL_EDIT envelope: same shape as MESSAGE_EDIT, different use-case.
-        let secret = [0x71u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x71u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "POLLID",
             original_sender_jid: "creator@s.whatsapp.net",
@@ -338,7 +372,7 @@ mod tests {
 
     #[test]
     fn fallback_recovers_on_alternate_jid_form() {
-        let secret = [0x09u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x09u8; 32]);
         // Encrypted under PN form...
         let pn_ctx = MessageEditContext {
             original_msg_id: "ID",
@@ -368,7 +402,7 @@ mod tests {
 
     #[test]
     fn fallback_returns_combined_error_when_both_fail() {
-        let secret = [0x09u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x09u8; 32]);
         let pn_ctx = MessageEditContext {
             original_msg_id: "ID",
             original_sender_jid: "5511999@s.whatsapp.net",

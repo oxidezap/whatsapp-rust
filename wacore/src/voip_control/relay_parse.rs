@@ -2,6 +2,7 @@
 //! indexed tokens, te2 endpoints) and select outbound relay candidates.
 //!
 //! wacrg spec: relay-candidates (REL-01), stun-relay (REL-02).
+use crate::types::byte_roles::{HbhKey, RelayKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 
 use base64::prelude::*;
 use std::collections::HashMap;
@@ -58,18 +59,18 @@ pub struct RelayCandidate {
 
 #[derive(Clone, Default)]
 pub struct RelayData {
-    pub hbh_key: Option<Vec<u8>>,
+    pub hbh_key: Option<HbhKey>,
     /// Raw `<hbh_key>` content (ASCII base64); used as the STUN MESSAGE-INTEGRITY key.
-    pub hbh_key_ascii: Option<Vec<u8>>,
-    pub relay_key: Option<Vec<u8>>,
+    pub hbh_key_ascii: Option<VoipIntegrityKey>,
+    pub relay_key: Option<RelayKey>,
     /// Raw `<key>` content before base64 decode; the STUN MESSAGE-INTEGRITY key material.
-    pub relay_key_ascii: Option<Vec<u8>>,
+    pub relay_key_ascii: Option<VoipIntegrityKey>,
     pub warp_mi_tag_len: Option<u32>,
     pub uuid: Option<String>,
     pub self_pid: Option<u32>,
     pub peer_pid: Option<u32>,
-    pub relay_tokens: Vec<Vec<u8>>,
-    pub auth_tokens: Vec<Vec<u8>>,
+    pub relay_tokens: Vec<RelayToken>,
+    pub auth_tokens: Vec<VoipAuthToken>,
     pub endpoints: Vec<RelayEndpoint>,
 }
 
@@ -78,7 +79,9 @@ pub struct RelayData {
 // the sibling key structs already apply (E2eSrtpKeys, SrtpKeyingMaterial, CallConfig).
 impl core::fmt::Debug for RelayData {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let redact = |o: &Option<Vec<u8>>| o.as_ref().map(|_| "[redacted]");
+        fn redact<T>(o: &Option<T>) -> Option<&'static str> {
+            o.as_ref().map(|_| "[redacted]")
+        }
         f.debug_struct("RelayData")
             .field("hbh_key", &redact(&self.hbh_key))
             .field("hbh_key_ascii", &redact(&self.hbh_key_ascii))
@@ -161,8 +164,8 @@ pub fn decode_raw_e2e_content(bytes: &[u8]) -> Option<Vec<u8>> {
 /// id would let it force an arbitrarily large allocation.
 const MAX_RELAY_TOKENS: usize = 64;
 
-fn parse_indexed_tokens(children: &[NodeRef<'_>], tag: &str) -> Vec<Vec<u8>> {
-    let mut tokens: Vec<Vec<u8>> = Vec::new();
+fn parse_indexed_tokens<T: From<Vec<u8>> + Default>(children: &[NodeRef<'_>], tag: &str) -> Vec<T> {
+    let mut tokens: Vec<T> = Vec::new();
     for node in children.iter().filter(|c| c.tag.as_ref() == tag) {
         let Some(bytes) = node_content_bytes(node) else {
             continue;
@@ -176,9 +179,9 @@ fn parse_indexed_tokens(children: &[NodeRef<'_>], tag: &str) -> Vec<Vec<u8>> {
             continue;
         }
         while tokens.len() <= id {
-            tokens.push(Vec::new());
+            tokens.push(T::default());
         }
-        tokens[id] = bytes;
+        tokens[id] = T::from(bytes);
     }
     tokens
 }
@@ -240,10 +243,15 @@ pub fn parse_relay_data(relay_node: &NodeRef<'_>) -> Option<RelayData> {
 
     let mut attrs = relay_node.attrs();
     Some(RelayData {
-        hbh_key: hbh_key_bytes.as_deref().and_then(decode_hbh_key),
-        hbh_key_ascii: hbh_key_bytes,
-        relay_key: key_bytes.as_deref().map(decode_relay_key_content),
-        relay_key_ascii: key_bytes,
+        hbh_key: hbh_key_bytes
+            .as_deref()
+            .and_then(decode_hbh_key)
+            .map(HbhKey::from_vec),
+        hbh_key_ascii: hbh_key_bytes.map(VoipIntegrityKey::from_vec),
+        relay_key: key_bytes
+            .as_deref()
+            .map(|bytes| RelayKey::from_vec(decode_relay_key_content(bytes))),
+        relay_key_ascii: key_bytes.map(VoipIntegrityKey::from_vec),
         warp_mi_tag_len,
         uuid: attrs.optional_string("uuid").map(|s| s.into_owned()),
         self_pid: attrs
@@ -541,7 +549,7 @@ pub fn get_primary_ipv4_address(endpoint: &RelayEndpoint) -> Option<(String, u16
 /// No special case for id 0: it is an ordinary index that `auth_token_id` defaults to when the
 /// attribute is absent, so skipping it would blank the credential for the most common shape of
 /// offer. An empty or absent slot answers empty, the honest "there is no token here".
-pub fn select_auth_token(auth_tokens: &[Vec<u8>], auth_token_id: u32) -> Vec<u8> {
+pub fn select_auth_token(auth_tokens: &[VoipAuthToken], auth_token_id: u32) -> VoipAuthToken {
     auth_tokens
         .get(auth_token_id as usize)
         .filter(|token| !token.is_empty())
@@ -569,18 +577,18 @@ pub fn token_to_ice_ufrag(token_bytes: &[u8]) -> String {
 /// exists, a ufrag built from the allocate token instead is refused at the browser's first
 /// connectivity check, which surfaces as a call that will not connect rather than as a bad
 /// credential.
-pub fn endpoint_ice_ufrag(auth_token: &[u8], relay_token: &[u8]) -> String {
+pub fn endpoint_ice_ufrag(auth_token: &VoipAuthToken, relay_token: &RelayToken) -> String {
     if auth_token.is_empty() {
-        token_to_ice_ufrag(relay_token)
+        token_to_ice_ufrag(relay_token.as_slice())
     } else {
-        token_to_ice_ufrag(auth_token)
+        token_to_ice_ufrag(auth_token.as_slice())
     }
 }
 
 /// ice-pwd for the synthetic SDP: base64 of the relay key.
 pub fn get_relay_key_for_sdp(relay_data: &RelayData) -> String {
     match &relay_data.relay_key {
-        Some(k) if !k.is_empty() => BASE64_STANDARD.encode(k),
+        Some(k) if !k.is_empty() => BASE64_STANDARD.encode(k.as_slice()),
         _ => String::new(),
     }
 }
@@ -678,14 +686,17 @@ mod tests {
 
         let hbh30: Vec<u8> = (0x40u8..0x5e).collect();
         let key16: Vec<u8> = (0x10u8..0x20).collect();
-        assert_eq!(rd.hbh_key.as_deref(), Some(hbh30.as_slice()));
-        assert_eq!(rd.relay_key.as_deref(), Some(key16.as_slice()));
+        assert_eq!(rd.hbh_key, Some(HbhKey::from_vec(hbh30)));
+        assert_eq!(rd.relay_key, Some(RelayKey::from_vec(key16)));
         assert_eq!(rd.warp_mi_tag_len, Some(4));
         assert_eq!(rd.uuid.as_deref(), Some("relay-uuid"));
         assert_eq!(rd.self_pid, Some(11));
         assert_eq!(rd.peer_pid, Some(22));
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb, 0xcc]);
-        assert_eq!(rd.auth_tokens[1], vec![0x11, 0x22]);
+        assert_eq!(
+            rd.relay_tokens[0],
+            RelayToken::from_vec(vec![0xaa, 0xbb, 0xcc])
+        );
+        assert_eq!(rd.auth_tokens[1], VoipAuthToken::from_vec(vec![0x11, 0x22]));
 
         assert_eq!(rd.endpoints.len(), 2);
         let edge = &rd.endpoints[0];
@@ -759,7 +770,7 @@ mod tests {
         // Only token index 0 exists; the preferred (first) endpoint references a missing token, so it
         // is unusable -- selection must skip it for the usable fallback rather than dropping the call.
         let rd = RelayData {
-            relay_tokens: vec![vec![0xAA]],
+            relay_tokens: vec![RelayToken::from_vec(vec![0xAA])],
             endpoints: vec![ep("unusable", 5, "1.2.3.4"), ep("usable", 0, "5.6.7.8")],
             ..RelayData::default()
         };
@@ -785,7 +796,7 @@ mod tests {
         // Only `token id="1"` was provided; parse_indexed_tokens pads index 0 with an empty Vec. The
         // preferred endpoint references that padded slot, so it must be skipped for the real token at 1.
         let rd = RelayData {
-            relay_tokens: vec![Vec::new(), vec![0xAA]],
+            relay_tokens: vec![RelayToken::default(), RelayToken::from_vec(vec![0xAA])],
             endpoints: vec![ep("padded", 0, "1.2.3.4"), ep("real", 1, "5.6.7.8")],
             ..RelayData::default()
         };
@@ -822,8 +833,15 @@ mod tests {
             }
         };
         RelayData {
-            relay_tokens: vec![vec![0xA0], vec![0xA1], vec![0xA2]],
-            auth_tokens: vec![vec![0xB0], vec![0xB1]],
+            relay_tokens: vec![
+                RelayToken::from_vec(vec![0xA0]),
+                RelayToken::from_vec(vec![0xA1]),
+                RelayToken::from_vec(vec![0xA2]),
+            ],
+            auth_tokens: vec![
+                VoipAuthToken::from_vec(vec![0xB0]),
+                VoipAuthToken::from_vec(vec![0xB1]),
+            ],
             endpoints: vec![
                 ep(
                     "fimp3c01",
@@ -978,7 +996,10 @@ mod tests {
         let picked = get_media_relay_endpoint(&rd).unwrap();
         assert_eq!(picked.relay_name, "bom5c01");
         assert_eq!(picked.token_id, 2);
-        assert_eq!(rd.relay_tokens[picked.token_id as usize], vec![0x02; 4]);
+        assert_eq!(
+            rd.relay_tokens[picked.token_id as usize],
+            RelayToken::from_vec(vec![0x02; 4])
+        );
     }
 
     #[test]
@@ -1087,7 +1108,10 @@ mod tests {
             let data = parse_relay_data(&as_ref(&node)).unwrap();
             let selected = get_media_relay_endpoint(&data).unwrap();
             assert_eq!(selected.token_id, 2, "normal={normal}");
-            assert_eq!(data.relay_tokens[selected.token_id as usize], vec![0x22; 4]);
+            assert_eq!(
+                data.relay_tokens[selected.token_id as usize],
+                RelayToken::from_vec(vec![0x22; 4])
+            );
             assert_eq!(
                 get_primary_ipv4_address(selected),
                 Some(("192.0.2.1".into(), 3478))
@@ -1240,7 +1264,7 @@ mod tests {
             .build();
         let rd = parse_relay_data(&as_ref(&node)).unwrap();
         assert!(rd.relay_tokens.len() <= MAX_RELAY_TOKENS);
-        assert_eq!(rd.relay_tokens[0], vec![0xaa, 0xbb]);
+        assert_eq!(rd.relay_tokens[0], RelayToken::from_vec(vec![0xaa, 0xbb]));
     }
 
     #[test]
@@ -1248,11 +1272,11 @@ mod tests {
         let node = sample_relay();
         let base = parse_relay_data(&as_ref(&node)).unwrap();
         let patch = RelayData {
-            hbh_key: Some(vec![9u8; 30]),
+            hbh_key: Some(HbhKey::from_vec(vec![9u8; 30])),
             ..Default::default()
         };
         let merged = merge_relay_data(base.clone(), patch);
-        assert_eq!(merged.hbh_key, Some(vec![9u8; 30]));
+        assert_eq!(merged.hbh_key, Some(HbhKey::from_vec(vec![9u8; 30])));
         // Untouched fields fall back to base.
         assert_eq!(merged.relay_key, base.relay_key);
         assert_eq!(merged.endpoints.len(), base.endpoints.len());

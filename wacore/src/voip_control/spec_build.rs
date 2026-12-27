@@ -4,6 +4,7 @@
 //! the backend opens, deriving our participant SSRC and selecting the endpoint, token and integrity
 //! key. It is pure, so the whole media-config build is offline testable, and it lives on the
 //! control plane so the facade can build a spec without the engine.
+use crate::types::byte_roles::CallKey;
 
 use super::relay_parse::{
     RelayData, get_media_relay_endpoint, get_primary_ipv4_address, select_auth_token,
@@ -91,7 +92,7 @@ impl MediaSessionSpec {
             direction,
             self_lid: self_lid.to_string(),
             peer_lid: call_creator.to_string(),
-            call_key: vec![0; 32],
+            call_key: CallKey::from_vec(vec![0; 32]),
             ssrc: our_ssrc,
             audio: MediaAudioSpec {
                 format: super::MediaAudioFormat::MLOW_16KHZ_60MS,
@@ -122,7 +123,7 @@ impl MediaSessionSpec {
         key: MediaSessionKey,
         self_lid: &str,
         peer_lid: &str,
-        call_key: Vec<u8>,
+        call_key: CallKey,
         relay: &RelayData,
     ) -> Result<Self, MediaSetupError> {
         if call_key.len() < 32 {
@@ -196,10 +197,18 @@ mod tests {
 
     fn relay() -> RelayData {
         RelayData {
-            relay_key_ascii: Some(b"relay-key".to_vec()),
+            relay_key_ascii: Some(crate::types::byte_roles::VoipIntegrityKey::from_vec(
+                b"relay-key".to_vec(),
+            )),
             warp_mi_tag_len: Some(4),
-            relay_tokens: vec![vec![0xAB; 16]],
-            auth_tokens: vec![vec![0xCD; 8]],
+            relay_tokens: vec![crate::types::byte_roles::RelayToken::from_vec(vec![
+                0xAB;
+                16
+            ])],
+            auth_tokens: vec![crate::types::byte_roles::VoipAuthToken::from_vec(vec![
+                0xCD;
+                8
+            ])],
             endpoints: vec![RelayEndpoint {
                 relay_id: 1,
                 relay_name: "gru1c02".into(),
@@ -231,7 +240,7 @@ mod tests {
             key(),
             "1:0@lid",
             "2:0@lid",
-            (0u8..32).collect(),
+            CallKey::from_vec((0u8..32).collect()),
             &relay(),
         )
         .expect("a complete relay builds a spec");
@@ -240,9 +249,18 @@ mod tests {
         assert_eq!(spec.direction, CallDirection::Incoming);
         assert_eq!(spec.relay_ip, "203.0.113.7");
         assert_eq!(spec.relay_port, 3478);
-        assert_eq!(spec.relay_token, vec![0xAB; 16]);
-        assert_eq!(spec.auth_token, vec![0xCD; 8]);
-        assert_eq!(spec.integrity_key, b"relay-key");
+        assert_eq!(
+            spec.relay_token,
+            crate::types::byte_roles::RelayToken::from_vec(vec![0xAB; 16])
+        );
+        assert_eq!(
+            spec.auth_token,
+            crate::types::byte_roles::VoipAuthToken::from_vec(vec![0xCD; 8])
+        );
+        assert_eq!(
+            spec.integrity_key,
+            crate::types::byte_roles::VoipIntegrityKey::from_vec(b"relay-key".to_vec())
+        );
         assert_ne!(spec.ssrc, 0, "our participant SSRC is derived");
     }
 
@@ -286,13 +304,21 @@ mod tests {
                 key(),
                 "1:0@lid",
                 "2:0@lid",
-                vec![0; 32],
+                CallKey::from_vec(vec![0; 32]),
                 &relay,
             )
             .unwrap();
-            let expected_token = vec![if normal_available { 0x11 } else { 0x22 }; 16];
+            let expected_token =
+                crate::types::byte_roles::RelayToken::from_vec(if normal_available {
+                    vec![0x11; 16]
+                } else {
+                    vec![0x22; 16]
+                });
             assert_eq!(spec.relay_token, expected_token);
-            assert_eq!(spec.auth_token, vec![0x33; 8]);
+            assert_eq!(
+                spec.auth_token,
+                crate::types::byte_roles::VoipAuthToken::from_vec(vec![0x33; 8])
+            );
             assert_eq!(
                 (spec.relay_ip.as_str(), spec.relay_port),
                 ("192.0.2.1", 3478)
@@ -314,7 +340,7 @@ mod tests {
                 let attrs = parse_stun_attributes(&packet);
                 assert_eq!(
                     attrs.iter().find(|a| a.attr_type == 0x4000).unwrap().value,
-                    expected_token
+                    expected_token.as_slice()
                 );
             }
         }
@@ -384,12 +410,18 @@ mod tests {
                 key(),
                 "1:0@lid",
                 "2:0@lid",
-                vec![0; 32],
+                CallKey::from_vec(vec![0; 32]),
                 &data,
             )
             .unwrap();
-            assert_eq!(spec.relay_token, vec![0x10 + x_token as u8; 12]);
-            assert_eq!(spec.auth_token, vec![0xa1; 8]);
+            assert_eq!(
+                spec.relay_token,
+                crate::types::byte_roles::RelayToken::from_vec(vec![0x10 + x_token as u8; 12])
+            );
+            assert_eq!(
+                spec.auth_token,
+                crate::types::byte_roles::VoipAuthToken::from_vec(vec![0xa1; 8])
+            );
             assert_eq!(spec.relay_ip, "192.0.2.3");
             assert_eq!(spec.relay_port, 3478);
             #[cfg(feature = "voip")]
@@ -422,7 +454,7 @@ mod tests {
             key(),
             "1:0@lid",
             "2:0@lid",
-            vec![0u8; 8],
+            CallKey::from_vec(vec![0u8; 8]),
             &relay(),
         )
         .err();
@@ -438,7 +470,7 @@ mod tests {
             key(),
             "1:0@lid",
             "2:0@lid",
-            vec![0u8; 32],
+            CallKey::from_vec(vec![0u8; 32]),
             &relay,
         )
         .err();
@@ -478,9 +510,19 @@ mod tests {
         .expect("a complete group relay builds a spec");
         assert_eq!(spec.relay_ip, "203.0.113.9");
         assert_eq!(spec.relay_port, 3480);
-        assert_eq!(spec.relay_token, vec![0xAB; 16]);
-        assert_eq!(spec.auth_token, vec![0xCD; 8]);
-        assert_eq!(spec.call_key, vec![0u8; 32], "bootstrap key is zeroed");
+        assert_eq!(
+            spec.relay_token,
+            crate::types::byte_roles::RelayToken::from_vec(vec![0xAB; 16])
+        );
+        assert_eq!(
+            spec.auth_token,
+            crate::types::byte_roles::VoipAuthToken::from_vec(vec![0xCD; 8])
+        );
+        assert_eq!(
+            spec.call_key,
+            CallKey::from_vec(vec![0u8; 32]),
+            "bootstrap key is zeroed"
+        );
         assert!(!spec.enable_sframe);
     }
 }

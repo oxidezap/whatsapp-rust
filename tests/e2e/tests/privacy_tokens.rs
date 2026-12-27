@@ -328,7 +328,7 @@ async fn test_prune_expired_tc_tokens_removes_only_stale_entries() -> anyhow::Re
         .put_tc_token(
             &expired_key,
             &TcTokenEntry {
-                token: vec![0x01],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0x01]),
                 token_timestamp: 1,
                 sender_timestamp: None,
             },
@@ -338,7 +338,7 @@ async fn test_prune_expired_tc_tokens_removes_only_stale_entries() -> anyhow::Re
         .put_tc_token(
             &fresh_key,
             &TcTokenEntry {
-                token: vec![0x02],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0x02]),
                 token_timestamp: now,
                 sender_timestamp: Some(now),
             },
@@ -998,7 +998,9 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     client_a
         .client
         .profile()
-        .set_profile_picture(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10,
+        ]))
         .await?;
 
     let jid_a = client_a.jid().await;

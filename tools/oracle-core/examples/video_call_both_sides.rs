@@ -461,7 +461,10 @@ fn main() -> Result<()> {
             ciphertext: vec![0x42; 32],
             enc_type: "pkmsg".to_string(),
         }],
-        privacy_token: Some(&[0xa5; 32]),
+        privacy_token: Some(&wacore::types::byte_roles::TcToken::from_vec(vec![
+            0xa5;
+            32
+        ])),
         capability: Some(&CAPABILITY_VIDEO_OFFER),
         device_identity: None,
         id: Some("1"),

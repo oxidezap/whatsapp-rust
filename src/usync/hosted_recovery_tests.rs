@@ -98,7 +98,10 @@ async fn group_refresh_preserves_members_when_orphan_recovery_fails() {
         if corrupt_row {
             fixture
                 .raw
-                .put_identity("12025550182:65536@c.us.0", [4; 32])
+                .put_identity(
+                    "12025550182:65536@c.us.0",
+                    IdentityKeyBytes::from_bytes([4; 32]),
+                )
                 .await
                 .unwrap();
         } else {
@@ -176,14 +179,23 @@ async fn orphan_discovery_covers_all_sources_without_crossing_users() {
             let tracked = format!("{user}:9@s.whatsapp.net");
             backend.put_session(&session_only, &[1]).await.unwrap();
             backend.put_session(&session, &[1]).await.unwrap();
-            backend.put_identity(&session, [2; 32]).await.unwrap();
-            backend.put_identity(&identity, [3; 32]).await.unwrap();
+            backend
+                .put_identity(&session, IdentityKeyBytes::from_bytes([2; 32]))
+                .await
+                .unwrap();
+            backend
+                .put_identity(&identity, IdentityKeyBytes::from_bytes([3; 32]))
+                .await
+                .unwrap();
             backend
                 .set_sender_key_status(GROUP, &[(tracked.as_str(), true)])
                 .await
                 .unwrap();
             backend
-                .put_identity(&format!("{user}0:8@lid.0"), [4; 32])
+                .put_identity(
+                    &format!("{user}0:8@lid.0"),
+                    IdentityKeyBytes::from_bytes([4; 32]),
+                )
                 .await
                 .unwrap();
             let mut actual = backend.get_signal_addresses_for_user(user).await.unwrap();
@@ -205,7 +217,7 @@ struct Rotation {
     transport: Arc<crate::transport::mock::CapturingMockTransport>,
     collector: Arc<TestEventCollector>,
     user: Jid,
-    old_key: [u8; 32],
+    old_key: IdentityKeyBytes,
     primary_session: ProtocolAddress,
     session: ProtocolAddress,
     response: DeviceListResponse,
@@ -219,10 +231,10 @@ impl Rotation {
         let collector = Arc::new(TestEventCollector::default());
         client.subscribe_handler(collector.clone()).detach();
         let old = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
-        let old_key = *old.public_key.public_key_bytes();
+        let old_key = IdentityKeyBytes::from_bytes(*old.public_key.public_key_bytes());
         client
             .signal_cache
-            .put_identity(&user.to_protocol_address(), &old_key)
+            .put_identity(&user.to_protocol_address(), old_key.as_bytes())
             .await;
         client
             .update_device_list(DeviceListRecord {
@@ -259,17 +271,18 @@ impl Rotation {
         raw.put_tc_token(
             user.user.as_str(),
             &TcTokenEntry {
-                token: vec![1],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![1]),
                 token_timestamp: now,
                 sender_timestamp: Some(now),
             },
         )
         .await
         .unwrap();
-        let mut signed =
-            waproto::codec::adv_signed_key_index_list_decode(&signed_key_index_bytes(vec![1], 1))
-                .unwrap();
-        signed.account_signature_key = Some(Self::new_key().to_vec());
+        let mut signed = waproto::codec::adv_signed_key_index_list_decode(
+            signed_key_index_bytes(vec![1], 1).as_slice(),
+        )
+        .unwrap();
+        signed.account_signature_key = Some(Self::new_key().as_bytes().to_vec());
         let response = DeviceListResponse {
             device_lists: vec![UserDeviceList {
                 user: user.clone(),
@@ -278,7 +291,9 @@ impl Rotation {
                     UsyncDevice::new(99, Some(1)).with_hosting(true),
                 ],
                 phash: None,
-                key_index_bytes: Some(waproto::codec::adv_signed_key_index_list_to_vec(&signed)),
+                key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
+                    waproto::codec::adv_signed_key_index_list_to_vec(&signed),
+                )),
             }],
             lid_mappings: vec![],
         };
@@ -296,10 +311,12 @@ impl Rotation {
     }
 
     /// The fixture's independently generated hosted account signing key.
-    fn new_key() -> [u8; 32] {
-        *crate::test_utils::adv_test_account()
-            .public_key
-            .public_key_bytes()
+    fn new_key() -> IdentityKeyBytes {
+        IdentityKeyBytes::from_bytes(
+            *crate::test_utils::adv_test_account()
+                .public_key
+                .public_key_bytes(),
+        )
     }
 
     /// Exercise production response validation and guarded publication.
@@ -346,8 +363,14 @@ impl Rotation {
             1,
             "the durable rotation must report its original key change exactly once"
         );
-        assert_eq!(changes[0].previous_identity_key, Some(self.old_key));
-        assert_eq!(changes[0].current_identity_key, Some(Self::new_key()));
+        assert_eq!(
+            changes[0].previous_identity_key,
+            Some(self.old_key.into_bytes())
+        );
+        assert_eq!(
+            changes[0].current_identity_key,
+            Some(Self::new_key().into_bytes())
+        );
         let token = crate::test_utils::decode_sent_iq(&self.transport, 0).await;
         assert_eq!(
             token.get().attrs().optional_string("xmlns").as_deref(),
@@ -454,7 +477,7 @@ async fn hosted_rotation_reconciles_both_primary_aliases() {
         fixture
             .client
             .signal_cache
-            .put_identity(&alias.to_protocol_address(), &fixture.old_key)
+            .put_identity(&alias.to_protocol_address(), fixture.old_key.as_bytes())
             .await;
         fixture
             .client
@@ -506,7 +529,10 @@ async fn primary_hosting_change_preserves_signal_state_and_clears_only_its_warm_
     fixture
         .client
         .signal_cache
-        .put_identity(&fixture.user.to_protocol_address(), &Rotation::new_key())
+        .put_identity(
+            &fixture.user.to_protocol_address(),
+            Rotation::new_key().as_slice(),
+        )
         .await;
     fixture
         .client
@@ -565,7 +591,7 @@ async fn hosted_alias_write_failure_retries_the_complete_rotation() {
     fixture
         .client
         .signal_cache
-        .put_identity(&alias.to_protocol_address(), &fixture.old_key)
+        .put_identity(&alias.to_protocol_address(), fixture.old_key.as_bytes())
         .await;
     fixture
         .client
