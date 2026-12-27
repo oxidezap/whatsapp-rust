@@ -90,6 +90,17 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
     ] {
         client.persistence_manager.process_command(command).await;
     }
+    client
+        .update_device_list(DeviceListRecord {
+            user: lid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let expected = [lid.clone(), lid.with_device(8)];
     let (account, revision) = client.device_sync_account_and_revision();
     let users = [phone.to_non_ad(), lid.to_non_ad()].into_iter().collect();
     assert!(client.pending_device_sync.retain_cleanup(
@@ -113,7 +124,7 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
                     &phone,
                     revision,
                     vec![phone.to_non_ad()],
-                    crate::cache::Freshness::Refresh,
+                    crate::cache::Freshness::CachePreferred,
                 )
                 .await
         }
@@ -132,13 +143,12 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
             .build()])
         .build();
     answer_iq(&client, &id, &empty).await;
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), query)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_ok()
-    );
+    let devices = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("an omitted sender can use its saved roster after cleanup");
+    assert_eq!(devices, expected);
 }
 
 #[tokio::test]
