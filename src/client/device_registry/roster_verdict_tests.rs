@@ -301,8 +301,7 @@ async fn lid_group_normalization_rejects_a_missing_named_member() {
             Some(&mut audience),
         )
         .await
-        .err()
-        .expect("the named member needs a resolved device");
+        .expect_err("the named member needs a resolved device");
     assert!(matches!(
         error.kind(),
         crate::usync::DeviceSyncErrorKind::UnresolvedGroupAudience
