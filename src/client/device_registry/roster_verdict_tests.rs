@@ -217,7 +217,7 @@ async fn group_roster_relabel_requires_current_pair() {
     let info = GroupRoutingInfo::with_lid_to_pn_map(
         vec![own_lid.clone(), Jid::lid(old_lid)],
         AddressingMode::Lid,
-        std::collections::HashMap::from([(old_lid.into(), Jid::pn(pn))]),
+        HashMap::from([(old_lid.into(), Jid::pn(pn))]),
     );
     let resolve = || async {
         client

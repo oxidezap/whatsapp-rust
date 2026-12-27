@@ -2119,7 +2119,7 @@ impl Client {
         mut probe_seq: u64,
         group: bool,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        let (mut all_devices, mut pending, certain) =
+        let (mut all_devices, mut pending, mut certain) =
             race_scope_shutdown(&scope, self.complete_device_registry_probe(probe, None)).await?;
         scope.ensure_current(self)?;
         if pending.is_empty() {
@@ -2163,9 +2163,11 @@ impl Client {
                             .await
                     {
                         scope.ensure_current(self)?;
-                        (pending, probe_seq) = self
+                        let observed;
+                        (pending, probe_seq, observed) = self
                             .absorb_covered_devices(&scope, &mut all_devices, pending)
                             .await?;
+                        certain &= observed;
                         scope.ensure_current(self)?;
                         continue;
                     }
@@ -2188,7 +2190,7 @@ impl Client {
             {
                 scope_refreshes += 1;
                 scope = fresh;
-                probe_seq = self
+                (probe_seq, certain) = self
                     .reread_cold_input(
                         &scope,
                         &jids,
@@ -2230,14 +2232,15 @@ impl Client {
                 wait.clear();
             }
             if uncovered.is_empty() {
-                let (still_missing, seq) = self
+                let (still_missing, seq, observed) = self
                     .wait_absorb_and_judge_refusal(&scope, &mut all_devices, covered, group, &wait)
                     .await?;
+                certain &= observed;
                 pending = still_missing;
                 probe_seq = seq;
                 continue;
             }
-            let (led, fetched) = Box::pin(self.cold_fetch_led(
+            let (led, fetched, observed) = Box::pin(self.cold_fetch_led(
                 &scope,
                 group,
                 stale_gap,
@@ -2247,6 +2250,7 @@ impl Client {
                 &mut all_devices,
             ))
             .await?;
+            certain &= observed;
             drop(lease);
             self.merge_fetched_devices(
                 &scope,
@@ -2258,9 +2262,10 @@ impl Client {
             )
             .await?;
             scope.ensure_current(self)?;
-            let (still_missing, seq) = self
+            let (still_missing, seq, observed) = self
                 .wait_absorb_and_judge_refusal(&scope, &mut all_devices, covered, group, &wait)
                 .await?;
+            certain &= observed;
             pending = still_missing;
             probe_seq = seq;
         }
@@ -2280,17 +2285,19 @@ impl Client {
         lease_share: Option<FlightLeaseShare>,
         flight: Option<std::sync::Arc<DeviceListFlight>>,
         all_devices: &mut Vec<Jid>,
-    ) -> Result<(std::borrow::Cow<'a, [Jid]>, Vec<Jid>), DeviceSyncError> {
+    ) -> Result<(std::borrow::Cow<'a, [Jid]>, Vec<Jid>, bool), DeviceSyncError> {
         // Recheck uncovered users only when topology moved during
         // the probe gap. Unrelated updates move it too, so this is
         // one bounded recheck, never a loop.
         let mut trimmed: Vec<Jid> = Vec::new();
+        let mut certain = true;
         if stale_gap {
-            let (devices, still_missing) = race_scope_shutdown(
+            let (devices, still_missing, observed) = race_scope_shutdown(
                 scope,
-                Box::pin(self.get_devices_from_registry_batch_ref(uncovered.as_ref())),
+                Box::pin(self.get_devices_from_registry_batch_with_certainty(uncovered, None)),
             )
             .await?;
+            certain = observed;
             scope.ensure_current(self)?;
             self.remove_superseded_raced(scope, all_devices, &devices)
                 .await?;
@@ -2358,7 +2365,7 @@ impl Client {
         // reaches this caller as its outcome.
         scope.ensure_current(self)?;
         let fetched = fetched?;
-        Ok((led, fetched))
+        Ok((led, fetched, certain))
     }
 
     /// Wait for joined flights, absorb, then return a refusal only when
@@ -2371,11 +2378,11 @@ impl Client {
         covered: Vec<Jid>,
         group: bool,
         wait: &[std::sync::Arc<DeviceListFlight>],
-    ) -> Result<(Vec<Jid>, u64), DeviceSyncError> {
+    ) -> Result<(Vec<Jid>, u64, bool), DeviceSyncError> {
         if !wait_device_list_flights(wait, &scope.shutdown).await || !scope.is_current(self) {
             return Err(not_connected_error());
         }
-        let (still_missing, seq) = self
+        let (still_missing, seq, observed) = self
             .absorb_covered_devices(scope, all_devices, covered)
             .await?;
         scope.ensure_current(self)?;
@@ -2384,7 +2391,7 @@ impl Client {
         {
             return Err(refusal_error(&refusal));
         }
-        Ok((still_missing, seq))
+        Ok((still_missing, seq, observed))
     }
 
     /// Capture the cold scope for an operation whose first registry read
@@ -2460,18 +2467,18 @@ impl Client {
         all_devices: &mut Vec<Jid>,
         pending: &mut Vec<Jid>,
         unresolved: &mut Vec<Jid>,
-    ) -> Result<u64, DeviceSyncError> {
+    ) -> Result<(u64, bool), DeviceSyncError> {
         let probe_seq = self.device_topology.current();
-        let (devices, mut still_missing) = race_scope_shutdown(
+        let (devices, mut still_missing, certain) = race_scope_shutdown(
             scope,
-            Box::pin(self.get_devices_from_registry_batch_ref(subjects)),
+            Box::pin(self.get_devices_from_registry_batch_with_certainty(subjects, None)),
         )
         .await?;
         wacore::types::jid::sort_dedup_by_user(&mut still_missing);
         *all_devices = devices;
         *pending = still_missing;
         unresolved.clear();
-        Ok(probe_seq)
+        Ok((probe_seq, certain))
     }
 
     /// Race a read-only superseded-device merge against the captured
@@ -2537,17 +2544,17 @@ impl Client {
         scope: &ColdFetchScope,
         all_devices: &mut Vec<Jid>,
         covered: Vec<Jid>,
-    ) -> Result<(Vec<Jid>, u64), DeviceSyncError> {
+    ) -> Result<(Vec<Jid>, u64, bool), DeviceSyncError> {
         let probe_seq = self.device_topology.current();
-        let (devices, still_missing) = race_scope_shutdown(
+        let (devices, still_missing, certain) = race_scope_shutdown(
             scope,
-            Box::pin(self.get_devices_from_registry_batch(covered)),
+            Box::pin(self.get_devices_from_registry_batch_with_certainty(&covered, None)),
         )
         .await?;
         self.remove_superseded_raced(scope, all_devices, &devices)
             .await?;
         all_devices.extend(devices);
-        Ok((still_missing, probe_seq))
+        Ok((still_missing, probe_seq, certain))
     }
 
     pub(crate) async fn refresh_user_devices(
@@ -4458,6 +4465,7 @@ impl Client {
         // One-way edges neither reciprocal nor hosted sibling,
         // out of `current`; only identity proof clears them.
         let mut contradictory: Vec<(Jid, Jid, Option<Jid>)> = Vec::new();
+        let mut proposed_only = Vec::new();
         let initial_users: Vec<_> = accounts.rows.iter().map(|row| row.user.clone()).collect();
         for user in initial_users {
             if let Some(alias) = self.device_list_identity_alias(&user).await {
@@ -4490,6 +4498,9 @@ impl Client {
                         && staged_mapping(&proposed, &user).is_none()
                         && staged_mapping(&proposed, &alias).is_none()
                         && staged_mapping(&proposed, &plain).is_none();
+                    if signed && reverse.is_none() && (hosted_sibling || proposed_pair) {
+                        proposed_only.push((user.clone(), plain, alias.clone()));
+                    }
                     if !hosted_sibling && !proposed_pair && !evicted_reverse {
                         if let Some(partner) = &reverse {
                             accounts.track(partner);
@@ -4910,27 +4921,12 @@ impl Client {
         // old account's own rows are peers, not accomplices, so group
         // staging drops only the contradiction.
         for (user, old_alias, partner) in &contradictory {
-            // Partner missing: user's stored identity anchors, so
-            // a signed list matching the trusted key proves it.
-            let old_key = account_identity::lid_slot_first(
+            if !accounts.proves_historical_account(
+                user,
                 old_alias,
-                staged_identity(&accounts, old_alias),
-                staged_identity(&accounts, partner.as_ref().unwrap_or(user)),
-            );
-            let mut candidates = Vec::new();
-            for address in std::iter::once(user).chain(staged_mapping(&proposed, user)) {
-                if let Some(row) = accounts.row(address) {
-                    candidates.extend(
-                        [row.identity, row.prepared, row.desired]
-                            .into_iter()
-                            .flatten(),
-                    );
-                }
-            }
-            let proven_same_account = old_key.is_some_and(|old| {
-                !candidates.is_empty() && candidates.iter().all(|key| *key == old)
-            });
-            if !proven_same_account {
+                partner.as_ref(),
+                staged_mapping(&proposed, user),
+            ) {
                 accounts.reject(user);
                 if let Some(counterpart) = staged_mapping(&proposed, user) {
                     let counterpart = counterpart.clone();
@@ -4997,6 +4993,28 @@ impl Client {
                     && accounts.row(user).is_none_or(|row| !row.empty)
             })
         });
+        if !proposed_only.is_empty() && accepted.lid_mappings.len() != response.lid_mappings.len() {
+            let accepted_pairs: std::collections::HashSet<_> = accepted
+                .lid_mappings
+                .iter()
+                .map(|mapping| (mapping.phone_number.as_str(), mapping.lid.as_str()))
+                .collect();
+            for (user, plain, alias) in proposed_only {
+                let (pn, lid) = if plain.server.is_pn_family() {
+                    (&plain, &alias)
+                } else {
+                    (&alias, &plain)
+                };
+                let accepted_pair = accepted_pairs.contains(&(pn.user.as_str(), lid.user.as_str()));
+                if !accepted_pair && !accounts.proves_historical_account(&user, &alias, None, None) {
+                    if !mode.is_group() {
+                        return Err(DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into());
+                    }
+                    accounts.reject(&user);
+                }
+            }
+            accepted.device_lists.retain(|list| !staged_rejected(&accounts, &list.user.with_device(0)));
+        }
         if metadata_only {
             // Cold mapped contacts can share a response with a different peer
             // that acquired history while the IQ was in flight. Admission must

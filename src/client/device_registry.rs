@@ -3919,11 +3919,19 @@ impl Client {
         jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>) {
-        let probe = self.probe_device_registry_cache(jids).await;
         let (devices, missing, _) = self
-            .complete_device_registry_probe(probe, publication)
+            .get_devices_from_registry_batch_with_certainty(jids, publication)
             .await;
         (devices, missing)
+    }
+
+    pub(crate) async fn get_devices_from_registry_batch_with_certainty(
+        &self,
+        jids: &[Jid],
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> (Vec<Jid>, Vec<Jid>, bool) {
+        let probe = self.probe_device_registry_cache(jids).await;
+        self.complete_device_registry_probe(probe, publication).await
     }
 
     pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {

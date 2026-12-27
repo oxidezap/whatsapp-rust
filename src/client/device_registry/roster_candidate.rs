@@ -408,46 +408,26 @@ impl Client {
 }
 
 impl Client {
-    /// One-shot status conversion for `Unknown` verdicts: refresh
-    /// those members once, then snapshot-convert only still-unknown
-    /// pairs so the sender key reaches them in LID form. Rejected
-    /// pairs are untouched here and dropped by the caller.
     pub(crate) async fn convert_unknown_status_devices(
         &self,
         group_info: &wacore::client::context::GroupRoutingInfo,
         mut devices: Vec<Jid>,
         unknown: Vec<wacore_binary::CompactString>,
-    ) -> Vec<Jid> {
+    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
         if unknown.is_empty() {
-            return devices;
+            return Ok(devices);
         }
-        let is_unknown = |device: &Jid| {
-            device.is_pn() && unknown.iter().any(|pn| pn.as_str() == device.user.as_str())
-        };
+        let asked: HashSet<_> = unknown.iter().map(|pn| pn.as_str()).collect();
         let retry: Vec<Jid> = unknown.iter().map(|pn| Jid::pn(pn.as_str())).collect();
-        if let Ok(refreshed) = self.refresh_user_devices(retry).await {
-            let (converted, _, still_unknown) = self
-                .phone_devices_into_current_group_lids(group_info, refreshed)
-                .await;
-            devices.retain(|device| !is_unknown(device));
-            devices.extend(converted.into_iter().map(|device| {
-                if device.is_pn()
-                    && still_unknown
-                        .iter()
-                        .any(|pn| pn.as_str() == device.user.as_str())
-                {
-                    group_info.phone_device_jid_into_lid(device)
-                } else {
-                    device
-                }
-            }));
-        } else {
-            for device in &mut devices {
-                if is_unknown(device) {
-                    *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
-                }
-            }
+        let refreshed = self.refresh_user_devices(retry).await?;
+        let (converted, _, still_unknown) = self
+            .phone_devices_into_current_group_lids(group_info, refreshed)
+            .await;
+        if !still_unknown.is_empty() {
+            return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
         }
-        devices
+        devices.retain(|device| !device.is_pn() || !asked.contains(device.user.as_str()));
+        devices.extend(converted);
+        Ok(devices)
     }
 }

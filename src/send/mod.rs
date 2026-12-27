@@ -187,6 +187,8 @@ impl std::fmt::Debug for SendError {
 pub enum SendInternalError {
     #[error("proven peer identity is missing")]
     ProvenPeerIdentityMissing,
+    #[error("recipient identity changed while preparing the direct message")]
+    DmRecipientIdentityConflict,
     #[error("proven peer session is missing")]
     ProvenPeerSessionMissing,
     #[error("proven peer session has no current state")]
@@ -2095,10 +2097,9 @@ pub(crate) fn build_edit_message(
 /// downstream is `AnsweredNoLid` against `Failed`: an answered query with
 /// no mapping is server truth, a failed one is a transient and keeps the
 /// historical PN fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ColdLidOutcome {
-    /// The answer carried a LID for the queried number.
-    Resolved,
+    Resolved(wacore_binary::CompactString),
     /// The server answered and returned no LID for the queried number.
     AnsweredNoLid,
     /// The query itself failed, so nothing is known.
@@ -2937,9 +2938,17 @@ impl Client {
                         .await;
                     devices = self
                         .convert_unknown_status_devices(group_info, converted, unknown)
-                        .await;
-                    // Rejected pairs must not emit PN targets here.
-                    devices.retain(|device| device.server.is_lid_family());
+                        .await?;
+                    let audience: std::collections::HashSet<_> = group_info
+                        .participants
+                        .iter()
+                        .filter(|participant| participant.server.is_lid_family())
+                        .map(|participant| participant.user.as_str())
+                        .collect();
+                    // A refresh can discover a replacement LID after the audience was built.
+                    devices.retain(|device| {
+                        device.server.is_lid_family() && audience.contains(device.user.as_str())
+                    });
                 }
                 if force_distribution {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);
@@ -4013,11 +4022,13 @@ impl Client {
             addressed,
             unreached,
         } = resend;
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let (device_snapshot, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         let Some(own_jid) = device_snapshot.pn.as_ref() else {
             return;
         };
-        let Some((_, uncovered)) = self
+        let Some((recipient_bare, uncovered)) = self
             .resolve_missing_dm_devices(
                 chat,
                 own_jid,
@@ -4042,7 +4053,25 @@ impl Client {
             return;
         };
 
-        for device in uncovered {
+        let encryption = self.resolve_encryption_jids(&uncovered).await;
+        if chat.server.is_pn_family() {
+            let scope = self.cold_lid_scope_from_snapshot(&device_snapshot, revision);
+            if self
+                .confirm_dm_phone_route(
+                    chat,
+                    &recipient_bare,
+                    None,
+                    &uncovered,
+                    &encryption,
+                    &scope,
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        for (device, encryption_jid) in uncovered.into_iter().zip(encryption) {
             // Decoded per device rather than cloned: a `wa::Message` clone is
             // its own ~66 KiB of instantiated code, while the decode is code
             // the retry cache already instantiates, and this runs only on a
@@ -4081,7 +4110,7 @@ impl Client {
                     // The session address, which is LID wherever a mapping is
                     // known: the same rule `retransmit_message` applies for
                     // this route, and the one the fan-out encrypted under.
-                    encryption_jid: self.resolve_encryption_jid(&device).await,
+                    encryption_jid,
                     message: std::sync::Arc::new(owned),
                     message_id: message_id.to_string(),
                     retry_count: 1,
@@ -4111,27 +4140,38 @@ impl Client {
         addressed: &wacore::send::ResolvedDmDevices,
         unreached: &[Jid],
     ) -> Option<(Jid, Vec<Jid>)> {
-        let recipient_bare = self.resolve_dm_wire_jid(chat).await;
-        let fresh = match self
-            .resolve_dm_devices_memoized(
-                chat,
-                &recipient_bare,
-                own_jid,
-                own_lid,
-                crate::cache::Freshness::Refresh,
-            )
-            .await
-        {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                log::warn!(
-                    "phash mismatch for {}: could not re-resolve devices: {e:?}",
-                    chat.observe()
-                );
+        let mut recipient_bare = self.resolve_dm_wire_jid(chat).await;
+        let mut refreshes = 0;
+        let fresh = loop {
+            refreshes += 1;
+            let devices = match self
+                .resolve_dm_devices_memoized(
+                    chat,
+                    &recipient_bare,
+                    own_jid,
+                    own_lid,
+                    crate::cache::Freshness::Refresh,
+                )
+                .await
+            {
+                Ok(devices) => devices,
+                Err(e) => {
+                    log::warn!(
+                        "phash mismatch for {}: could not re-resolve devices: {e:?}",
+                        chat.observe()
+                    );
+                    return None;
+                }
+            };
+            let refreshed_bare = self.resolve_dm_wire_jid(chat).await;
+            if refreshed_bare == recipient_bare {
+                break devices;
+            }
+            if refreshes == 2 {
                 return None;
             }
+            recipient_bare = refreshed_bare;
         };
-
         let uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
         if uncovered.is_empty() {
             // The set disagreed with the server's without gaining a device:
@@ -4288,10 +4328,11 @@ impl Client {
             return Ok(());
         }
         let socket = self.get_noise_socket()?;
-        let device = self.persistence_manager.get_device_snapshot();
+        let (device, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         let own = device.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
         let to = dm_stanza_to(recipient_bare, chat);
-        let peer_recipient_pn = self.resolve_peer_recipient_pn(&to).await;
         let mut eligible = Vec::with_capacity(uncovered.len());
         for target in uncovered {
             if scheduled.identity.unchanged_for(self, &target.user).await {
@@ -4303,6 +4344,20 @@ impl Client {
         }
         let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
         let encryption = self.resolve_encryption_jids(devices.devices()).await;
+        let peer_recipient_pn = if chat.server.is_pn_family() {
+            let scope = self.cold_lid_scope_from_snapshot(&device, revision);
+            self.confirm_dm_phone_route(
+                chat,
+                recipient_bare,
+                None,
+                devices.devices(),
+                &encryption,
+                &scope,
+            )
+            .await?
+        } else {
+            self.resolve_peer_recipient_pn(&to).await
+        };
         // The repair reaches devices the original fan-out missed, so it
         // decides PQ the same way a fresh 1:1 send does.
         let pq_fanout = wacore::send::PqFanout::from_allowed(
@@ -6182,7 +6237,7 @@ impl Client {
                     }
                     self.ensure_cold_lid_scope_ref_current(&scope)?;
                 }
-                if Box::pin(self.adopt_superseded_durable_pair(to, &lid, persisted, &scope)).await?
+                if Box::pin(self.adopt_superseded_durable_pair(to, &lid, &scope)).await?
                 {
                     return Ok(Some(
                         Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
@@ -6232,7 +6287,7 @@ impl Client {
                         .flight
                         .result
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
                     return Ok(outcome);
                 }
                 ColdLidClaim::Joined(flight) => {
@@ -6241,7 +6296,7 @@ impl Client {
                             return Err(error);
                         }
                         _ = flight.released.recv().fuse() =>
-                            *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
+                            flight.result.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                     };
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                     if let Some(outcome) = published {
@@ -6280,7 +6335,8 @@ impl Client {
                 let resolved = resp
                     .lid_mappings
                     .iter()
-                    .any(|mapping| mapping.phone_number == to.user);
+                    .find(|mapping| mapping.phone_number == to.user)
+                    .map(|mapping| wacore_binary::CompactString::from(mapping.lid.as_str()));
                 for mapping in &resp.lid_mappings {
                     // Scoped admission inside the worker revalidates
                     // after its lock queue wait, before recording.
@@ -6310,11 +6366,7 @@ impl Client {
                     // of learning on under the new account or connection.
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                 }
-                Ok(if resolved {
-                    ColdLidOutcome::Resolved
-                } else {
-                    ColdLidOutcome::AnsweredNoLid
-                })
+                Ok(resolved.map_or(ColdLidOutcome::AnsweredNoLid, ColdLidOutcome::Resolved))
             }
             Err(e) => {
                 log::warn!(
@@ -6422,6 +6474,7 @@ impl Client {
                 });
             }
 
+            let mapping_generation = self.lid_pn_cache.mutation_generation();
             let cold_lid_outcome = if to.server.is_pn_family() {
                 self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
                     .await?
@@ -6446,12 +6499,6 @@ impl Client {
             };
 
             let stanza_to = dm_stanza_to(&recipient_bare, to);
-
-            let peer_recipient_pn = if !is_status_addon {
-                self.resolve_peer_recipient_pn(&stanza_to).await
-            } else {
-                None
-            };
 
             // DM fanout memoized per recipient (see
             // `resolve_dm_devices_memoized` for freshness).
@@ -6500,6 +6547,29 @@ impl Client {
                         }
                     }
                 }
+            };
+            let peer_recipient_pn = if to.server.is_pn_family()
+                && (cold_lid_outcome.is_some()
+                    || !mapping_generation.is_multiple_of(2)
+                    || self.lid_pn_cache.mutation_generation() != mapping_generation
+                    || self.lid_pn_cache.has_custom_store())
+            {
+                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+                let phone = self
+                    .confirm_dm_phone_route(
+                        to,
+                        &recipient_bare,
+                        cold_lid_outcome.as_ref(),
+                        dm_devices.devices(),
+                        addressing.encryption(),
+                        &scope,
+                    )
+                    .await?;
+                if is_status_addon { None } else { phone }
+            } else if !is_status_addon {
+                self.resolve_peer_recipient_pn(&stanza_to).await
+            } else {
+                None
             };
             // Answered no-LID leaves only a PN session, whose prekey fetch
             // the server refuses: fail typed instead of spending that IQ.

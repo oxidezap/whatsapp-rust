@@ -784,6 +784,11 @@ impl Client {
     /// skipped, interrupted, or failed migration stays pending so
     /// a later send or re-learn resumes it.
     async fn clear_migration_pending(&self, entries: &[LidPnEntry], completed: &[bool]) {
+        if !completed.contains(&true) {
+            return;
+        }
+        // The predecessor's clear and the replacement's marker write share the mapping lock.
+        let _guard = self.lid_pn_cache.lock_mutation().await;
         for (entry, completed) in entries.iter().zip(completed.iter()) {
             if *completed {
                 self.lid_pn_cache
@@ -1716,24 +1721,15 @@ impl Client {
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
-            if to.server.is_pn_family()
+            if resolved.server.is_pn_family()
                 && let Ok(Some(entry)) = self
                     .persistence_manager
                     .backend()
                     .get_pn_mapping(&to.user)
                     .await
-                && (resolved.server.is_pn_family()
-                    || (entry.lid != resolved.user.as_str()
-                        && self
-                            .lid_pn_cache
-                            .get_entry(&to.user, false)
-                            .await
-                            .is_some_and(|cached| entry.updated_at > cached.created_at)))
             {
-                // Retired caller phone, or durable evidence newer than
-                // the cached pair: address the durable LID, in the
-                // caller's hosting namespace. Read-only: cold
-                // resolution owns recording and migrating the pair.
+                // Cold resolution owns precedence and adoption. This
+                // read only provides the namespace on a cache miss.
                 return Jid::new(
                     &entry.lid,
                     wacore_binary::Server::Lid

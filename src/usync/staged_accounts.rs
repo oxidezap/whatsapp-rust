@@ -73,6 +73,29 @@ impl StagedAccounts {
     pub(super) fn row(&self, user: &Jid) -> Option<&StagedAccount> {
         self.index.get(user).map(|index| &self.rows[*index])
     }
+    pub(super) fn proves_historical_account(
+        &self,
+        user: &Jid,
+        old_alias: &Jid,
+        partner: Option<&Jid>,
+        proposed: Option<&Jid>,
+    ) -> bool {
+        let fallback = partner.or_else(|| old_alias.server.is_lid_family().then_some(user));
+        let Some(old_key) = account_identity::lid_slot_first(
+            old_alias,
+            staged_identity(self, old_alias),
+            fallback.and_then(|address| staged_identity(self, address)),
+        ) else {
+            return false;
+        };
+        let mut keys = std::iter::once(user)
+            .chain(proposed)
+            .filter_map(|address| self.row(address))
+            .flat_map(|row| [row.identity, row.prepared, row.desired].into_iter().flatten())
+            .peekable();
+        keys.peek().is_some() && keys.all(|key| key == old_key)
+    }
+
 }
 
 // Share collection probes without changing the full JID hash/equality or

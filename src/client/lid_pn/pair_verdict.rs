@@ -8,6 +8,7 @@ use super::Client;
 pub(crate) enum PairVerdict {
     Current,
     Superseded { lid: String },
+    RetiredPhone { current: String },
     Conflict,
     Absent,
     Unknown,
@@ -15,97 +16,50 @@ pub(crate) enum PairVerdict {
 
 impl Client {
     /// The single cache-versus-durable precedence verdict for a
-    /// PN/LID pair. Both cache directions and both durable rows are
-    /// read overlapped; consumers act on the verdict instead of
-    /// re-deriving precedence from one direction. A durable PN row
+    /// PN/LID pair. Read the cached pair after storage so a remap during
+    /// a pending durable read cannot reuse the previously cached pair.
+    /// A durable PN row
     /// naming another LID supersedes only when strictly newer than
     /// the cached pair; any conflicting owner vetoes; a read error
     /// is `Unknown`, never absence.
     pub(crate) async fn pair_verdict(&self, pn: &str, lid: &str) -> PairVerdict {
         let backend = self.persistence_manager.backend();
-        let (cached, reverse, by_pn, by_lid) = futures::join!(
-            self.lid_pn_cache.get_entry_by_phone(pn),
-            self.lid_pn_cache.get_phone_number(lid),
-            backend.get_pn_mapping(pn),
-            backend.get_lid_mapping(lid),
-        );
+        let (by_pn, by_lid) =
+            futures::join!(backend.get_pn_mapping(pn), backend.get_lid_mapping(lid));
         let (by_pn, by_lid) = match (by_pn, by_lid) {
             (Ok(by_pn), Ok(by_lid)) => (by_pn, by_lid),
             _ => return PairVerdict::Unknown,
         };
+        let (cached, reverse) = futures::join!(
+            self.lid_pn_cache.get_entry_by_phone(pn),
+            self.lid_pn_cache.get_phone_number(lid),
+        );
+        let cached_precedence = if let Some(entry) = &cached
+            && let Some(candidate) = &by_pn
+            && candidate.lid != entry.lid.as_ref()
+        {
+            let other;
+            let stored = if entry.lid.as_ref() == lid {
+                by_lid.as_ref()
+            } else {
+                let Ok(found) = backend.get_lid_mapping(&entry.lid).await else {
+                    return PairVerdict::Unknown;
+                };
+                other = found;
+                other.as_ref()
+            };
+            Some(stored.filter(|row| row.phone_number == pn)
+                .map_or(entry.created_at, |row| row.updated_at.max(entry.created_at)))
+        } else {
+            None
+        };
         if let Some(row) = &by_pn
             && row.lid != lid
         {
-            // A cached pair learned no earlier than the durable row
-            // outranks it, whichever LID was asked about: the row
-            // must not supersede a newer cache that moved on to a
-            // third LID after the caller captured this one.
-            let cache_outranks = cached.as_ref().is_some_and(|entry| {
-                entry.lid.as_ref() != row.lid && row.updated_at <= entry.created_at
-            });
-            if cache_outranks {
-                // Current only for the cached pair itself, proven
-                // both ways; a durable owner naming another phone
-                // for this LID vetoes it like any conflicting owner.
-                let cached_is_asked = cached
-                    .as_ref()
-                    .is_some_and(|entry| entry.lid.as_ref() == lid);
-                let owner_veto = by_lid
-                    .as_ref()
-                    .is_some_and(|owner| owner.lid != lid || owner.phone_number != pn);
-                return if cached_is_asked && reverse.as_deref() == Some(pn) && !owner_veto {
-                    PairVerdict::Current
-                } else {
-                    PairVerdict::Conflict
-                };
-            }
-            // The replacement must not overwrite another phone's
-            // pair, in either tier, before it can supersede. This
-            // also covers the old LID having been reassigned: a
-            // strictly newer durable replacement still wins.
-            let (replacement_reverse, replacement_row) = futures::join!(
-                self.lid_pn_cache.get_phone_number(&row.lid),
-                backend.get_lid_mapping(&row.lid),
-            );
-            let Ok(replacement_row) = replacement_row else {
-                return PairVerdict::Unknown;
-            };
-            if replacement_reverse
-                .as_deref()
-                .is_some_and(|owner| owner != pn)
-                || replacement_row
-                    .as_ref()
-                    .is_some_and(|owner| owner.phone_number != pn)
-            {
-                return PairVerdict::Conflict;
-            }
-            return PairVerdict::Superseded {
-                lid: row.lid.clone(),
-            };
-        }
-        if reverse.as_deref().is_some_and(|owner| owner != pn)
-            || by_lid
-                .as_ref()
-                .is_some_and(|row| row.lid != lid || row.phone_number != pn)
-        {
-            return PairVerdict::Conflict;
-        }
-        // A cached pair learned no earlier than the durable row
-        // owns the phone number; the row does not supersede it.
-        if let (Some(entry), Some(row)) = (&cached, &by_pn)
-            && entry.lid.as_ref() != lid
-            && entry.created_at >= row.updated_at
-        {
-            return PairVerdict::Conflict;
-        }
-        // Cache disagreement vetoes only when no strictly newer
-        // durable row names this LID; that row is the adoption
-        // case, where the stale cached pair must not block it.
-        if let Some(entry) = &cached
-            && entry.lid.as_ref() != lid
-            && by_pn
-                .as_ref()
-                .is_none_or(|row| row.lid != lid || row.updated_at <= entry.created_at)
+            if cached.as_ref().is_some_and(|entry| entry.lid.as_ref() != lid)
+            && by_pn.as_ref().is_none_or(|row| {
+                cached_precedence.is_some_and(|updated_at| row.updated_at <= updated_at)
+            })
         {
             return PairVerdict::Conflict;
         }
@@ -227,4 +181,52 @@ mod tests {
             .unwrap();
         assert_eq!(client.pair_verdict(pn, cached).await, PairVerdict::Conflict);
     }
+    #[tokio::test]
+    async fn retired_phone_requires_the_current_owner_in_both_tiers() {
+        let client = create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let retired = "15555550151";
+        let current = "15555550152";
+        let lid = "100000000000151";
+
+        client
+            .add_lid_pn_mapping(lid, retired, LearningSource::Usync)
+            .await
+            .unwrap();
+        backend
+            .put_lid_mapping(&durable_row(lid, current, i64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::Conflict
+        );
+
+        client
+            .add_lid_pn_mapping(lid, current, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::RetiredPhone {
+                current: current.into()
+            }
+        );
+    }
+    #[tokio::test]
+    async fn a_tied_durable_row_cannot_displace_the_cached_pair() {
+        let client = create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let pn = "15555550161";
+        let current = "100000000000161";
+        let historical = "100000000000162";
+        client.lid_pn_cache.add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            current, pn, 100, LearningSource::Usync,
+        )).await;
+        backend.put_lid_mapping(&durable_row(current, pn, 200)).await.unwrap();
+        backend.put_lid_mapping(&durable_row(historical, pn, 200)).await.unwrap();
+        assert_eq!(client.pair_verdict(pn, current).await, PairVerdict::Current);
+        assert_eq!(client.pair_verdict(pn, historical).await, PairVerdict::Conflict);
+    }
+
 }
