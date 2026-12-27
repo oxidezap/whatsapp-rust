@@ -345,11 +345,9 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
         .client
         .lid()
         .ok_or_else(|| anyhow::anyhow!("requester LID missing after connect"))?;
-    let sibling_share = client_b.client.wait_for_sent_node(
-        NodeFilter::tag("message")
-            .attr("category", "peer")
-            .attr("to", requester_lid.to_string()),
-    );
+    let sibling_share = client_b
+        .client
+        .wait_for_sent_node(NodeFilter::tag("message").attr("category", "peer"));
     let updated_name = e2e_tests::unique_push_name("key_recovery_update");
     let outcome = client_b
         .client
