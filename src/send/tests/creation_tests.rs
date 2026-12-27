@@ -70,7 +70,7 @@ async fn check_poll(client: &Arc<Client>, created: &CreatedPoll, group: bool) ->
             .polls()
             .decrypt_vote_raw(
                 cipher,
-                &crate::MessageSecret::from_bytes([0; 32]),
+                &MessageSecret::from_bytes([0; 32]),
                 reference.message().id().as_str(),
                 reference.creator(),
                 reference.creator()
@@ -139,7 +139,7 @@ async fn check_event(client: &Arc<Client>, created: &CreatedEvent, group: bool) 
         wacore::event::decrypt_event_response_with_secret(
             enc.enc_payload.as_deref().unwrap(),
             enc.enc_iv.as_deref().unwrap(),
-            &crate::MessageSecret::from_bytes([0; 32]),
+            &MessageSecret::from_bytes([0; 32]),
             result.message_id.as_str(),
             &created.creator().to_string(),
             &created.creator().to_string(),

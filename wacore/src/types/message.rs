@@ -873,9 +873,7 @@ mod tests {
             serial: None,
             issuer: None,
             verified_level: None,
-            certificate: Some(
-                crate::types::byte_roles::BusinessCertificateBytes::from_vec(certificate.clone()),
-            ),
+            certificate: Some(certificate.clone()),
         }));
         info.meta_info = Some(Box::new(MsgMetaInfo {
             target_id: Some(target_id.into()),

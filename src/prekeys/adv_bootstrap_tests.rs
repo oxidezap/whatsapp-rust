@@ -592,7 +592,7 @@ async fn group_identity_miss_does_not_block_an_ordinary_bootstrap() {
     answer(&client, &iq_id(&bundle), &primary, account, true).await;
     assert_eq!(
         leader.await.unwrap().unwrap(),
-        *account.public_key.public_key_bytes()
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
     );
     client.signal_shutdown_sync();
 }
@@ -989,7 +989,7 @@ async fn adv_bootstrap_cancelled_leader_allows_valid_joiner_to_take_over() {
     answer(&client, &id, &primary, &account, true).await;
     assert_eq!(
         joined.await.unwrap().unwrap(),
-        *account.public_key.public_key_bytes()
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
     );
     assert!(client.adv_bootstrap().flights.lock().unwrap().is_empty());
     client.signal_shutdown_sync();
@@ -1472,7 +1472,7 @@ async fn warm_pn_identity_short_circuits_the_lid_alias_lookup() {
             .ensure_adv_account_identity(&primary.with_device(7))
             .await
             .unwrap(),
-        *account.public_key.public_key_bytes()
+        IdentityKeyBytes::from_bytes(*account.public_key.public_key_bytes())
     );
     assert_eq!(transport.sent_count(), 0);
     client.signal_shutdown_sync();

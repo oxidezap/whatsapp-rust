@@ -1451,8 +1451,8 @@ impl AdvIdentityReactions {
                         crate::types::events::IdentityChange::builder()
                             .user(user.to_non_ad())
                             .implicit(true)
-                            .previous_identity_key(previous)
-                            .current_identity_key(current)
+                            .previous_identity_key(previous.into_bytes())
+                            .current_identity_key(current.into_bytes())
                             .build(),
                     )
                 });
@@ -8956,7 +8956,7 @@ mod tests {
 
             let info = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 2_000_000_000,
-                signed_bytes: Some(signed_for(second_wire, vec![1, 2])),
+                signed_bytes: Some(signed_for(second_wire, vec![1, 2]).into_vec()),
             };
             let elem = wacore::stanza::devices::DeviceElement {
                 jid: user.with_device(9),
@@ -10066,9 +10066,12 @@ mod tests {
             details.account_type = Some(Type::E2EE);
             let info = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 150,
-                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                    waproto::codec::adv_key_index_list_to_vec(&details),
-                )),
+                signed_bytes: Some(
+                    crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    )
+                    .into_vec(),
+                ),
             };
             let elem = wacore::stanza::devices::DeviceElement {
                 jid: pn.with_device(9),
@@ -10808,7 +10811,7 @@ mod tests {
             let valid: &[u32] = if fanout_device == 9 { &[7, 9] } else { &[7] };
             let info = wacore::stanza::devices::KeyIndexInfo {
                 timestamp: 2_000_000_000,
-                signed_bytes: Some(signed_divergent_key_index(incoming_wire, 1, valid)),
+                signed_bytes: Some(signed_divergent_key_index(incoming_wire, 1, valid).into_vec()),
             };
             let elem = wacore::stanza::devices::DeviceElement {
                 jid: user.with_device(fanout_device),
@@ -10907,7 +10910,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7, 9])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7, 9]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: user.with_device(9),
@@ -11663,7 +11666,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: lid.with_device(7),
@@ -11776,7 +11779,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2000,
-            signed_bytes: Some(signed_custom(Type::E2EE, 2, &[1])),
+            signed_bytes: Some(signed_custom(Type::E2EE, 2, &[1]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: user.with_device(7),
@@ -13050,7 +13053,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -13158,7 +13161,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -13589,7 +13592,7 @@ mod tests {
 
         let info = wacore::stanza::devices::KeyIndexInfo {
             timestamp: 2_000_000_000,
-            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7]).into_vec()),
         };
         let elem = wacore::stanza::devices::DeviceElement {
             jid: pn.with_device(7),
@@ -14385,12 +14388,13 @@ mod tests {
                         .collect();
                     if hosted && valid {
                         assert_eq!(changes.len(), 1);
-                        assert_eq!(changes[0].previous_identity_key, trusted);
+                        assert_eq!(
+                            changes[0].previous_identity_key,
+                            trusted.map(IdentityKeyBytes::into_bytes)
+                        );
                         assert_eq!(
                             changes[0].current_identity_key,
-                            Some(IdentityKeyBytes::from_bytes(
-                                *account.public_key.public_key_bytes()
-                            ))
+                            Some(*account.public_key.public_key_bytes())
                         );
                         assert!(changes[0].implicit);
                         assert_eq!(

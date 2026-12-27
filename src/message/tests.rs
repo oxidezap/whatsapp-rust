@@ -18440,7 +18440,7 @@ async fn bot_only_captures_group_bot_prompt_skips_plain() {
             .get_msg_secret(group, sender, "BOTP")
             .await
             .unwrap(),
-        Some(vec![0x02; 32]),
+        Some(crate::MessageSecret::from_bytes([0x02; 32])),
         "BotOnly must capture a group bot invocation"
     );
 }

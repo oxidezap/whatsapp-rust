@@ -166,7 +166,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
             .unwrap();
         backend
             .set_sync_key(
-                &crate::AppStateKeyId::from_vec(key_id.to_vec()),
+                &key_id,
                 AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()

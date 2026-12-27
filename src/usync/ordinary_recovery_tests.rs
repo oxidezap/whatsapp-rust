@@ -312,9 +312,12 @@ fn signed_add_info(timestamp: i64) -> wacore::stanza::devices::KeyIndexInfo {
     details.valid_indexes = vec![9];
     wacore::stanza::devices::KeyIndexInfo {
         timestamp,
-        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+            .into_vec(),
+        ),
     }
 }
 
@@ -626,9 +629,12 @@ async fn add_cache_set_reentrant_same_pair_relearn_does_not_deadlock() {
     details.valid_indexes = vec![9];
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 200,
-        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+            .into_vec(),
+        ),
     };
     let elem = wacore::stanza::devices::DeviceElement {
         jid: pn.with_device(9),
@@ -736,9 +742,12 @@ async fn add_cache_set_reentrant_new_pair_learn_does_not_deadlock() {
     details.valid_indexes = vec![9];
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 200,
-        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+            .into_vec(),
+        ),
     };
     let elem = wacore::stanza::devices::DeviceElement {
         jid: pn.with_device(9),
@@ -880,9 +889,12 @@ async fn add_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode(
     details.valid_indexes = vec![9];
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 200,
-        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+            .into_vec(),
+        ),
     };
     let elem = wacore::stanza::devices::DeviceElement {
         jid: pn.with_device(9),
@@ -1615,9 +1627,12 @@ async fn add_publication_does_not_invert_against_concurrent_migration() {
     details.valid_indexes = vec![9];
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 200,
-        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+            .into_vec(),
+        ),
     };
     let elem = wacore::stanza::devices::DeviceElement {
         jid: pn.with_device(9),
@@ -1767,9 +1782,12 @@ async fn phased_repair_does_not_overwrite_concurrent_writer() {
     details.valid_indexes = vec![9];
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 200,
-        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+            .into_vec(),
+        ),
     };
     let elem = wacore::stanza::devices::DeviceElement {
         jid: pn.with_device(9),
@@ -1948,9 +1966,12 @@ async fn phased_same_key_writers_cannot_both_ack_lost_update() {
         details.valid_indexes = valid;
         wacore::stanza::devices::KeyIndexInfo {
             timestamp: 200,
-            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
-                waproto::codec::adv_key_index_list_to_vec(&details),
-            )),
+            signed_bytes: Some(
+                crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                    &details,
+                ))
+                .into_vec(),
+            ),
         }
     };
     let elem_for = |device: u16| wacore::stanza::devices::DeviceElement {
@@ -3293,7 +3314,7 @@ async fn signed_bound_is_monotonic_across_add_and_usync() {
     };
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 200,
-        signed_bytes: Some(signed_details(200, vec![9], 9)),
+        signed_bytes: Some(signed_details(200, vec![9], 9).into_vec()),
     };
     assert!(
         client
@@ -3336,7 +3357,7 @@ async fn signed_bound_is_monotonic_across_add_and_usync() {
     };
     let info150 = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 150,
-        signed_bytes: Some(signed_details(150, vec![10], 10)),
+        signed_bytes: Some(signed_details(150, vec![10], 10).into_vec()),
     };
     assert!(
         client
@@ -3608,7 +3629,7 @@ async fn mixed_signed_unsigned_final_row_keeps_signed_bound() {
     };
     let info = wacore::stanza::devices::KeyIndexInfo {
         timestamp: 150,
-        signed_bytes: Some(signed_details(150, vec![10], 10)),
+        signed_bytes: Some(signed_details(150, vec![10], 10).into_vec()),
     };
     assert!(
         client
@@ -5267,7 +5288,7 @@ async fn offline_device_add_does_not_publish_raw_id_before_durable_session_retir
                     },
                     Some(&KeyIndexInfo {
                         timestamp: 1_700_000_000,
-                        signed_bytes: Some(signed_key_index_bytes(vec![1], 1)),
+                        signed_bytes: Some(signed_key_index_bytes(vec![1], 1).into_vec()),
                     }),
                 )
                 .await;

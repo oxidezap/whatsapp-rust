@@ -226,9 +226,9 @@ pub(crate) async fn signed_device_add_parts(
     details.current_index = details.valid_indexes.iter().copied().max();
     let signed = wacore::stanza::devices::KeyIndexInfo {
         timestamp: record.timestamp,
-        signed_bytes: Some(sign_adv_key_index(
-            waproto::codec::adv_key_index_list_to_vec(&details),
-        )),
+        signed_bytes: Some(
+            sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(&details)).into_vec(),
+        ),
     };
     (device, Some(signed))
 }

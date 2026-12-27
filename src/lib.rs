@@ -433,12 +433,12 @@ pub use wacore::store::traits::StoredMessageSecret;
 pub use wacore::telemetry;
 pub use wacore::types::byte_roles::{
     AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, AudioWaveform,
-    BootstrapMessageHash, BusinessCertificateBytes, CallKey, CaptchaAudio, CaptchaImage,
-    CompanionInstallationId, CredentialId, DeviceIdentityBytes, EdgeRoutingInfo, EnvironmentHash,
-    ExperienceId, GroupEpochKey, GroupMetadataBlobDigest, GroupRetirementToken, HbhKey,
-    HbhMasterKey, HbhMasterSalt, HistoryPayloadHash, IdentityKeyBytes, JpegThumbnail,
-    KyberPreKeySignature, KyberPublicKey, LidHash, MediaKeyFingerprint, MobileIdentityHash,
-    MobileNoiseRoot, MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext,
+    BootstrapMessageHash, CallKey, CaptchaAudio, CaptchaImage, CompanionInstallationId,
+    CredentialId, DeviceIdentityBytes, EdgeRoutingInfo, EnvironmentHash, ExperienceId,
+    GroupEpochKey, GroupMetadataBlobDigest, GroupRetirementToken, HbhKey, HbhMasterKey,
+    HbhMasterSalt, HistoryPayloadHash, IdentityKeyBytes, JpegThumbnail, KyberPreKeySignature,
+    KyberPublicKey, LidHash, MediaKeyFingerprint, MobileIdentityHash, MobileNoiseRoot,
+    MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext,
     MobileRegistrationKey, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
     NoiseClientFinish, OnDemandHistoryDigest, OneTimePreKeyPublicKey, OwnDevicesPlaintext,
     PairDevicePemKey, PasskeyAssertionJson, PasskeyChallenge, PhoneHash, PollOptionHash,

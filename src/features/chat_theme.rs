@@ -128,9 +128,9 @@ impl<'a> ChatThemes<'a> {
             color_scheme_id,
             Some(ChatWallpaper::Custom {
                 direct_path: upload.direct_path,
-                media_key: upload.media_key,
-                file_enc_sha256: upload.file_enc_sha256,
-                file_sha256: upload.file_sha256,
+                media_key: upload.media_key.as_bytes().to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.as_bytes().to_vec(),
+                file_sha256: upload.file_sha256.as_bytes().to_vec(),
                 dim_level,
             }),
         );

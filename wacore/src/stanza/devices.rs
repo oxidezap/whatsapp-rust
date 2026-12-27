@@ -117,8 +117,9 @@ pub struct KeyIndexInfo {
     /// Signed key index bytes (only present for add)
     #[serde(skip_serializing_if = "Option::is_none")]
     #[content(bytes)]
-    pub signed_bytes: Option<crate::types::byte_roles::SignedKeyIndexBytes>,
+    pub signed_bytes: Option<Vec<u8>>,
 }
+
 /// Device element from notification.
 ///
 /// Wire format:
@@ -456,9 +457,7 @@ mod tests {
         assert_eq!(op.devices[0].key_index, Some(5));
         assert_eq!(
             op.key_index.as_ref().unwrap().signed_bytes,
-            Some(crate::types::byte_roles::SignedKeyIndexBytes::from_vec(
-                vec![0x01, 0x02, 0x03]
-            ))
+            Some(vec![0x01, 0x02, 0x03])
         );
     }
 

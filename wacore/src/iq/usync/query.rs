@@ -2603,11 +2603,7 @@ mod tests {
                                 serial: None,
                                 issuer: None,
                                 verified_level: None,
-                                certificate: Some(
-                                    crate::types::byte_roles::BusinessCertificateBytes::from_vec(
-                                        Vec::new(),
-                                    ),
-                                ),
+                                certificate: Some(Vec::new()),
                             }),
                             pn_jid: None,
                         },

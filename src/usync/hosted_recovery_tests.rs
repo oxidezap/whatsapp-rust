@@ -363,8 +363,14 @@ impl Rotation {
             1,
             "the durable rotation must report its original key change exactly once"
         );
-        assert_eq!(changes[0].previous_identity_key, Some(self.old_key));
-        assert_eq!(changes[0].current_identity_key, Some(Self::new_key()));
+        assert_eq!(
+            changes[0].previous_identity_key,
+            Some(self.old_key.into_bytes())
+        );
+        assert_eq!(
+            changes[0].current_identity_key,
+            Some(Self::new_key().into_bytes())
+        );
         let token = crate::test_utils::decode_sent_iq(&self.transport, 0).await;
         assert_eq!(
             token.get().attrs().optional_string("xmlns").as_deref(),
@@ -523,7 +529,10 @@ async fn primary_hosting_change_preserves_signal_state_and_clears_only_its_warm_
     fixture
         .client
         .signal_cache
-        .put_identity(&fixture.user.to_protocol_address(), Rotation::new_key())
+        .put_identity(
+            &fixture.user.to_protocol_address(),
+            Rotation::new_key().as_slice(),
+        )
         .await;
     fixture
         .client

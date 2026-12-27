@@ -3219,7 +3219,7 @@ pub(crate) mod tests {
         index: &[u8],
         timestamp: i64,
         keys: &ExpandedAppStateKeys,
-        key_id: &[u8],
+        key_id: &crate::AppStateKeyId,
     ) -> wa::SyncdMutation {
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
@@ -3303,7 +3303,7 @@ pub(crate) mod tests {
                     &index_mac,
                     version as i64 * 1000,
                     &keys,
-                    key_id.as_slice(),
+                    &key_id,
                 )];
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
@@ -3381,7 +3381,7 @@ pub(crate) mod tests {
             .expect("test backend should accept sync key");
 
         // A legitimately signed snapshot at v10 (the reset-and-refetch result).
-        let record = validating_mutation(&[0x31; 32], 10_000, &keys, key_id.as_slice())
+        let record = validating_mutation(&[0x31; 32], 10_000, &keys, &key_id)
             .record
             .into_option()
             .expect("mutation carries a record");
@@ -3417,12 +3417,7 @@ pub(crate) mod tests {
                 proto.version = Some(11);
                 proto
             });
-            proto.mutations = vec![validating_mutation(
-                &[0x32; 32],
-                11_000,
-                &keys,
-                key_id.as_slice(),
-            )];
+            proto.mutations = vec![validating_mutation(&[0x32; 32], 11_000, &keys, &key_id)];
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(key_id.as_slice().to_vec());

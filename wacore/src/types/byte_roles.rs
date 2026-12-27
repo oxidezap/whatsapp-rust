@@ -534,12 +534,6 @@ vec_role!(
     debug
 );
 
-vec_role!(
-    /// Business certificate bytes from a business stanza.
-    BusinessCertificateBytes,
-    debug
-);
-
 fixed_role!(
     /// X25519 public key from the cached Noise server certificate. Distinct
     /// from the device noise/identity public keys stored beside it.
