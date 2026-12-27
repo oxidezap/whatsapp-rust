@@ -870,6 +870,7 @@ mod durability;
 mod edit_revoke;
 mod live_retention;
 mod msg_secret;
+pub(crate) use msg_secret::WasaReceiveCommit;
 mod raw_pending;
 mod receive;
 mod retry;

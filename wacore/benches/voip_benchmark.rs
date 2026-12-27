@@ -16,7 +16,7 @@ use wacore::voip::{
 // `voip` facade and `#[doc(hidden)]` (not part of the consumer API); the bench reaches them via
 // their source-module paths.
 use wacore::voip::e2e_srtp::{crypt_payload, derive_e2e_keys};
-use wacore::voip::engine::SequentialTxIds;
+use wacore::voip::engine::TxIdSource;
 use wacore::voip::h264::{H264Depacketizer, PacketizedAu, packetize_au};
 use wacore::voip::sframe::SframeSession;
 
@@ -137,7 +137,7 @@ fn started_engine() -> CallEngine {
 }
 
 fn started_engine_from(cfg: CallConfig) -> CallEngine {
-    let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+    let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
     eng.start(0, 0);
     drain(&mut eng);
     eng

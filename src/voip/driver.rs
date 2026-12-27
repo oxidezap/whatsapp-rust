@@ -41,8 +41,8 @@ use wacore::voip::{CallChannels, run_call};
 ))]
 use crate::runtime_impl::TokioRuntime;
 
-/// OS-RNG-backed STUN transaction ids for production calls. The core's `SequentialTxIds` is
-/// deterministic (test-only); real calls need unpredictable ids for consent freshness.
+/// OS-RNG-backed STUN transaction ids for production calls. The core's sequential
+/// source is deterministic (test-only); real calls need unpredictable ids for consent freshness.
 ///
 /// Here rather than beside the native relay, where it was: it reads an RNG and nothing else, so
 /// binding it to the one transport that owns a UDP socket left a page with no way to name a
@@ -50,9 +50,9 @@ use crate::runtime_impl::TokioRuntime;
 #[derive(Default)]
 pub struct RandTxIds;
 
-#[cfg(feature = "voip-engine-wacore")]
-impl wacore::voip::engine::TxIdSource for RandTxIds {
-    fn next_tx_id(&mut self) -> [u8; 12] {
+impl RandTxIds {
+    /// One fresh OS-RNG transaction id, for `TxIdSource::random`.
+    pub fn next_tx_id() -> [u8; 12] {
         rand::random()
     }
 }

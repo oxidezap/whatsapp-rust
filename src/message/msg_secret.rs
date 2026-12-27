@@ -32,14 +32,14 @@ type WasaReceiveClient = Arc<Client>;
 #[cfg(target_arch = "wasm32")]
 type WasaReceiveClient = send_wrapper::SendWrapper<Arc<Client>>;
 
-pub(super) struct WasaReceiveCommit {
+pub(crate) struct WasaReceiveCommit {
     client: WasaReceiveClient,
     info: Arc<MessageInfo>,
     padding_version: u8,
 }
 
 impl WasaReceiveCommit {
-    pub(super) fn new(client: &Arc<Client>, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
+    pub(crate) fn new(client: &Arc<Client>, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
         let client = Arc::clone(client);
         // The WASM executor polls the receive commit on the client's owning thread.
         #[cfg(target_arch = "wasm32")]

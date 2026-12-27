@@ -1,3 +1,4 @@
+use crate::message::WasaReceiveCommit;
 use crate::store::Device;
 use crate::store::persistence_manager::PersistenceManager;
 use crate::store::signal_cache::SignalStoreCache;
@@ -149,7 +150,9 @@ pub struct SessionAdapter(
     SharedDevice,
     // Cloned fanout stores keep the caller's locks until their task stops.
     #[allow(dead_code)] Option<Arc<Vec<async_lock::MutexGuardArc<()>>>>,
-    pub(crate) Option<Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>>,
+    // The one concrete receive commit this SDK installs, held concretely;
+    // it is erased to `dyn` only at the libsignal host boundary below.
+    pub(crate) Option<Arc<WasaReceiveCommit>>,
 );
 #[derive(Clone)]
 pub struct IdentityAdapter(SharedDevice);
@@ -243,7 +246,9 @@ impl SessionStore for SessionAdapter {
     fn receive_plaintext_commit(
         &self,
     ) -> Option<&dyn wacore::libsignal::protocol::ReceivePlaintextCommit> {
-        self.2.as_deref()
+        self.2
+            .as_deref()
+            .map(|commit| commit as &dyn wacore::libsignal::protocol::ReceivePlaintextCommit)
     }
 
     async fn load_session(
