@@ -61,7 +61,7 @@ async fn receipt_survives_outbound_close_during_publication() {
             .outbound_flush
             .flush(&*client.runtime, Duration::from_secs(5))
             .await,
-        crate::flush_scope::DrainOutcome::Completed
+        DrainOutcome::Completed
     );
     let node = receipt
         .try_recv()
@@ -108,7 +108,7 @@ async fn receipt_withheld_when_connection_retires_during_publication() {
             .outbound_flush
             .flush(&*client.runtime, Duration::from_secs(5))
             .await,
-        crate::flush_scope::DrainOutcome::Completed
+        DrainOutcome::Completed
     );
     assert!(
         matches!(receipt.try_recv(), Ok(None)),

@@ -7,6 +7,7 @@
 use portable_atomic::{AtomicU64, Ordering};
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
@@ -481,7 +482,7 @@ mod tests {
     /// A drain outlived by `reopen` must not seal the replacement
     /// connection's scope: its verdict names the old generation, even if
     /// the replacement has already closed for its own teardown.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn stale_drain_verdict_cannot_seal_replacement_scope() {
         let scope = Arc::new(FlushScope::new());
         let runtime = rt();
@@ -493,10 +494,11 @@ mod tests {
             "drain parks on the tracked parent"
         );
         // Replacement connection installs and later closes for its own
-        // teardown, all before the old drain renders its verdict.
+        // teardown, all before the old drain renders its verdict. No
+        // await between the poll and the reopen, so the deadline cannot
+        // fire first however loaded the runner is.
         scope.reopen();
         scope.close();
-        tokio::time::advance(Duration::from_millis(50)).await;
         assert_eq!(drain.await, DrainOutcome::TimedOut);
         let _children = scope.allow_children();
         assert!(
