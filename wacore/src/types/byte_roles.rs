@@ -400,6 +400,13 @@ vec_role!(
 );
 
 vec_role!(
+    /// Identifier of an app-state sync key, as carried in patch `key_id`
+    /// fields. Distinct from the key material and its fingerprint.
+    AppStateKeyId,
+    debug
+);
+
+vec_role!(
     /// The decrypted call key of a VoIP call, from which the E2E SRTP and
     /// SFrame keys derive. Length is validated at engine construction; the
     /// type only separates the role from the relay credentials beside it.

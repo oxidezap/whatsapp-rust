@@ -3331,7 +3331,6 @@ impl SignalStoreCache {
     ) -> Result<bool, IdentityPersistenceError> {
         let cache = Arc::clone(self);
         let identities = identities.to_vec();
-        let data = data;
         let (send, receive) = futures::channel::oneshot::channel();
         runtime.spawn_detached(Box::pin(async move {
             let result = cache

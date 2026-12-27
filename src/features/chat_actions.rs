@@ -1237,8 +1237,15 @@ impl Client {
         for (index, value, version, operation) in actions {
             let mut iv = [0u8; 16];
             rng.fill_bytes(&mut iv);
-            let (mutation, _) =
-                encode_record(operation, index, value, &keys, &key_id, &iv, version);
+            let (mutation, _) = encode_record(
+                operation,
+                index,
+                value,
+                &keys,
+                key_id.as_slice(),
+                &iv,
+                version,
+            );
             mutations.push(mutation);
         }
         Ok(mutations)

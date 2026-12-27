@@ -34,8 +34,8 @@ pub(crate) mod tests {
         token_store: Arc<wacore::store::InMemoryBackend>,
         versions: Arc<Mutex<HashMap<String, HashState>>>,
         macs: MockMacMap,
-        keys: Arc<Mutex<HashMap<Vec<u8>, AppStateSyncKey>>>,
-        latest_key_id: Arc<Mutex<Option<Vec<u8>>>>,
+        keys: Arc<Mutex<HashMap<crate::AppStateKeyId, AppStateSyncKey>>>,
+        latest_key_id: Arc<Mutex<Option<crate::AppStateKeyId>>>,
         // Fault injection: when set, clear_mutation_macs fails (transient store error).
         fail_clear_macs: Arc<Mutex<bool>>,
         // Call counters distinguishing the batched MAC prefetch from per-item
@@ -131,14 +131,21 @@ pub(crate) mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl AppSyncStore for MockBackend {
-        async fn get_sync_key(&self, key_id: &[u8]) -> StoreResult<Option<AppStateSyncKey>> {
+        async fn get_sync_key(
+            &self,
+            key_id: &crate::AppStateKeyId,
+        ) -> StoreResult<Option<AppStateSyncKey>> {
             self.sync_key_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.keys.lock().await.get(key_id).cloned())
         }
-        async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> StoreResult<()> {
-            self.keys.lock().await.insert(key_id.to_vec(), key);
-            *self.latest_key_id.lock().await = Some(key_id.to_vec());
+        async fn set_sync_key(
+            &self,
+            key_id: &crate::AppStateKeyId,
+            key: AppStateSyncKey,
+        ) -> StoreResult<()> {
+            self.keys.lock().await.insert(key_id.clone(), key);
+            *self.latest_key_id.lock().await = Some(key_id.clone());
             Ok(())
         }
         async fn get_version(&self, name: &str) -> StoreResult<Option<HashState>> {
@@ -265,7 +272,7 @@ pub(crate) mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
-        async fn get_latest_sync_key_id(&self) -> StoreResult<Option<Vec<u8>>> {
+        async fn get_latest_sync_key_id(&self) -> StoreResult<Option<crate::AppStateKeyId>> {
             Ok(self.latest_key_id.lock().await.clone())
         }
     }

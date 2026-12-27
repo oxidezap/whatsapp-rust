@@ -922,9 +922,7 @@ mod tests {
             let mut proto = wa::Message::default();
             proto.message_history_bundle = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryBundle::default();
-                proto.media_key = Some(wacore::types::byte_roles::TcToken::from_vec(
-                    b"SYNTHETIC-MEDIA-KEY".to_vec(),
-                ));
+                proto.media_key = Some(b"SYNTHETIC-MEDIA-KEY".to_vec());
                 proto
             });
             proto
@@ -1091,17 +1089,13 @@ mod tests {
             .unwrap()
             .message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(wacore::types::byte_roles::TcToken::from_vec(
-                b"synthetic-secret".to_vec(),
-            ));
+            proto.message_secret = Some(b"synthetic-secret".to_vec());
             proto.reporting_token_version = Some(1);
             proto
         });
         private.starred = Some(true);
         private.labels = vec!["private-label".into()];
-        private.message_secret = Some(wacore::types::byte_roles::TcToken::from_vec(
-            b"private-secret".to_vec(),
-        ));
+        private.message_secret = Some(b"private-secret".to_vec());
         private.message_add_ons.push(wa::MessageAddOn::default());
         let messages = vec![
             make_message("old", &group, 799),
@@ -1406,9 +1400,7 @@ mod tests {
             proto.conversation = Some("synthetic text".into());
             proto.message_history_bundle = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryBundle::default();
-                proto.media_key = Some(wacore::types::byte_roles::TcToken::from_vec(
-                    b"SYNTHETIC-OTHER-KEY".to_vec(),
-                ));
+                proto.media_key = Some(b"SYNTHETIC-OTHER-KEY".to_vec());
                 proto
             });
             proto

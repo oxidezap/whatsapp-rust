@@ -91,15 +91,15 @@ impl PrimaryManagementError {
 /// This secret is deliberately absent from Debug and the primary link journal.
 #[derive(Clone)]
 pub struct PrimaryAppStateKeyInput {
-    key_id: [u8; 6],
-    key_data: Zeroizing<[u8; 32]>,
+    key_id: crate::AppStateKeyId,
+    key_data: Zeroizing<crate::AppStateKeyData>,
     raw_id: u32,
     timestamp_millis: i64,
 }
 impl PrimaryAppStateKeyInput {
     pub fn new(
-        key_id: [u8; 6],
-        key_data: [u8; 32],
+        key_id: crate::AppStateKeyId,
+        key_data: crate::AppStateKeyData,
         raw_id: u32,
         timestamp_millis: i64,
     ) -> Result<Self, PrimaryManagementError> {
@@ -113,9 +113,11 @@ impl PrimaryAppStateKeyInput {
         Ok(input)
     }
     pub fn validate(&self) -> Result<(), PrimaryManagementError> {
-        if self.key_id[..2] != [0, 0]
-            || self.key_id[2..] == [0; 4]
-            || *self.key_data == [0; 32]
+        if self.key_id.len() != 6
+            || self.key_id.as_slice()[..2] != [0, 0]
+            || self.key_id.as_slice()[2..] == [0; 4]
+            || self.key_data.len() != 32
+            || self.key_data.as_slice() == [0; 32]
             || self.timestamp_millis < 0
         {
             return Err(PrimaryManagementError::Invalid("initial app-state key"));
@@ -290,7 +292,7 @@ enum Maintenance {
         app_state_message_id: String,
         history_message_hash: Option<BootstrapMessageHash>,
         app_state_message_hash: Option<BootstrapMessageHash>,
-        app_state_key_id: Option<Vec<u8>>,
+        app_state_key_id: Option<crate::AppStateKeyId>,
     },
     History {
         device: Jid,
@@ -568,7 +570,7 @@ impl Client {
     pub async fn ensure_primary_app_state_key(
         &self,
         input: Option<&PrimaryAppStateKeyInput>,
-    ) -> Result<Vec<u8>, PrimaryManagementError> {
+    ) -> Result<crate::AppStateKeyId, PrimaryManagementError> {
         self.mobile_primary()?;
         let snapshot = self.persistence_manager.get_device_snapshot();
         let backend = snapshot.backend.clone();
@@ -593,11 +595,9 @@ impl Client {
         let selected = self
             .persistence_manager
             .initialize_mobile_app_state_key(
-                input.key_id.to_vec(),
+                input.key_id.clone(),
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(
-                        input.key_data.to_vec(),
-                    ),
+                    key_data: (*input.key_data).clone(),
                     fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(
                         waproto::codec::app_state_sync_key_fingerprint_to_vec(&fingerprint),
                     ),
@@ -2192,7 +2192,7 @@ impl MobilePrimaryApi<'_> {
             )
             .map_err(|_| PrimaryManagementError::Invalid("app-state fingerprint"))?;
             let mut key_id = wa::message::AppStateSyncKeyId::default();
-            key_id.key_id = Some(id);
+            key_id.key_id = Some(id.into_vec());
             let mut key_data = wa::message::AppStateSyncKeyData::default();
             key_data.key_data = Some(stored.key_data.into_vec());
             key_data.fingerprint = waproto::protobuf::MessageField::some(fingerprint);
@@ -2669,15 +2669,15 @@ fn build_history_bootstrap(
 }
 
 fn validate_app_state_key(
-    id: &[u8],
+    id: &crate::AppStateKeyId,
     key: &wacore::store::traits::AppStateSyncKey,
 ) -> Result<(), PrimaryManagementError> {
     let fingerprint =
         waproto::codec::app_state_sync_key_fingerprint_decode(key.fingerprint.as_slice())
             .map_err(|_| PrimaryManagementError::Invalid("app-state fingerprint"))?;
     if id.len() != 6
-        || id[..2] != [0, 0]
-        || id[2..] == [0; 4]
+        || id.as_slice()[..2] != [0, 0]
+        || id.as_slice()[2..] == [0; 4]
         || key.key_data.len() != 32
         || key.key_data.as_slice() == [0; 32]
         || key.timestamp < 0
@@ -2725,9 +2725,33 @@ mod tests {
     use super::*;
     #[test]
     fn initial_key_profile_and_persisted_key_reject_semantic_corruption() {
-        assert!(PrimaryAppStateKeyInput::new([0; 6], [1; 32], 7, 9).is_err());
-        assert!(PrimaryAppStateKeyInput::new([0, 0, 0, 0, 0, 1], [0; 32], 7, 9).is_err());
-        assert!(PrimaryAppStateKeyInput::new([0, 0, 0, 0, 0, 1], [1; 32], 7, -1).is_err());
+        assert!(
+            PrimaryAppStateKeyInput::new(
+                crate::AppStateKeyId::from_vec(vec![0; 6]),
+                crate::AppStateKeyData::from_vec(vec![1; 32]),
+                7,
+                9
+            )
+            .is_err()
+        );
+        assert!(
+            PrimaryAppStateKeyInput::new(
+                crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+                crate::AppStateKeyData::from_vec(vec![0; 32]),
+                7,
+                9
+            )
+            .is_err()
+        );
+        assert!(
+            PrimaryAppStateKeyInput::new(
+                crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+                crate::AppStateKeyData::from_vec(vec![1; 32]),
+                7,
+                -1
+            )
+            .is_err()
+        );
         let mut fingerprint = wa::message::AppStateSyncKeyFingerprint::default();
         fingerprint.raw_id = Some(7);
         fingerprint.current_index = Some(0);
@@ -2739,12 +2763,28 @@ mod tests {
             ),
             timestamp: 9,
         };
-        validate_app_state_key(&[0, 0, 0, 0, 0, 1], &key).unwrap();
+        validate_app_state_key(
+            &crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+            &key,
+        )
+        .unwrap();
         key.key_data.as_mut_slice().fill(0);
-        assert!(validate_app_state_key(&[0, 0, 0, 0, 0, 1], &key).is_err());
+        assert!(
+            validate_app_state_key(
+                &crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+                &key
+            )
+            .is_err()
+        );
         key.key_data.as_mut_slice().fill(2);
         key.fingerprint.clear();
-        assert!(validate_app_state_key(&[0, 0, 0, 0, 0, 1], &key).is_err());
+        assert!(
+            validate_app_state_key(
+                &crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+                &key
+            )
+            .is_err()
+        );
     }
     #[test]
     fn archived_dispatch_binding_requires_key_identity_and_owned_device_slot() {
@@ -3429,7 +3469,13 @@ mod tests {
         .into_node();
         wire.client
             .ensure_primary_app_state_key(Some(
-                &PrimaryAppStateKeyInput::new([0, 0, 0, 0, 0, 1], [7; 32], 7, 1000).unwrap(),
+                &PrimaryAppStateKeyInput::new(
+                    crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+                    crate::AppStateKeyData::from_vec(vec![7; 32]),
+                    7,
+                    1000,
+                )
+                .unwrap(),
             ))
             .await
             .unwrap();
@@ -5020,7 +5066,13 @@ mod tests {
         if initialize_app_state {
             client
                 .ensure_primary_app_state_key(Some(
-                    &PrimaryAppStateKeyInput::new([0, 0, 0, 0, 0, 1], [7; 32], 7, 1000).unwrap(),
+                    &PrimaryAppStateKeyInput::new(
+                        crate::AppStateKeyId::from_vec(vec![0, 0, 0, 0, 0, 1]),
+                        crate::AppStateKeyData::from_vec(vec![7; 32]),
+                        7,
+                        1000,
+                    )
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();

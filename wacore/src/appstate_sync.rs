@@ -14,6 +14,7 @@ use crate::appstate::keys::ExpandedAppStateKeys;
 use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
 use crate::store::traits::{AppStateCommit, Backend, WasaAppStateRevision};
+use crate::types::byte_roles::AppStateKeyId;
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
@@ -1212,19 +1213,19 @@ pub struct AppStateProcessor {
 /// backend read to come back.
 #[derive(Default)]
 struct KeyCache {
-    keys: HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
+    keys: HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     /// Insertion order, oldest first. Only ids currently in `keys`.
-    order: VecDeque<Vec<u8>>,
+    order: VecDeque<AppStateKeyId>,
 }
 
 impl KeyCache {
     const CAPACITY: usize = 32;
 
-    fn get(&self, key_id: &[u8]) -> Option<Arc<ExpandedAppStateKeys>> {
+    fn get(&self, key_id: &AppStateKeyId) -> Option<Arc<ExpandedAppStateKeys>> {
         self.keys.get(key_id).cloned()
     }
 
-    fn insert(&mut self, key_id: Vec<u8>, expanded: Arc<ExpandedAppStateKeys>) {
+    fn insert(&mut self, key_id: AppStateKeyId, expanded: Arc<ExpandedAppStateKeys>) {
         if self.keys.insert(key_id.clone(), expanded).is_none() {
             self.order.push_back(key_id);
             while self.order.len() > Self::CAPACITY
@@ -1658,7 +1659,7 @@ impl AppStateProcessor {
 
     pub async fn get_app_state_key(
         &self,
-        key_id: &[u8],
+        key_id: &AppStateKeyId,
     ) -> Result<Arc<ExpandedAppStateKeys>, AppStateSyncError> {
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -1666,13 +1667,14 @@ impl AppStateProcessor {
             return Ok(cached);
         }
         let key_opt = self.backend.get_sync_key(key_id).await?;
-        let key = key_opt
-            .ok_or_else(|| AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id)))?;
+        let key = key_opt.ok_or_else(|| {
+            AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id.as_slice()))
+        })?;
         let expanded = Arc::new(expand_app_state_keys(key.key_data.as_slice()));
         self.key_cache
             .lock()
             .await
-            .insert(key_id.to_vec(), expanded.clone());
+            .insert(key_id.clone(), expanded.clone());
         Ok(expanded)
     }
 
@@ -1772,17 +1774,17 @@ impl AppStateProcessor {
         // The keys first, because looking one up may reach the store and the
         // work below may not. Distinct ids only: a collection is usually keyed
         // by one or two, and the cache behind this makes a repeat cheap anyway.
-        let mut keys_by_id: HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>> = HashMap::new();
+        let mut keys_by_id: HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>> = HashMap::new();
         for (i, record) in recovery.mutation_records.iter().enumerate() {
-            let key_id = record.key_id.as_deref().ok_or_else(|| {
+            let key_id = AppStateKeyId::from_vec(record.key_id.clone().ok_or_else(|| {
                 SnapshotRecoveryError::MissingRecordKeyId {
                     collection: name.to_string(),
                     record_index: i,
                 }
-            })?;
-            if !keys_by_id.contains_key(key_id) {
-                let keys = self.get_app_state_key(key_id).await?;
-                keys_by_id.insert(key_id.to_vec(), keys);
+            })?);
+            if !keys_by_id.contains_key(&key_id) {
+                let keys = self.get_app_state_key(&key_id).await?;
+                keys_by_id.insert(key_id, keys);
             }
         }
 
@@ -1866,13 +1868,12 @@ impl AppStateProcessor {
                         record_index: i,
                     });
                 }
-                let key_id =
-                    record
-                        .key_id
-                        .ok_or_else(|| SnapshotRecoveryError::MissingRecordKeyId {
-                            collection: owned_name.clone(),
-                            record_index: i,
-                        })?;
+                let key_id = AppStateKeyId::from_vec(record.key_id.ok_or_else(|| {
+                    SnapshotRecoveryError::MissingRecordKeyId {
+                        collection: owned_name.clone(),
+                        record_index: i,
+                    }
+                })?);
                 // The record's own MAC is the value MAC the store keeps: the
                 // primary sends what it computed over the encrypted form, so
                 // nothing here has to re-encrypt a record to arrive at it.
@@ -2038,13 +2039,14 @@ impl AppStateProcessor {
     async fn prefetch_keys(
         &self,
         pl: &PatchList,
-    ) -> Result<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>, AppStateSyncError> {
+    ) -> Result<HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>, AppStateSyncError> {
         let key_ids = pl.key_id_refs();
         let mut keys = HashMap::with_capacity(key_ids.len());
         for key_id in key_ids {
-            match self.get_app_state_key(key_id).await {
+            let key_id = AppStateKeyId::from_vec(key_id.to_vec());
+            match self.get_app_state_key(&key_id).await {
                 Ok(expanded) => {
-                    keys.insert(key_id.to_vec(), expanded);
+                    keys.insert(key_id, expanded);
                 }
                 Err(AppStateSyncError::KeyNotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -2601,7 +2603,7 @@ impl AppStateProcessor {
             proto.snapshot_mac = Some(snapshot_mac);
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.clone().into_vec());
                 proto
             });
             proto.mutations = mutations;
@@ -2621,12 +2623,13 @@ impl AppStateProcessor {
     pub async fn get_missing_key_ids(
         &self,
         pl: &PatchList,
-    ) -> crate::store::error::Result<Vec<Vec<u8>>> {
+    ) -> crate::store::error::Result<Vec<AppStateKeyId>> {
         let key_ids = pl.key_id_refs();
         let mut missing = Vec::with_capacity(key_ids.len());
         for id in key_ids {
-            if self.backend.get_sync_key(id).await?.is_none() {
-                missing.push(id.to_vec());
+            let id = AppStateKeyId::from_vec(id.to_vec());
+            if self.backend.get_sync_key(&id).await?.is_none() {
+                missing.push(id);
             }
         }
         Ok(missing)
@@ -2636,7 +2639,7 @@ impl AppStateProcessor {
         &self,
         snapshot: PatchSnapshot,
         pl: &mut PatchList,
-        keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
+        keys_map: Arc<HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
         mac_validation: crate::appstate::MacValidation,
     ) -> Result<(), AppStateProcessingError> {
@@ -2719,7 +2722,7 @@ impl AppStateProcessor {
         &self,
         patch: wa::SyncdPatch,
         collection_name: &str,
-        keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
+        keys_map: Arc<HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
         mac_validation: crate::appstate::MacValidation,
         page: PatchPagePosition,
@@ -2809,7 +2812,7 @@ impl AppStateProcessor {
         &self,
         pl: &mut PatchList,
         download: &BlobDownloadFn<'_>,
-    ) -> Result<Vec<Vec<u8>>, AppStateProcessingError> {
+    ) -> Result<Vec<AppStateKeyId>, AppStateProcessingError> {
         // Check the original metadata before inlining can erase conflicting
         // inline mutations. Owned runtime callers use blocking preparation.
         validate_patch_list_metadata(pl)?;
@@ -3168,19 +3171,21 @@ mod key_cache_tests {
     fn the_key_cache_keeps_the_newest_entries_up_to_its_capacity() {
         let mut cache = KeyCache::default();
         for i in 0..(KeyCache::CAPACITY + 4) {
-            cache.insert(vec![i as u8], expanded(i as u8));
+            cache.insert(AppStateKeyId::from_vec(vec![i as u8]), expanded(i as u8));
         }
 
         assert_eq!(cache.len(), KeyCache::CAPACITY);
         for evicted in 0..4u8 {
             assert!(
-                cache.get(&[evicted]).is_none(),
+                cache.get(&AppStateKeyId::from_vec(vec![evicted])).is_none(),
                 "key {evicted} is one of the four oldest and must have been evicted"
             );
         }
         for kept in 4..(KeyCache::CAPACITY + 4) {
             assert!(
-                cache.get(&[kept as u8]).is_some(),
+                cache
+                    .get(&AppStateKeyId::from_vec(vec![kept as u8]))
+                    .is_some(),
                 "key {kept} must be kept"
             );
         }
@@ -3192,11 +3197,11 @@ mod key_cache_tests {
     fn re_inserting_a_key_id_does_not_grow_the_cache() {
         let mut cache = KeyCache::default();
         for _ in 0..(KeyCache::CAPACITY * 2) {
-            cache.insert(vec![7], expanded(7));
+            cache.insert(AppStateKeyId::from_vec(vec![7]), expanded(7));
         }
 
         assert_eq!(cache.len(), 1);
-        assert!(cache.get(&[7]).is_some());
+        assert!(cache.get(&AppStateKeyId::from_vec(vec![7])).is_some());
     }
 }
 

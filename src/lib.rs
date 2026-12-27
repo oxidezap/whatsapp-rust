@@ -432,12 +432,12 @@ pub use wacore::store::traits::StoredMessageSecret;
 /// Optional metrics emission (the `metrics` feature). No-op when the feature is off.
 pub use wacore::telemetry;
 pub use wacore::types::byte_roles::{
-    AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AudioWaveform, BootstrapMessageHash,
-    BusinessCertificateBytes, CallKey, CaptchaAudio, CaptchaImage, CompanionInstallationId,
-    CredentialId, DeviceIdentityBytes, EdgeRoutingInfo, EnvironmentHash, ExperienceId,
-    GroupEpochKey, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt, HistoryPayloadHash,
-    IdentityKeyBytes, JpegThumbnail, KyberPreKeySignature, KyberPublicKey, LidHash,
-    MediaKeyFingerprint, MobileIdentityHash, MobileNoiseRoot, MobilePrimaryState,
+    AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, AudioWaveform,
+    BootstrapMessageHash, BusinessCertificateBytes, CallKey, CaptchaAudio, CaptchaImage,
+    CompanionInstallationId, CredentialId, DeviceIdentityBytes, EdgeRoutingInfo, EnvironmentHash,
+    ExperienceId, GroupEpochKey, GroupRetirementToken, HbhKey, HbhMasterKey, HbhMasterSalt,
+    HistoryPayloadHash, IdentityKeyBytes, JpegThumbnail, KyberPreKeySignature, KyberPublicKey,
+    LidHash, MediaKeyFingerprint, MobileIdentityHash, MobileNoiseRoot, MobilePrimaryState,
     MobileRegistrationCheckpoint, MobileRegistrationContext, MobileRegistrationKey,
     MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey, NoiseClientFinish,
     OnDemandHistoryDigest, OneTimePreKeyPublicKey, OwnDevicesPlaintext, PairDevicePemKey,

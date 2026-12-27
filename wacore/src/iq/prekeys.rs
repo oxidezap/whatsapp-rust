@@ -772,7 +772,7 @@ impl IqSpec for RotateSignedPreKeySpec {
         let skey = SignedPreKeyNode::new(
             self.id,
             SignedPreKeyPublicKey::from_bytes(*self.public.public_key_bytes()),
-            self.signature.clone(),
+            self.signature,
         )
         .into_node();
         let rotate_node = NodeBuilder::new("rotate").children([skey]).build();

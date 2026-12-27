@@ -43,7 +43,10 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     let ImageOptions { caption, .. } = &image;
     assert_eq!(caption.as_deref(), Some("image"));
     assert_eq!(image.mimetype.as_deref(), Some("image/png"));
-    assert_eq!(image.jpeg_thumbnail.as_deref(), Some(&[1, 2][..]));
+    assert_eq!(
+        image.jpeg_thumbnail.as_ref().map(|t| t.as_slice()),
+        Some(&[1, 2][..])
+    );
     assert!(image.context_info.is_some());
 
     let video = VideoOptions::default()
@@ -59,7 +62,10 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     assert_eq!(duration_seconds, Some(12));
     assert_eq!(video.caption.as_deref(), Some("video"));
     assert_eq!(video.mimetype.as_deref(), Some("video/mp4"));
-    assert_eq!(video.jpeg_thumbnail.as_deref(), Some(&[3][..]));
+    assert_eq!(
+        video.jpeg_thumbnail.as_ref().map(|t| t.as_slice()),
+        Some(&[3][..])
+    );
     assert_eq!(video.gif_playback, Some(false));
     assert!(video.context_info.is_some());
 
@@ -77,7 +83,10 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     assert_eq!(document.file_name.as_deref(), Some("manual.pdf"));
     assert_eq!(document.title.as_deref(), Some("Manual"));
     assert_eq!(document.caption.as_deref(), Some("document"));
-    assert_eq!(document.jpeg_thumbnail.as_deref(), Some(&[4][..]));
+    assert_eq!(
+        document.jpeg_thumbnail.as_ref().map(|t| t.as_slice()),
+        Some(&[4][..])
+    );
     assert!(document.context_info.is_some());
 
     let mut audio = AudioOptions::default()
@@ -90,7 +99,10 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     assert_eq!(ptt, Some(true));
     assert_eq!(audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
     assert_eq!(audio.duration_seconds, Some(5));
-    assert_eq!(audio.waveform.as_deref(), Some(&[5][..]));
+    assert_eq!(
+        audio.waveform.as_ref().map(|t| t.as_slice()),
+        Some(&[5][..])
+    );
     assert!(audio.context_info.is_some());
     audio.ptt = None; // Public optional fields remain writable, including clearing.
     assert_eq!(audio.ptt, None);

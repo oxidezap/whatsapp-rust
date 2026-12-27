@@ -86,7 +86,10 @@ impl Host for Client {
             .send_message(target, proto::Message::text("body"))
             .await?;
         let _: StanzaId = self.newsletter().send_reaction(post, "👍").await?;
-        let _: StanzaId = self.newsletter().send_poll_vote(post, &[[7; 32]]).await?;
+        let _: StanzaId = self
+            .newsletter()
+            .send_poll_vote(post, &[whatsapp_rust::PollOptionHash::from_bytes([7; 32])])
+            .await?;
         self.newsletter()
             .edit_message(post, proto::Message::text("edit"))
             .await?;
@@ -147,7 +150,11 @@ pub async fn raw(
         .await?;
     let _: StanzaId = client
         .newsletter()
-        .send_poll_vote_raw(post.chat(), post.require_server_id()?.get(), &[[7; 32]])
+        .send_poll_vote_raw(
+            post.chat(),
+            post.require_server_id()?.get(),
+            &[whatsapp_rust::PollOptionHash::from_bytes([7; 32])],
+        )
         .await?;
     client
         .newsletter()
@@ -249,7 +256,7 @@ pub fn mock_history() -> NewsletterMessage {
         ])
         .votes(vec![
             NewsletterPollVote::builder()
-                .option_hash([7; 32])
+                .option_hash(whatsapp_rust::PollOptionHash::from_bytes([7; 32]))
                 .count(1)
                 .build(),
         ])

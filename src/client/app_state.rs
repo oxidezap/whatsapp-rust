@@ -2318,7 +2318,7 @@ where
 
 async fn app_state_keys_available(
     backend: &dyn crate::store::traits::Backend,
-    key_ids: &[Vec<u8>],
+    key_ids: &[crate::AppStateKeyId],
 ) -> bool {
     for key_id in key_ids {
         if backend.get_sync_key(key_id).await.ok().flatten().is_none() {
@@ -2330,7 +2330,7 @@ async fn app_state_keys_available(
 
 async fn remove_available_app_state_keys(
     backend: &dyn crate::store::traits::Backend,
-    missing: &mut Vec<Vec<u8>>,
+    missing: &mut Vec<crate::AppStateKeyId>,
 ) {
     let mut index = 0;
     while index < missing.len() {
@@ -6323,7 +6323,7 @@ impl Client {
             // KeyNotFound on the snapshot key. If the share doesn't land in time, skip
             // this batch instead of aborting; it re-syncs on a later cycle once the key
             // arrives (process_patch_lists is all-or-nothing on a missing key anyway).
-            let mut missing_all: Vec<Vec<u8>> = Vec::new();
+            let mut missing_all: Vec<crate::AppStateKeyId> = Vec::new();
             let mut prepared_lists = Vec::with_capacity(patch_lists.len());
             // End owning-list temporaries before suspending on boxed operations.
             let mut patch_lists = patch_lists.into_iter();
@@ -7275,7 +7275,11 @@ impl Client {
     /// deduped request means an earlier one is still in flight, so the key may yet land
     /// here, and a re-verify that fails can't be masked by treating "request sent" as
     /// success or by a wake from an unrelated key share.
-    async fn request_keys_and_wait(&self, mut missing: Vec<Vec<u8>>, timeout: Duration) -> bool {
+    async fn request_keys_and_wait(
+        &self,
+        mut missing: Vec<crate::AppStateKeyId>,
+        timeout: Duration,
+    ) -> bool {
         if missing.is_empty() {
             return true;
         }
@@ -7330,7 +7334,7 @@ impl Client {
     /// Total failure removes stamps; partial fanout gets a short retry deadline.
     async fn request_missing_keys_with_dedup(
         &self,
-        missing: &[Vec<u8>],
+        missing: &[crate::AppStateKeyId],
         retry_after: Duration,
     ) -> AppStateKeyRequestSchedule {
         if missing.is_empty() {
@@ -7344,10 +7348,10 @@ impl Client {
         let requested_retry_at = now + retry_after;
         guard.retain(|_, retry_at| now < *retry_at);
 
-        let mut to_request: Option<Vec<&[u8]>> = None;
+        let mut to_request: Option<Vec<&crate::AppStateKeyId>> = None;
         let mut next_retry_at = requested_retry_at;
         for key_id in missing {
-            if let Some(retry_at) = guard.get_mut(key_id.as_slice()) {
+            if let Some(retry_at) = guard.get_mut(key_id) {
                 if *retry_at > requested_retry_at {
                     *retry_at = requested_retry_at;
                 }
@@ -7356,7 +7360,7 @@ impl Client {
                 guard.insert(key_id.clone(), requested_retry_at);
                 to_request
                     .get_or_insert_with(|| Vec::with_capacity(missing.len()))
-                    .push(key_id.as_slice());
+                    .push(key_id);
             }
         }
         drop(guard);
@@ -7433,7 +7437,7 @@ impl Client {
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.request_keys", level = "debug", skip_all, fields(count = raw_key_ids.len()), err(Debug)))]
     async fn request_app_state_keys(
         &self,
-        raw_key_ids: &[&[u8]],
+        raw_key_ids: &[&crate::AppStateKeyId],
         fanout_timeout: Duration,
     ) -> Result<AppStateKeyRequestDelivery, AppStateSyncFailure> {
         if raw_key_ids.is_empty() {
@@ -7444,7 +7448,7 @@ impl Client {
             .iter()
             .map(|k| {
                 let mut proto = wa::message::AppStateSyncKeyId::default();
-                proto.key_id = Some(k.to_vec());
+                proto.key_id = Some(k.as_slice().to_vec());
                 proto
             })
             .collect();
@@ -8095,13 +8099,14 @@ impl Client {
         // snapshot path repairs exactly this with a key share, and skipping it
         // here would leave the one escalation that exists to unstick a
         // collection stuck on a key nobody ever asked for.
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen: HashSet<crate::AppStateKeyId> = HashSet::new();
         let mut missing_keys = Vec::new();
         for record in &recovery.mutation_records {
             let Some(key_id) = record.key_id.as_deref() else {
                 continue;
             };
-            if !seen.insert(key_id.to_vec()) {
+            let key_id = crate::AppStateKeyId::from_vec(key_id.to_vec());
+            if !seen.insert(key_id.clone()) {
                 continue;
             }
             // Only a key that is genuinely absent. Any other store error means
@@ -8109,9 +8114,9 @@ impl Client {
             // second wait and a message nobody needed -- the apply below reports
             // the real failure.
             if let Err(wacore::appstate_sync::AppStateSyncError::KeyNotFound(_)) =
-                proc.get_app_state_key(key_id).await
+                proc.get_app_state_key(&key_id).await
             {
-                missing_keys.push(key_id.to_vec());
+                missing_keys.push(key_id);
             }
         }
         if !missing_keys.is_empty() {

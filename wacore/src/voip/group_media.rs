@@ -420,7 +420,9 @@ impl GroupMediaRegistry {
                     // stream's first packets or combine fragments from two different sessions.
                     if let Some((_, epoch)) = self.installed_epoch.as_ref() {
                         self.build_receiver(
-                            epoch.as_group_epoch().into(),
+                            crate::voip::e2e_srtp::SrtpKeyMaterial::GroupEpoch(
+                                epoch.as_group_epoch(),
+                            ),
                             &participant.jid,
                             &device.jid,
                             device.pid,
@@ -434,7 +436,7 @@ impl GroupMediaRegistry {
                     && let Some((_, epoch)) = self.installed_epoch.as_ref()
                 {
                     let mut rebuilt = self.build_receiver(
-                        epoch.as_group_epoch().into(),
+                        crate::voip::e2e_srtp::SrtpKeyMaterial::GroupEpoch(epoch.as_group_epoch()),
                         &participant.jid,
                         &device.jid,
                         device.pid,
@@ -448,7 +450,7 @@ impl GroupMediaRegistry {
                 }
             } else if let Some((_, epoch)) = self.installed_epoch.as_ref() {
                 self.build_receiver(
-                    epoch.as_group_epoch().into(),
+                    crate::voip::e2e_srtp::SrtpKeyMaterial::GroupEpoch(epoch.as_group_epoch()),
                     &participant.jid,
                     &device.jid,
                     device.pid,
@@ -724,9 +726,9 @@ impl GroupMediaRegistry {
 
         // Complete every fallible derivation before mutating a working receiver.
         for receiver in self.receivers.values() {
-            derive_e2e_keys_from_raw(epoch.as_group_epoch().into(), &receiver.participant_id)
+            derive_e2e_keys_from_raw(epoch.as_group_epoch(), &receiver.participant_id)
                 .ok_or(GroupMediaError::InvalidEpoch)?;
-            derive_srtcp_keys_from_raw(epoch.as_group_epoch().into(), &receiver.participant_id)
+            derive_srtcp_keys_from_raw(epoch.as_group_epoch(), &receiver.participant_id)
                 .ok_or(GroupMediaError::InvalidEpoch)?;
         }
 
@@ -742,7 +744,7 @@ impl GroupMediaRegistry {
                     .get(&participant_id)
                     .ok_or(GroupMediaError::Pipeline)?;
                 let rebuilt = self.build_receiver(
-                    epoch.as_group_epoch().into(),
+                    crate::voip::e2e_srtp::SrtpKeyMaterial::GroupEpoch(epoch.as_group_epoch()),
                     &receiver.user_jid,
                     &receiver.device_jid,
                     receiver.pid,
@@ -757,7 +759,7 @@ impl GroupMediaRegistry {
                 .ok_or(GroupMediaError::Pipeline)?;
             if !receiver.audio.as_mut().is_some_and(|audio| {
                 audio.rekey_recv_from_raw_preserving_roc(
-                    epoch.as_group_epoch().into(),
+                    epoch.as_group_epoch(),
                     &receiver.participant_id,
                 )
             }) {
@@ -765,7 +767,7 @@ impl GroupMediaRegistry {
             }
             if !receiver.app_data.as_mut().is_some_and(|app_data| {
                 app_data.rekey_recv_from_raw_preserving_roc(
-                    epoch.as_group_epoch().into(),
+                    epoch.as_group_epoch(),
                     &receiver.participant_id,
                 )
             }) {
@@ -773,7 +775,7 @@ impl GroupMediaRegistry {
             }
             if let Some(video) = receiver.video.as_mut()
                 && !video.rekey_recv_from_raw_preserving_roc(
-                    epoch.as_group_epoch().into(),
+                    epoch.as_group_epoch(),
                     &receiver.participant_id,
                 )
             {

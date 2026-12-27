@@ -966,9 +966,9 @@ impl PersistenceManager {
     /// The device itself is read only; app-state storage owns key durability.
     pub async fn initialize_mobile_app_state_key(
         &self,
-        key_id: Vec<u8>,
+        key_id: crate::AppStateKeyId,
         key: wacore::store::traits::AppStateSyncKey,
-    ) -> Result<Vec<u8>, StoreError> {
+    ) -> Result<crate::AppStateKeyId, StoreError> {
         let device = self.device.write().await;
         device.core.validate_mobile_session()?;
         if device.pn.is_none()
@@ -3400,12 +3400,23 @@ mod tests {
             timestamp: 2,
         };
         let (left, right) = futures::join!(
-            pm.initialize_mobile_app_state_key(vec![1; 6], first),
-            pm.initialize_mobile_app_state_key(vec![2; 6], second)
+            pm.initialize_mobile_app_state_key(crate::AppStateKeyId::from_vec(vec![1; 6]), first),
+            pm.initialize_mobile_app_state_key(crate::AppStateKeyId::from_vec(vec![2; 6]), second)
         );
         assert_eq!(left.unwrap(), right.unwrap());
-        let present = usize::from(backend.get_sync_key(&[1; 6]).await.unwrap().is_some())
-            + usize::from(backend.get_sync_key(&[2; 6]).await.unwrap().is_some());
+        let present = usize::from(
+            backend
+                .get_sync_key(&crate::AppStateKeyId::from_vec(vec![1; 6]))
+                .await
+                .unwrap()
+                .is_some(),
+        ) + usize::from(
+            backend
+                .get_sync_key(&crate::AppStateKeyId::from_vec(vec![2; 6]))
+                .await
+                .unwrap()
+                .is_some(),
+        );
         assert_eq!(
             present, 1,
             "concurrent initializers must preserve one usable key"

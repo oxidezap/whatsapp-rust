@@ -6,17 +6,18 @@ use crate::appstate::keys::ExpandedAppStateKeys;
 use crate::appstate::patch_decode::PatchSnapshot;
 use crate::appstate::processor::{PatchProcessingResult, ProcessedSnapshot, process_snapshot_view};
 use crate::appstate::{AppStateError, Mutation, process_patch, process_snapshot};
+use crate::types::byte_roles::AppStateKeyId;
 use std::{collections::HashMap, sync::Arc};
 use waproto::whatsapp as wa;
 
 fn lookup_app_state_key(
-    keys_map: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
+    keys_map: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     key_id: &[u8],
 ) -> Result<Arc<ExpandedAppStateKeys>, AppStateError> {
     // Return the Arc (refcount bump) instead of deep-cloning the 160-byte
     // ExpandedAppStateKeys; the callback runs once per mutation (up to ~1000/patch).
     keys_map
-        .get(key_id)
+        .get(&AppStateKeyId::from_vec(key_id.to_vec()))
         .map(Arc::clone)
         .ok_or(AppStateError::KeyNotFound)
 }
@@ -42,7 +43,7 @@ impl PreparedPatch {
 pub fn prepare_patch(
     patch: wa::SyncdPatch,
     mut state: HashState,
-    keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
+    keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     previous_macs: &HashMap<IndexMac, Vec<u8>>,
     mac_validation: crate::appstate::MacValidation,
     collection: &str,
@@ -77,7 +78,7 @@ impl PreparedSnapshot {
 
 pub fn prepare_snapshot(
     snapshot: PatchSnapshot,
-    keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
+    keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     mac_validation: crate::appstate::MacValidation,
     collection: &str,
 ) -> Result<PreparedSnapshot, AppStateError> {

@@ -3,7 +3,7 @@
 //! Intended for testing and as a reference implementation for FFI bridges.
 //! All data lives in RAM behind a single [`async_lock::Mutex`] and is lost
 //! when the struct is dropped.
-use crate::types::byte_roles::GroupRetirementToken;
+use crate::types::byte_roles::{AppStateKeyId, GroupRetirementToken};
 
 use hashbrown::hash_map::{Entry, EntryRef};
 use hashbrown::{Equivalent, HashMap as HbHashMap, HashSet as HbHashSet};
@@ -546,8 +546,8 @@ struct InMemoryState {
     kyber: Option<Box<InMemoryKyberState>>,
 
     // --- AppSync ---
-    sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
-    latest_sync_key_id: Option<Box<[u8]>>,
+    sync_keys: HashMap<AppStateKeyId, AppStateSyncKey>,
+    latest_sync_key_id: Option<AppStateKeyId>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
@@ -1139,7 +1139,7 @@ impl InMemoryBackend {
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
     #[cfg(any(test, feature = "test-util"))]
-    pub async fn remove_sync_key_for_test(&self, key_id: &[u8]) -> bool {
+    pub async fn remove_sync_key_for_test(&self, key_id: &AppStateKeyId) -> bool {
         self.state.lock().await.sync_keys.remove(key_id).is_some()
     }
 
@@ -1766,14 +1766,14 @@ impl AppSyncStore for InMemoryBackend {
             Ok(false)
         }
     }
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
+    async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
 
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
+    async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()> {
         let mut s = self.state.lock().await;
-        s.sync_keys.insert(key_id.to_vec(), key);
-        s.latest_sync_key_id = Some(Box::from(key_id));
+        s.sync_keys.insert(key_id.clone(), key);
+        s.latest_sync_key_id = Some(key_id.clone());
         Ok(())
     }
 
@@ -1871,14 +1871,8 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .latest_sync_key_id
-            .as_deref()
-            .map(<[u8]>::to_vec))
+    async fn get_latest_sync_key_id(&self) -> Result<Option<AppStateKeyId>> {
+        Ok(self.state.lock().await.latest_sync_key_id.clone())
     }
 
     async fn commit_patch_with_labels(
@@ -3134,7 +3128,7 @@ impl DeviceStore for InMemoryBackend {
         }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
             + v.capacity());
-        account!(state.sync_keys, |k: &Vec<u8>, v: &AppStateSyncKey| k
+        account!(state.sync_keys, |k: &AppStateKeyId, v: &AppStateSyncKey| k
             .capacity()
             + v.key_data.capacity()
             + v.fingerprint.capacity());

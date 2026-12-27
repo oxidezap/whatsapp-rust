@@ -57,7 +57,7 @@ use wacore_binary::jid::Jid;
 pub fn inputs(jid: Jid) -> (GroupCreateOptions, GroupParticipantOptions) {
     let participant: GroupParticipantOptions = GroupParticipantOptions::builder()
         .jid(jid)
-        .privacy(vec![1, 2, 3])
+        .privacy(wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]))
         .build();
     let options: GroupCreateOptions = GroupCreateOptions::builder()
         .subject("Fixture group")

@@ -7,7 +7,7 @@ impl Client {
     pub(super) async fn await_app_state_key_request<F>(
         &self,
         backend: &dyn crate::store::traits::Backend,
-        missing: &[Vec<u8>],
+        missing: &[crate::AppStateKeyId],
         deadline: wacore::time::Instant,
         mut listener: event_listener::EventListener,
         request: F,

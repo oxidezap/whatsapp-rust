@@ -7,7 +7,7 @@
 //! - [`ProtocolStore`]: WhatsApp Web protocol alignment (SKDM, LID mapping, device registry)
 //! - [`DeviceStore`]: Device persistence operations
 use crate::types::byte_roles::{
-    AppStateKeyData, AppStateKeyFingerprint, GroupRetirementToken, TcToken,
+    AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, GroupRetirementToken, TcToken,
 };
 
 use crate::appstate::hash::HashState;
@@ -1269,10 +1269,10 @@ pub trait AppSyncStore: Send + Sync {
     }
 
     /// Get an app state sync key by ID.
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
+    async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
 
     /// Set an app state sync key.
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()>;
+    async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
 
     /// Get the app state version for a collection, or `None` if it has never
     /// synced.
@@ -1358,7 +1358,7 @@ pub trait AppSyncStore: Send + Sync {
     async fn clear_mutation_macs(&self, name: &str) -> Result<()>;
 
     /// Get the most recently stored app state sync key ID.
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>>;
+    async fn get_latest_sync_key_id(&self) -> Result<Option<AppStateKeyId>>;
 
     /// Atomically commit a patch alongside materialized chat label mutations for
     /// the `regular` collection. Backends without dedicated label tables may use
@@ -2674,11 +2674,7 @@ impl WasaRootState {
                     }
                     history.known.insert(entry.id.clone(), sender_jid.clone());
                     history.retired.remove(&entry.id);
-                    upsert_secrets.push((
-                        sender_jid.clone(),
-                        entry.id.clone(),
-                        entry.secret.clone(),
-                    ));
+                    upsert_secrets.push((sender_jid.clone(), entry.id.clone(), entry.secret));
                     if entry.is_active
                         && selected
                             .as_ref()
@@ -2716,7 +2712,7 @@ impl WasaRootState {
                             root_id: id.to_owned(),
                             sender_jid: sender_jid.clone(),
                         }),
-                        Some(secret.clone()),
+                        Some(*secret),
                     ),
                     None => (None, None),
                 };
@@ -2777,9 +2773,9 @@ impl WasaRootState {
                 WasaTransitionOutcome {
                     accepted: true,
                     new_state: Some(new_state),
-                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), secret.clone())],
+                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), *secret)],
                     retire_secrets,
-                    active_secret: Some(secret.clone()),
+                    active_secret: Some(*secret),
                 }
             }
         }

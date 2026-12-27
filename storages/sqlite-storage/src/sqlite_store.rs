@@ -4779,13 +4779,20 @@ impl AppSyncStore for SqliteStore {
         .await
     }
 
-    async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
-        self.get_app_state_sync_key_for_device(key_id, self.device_id)
+    async fn get_sync_key(
+        &self,
+        key_id: &wacore::types::byte_roles::AppStateKeyId,
+    ) -> Result<Option<AppStateSyncKey>> {
+        self.get_app_state_sync_key_for_device(key_id.as_slice(), self.device_id)
             .await
     }
 
-    async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
-        self.set_app_state_sync_key_for_device(key_id, key, self.device_id)
+    async fn set_sync_key(
+        &self,
+        key_id: &wacore::types::byte_roles::AppStateKeyId,
+        key: AppStateSyncKey,
+    ) -> Result<()> {
+        self.set_app_state_sync_key_for_device(key_id.as_slice(), key, self.device_id)
             .await
     }
 
@@ -4873,9 +4880,13 @@ impl AppSyncStore for SqliteStore {
         .await
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        self.get_latest_app_state_sync_key_id_for_device(self.device_id)
-            .await
+    async fn get_latest_sync_key_id(
+        &self,
+    ) -> Result<Option<wacore::types::byte_roles::AppStateKeyId>> {
+        Ok(self
+            .get_latest_app_state_sync_key_id_for_device(self.device_id)
+            .await?
+            .map(wacore::types::byte_roles::AppStateKeyId::from_vec))
     }
 
     async fn commit_patch_with_labels(

@@ -85,7 +85,7 @@ impl Client {
         keys: &wa::message::AppStateSyncKeyShare,
     ) {
         struct KeyComponents<'a> {
-            key_id: &'a [u8],
+            key_id: crate::AppStateKeyId,
             data: &'a [u8],
             fingerprint_bytes: Vec<u8>,
             timestamp: i64,
@@ -98,7 +98,7 @@ impl Client {
             let fingerprint = key_data.fingerprint.as_option()?;
             let data = key_data.key_data.as_ref()?;
             Some(KeyComponents {
-                key_id,
+                key_id: crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 data,
                 fingerprint_bytes: waproto::codec::app_state_sync_key_fingerprint_to_vec(
                     fingerprint,
@@ -127,16 +127,16 @@ impl Client {
                     timestamp: components.timestamp,
                 };
 
-                if let Err(e) = key_store.set_sync_key(components.key_id, new_key).await {
+                if let Err(e) = key_store.set_sync_key(&components.key_id, new_key).await {
                     log::error!(
                         "Failed to store app state sync key {:02x?}: {:?}",
-                        components.key_id,
+                        components.key_id.as_slice(),
                         e
                     );
                     failed_count += 1;
                 } else {
                     stored_count += 1;
-                    fulfilled_request_ids.push(components.key_id);
+                    fulfilled_request_ids.push(components.key_id.clone());
                 }
             }
         }
@@ -144,7 +144,7 @@ impl Client {
         if !fulfilled_request_ids.is_empty() {
             let mut requests = self.app_state_key_requests.lock().await;
             for key_id in fulfilled_request_ids {
-                requests.remove(key_id);
+                requests.remove(&key_id);
             }
         }
 
@@ -195,7 +195,10 @@ impl Client {
             let Some(key_id) = requested.key_id.as_deref() else {
                 continue;
             };
-            let key_data = if let Some(stored) = key_store.get_sync_key(key_id).await? {
+            let key_data = if let Some(stored) = key_store
+                .get_sync_key(&crate::AppStateKeyId::from_vec(key_id.to_vec()))
+                .await?
+            {
                 match waproto::codec::app_state_sync_key_fingerprint_decode(
                     stored.fingerprint.as_slice(),
                 ) {

@@ -127,7 +127,8 @@ impl HttpClient for SuppliedHttp {
             binding
                 .registration_checkpoint
                 .as_ref()
-                .expect("durable reservation"),
+                .expect("durable reservation")
+                .as_slice(),
         )
         .map_err(whatsapp_rust::http::HttpError::adapter)?;
         let identity = whatsapp_rust::mobile::RegistrationIdentity::from_public_keys(
@@ -221,6 +222,7 @@ pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::E
         register_order: vec![],
     };
     let extras = RegistrationForm::new();
+    let experience_id = ExperienceId::from_bytes([5; 16]);
     let builder = RegistrationRequestBuilder::new(
         &header,
         &encoding,
@@ -242,7 +244,7 @@ pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::E
                 signed_prekey_id: 1,
                 signed_prekey_public: &prekey_public,
                 signed_prekey_signature: &signature,
-                experience_id: &ExperienceId::from_bytes([5; 16]),
+                experience_id: &experience_id,
                 identity_id: b"synthetic-id",
             },
         },

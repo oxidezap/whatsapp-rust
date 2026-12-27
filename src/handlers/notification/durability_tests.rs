@@ -2590,9 +2590,7 @@ async fn failed_delete_during_corrupt_recovery_withholds_ack_until_redelivery() 
     assert_eq!(group_events(&collector), 1);
     assert_eq!(
         raw.get_group_metadata(FAILED_DELETE_GROUP).await.unwrap(),
-        Some(wacore::types::byte_roles::TcToken::from_vec(
-            b"not-json".to_vec()
-        )),
+        Some(b"not-json".to_vec()),
         "the failed delete must leave the corrupt blob for the redelivery retry"
     );
 
@@ -2712,9 +2710,7 @@ async fn scope_retirement_while_waiting_for_lane_leaves_corrupt_blob_untouched()
         .unwrap();
     assert_eq!(
         persisted,
-        Some(wacore::types::byte_roles::TcToken::from_vec(
-            b"not-json".to_vec()
-        )),
+        Some(b"not-json".to_vec()),
         "a retired scope must not run recovery against the new generation"
     );
     assert!(client.get_group_cache().get(&group).await.is_none());
@@ -3454,9 +3450,7 @@ async fn recovery_delete_that_leaves_blob_withholds_ack_until_confirmed_gone() {
             assert_eq!(group_events(&collector), 1);
             assert_eq!(
                 raw.get_group_metadata(SURVIVE_GROUP).await.unwrap(),
-                Some(wacore::types::byte_roles::TcToken::from_vec(
-                    b"not-json".to_vec()
-                )),
+                Some(b"not-json".to_vec()),
                 "the surviving blob must block the ACK"
             );
         }
