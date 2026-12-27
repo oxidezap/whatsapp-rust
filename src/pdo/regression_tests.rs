@@ -757,3 +757,6 @@ async fn recovered_chat_theme_setting_publishes(device_sent: bool) {
     assert_eq!(update.theme.as_ref(), Some(&theme));
     assert_eq!(update.is_from_me, device_sent);
 }
+
+#[path = "timestamp_tests.rs"]
+mod timestamp_tests;
