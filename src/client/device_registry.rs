@@ -1,6 +1,8 @@
 //! Device registry cache: LID-first storage, bidirectional lookup.
 use super::Client;
-use super::device_topology::{DeviceRegistryMutationGuard, PairedRosterPrecedence};
+use super::device_topology::{
+    DeviceRegistryMutationGuard, PairedRosterPrecedence, PairedRosterSnapshot,
+};
 use super::member_index::MemberIndex;
 use log::{debug, info, warn};
 use portable_atomic::AtomicU64;
@@ -179,6 +181,17 @@ enum RegistryReadKind {
 enum PairedRosterRead {
     AllRecords,
     UsableRoster,
+}
+
+struct VisiblePairedRoster {
+    record: Option<wacore::store::traits::DeviceListRecord>,
+    read: Result<(), wacore::store::error::StoreError>,
+    certain: bool,
+}
+
+enum GuardedWriteBasis {
+    Unobserved,
+    Selected(Option<wacore::store::traits::DeviceListRecord>),
 }
 
 impl Client {
@@ -1084,10 +1097,7 @@ impl Client {
         lookup: &UserLookupKeys,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
         read_kind: PairedRosterRead,
-    ) -> (
-        Option<wacore::store::traits::DeviceListRecord>,
-        Result<(), wacore::store::error::StoreError>,
-    ) {
+    ) -> VisiblePairedRoster {
         let keys: Vec<_> = lookup.all_keys().collect();
         let custom = self.device_registry_cache.is_custom();
         // Local cache and durable publication evidence belong to the same
@@ -1113,24 +1123,44 @@ impl Client {
             backend.get_devices_batch(&keys).await
         };
         let stored = durable.as_deref().unwrap_or_default();
+        let mut certain = durable.is_ok();
         let ordered = keys.into_iter().flat_map(|key| {
             let saved = stored.iter().find(|row| row.user.as_ref() == key);
             let cached = cached.iter().find(|row| row.user.as_ref() == key);
             let precedence = cached.map_or(PairedRosterPrecedence::DurableFirst, |row| {
-                self.device_topology
-                    .paired_roster_precedence(row, durable.as_deref().ok())
+                self.device_topology.paired_roster_precedence(
+                    row,
+                    durable.as_deref().ok(),
+                    |rows| {
+                        newest_paired_roster(lookup.all_keys().filter_map(|key| {
+                            rows.iter().find(|record| record.user.as_ref() == key)
+                        }))
+                    },
+                )
             });
             let rows = match precedence {
                 PairedRosterPrecedence::DurableFirst => [saved, cached.map(Arc::as_ref)],
-                PairedRosterPrecedence::PendingFirst => [cached.map(Arc::as_ref), saved],
-                PairedRosterPrecedence::IgnoreCached => [saved, None],
+                PairedRosterPrecedence::PendingFirst => {
+                    // Durable writes can displace this proposal without a
+                    // topology notification, so it cannot enter a send memo.
+                    certain = false;
+                    [cached.map(Arc::as_ref), saved]
+                }
+                PairedRosterPrecedence::IgnoreCached => {
+                    certain = false;
+                    [saved, None]
+                }
             };
             rows.into_iter().flatten().filter(move |record| {
                 matches!(read_kind, PairedRosterRead::AllRecords) || !record.devices.is_empty()
             })
         });
-        let roster = newest_paired_roster(ordered).cloned();
-        (roster, durable.map(|_| ()))
+        let record = newest_paired_roster(ordered).cloned();
+        VisiblePairedRoster {
+            record,
+            read: durable.map(|_| ()),
+            certain,
+        }
     }
 
     pub(crate) async fn load_durable_paired_roster(
@@ -1651,6 +1681,7 @@ impl Client {
             guard,
             checked_flip_delete,
             None,
+            GuardedWriteBasis::Unobserved,
         )
         .await
     }
@@ -1662,6 +1693,7 @@ impl Client {
         guard: &DeviceRegistryMutationGuard<'_>,
         checked_flip_delete: bool,
         given_lookup: Option<&UserLookupKeys>,
+        basis: GuardedWriteBasis,
     ) -> Result<(), wacore::store::error::StoreError> {
         let resolved = self
             .resolve_guarded_write_with_lookup(&mut record, update, given_lookup)
@@ -1672,11 +1704,20 @@ impl Client {
             && self.registry_lookup_is_paired(&resolved.lookup)
         {
             let keys: Vec<_> = resolved.lookup.all_keys().collect();
-            self.persistence_manager
+            match self
+                .persistence_manager
                 .backend_ref()
                 .get_devices_batch(&keys)
                 .await
-                .ok()
+            {
+                Ok(rows) => Some(PairedRosterSnapshot::Rows(rows.into_boxed_slice())),
+                Err(_) => match basis {
+                    GuardedWriteBasis::Unobserved => None,
+                    GuardedWriteBasis::Selected(row) => {
+                        Some(PairedRosterSnapshot::Selected(row.map(Box::new)))
+                    }
+                },
+            }
         } else {
             None
         };
@@ -1697,11 +1738,8 @@ impl Client {
         if cache_result.is_ok()
             && let Some((roster, basis)) = paired_write.as_ref().zip(paired_basis)
         {
-            self.device_topology.mark_paired_roster_write(
-                guard,
-                roster.clone(),
-                basis.into_boxed_slice(),
-            );
+            self.device_topology
+                .mark_paired_roster_write(guard, roster.clone(), basis);
         }
         let write_result = self
             .persist_guarded_write_backend(
@@ -2624,6 +2662,7 @@ impl Client {
                     &guard,
                     true,
                     given_lookup,
+                    GuardedWriteBasis::Selected(base_snapshot),
                 )
                 .await
             {
@@ -3922,13 +3961,13 @@ impl Client {
     ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
     {
         if self.registry_lookup_is_paired(lookup) {
-            let (roster, read) = self
+            let visible = self
                 .load_visible_paired_roster(lookup, patch, PairedRosterRead::AllRecords)
                 .await;
-            if roster.is_none() {
-                read?;
+            if visible.record.is_none() {
+                visible.read?;
             }
-            return Ok(roster);
+            return Ok(visible.record);
         }
         // Guarded loads run under Mapping and Registry. A custom
         // cache get awaits host code there, which may reenter a
@@ -4119,13 +4158,13 @@ impl Client {
                 canonicals.push(lookup.canonical_key().into());
             }
             if needs_paired_selection {
-                let (roster, read) = self
+                let visible = self
                     .load_visible_paired_roster(&lookup, publication, PairedRosterRead::AllRecords)
                     .await;
                 if paired_read.is_ok() {
-                    paired_read = read;
+                    paired_read = visible.read;
                 }
-                out.push(roster);
+                out.push(visible.record);
                 continue;
             }
             let mut cached = None;
@@ -4237,13 +4276,13 @@ impl Client {
             if paired.is_some_and(|(pn, lid)| jid.is_same_chat_as(pn) || jid.is_same_chat_as(lid))
                 && let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server))
             {
-                let (record, read) = self
+                let visible = self
                     .load_visible_paired_roster(&keys, publication, PairedRosterRead::UsableRoster)
                     .await;
-                match record {
+                match visible.record {
                     Some(record) if !record.devices.is_empty() => {
                         let devices = Self::reconstruct_device_jids(jid, &record);
-                        let candidate = if read.is_ok() {
+                        let candidate = if visible.certain {
                             RosterCandidate::Ready(devices)
                         } else {
                             RosterCandidate::Uncertain(devices)

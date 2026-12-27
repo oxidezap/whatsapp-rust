@@ -465,16 +465,17 @@ impl Client {
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         if let Some(lookup) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
             let scope = ColdFetchScope::capture(self);
-            let (record, read) = race_scope_shutdown(
+            let visible = race_scope_shutdown(
                 &scope,
                 self.load_visible_paired_roster(&lookup, None, PairedRosterRead::UsableRoster),
             )
             .await?;
             scope.ensure_current(self)?;
-            let devices = record
+            let devices = visible
+                .record
                 .filter(|record| !record.devices.is_empty())
                 .map(|record| Self::reconstruct_device_jids(jid, &record));
-            return Ok((devices, read.is_ok()));
+            return Ok((devices, visible.certain));
         }
         // Use the borrowed `&str` keys directly: both the in-process cache and the
         // backend take `&str`, so going through `get_lookup_keys` (which re-owns
@@ -583,14 +584,14 @@ impl Client {
             lid: lid.user.clone(),
             pn: phone.user.clone(),
         };
-        let (record, read) = self
+        let visible = self
             .load_visible_paired_roster(&lookup, Some(guard), PairedRosterRead::UsableRoster)
             .await;
-        match (record, read) {
+        match (visible.record, visible.read) {
             (None, Err(error)) => Err(error.into()),
-            (record, read) => Ok((
+            (record, _) => Ok((
                 record.map(|record| Self::reconstruct_device_jids(lid, &record)),
-                read.is_ok(),
+                visible.certain,
             )),
         }
     }

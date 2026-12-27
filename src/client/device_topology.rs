@@ -102,8 +102,13 @@ struct PendingPairedRoster {
 }
 
 enum PairedRosterBasis {
-    Observed(Box<[wacore::store::traits::DeviceListRecord]>),
+    Observed(PairedRosterSnapshot),
     Replaced,
+}
+
+pub(super) enum PairedRosterSnapshot {
+    Rows(Box<[wacore::store::traits::DeviceListRecord]>),
+    Selected(Option<Box<wacore::store::traits::DeviceListRecord>>),
 }
 
 pub(super) enum PairedRosterPrecedence {
@@ -327,11 +332,11 @@ impl DeviceTopology {
             .map_or(0, |state| state.retained_bytes())
     }
 
-    pub(crate) fn mark_paired_roster_write(
+    pub(super) fn mark_paired_roster_write(
         &self,
         _guard: &DeviceRegistryMutationGuard<'_>,
         proposed: Weak<wacore::store::traits::DeviceListRecord>,
-        basis: Box<[wacore::store::traits::DeviceListRecord]>,
+        basis: PairedRosterSnapshot,
     ) {
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         log.pending.get_or_insert_with(Box::default).paired_roster =
@@ -352,10 +357,13 @@ impl DeviceTopology {
             .retire_paired_roster_where(|entry| Weak::ptr_eq(&entry.proposed, roster));
     }
 
-    pub(super) fn paired_roster_precedence(
+    pub(super) fn paired_roster_precedence<'a>(
         &self,
         roster: &Arc<wacore::store::traits::DeviceListRecord>,
-        durable: Option<&[wacore::store::traits::DeviceListRecord]>,
+        durable: Option<&'a [wacore::store::traits::DeviceListRecord]>,
+        select: impl FnOnce(
+            &'a [wacore::store::traits::DeviceListRecord],
+        ) -> Option<&'a wacore::store::traits::DeviceListRecord>,
     ) -> PairedRosterPrecedence {
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = log
@@ -370,14 +378,22 @@ impl DeviceTopology {
         let PairedRosterBasis::Observed(basis) = &entry.basis else {
             return PairedRosterPrecedence::IgnoreCached;
         };
-        if let Some(durable) = durable
-            && (basis.len() != durable.len()
-                || basis.iter().any(|prior| {
-                    !durable
+        use super::device_registry::same_device_record;
+
+        let unchanged = durable.is_none_or(|durable| match basis {
+            PairedRosterSnapshot::Rows(rows) => {
+                rows.len() == durable.len()
+                    && rows
                         .iter()
-                        .any(|row| super::device_registry::same_device_record(prior, row))
-                }))
-        {
+                        .all(|prior| durable.iter().any(|row| same_device_record(prior, row)))
+            }
+            PairedRosterSnapshot::Selected(prior) => match (prior.as_deref(), select(durable)) {
+                (Some(prior), Some(row)) => same_device_record(prior, row),
+                (None, None) => true,
+                _ => false,
+            },
+        });
+        if !unchanged {
             // A different saved row retired this proposal, including writes
             // that preserve the signed timestamp. Do not revive it on a later read.
             entry.basis = PairedRosterBasis::Replaced;
@@ -402,9 +418,12 @@ impl DeviceTopology {
         };
         let paired_bytes = pending.paired_roster.as_deref().map_or(0, |entry| {
             let basis_bytes = match &entry.basis {
-                PairedRosterBasis::Observed(basis) => {
-                    size_of_val(&**basis) + basis.iter().map(HeapSize::heap_bytes).sum::<usize>()
+                PairedRosterBasis::Observed(PairedRosterSnapshot::Rows(rows)) => {
+                    size_of_val(&**rows) + rows.iter().map(HeapSize::heap_bytes).sum::<usize>()
                 }
+                PairedRosterBasis::Observed(PairedRosterSnapshot::Selected(row)) => row
+                    .as_deref()
+                    .map_or(0, |row| size_of_val(row) + row.heap_bytes()),
                 PairedRosterBasis::Replaced => 0,
             };
             let expired_allocation = usize::from(entry.proposed.strong_count() == 0)

@@ -501,7 +501,9 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
     let storage = Arc::clone(&backend.backend);
     let failing = Arc::new(AtomicBool::new(false));
+    let failing_basis = Arc::new(AtomicBool::new(false));
     backend.fail_before_method = Some(("update_device_list", failing.clone()));
+    backend.fail_before_method_2 = Some(("get_devices_batch", failing_basis.clone()));
     let (client, _) =
         crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
     crate::test_utils::wait_for_lid_pn_startup(&client).await;
@@ -541,8 +543,49 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
         .unwrap()
         .unwrap();
     assert!(stored.devices.iter().any(|device| device.device_id() == 8));
-    let visible = client.get_devices_from_registry(&phone).await.unwrap();
+    let (visible, certain) = client
+        .get_devices_from_registry_checked(&phone)
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(&visible.unwrap(), &phone.user), [0, 7]);
+    assert!(!certain);
+    let (visible, missing, certain) = client
+        .get_devices_from_registry_batch_with_certainty(std::slice::from_ref(&phone), None)
+        .await;
     assert_eq!(device_ids_of(&visible, &phone.user), [0, 7]);
+    assert!(missing.is_empty());
+    assert!(!certain);
+
+    let mut proposal = stored.clone();
+    proposal.edit_devices(|devices| devices.retain(|device| device.device_id() != 8));
+    let lookup = client
+        .paired_device_registry_keys(&lid.user, Some(lid.server))
+        .unwrap();
+    let mapping = client.lid_pn_cache.lock_mutation().await;
+    let guard = client.device_topology.lock_registry().await;
+    failing_basis.store(true, Ordering::Release);
+    let saved = client
+        .publish_record_phased(
+            proposal,
+            wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+            None,
+            &lid.user,
+            &lookup,
+            Some(stored.clone()),
+            mapping,
+            guard,
+            Some(&lookup),
+            None,
+        )
+        .await;
+    failing_basis.store(false, Ordering::Release);
+    assert!(!saved);
+    let (visible, certain) = client
+        .get_devices_from_registry_checked(&phone)
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(&visible.unwrap(), &phone.user), [0, 7]);
+    assert!(!certain);
 
     let mut replacement = stored;
     replacement.edit_devices(|devices| devices.retain(|device| device.device_id() == 0));
