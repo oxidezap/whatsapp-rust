@@ -26,6 +26,10 @@ pub(crate) enum InternalSendObserver {
     HistoryRetry(Box<HistoryRetryObserver>),
     Repair(RepairPublication),
     HistoryDeadline(HistoryDeadlineObserver),
+    Group {
+        routing: crate::features::SendRouting,
+        inner: Option<Box<Self>>,
+    },
 }
 
 macro_rules! dispatch {
@@ -38,12 +42,44 @@ macro_rules! dispatch {
             Self::HistoryRetry(observer) => observer.$method(),
             Self::Repair(observer) => observer.$method(),
             Self::HistoryDeadline(observer) => observer.$method(),
+            Self::Group { inner, .. } => inner
+                .as_ref()
+                .map(|observer| observer.$method())
+                .unwrap_or_default(),
         }
     };
 }
 
 impl SendObserver for InternalSendObserver {
+    fn requires_single_write(&self) -> bool {
+        match self {
+            Self::Group { .. } => true,
+            Self::HistoryDeadline(deadline) => deadline
+                .inner
+                .as_ref()
+                .is_some_and(|o| o.requires_single_write()),
+            _ => false,
+        }
+    }
+
+    fn permits_write(&self) -> bool {
+        match self {
+            Self::Group { routing, inner } => {
+                routing.roster_is_current() && inner.as_ref().is_none_or(|o| o.permits_write())
+            }
+            Self::HistoryDeadline(deadline) => {
+                deadline.inner.as_ref().is_none_or(|o| o.permits_write())
+            }
+            _ => true,
+        }
+    }
+
     fn should_discard(&self) -> bool {
+        if let Self::Group { routing, .. } = self
+            && !routing.roster_is_current()
+        {
+            return true;
+        }
         dispatch!(self, should_discard)
     }
 
