@@ -13,7 +13,7 @@ pub mod token;
 pub mod util;
 pub mod zlib_pool;
 
-pub use attrs::{AttrParser, AttrParserRef};
+pub use attrs::{AttrParser, AttrParserRef, coerce_protocol_bool};
 pub use compact_str::CompactString;
 pub use decoder::OpenContent;
 pub use error::{BinaryError, Result};

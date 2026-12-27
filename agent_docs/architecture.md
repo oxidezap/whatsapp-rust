@@ -47,12 +47,13 @@ Use `ProtocolNode::try_from_node_ref` as the parser and `IqSpec` to pair a
 request with its response. Constructors borrow `&Jid`; SDK callers use
 `client.execute(Spec::new(&jid))`. Node helpers in `wacore/src/iq/node.rs`
 keep missing-field errors consistent. See `groups.rs` and `blocklist.rs` for
-complete implementations. Child-bearing nodes may derive `ProtocolNode` when
-cardinality is exactly what the field type declares (`Vec<T>`, `Option<T>`,
-or an `Option<String>` text child) and the error type is the node's own.
-Nodes whose child rules are bespoke, such as validation order, skipping
-malformed children, or a tag chosen by a sibling attribute, stay explicit
-because the derive would encode the wrong decision silently.
+complete implementations. Every `ProtocolNode` impl derives: the derive
+spells each child rule at the field (`lenient` skipping, `container`,
+`requires` sibling gates, `presence_pair` enums, bounded/strict attributes,
+tag aliases), field declaration order is wire and validation order, and an
+unannotated field is a compile error, so no decision is encoded silently.
+A shape with no generic form uses the named `with_parse`/`with_emit` codec
+at the field instead of a hand-written impl.
 Streaming responses implement `IqStreamSpec`; their streaming and tree parsers
 must agree. Extend the existing encode fast path instead of adding another.
 

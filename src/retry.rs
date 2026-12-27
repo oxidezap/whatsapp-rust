@@ -5709,6 +5709,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use wacore::libsignal::protocol::{IdentityKeyPair, KeyPair};
     use wacore::proto_helpers::MessageBuilderExt;
+    use wacore::socket::noise_socket::SendObserver as _;
     use wacore::types::jid::JidExt as _;
     use wacore_binary::{Jid, JidExt};
     use waproto::whatsapp as wa;

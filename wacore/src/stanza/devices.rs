@@ -12,11 +12,10 @@
 
 use crate::WireEnum;
 use crate::iq::node::{required_attr, required_child};
-use crate::protocol::ProtocolNode;
+use crate::protocol::{ProtocolNode, ProtocolNodeError, ProtocolNodeErrorFactory};
 use serde::Serialize;
 use wacore_binary::Jid;
-use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Node, NodeRef};
+use wacore_binary::NodeRef;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -50,6 +49,36 @@ pub enum DeviceNotificationError {
     TimestampOverflow(u64),
     #[error("device notification missing required operation (add/remove/update)")]
     MissingOperation,
+    // A formatted message, not the typed error: `ProtocolNodeError`
+    // carries a `BinaryError` with an `io::Error`, which is not
+    // `UnwindSafe`. Storing it typed would remove `UnwindSafe` here.
+    #[error("{0}")]
+    Node(String),
+}
+
+impl ProtocolNodeErrorFactory for DeviceNotificationError {
+    fn from_node_error(tag: &'static str, error: ProtocolNodeError) -> Self {
+        match error {
+            ProtocolNodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            ProtocolNodeError::MissingAttribute { name: "ts" } if tag == "key-index-list" => {
+                Self::MissingKeyIndexTimestamp
+            }
+            ProtocolNodeError::MissingAttribute { name: "jid" } if tag == "device" => {
+                Self::MissingDeviceJid
+            }
+            ProtocolNodeError::AttributeOverflow {
+                name: "ts", value, ..
+            } if tag == "key-index-list" => Self::KeyIndexTimestampOverflow(value),
+            ProtocolNodeError::AttributeOverflow {
+                name: "key-index",
+                value,
+                ..
+            } if tag == "device" => Self::KeyIndexOverflow(value),
+            other => Self::Node(other.to_string()),
+        }
+    }
 }
 
 /// Device notification operation type.
@@ -79,53 +108,16 @@ pub enum DeviceNotificationType {
 /// ```
 ///
 /// Required for add/remove operations per WhatsApp Web.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, crate::ProtocolNode)]
+#[protocol(tag = "key-index-list", error = "DeviceNotificationError")]
 pub struct KeyIndexInfo {
     /// Timestamp (required for remove per WhatsApp Web)
+    #[attr(name = "ts", i64)]
     pub timestamp: i64,
     /// Signed key index bytes (only present for add)
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[content(bytes)]
     pub signed_bytes: Option<Vec<u8>>,
-}
-
-impl ProtocolNode for KeyIndexInfo {
-    type Error = DeviceNotificationError;
-
-    fn tag(&self) -> &'static str {
-        "key-index-list"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("key-index-list").attr("ts", self.timestamp);
-        if let Some(bytes) = self.signed_bytes {
-            builder = builder.bytes(bytes);
-        }
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        use wacore_binary::NodeContentRef;
-        if node.tag != "key-index-list" {
-            return Err(DeviceNotificationError::UnexpectedTag {
-                expected: "key-index-list",
-                actual: node.tag.to_string(),
-            });
-        }
-        let ts_u64 = node
-            .attrs()
-            .optional_u64("ts")
-            .ok_or(DeviceNotificationError::MissingKeyIndexTimestamp)?;
-        let timestamp = i64::try_from(ts_u64)
-            .map_err(|_| DeviceNotificationError::KeyIndexTimestampOverflow(ts_u64))?;
-        let signed_bytes = match node.content.as_ref() {
-            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => Some(b.to_vec()),
-            _ => None,
-        };
-        Ok(Self {
-            timestamp,
-            signed_bytes,
-        })
-    }
 }
 
 /// Device element from notification.
@@ -139,19 +131,23 @@ impl ProtocolNode for KeyIndexInfo {
 ///
 /// Per WhatsApp Web: if both `jid` and `lid` attributes are present, the device IDs
 /// must match or the notification is rejected.
-// Stays hand-written. The derive factory receives only the attribute name on
-// overflow, so `KeyIndexOverflow` would lose the offending value it carries
-// today. Keeping the published error payload intact is worth more than the
-// derivation here.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, crate::ProtocolNode)]
+#[protocol(
+    tag = "device",
+    error = "DeviceNotificationError",
+    validate = "validate"
+)]
 pub struct DeviceElement {
     /// Device JID (contains user and device ID)
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
     /// Optional key index
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[attr(name = "key-index", u32)]
     pub key_index: Option<u32>,
     /// Optional LID (device ID must match jid's device ID if present)
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[attr(name = "lid", jid, optional)]
     pub lid: Option<Jid>,
 }
 
@@ -161,63 +157,17 @@ impl DeviceElement {
     pub fn device_id(&self) -> u32 {
         self.jid.device as u32
     }
-}
 
-impl ProtocolNode for DeviceElement {
-    type Error = DeviceNotificationError;
-
-    fn tag(&self) -> &'static str {
-        "device"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("device").attr("jid", self.jid);
-        if let Some(ki) = self.key_index {
-            builder = builder.attr("key-index", ki);
-        }
-        if let Some(lid) = self.lid {
-            builder = builder.attr("lid", lid);
-        }
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "device" {
-            return Err(DeviceNotificationError::UnexpectedTag {
-                expected: "device",
-                actual: node.tag.to_string(),
+    fn validate(&self) -> Result<(), DeviceNotificationError> {
+        if let Some(lid) = &self.lid
+            && self.jid.device != lid.device
+        {
+            return Err(DeviceNotificationError::DeviceIdMismatch {
+                jid: self.jid.device,
+                lid: lid.device,
             });
         }
-        let mut attrs = node.attrs();
-        let jid = attrs
-            .optional_jid("jid")
-            .ok_or(DeviceNotificationError::MissingDeviceJid)?;
-
-        let key_index = match attrs.optional_u64("key-index") {
-            Some(v) => {
-                Some(u32::try_from(v).map_err(|_| DeviceNotificationError::KeyIndexOverflow(v))?)
-            }
-            None => None,
-        };
-
-        let lid = attrs.optional_jid("lid");
-
-        if let Some(ref lid_jid) = lid {
-            let jid_device_id = jid.device;
-            let lid_device_id = lid_jid.device;
-            if jid_device_id != lid_device_id {
-                return Err(DeviceNotificationError::DeviceIdMismatch {
-                    jid: jid_device_id,
-                    lid: lid_device_id,
-                });
-            }
-        }
-
-        Ok(Self {
-            jid,
-            key_index,
-            lid,
-        })
+        Ok(())
     }
 }
 

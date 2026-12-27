@@ -4,15 +4,13 @@
 //! the `ProtocolNode` pattern defined in `wacore/src/protocol.rs`.
 
 use crate::WireEnum;
-use crate::iq::node::optional_child;
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
-use log::warn;
 use std::convert::Infallible;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{CompactString, Jid, Server};
-use wacore_binary::{Node, NodeContent, NodeRef};
+use wacore_binary::{NodeContent, NodeRef};
 /// IQ namespace for blocklist operations.
 pub const BLOCKLIST_IQ_NAMESPACE: &str = "blocklist";
 /// Action to perform on a blocklist entry.
@@ -80,45 +78,16 @@ pub struct BlocklistEntry {
 
 /// Response containing the blocklist entries.
 ///
-/// Wire format: `<list><item .../><item .../></list>` or `<item .../><item .../>`
-#[derive(Debug, Clone, Default)]
+/// Wire format: `<list><item .../></list>` or `<item .../><item .../>`
+/// directly under the response node. Entries that fail to parse are
+/// skipped, so reading a response cannot fail.
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "list", any_tag, error = "Infallible", empty_children)]
 pub struct BlocklistResponse {
+    #[child(name = "item", container = "list", lenient, warn = "blocklist")]
     pub entries: Vec<BlocklistEntry>,
 }
 
-impl ProtocolNode for BlocklistResponse {
-    type Error = Infallible;
-
-    fn tag(&self) -> &'static str {
-        "list"
-    }
-
-    fn into_node(self) -> Node {
-        let children: Vec<Node> = self.entries.into_iter().map(|e| e.into_node()).collect();
-        NodeBuilder::new("list").children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        // Response can be either:
-        // 1. <list><item .../></list>
-        // 2. Direct <item .../> children in the response node
-        let entries = if let Some(list) = optional_child(node, "list") {
-            list.get_children_by_tag("item")
-        } else {
-            node.get_children_by_tag("item")
-        }
-        .filter_map(|item| match BlocklistEntry::try_from_node_ref(item) {
-            Ok(entry) => Some(entry),
-            Err(e) => {
-                warn!(target: "blocklist", "Failed to parse blocklist entry: {e}");
-                None
-            }
-        })
-        .collect();
-
-        Ok(Self { entries })
-    }
-}
 /// Fetches the blocklist.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GetBlocklistSpec;

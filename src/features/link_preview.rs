@@ -543,8 +543,6 @@ enum SettingsBackfillClaim {
     Skip,
 }
 
-/// Releases the backfill claim on drop, settled or not, so a cancelled
-/// owner cannot strand every later first use behind a claim nobody holds.
 /// How a backfill claim ended, as read by the guard's drop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BackfillOutcome {
@@ -559,6 +557,8 @@ enum BackfillOutcome {
     Failed,
 }
 
+/// Releases the backfill claim on drop, settled or not, so a cancelled
+/// owner cannot strand every later first use behind a claim nobody holds.
 struct SettingsBackfillGuard {
     gate: Arc<SettingsBackfillGate>,
     claim: u64,
