@@ -55,7 +55,7 @@ impl<'a> LidGroupAudience<'a> {
         mut lid_audience: Option<&mut Self>,
         conversions: &HashMap<wacore_binary::CompactString, wacore_binary::CompactString>,
         certain: bool,
-    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
+    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), DeviceSyncError> {
         let mut normalized = Vec::with_capacity(devices.len());
         let mut frozen: Vec<(Jid, Jid)> = Vec::new();
         let mut dropped = 0usize;
