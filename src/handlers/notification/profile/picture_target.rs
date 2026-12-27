@@ -70,9 +70,11 @@ enum ColdTarget {
 async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResult<ColdTarget> {
     let cache = &client.lid_pn_cache;
     for _ in 0..2 {
-        // Sample before the second cache read so a publish between the fast
-        // miss and storage cannot turn a known, memory-only contact into absence.
+        // A mapping can be visible in the cache before its durable write
+        // finishes. Join the writer, then release the guard before storage I/O.
+        let admission = cache.lock_mutation().await;
         let generation = cache.mutation_generation();
+        drop(admission);
         let mut candidate = match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
@@ -90,7 +92,8 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => candidate = Some(lid),
             PictureHashMatch::Missing => {}
         }
-        if generation & 1 == 0 && cache.mutation_generation() == generation {
+        let admission = cache.lock_mutation().await;
+        if cache.mutation_generation() == generation {
             let target = match result? {
                 DurableHashMatch::Ambiguous => None,
                 DurableHashMatch::Missing => candidate.as_deref().map(Jid::lid),
@@ -103,7 +106,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             };
             if let Some(target) = &target {
                 cache
-                    .mark_picture_hash_checked(hash, &target.user, generation)
+                    .mark_picture_hash_checked(hash, &target.user, &admission)
                     .await;
             }
             return Ok(ColdTarget::Stable(target));
@@ -155,6 +158,59 @@ async fn read_durable_picture_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_picture_lookup_waits_for_published_mapping_to_become_durable() {
+        use crate::cache_config::{CacheConfig, CacheEntryConfig};
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::store::release::tests::ProbeBackend;
+        use crate::test_utils::{
+            create_iq_test_client_with_runtime_and_config, wait_for_lid_pn_startup,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let (probe, _) = ProbeBackend::new();
+        let backend = Arc::clone(&probe.backend);
+        let (client, _transport) = create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 0)),
+        )
+        .await;
+        wait_for_lid_pn_startup(&client).await;
+        let phone = "12025550111";
+        let lid = "111111111111111";
+        let guard = client.lid_pn_cache.lock_mutation().await;
+        client
+            .lid_pn_cache
+            .add_guarded(&LidPnEntry::new(lid, phone, LearningSource::Usync), &guard)
+            .await;
+        let shutdown = client.connection_shutdown_signal();
+        let scope = NotificationScope::new(
+            client.connection_generation.load(Ordering::Acquire),
+            &shutdown,
+        );
+        let mut target = std::pin::pin!(resolve_durable_picture_target(
+            &client,
+            scope,
+            contact_notification_hash(phone),
+        ));
+        assert!(futures::poll!(&mut target).is_pending());
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(target.await, Ok(Some(Jid::lid(lid))));
+    }
 
     #[tokio::test]
     async fn picture_hash_cold_lookup_rechecks_a_late_memory_only_mapping() {

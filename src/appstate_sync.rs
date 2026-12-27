@@ -52,6 +52,7 @@ pub(crate) mod tests {
         status_privacy_versions: Arc<Mutex<Vec<Option<u64>>>>,
         fail_status_privacy: Arc<Mutex<bool>>,
         fail_lid_mappings: Arc<Mutex<bool>>,
+        lid_mapping_collection: Option<WAPatchName>,
         lid_mapping_versions: Arc<Mutex<Vec<Option<u64>>>>,
         commit_gate: Arc<std::sync::Mutex<Option<Arc<CommitGate>>>>,
     }
@@ -309,8 +310,9 @@ pub(crate) mod tests {
             self.put_lid_mappings(std::slice::from_ref(mapping)).await
         }
         async fn put_lid_mappings(&self, mappings: &[LidPnMappingEntry]) -> StoreResult<()> {
+            let collection = self.lid_mapping_collection.unwrap_or(WAPatchName::Regular);
             let version = self
-                .get_version(WAPatchName::Regular.as_str())
+                .get_version(collection.as_str())
                 .await?
                 .map(|s| s.version);
             self.lid_mapping_versions.lock().await.push(version);
@@ -650,12 +652,12 @@ pub(crate) mod tests {
     }
 
     async fn lid_pn_patch_scenario(snapshot: bool, contact: bool) -> (Arc<MockBackend>, PatchList) {
-        let backend = Arc::new(MockBackend::default());
-        let collection = if contact {
-            WAPatchName::CriticalUnblockLow
-        } else {
-            WAPatchName::Regular
-        };
+        let collections = [WAPatchName::Regular, WAPatchName::CriticalUnblockLow];
+        let collection = collections[usize::from(contact)];
+        let backend = Arc::new(MockBackend {
+            lid_mapping_collection: Some(collection),
+            ..Default::default()
+        });
         let key_id = crate::AppStateKeyId::from_vec(b"pn_for_lid_chat_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
@@ -691,13 +693,10 @@ pub(crate) mod tests {
                 Some("12025550111@s.whatsapp.net".into());
             br#"["pnForLidChat","100000001@lid"]"#
         };
-        let plaintext = {
-            let mut proto = wa::SyncActionData::default();
-            proto.index = Some(index.to_vec());
-            proto.value = waproto::protobuf::MessageField::some(action);
-            proto
-        }
-        .encode_to_vec();
+        let mut proto = wa::SyncActionData::default();
+        proto.index = Some(index.to_vec());
+        proto.value = waproto::protobuf::MessageField::some(action);
+        let plaintext = proto.encode_to_vec();
         let mutation = create_encrypted_mutation(
             wa::syncd_mutation::SyncdOperation::Set,
             &[0x31; 32],

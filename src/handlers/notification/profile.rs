@@ -582,6 +582,7 @@ mod tests {
     #[tokio::test]
     async fn picture_hash_replay_reads_storage_while_startup_is_parked() {
         use crate::store::release::tests::ProbeBackend;
+        use base64::Engine as _;
         use std::sync::atomic::{AtomicBool, Ordering};
         use wacore::store::traits::LidPnMappingEntry;
 
@@ -617,7 +618,13 @@ mod tests {
             .attr("from", "222222222222222@lid")
             .attr("t", "1700000000")
             .attr("id", "PIC-REPLAY")
-            .children([NodeBuilder::new("delete").attr("hash", "s7oK").build()])
+            .children([NodeBuilder::new("delete")
+                .attr(
+                    "hash",
+                    base64::engine::general_purpose::STANDARD
+                        .encode(wacore::crypto::contact_notification_hash("111111111111111")),
+                )
+                .build()])
             .build();
 
         assert!(!dispatch_picture(&client, &node).await);

@@ -95,18 +95,15 @@ impl LidPnCache {
         &self,
         hash: [u8; 3],
         lid: &str,
-        generation: u64,
+        _admission: &super::LidPnMutationGuard<'_>,
     ) {
-        let Some(_guard) = self.try_lock_mutation() else {
-            return;
-        };
+        let generation = self.mutation_generation();
         let key = pack_contact_hash(hash);
-        if generation == self.mutation_generation()
-            && let Some(ContactHashEntry::Unique {
-                lid: cached_lid,
-                phone,
-                checked,
-            }) = self.contact_hash_to_lid.get(&key).await
+        if let Some(ContactHashEntry::Unique {
+            lid: cached_lid,
+            phone,
+            checked,
+        }) = self.contact_hash_to_lid.get(&key).await
             && cached_lid.as_ref() == lid
             && checked != Some(generation)
         {
@@ -136,9 +133,9 @@ mod tests {
         let first: Arc<str> = "111111111111111".into();
         let second: Arc<str> = "222222222222222".into();
         cache.remember_contact_hash(key, &first, None).await;
-        cache
-            .mark_picture_hash_checked(hash, &first, cache.mutation_generation())
-            .await;
+        let guard = cache.lock_mutation().await;
+        cache.mark_picture_hash_checked(hash, &first, &guard).await;
+        drop(guard);
         assert!(matches!(
             cache.picture_hash_match(hash).await,
             PictureHashMatch::Verified(_)

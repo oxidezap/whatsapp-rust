@@ -8,7 +8,7 @@
     "plugins/wam-catalog/src/generated.rs": 90398,
     "plugins/wam/src/derive.rs": 825,
     "plugins/wam/src/runtime.rs": 2225,
-    "src/appstate_sync.rs": 3717,
+    "src/appstate_sync.rs": 3716,
     "src/bench_support.rs": 1967,
     "src/bench_support/connected_idle.rs": 1601,
     "src/bot.rs": 3466,
