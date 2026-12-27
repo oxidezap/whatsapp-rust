@@ -4790,9 +4790,70 @@ mod tests {
         ) -> Result<Self, Self::Error> {
             Ok(self)
         }
-        serde::forward_to_serialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
-            bytes none unit unit_variant
+        fn serialize_bool(self, _v: bool) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_i8(self, _v: i8) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_i16(self, _v: i16) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_i32(self, _v: i32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_i64(self, _v: i64) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_i128(self, _v: i128) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_u8(self, _v: u8) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_u16(self, _v: u16) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_u32(self, _v: u32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_u64(self, _v: u64) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_u128(self, _v: u128) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_f32(self, _v: f32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_f64(self, _v: f64) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_char(self, _v: char) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_str(self, _v: &str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_bytes(self, _v: &[u8]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_none(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_unit(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn serialize_unit_variant(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            _variant: &'static str,
+        ) -> Result<(), Self::Error> {
+            Ok(())
         }
     }
 
@@ -4878,7 +4939,7 @@ mod tests {
         let base_count = count(&base);
 
         type Mutate = fn(&mut IncomingCall);
-        let variants: [(&str, Mutate); 8] = [
+        let variants: [(&str, Mutate); 12] = [
             ("notify", |c| c.notify = Some("name".into())),
             ("platform", |c| c.platform = Some("android".into())),
             ("version", |c| c.version = Some("1".into())),
@@ -4891,6 +4952,34 @@ mod tests {
             ("queued_secs", |c| c.queued_secs = Some(3)),
             ("caller_username", |c| c.caller_username = Some("user".into())),
             ("video_orientation", |c| c.video_orientation = Some(2)),
+            ("participant", |c| {
+                c.participant = Some("5511888888888@s.whatsapp.net".parse().unwrap())
+            }),
+            ("recipient", |c| {
+                c.recipient = Some("5511777777777@s.whatsapp.net".parse().unwrap())
+            }),
+            ("relay_latency", |c| {
+                c.relay_latency = Some(Box::new(
+                    crate::types::relay_latency::RelayLatencyReport::builder()
+                        .entries(Vec::new())
+                        .build(),
+                ))
+            }),
+            ("group", |c| {
+                c.group = Some(Box::new(
+                    crate::types::group_call::GroupCallUpdate::builder()
+                        .call_id("CALL".into())
+                        .call_creator("5511999999999@s.whatsapp.net".parse().unwrap())
+                        .transaction_id(1)
+                        .media("audio".into())
+                        .connected_limit(32)
+                        .joinable(true)
+                        .av_upgradable(false)
+                        .rekey_requested(false)
+                        .participants(Vec::new())
+                        .build(),
+                ))
+            }),
         ];
         for (field, mutate) in variants {
             let mut call = base.clone();
