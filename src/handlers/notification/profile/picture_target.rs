@@ -191,6 +191,7 @@ mod tests {
         let lid = "111111111111111";
         let old = "12025550111";
         let new = "12025550112";
+        let hash = contact_notification_hash(old);
         let cache = &client.lid_pn_cache;
         cache
             .add(&LidPnEntry::with_timestamp(
@@ -201,6 +202,10 @@ mod tests {
             ))
             .await;
         cache.evict_reverse_for_tests(lid).await;
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Candidate(_)
+        ));
         cache
             .add(&LidPnEntry::with_timestamp(
                 lid,
@@ -226,10 +231,9 @@ mod tests {
             client.connection_generation.load(Ordering::Acquire),
             &shutdown,
         );
-        let hash = contact_notification_hash(old);
         assert!(matches!(
             cache.picture_hash_match(hash).await,
-            PictureHashMatch::Candidate(_)
+            PictureHashMatch::Missing
         ));
         assert_eq!(
             resolve_durable_picture_target(&client, scope, hash).await,
