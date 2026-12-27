@@ -110,7 +110,7 @@
     "src/test_utils.rs": 1871,
     "src/upload.rs": 1857,
     "src/usync.rs": 21668,
-    "src/usync/device_list_flights_tests.rs": 2198,
+    "src/usync/device_list_flights_tests.rs": 2199,
     "src/usync/device_list_flights_tests/refusals.rs": 1279,
     "src/usync/group_cache_progress_tests.rs": 3322,
     "src/usync/hosted_recovery_tests.rs": 802,
