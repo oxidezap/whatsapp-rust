@@ -2614,42 +2614,86 @@ impl Client {
         &self,
         phone: &Jid,
         own: &Jid,
-    ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
         let scope = ColdFetchScope::capture(self);
         if own.user != phone.user {
             race_scope_shutdown(&scope, self.refresh_user_devices(vec![own.to_non_ad()])).await??;
             scope.ensure_current(self)?;
         }
-        // Publishing this reply through the ordinary update path could write
-        // the retired number's device list over the LID owner's registry.
-        let request = DeviceListSpec::new(vec![phone.to_non_ad()], self.generate_request_id());
-        let result =
-            race_scope_shutdown(&scope, self.execute_device_list_query(request, false, None))
-                .await?;
+        let roster = race_scope_shutdown(&scope, self.read_dm_native_phone_roster(phone)).await?;
         scope.ensure_current(self)?;
-        Ok(match result {
-            Ok(response) => response
-                .device_lists
-                .into_iter()
-                .find(|list| {
-                    list.user.server.is_pn_family()
-                        && list.user.user == phone.user
-                        && !list.devices.is_empty()
-                })
-                .map(|list| {
-                    list.devices
-                        .into_iter()
-                        .map(|device| phone.with_device_hosting(device.device, device.is_hosted))
-                        .collect()
-                }),
+        Ok(roster.unwrap_or_default())
+    }
+
+    async fn read_dm_native_phone_roster(&self, phone: &Jid) -> Option<Vec<Jid>> {
+        use wacore::types::jid::JidExt as _;
+
+        let continuity = &self.signal_cache.identity_continuity;
+        let epoch = continuity.primary_snapshot();
+        let request = DeviceListSpec::new(vec![phone.to_non_ad()], self.generate_request_id());
+        let response = match self.execute_device_list_query(request, false, None).await {
+            Ok(response) => response,
             Err(error) => {
                 warn!(
                     "native phone roster lookup for {} failed: {error}",
                     phone.observe()
                 );
-                None
+                return None;
             }
-        })
+        };
+        if response
+            .lid_mappings
+            .iter()
+            .any(|pair| pair.phone_number == phone.user)
+        {
+            return None;
+        }
+        let [list] = response.device_lists.as_slice() else {
+            return None;
+        };
+        if !list.user.server.is_pn_family()
+            || list.user.user != phone.user
+            || list.devices.iter().any(|device| device.is_hosted)
+        {
+            return None;
+        }
+
+        // A native roster may authorize existing sessions. It must never
+        // publish an alias or treat the signed envelope as authority on its own.
+        let backend = self.persistence_manager.backend();
+        let prior = backend.get_devices(&phone.user).await.ok()?;
+        let bytes = list.key_index_bytes.as_deref()?;
+        let anchor = wacore::types::jid::adv_account_jid(phone).to_protocol_address();
+        let key = self
+            .signal_cache
+            .get_identity(&anchor, backend.as_ref())
+            .await
+            .ok()
+            .flatten()?;
+        let verified =
+            wacore::adv::verify_key_index_list_typed(bytes, key.as_ref().try_into().ok()?)?;
+        if wacore::adv::effective_adv_account_type(verified.account_type())
+            != waproto::whatsapp::ADVEncryptionType::E2EE
+        {
+            return None;
+        }
+        let decoded = verified.decoded();
+        let timestamp = i64::try_from(decoded.timestamp).ok()?;
+        if let Some(prior) = &prior
+            && (signed_timestamp_bound(prior).is_some_and(|bound| timestamp < bound)
+                || prior.raw_id.is_some_and(|raw_id| raw_id != decoded.raw_id))
+        {
+            return None;
+        }
+        if !continuity.unchanged_primary_for(epoch, [phone.user.as_str()]) {
+            return None;
+        }
+        Some(
+            project_adv_devices(list, Some(decoded), None)
+                .into_iter()
+                .map(|device| phone.with_device(device.device_id()))
+                .collect(),
+        )
     }
 
     /// Publish successful group sync results, then read the complete local fanout.

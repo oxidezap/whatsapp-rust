@@ -903,10 +903,10 @@ impl Client {
                     .await?;
                 None
             }
-            (crate::cache::Freshness::Refresh, DmRecipientRoster::NativePhone) => {
+            (crate::cache::Freshness::Refresh, DmRecipientRoster::NativePhone) => Some(
                 self.refresh_dm_native_phone_roster(recipient_bare, own_jid)
-                    .await?
-            }
+                    .await?,
+            ),
             _ => None,
         };
 

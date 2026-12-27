@@ -1611,7 +1611,12 @@ struct DmRepairTargets {
     recipient: Jid,
     uncovered: Vec<Jid>,
     cold_outcome: Option<ColdLidOutcome>,
-    original_peer: Option<Jid>,
+    original_peer: Option<DmOriginalPeer>,
+}
+
+struct DmOriginalPeer {
+    address: Jid,
+    primary: Option<([u8; 32], u64)>,
 }
 
 struct DmRepairAddressing {
@@ -1620,15 +1625,18 @@ struct DmRepairAddressing {
     has_peer: bool,
 }
 
-fn dm_repair_peer(addressed: &wacore::send::ResolvedDmDevices) -> Option<Jid> {
-    let signals = addressed
-        .signal_addressing()?
+fn dm_repair_peer(addressed: &wacore::send::ResolvedDmDevices) -> Option<DmOriginalPeer> {
+    let addressing = addressed.signal_addressing()?;
+    let signals = addressing
         .encryption()
         .get(..addressed.recipient_devices().len())?;
     let (first, rest) = signals.split_first()?;
     rest.iter()
         .all(|signal| same_dm_peer(signal, first))
-        .then(|| first.to_non_ad())
+        .then(|| DmOriginalPeer {
+            address: first.to_non_ad(),
+            primary: addressing.peer_primary(),
+        })
 }
 
 fn same_dm_peer(left: &Jid, right: &Jid) -> bool {
@@ -4139,6 +4147,7 @@ impl Client {
             has_peer,
         }) = self
             .filter_dm_repair_addressing(
+                chat,
                 &recipient,
                 uncovered,
                 cold_outcome.as_ref(),
@@ -4309,7 +4318,7 @@ impl Client {
                         || ((same_dm_peer(&device, own_jid)
                             || original_peer
                                 .as_ref()
-                                .is_some_and(|peer| same_dm_peer(&device, peer)))
+                                .is_some_and(|peer| same_dm_peer(&device, &peer.address)))
                             && matches!(
                                 self.signal_cache
                                     .has_session(&device.to_protocol_address(), &*snapshot.backend)
@@ -4516,6 +4525,7 @@ impl Client {
             has_peer,
         } = self
             .filter_dm_repair_addressing(
+                chat,
                 &recipient,
                 resolved.devices().to_vec(),
                 cold_outcome.as_ref(),
@@ -4527,18 +4537,27 @@ impl Client {
             return Ok(());
         }
         let devices = wacore::send::ResolvedDmDevices::new(devices, own, device.lid.as_ref());
-        let peer_recipient_pn = if !has_peer {
-            None
-        } else if chat.server.is_pn_family() {
-            self.confirm_dm_phone_route(
-                chat,
-                &recipient,
-                cold_outcome.as_ref(),
-                devices.devices(),
-                &encryption,
-                &scope,
-            )
-            .await?
+        let peer_recipient_pn = if chat.server.is_pn_family() && (has_peer || recipient.is_lid()) {
+            match self
+                .confirm_dm_phone_route(
+                    chat,
+                    &recipient,
+                    cold_outcome.as_ref(),
+                    devices.devices(),
+                    &encryption,
+                    &scope,
+                )
+                .await
+            {
+                Ok(phone) => phone,
+                Err(SendError::Preparation(error))
+                    if !has_peer
+                        && matches!(*error, SendInternalError::DmRecipientIdentityConflict) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             self.resolve_peer_recipient_pn(&to).await
         };
@@ -6690,6 +6709,9 @@ impl Client {
                     devices
                 };
                 let local = if devices.signal_addressing().is_none() {
+                    let primary_epoch = (to.server.is_pn_family() && wire.server.is_pn_family())
+                        .then(|| self.signal_cache.identity_continuity.primary_snapshot())
+                        .flatten();
                     let encryption = self
                         .resolve_dm_route_encryption_jids(
                             &wire,
@@ -6697,7 +6719,12 @@ impl Client {
                             cold_lid_outcome.as_ref(),
                         )
                         .await;
-                    let built = self.dm_signal_addressing(encryption).await;
+                    let mut built = self.dm_signal_addressing(encryption).await;
+                    if let Some(epoch) = primary_epoch
+                        && let Some(key) = self.scoped_dm_primary_key(to, &scope).await?
+                    {
+                        built = built.with_peer_primary(key, epoch);
+                    }
                     devices.signal_addressing_or_init(built).err()
                 } else {
                     None
@@ -17986,7 +18013,10 @@ mod tests {
                         recipient: peer_lid.clone(),
                         uncovered: vec![missed.clone()],
                         cold_outcome: None,
-                        original_peer: Some(peer_lid.clone()),
+                        original_peer: Some(DmOriginalPeer {
+                            address: peer_lid.clone(),
+                            primary: None,
+                        }),
                     },
                     repair,
                     Arc::new(futures::future::AbortHandle::new_pair().0),
@@ -18006,6 +18036,10 @@ mod tests {
                 Some("false")
             );
             assert_eq!(stanza.attrs().optional_jid("to"), Some(peer_lid.clone()));
+            assert_eq!(
+                stanza.attrs().optional_jid("peer_recipient_pn"),
+                Some(peer.clone())
+            );
             let participants = stanza
                 .get_optional_child("participants")
                 .unwrap()
@@ -18067,7 +18101,10 @@ mod tests {
                     recipient: peer_lid.clone(),
                     uncovered: vec![missed.clone()],
                     cold_outcome: None,
-                    original_peer: Some(peer_lid.clone()),
+                    original_peer: Some(DmOriginalPeer {
+                        address: peer_lid.clone(),
+                        primary: None,
+                    }),
                 },
                 repair,
                 Arc::new(futures::future::AbortHandle::new_pair().0),

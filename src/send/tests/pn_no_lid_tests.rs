@@ -256,18 +256,102 @@ async fn native_phone_repair_does_not_replace_the_original_peer_session() {
     let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
     let peer_companion = peer.with_device(3);
     let route = ColdLidOutcome::NativePhone(PEER_LID.into());
+    let original = DmOriginalPeer {
+        address: Jid::lid(PEER_LID),
+        primary: None,
+    };
     let eligible = client
         .filter_dm_repair_addressing(
             &peer,
+            &peer,
             vec![peer_companion, own_companion.clone()],
             Some(&route),
-            Some(&Jid::lid(PEER_LID)),
+            Some(&original),
             &scope,
         )
         .await
         .unwrap();
     assert!(!eligible.has_peer);
     assert_eq!(eligible.devices, vec![own_companion]);
+}
+
+#[tokio::test]
+async fn repair_can_upgrade_native_phone_sessions_with_a_matching_primary_anchor() {
+    let (client, _, peer) = pn_recipient_client(false).await;
+    let lid = Jid::lid(PEER_LID);
+    crate::test_utils::seed_adv_primary(&client, &peer).await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let pn_key = client
+        .scoped_dm_primary_key(&peer, &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    let epoch = client
+        .signal_cache
+        .identity_continuity
+        .primary_snapshot()
+        .unwrap();
+    let original = DmOriginalPeer {
+        address: peer.clone(),
+        primary: Some((pn_key, epoch)),
+    };
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            PEER_LID,
+            peer.user.as_str(),
+            crate::lid_pn_cache::LearningSource::Usync,
+        ))
+        .await;
+    let wire = peer.with_device(2);
+    let without_anchor = client
+        .filter_dm_repair_addressing(
+            &peer,
+            &peer,
+            vec![wire.clone()],
+            None,
+            Some(&original),
+            &scope,
+        )
+        .await
+        .unwrap();
+    assert!(!without_anchor.has_peer);
+    crate::test_utils::seed_adv_primary(&client, &lid).await;
+    let with_anchor = client
+        .filter_dm_repair_addressing(
+            &peer,
+            &peer,
+            vec![wire.clone()],
+            None,
+            Some(&original),
+            &scope,
+        )
+        .await
+        .unwrap();
+    assert!(with_anchor.has_peer);
+    assert_eq!(with_anchor.devices, vec![wire]);
+    assert_eq!(with_anchor.encryption, vec![lid.with_device(2)]);
+}
+
+#[tokio::test]
+async fn native_phone_refresh_rejects_an_unsigned_roster_without_using_saved_devices() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let own = Jid::pn(OWN_PN);
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        let own = own.clone();
+        async move { client.refresh_dm_native_phone_roster(&peer, &own).await }
+    });
+    let own_request = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &own_request, &dm_device_list_answer(&own, None)).await;
+    let peer_request = request_id_of(&transport, 1).await;
+    crate::test_utils::answer_iq(&client, &peer_request, &dm_device_list_answer(&peer, None)).await;
+    assert!(refresh.await.unwrap().unwrap().is_empty());
 }
 
 fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {

@@ -197,6 +197,12 @@ pub struct DmSignalAddressing {
     /// [`Self::encryption`] sorted and deduplicated in lock order, the one
     /// order every session-lock acquisition must use.
     lock_keys: Box<[Jid]>,
+    peer_primary: Option<Box<DmPeerPrimary>>,
+}
+
+struct DmPeerPrimary {
+    key: [u8; 32],
+    epoch: u64,
 }
 
 impl DmSignalAddressing {
@@ -207,7 +213,22 @@ impl DmSignalAddressing {
         Self {
             encryption: encryption.into_boxed_slice(),
             lock_keys: lock_keys.into_boxed_slice(),
+            peer_primary: None,
         }
+    }
+
+    /// Bind a native phone route to the primary identity that preceded address resolution.
+    #[doc(hidden)]
+    pub fn with_peer_primary(mut self, key: [u8; 32], epoch: u64) -> Self {
+        self.peer_primary = Some(Box::new(DmPeerPrimary { key, epoch }));
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn peer_primary(&self) -> Option<([u8; 32], u64)> {
+        self.peer_primary
+            .as_ref()
+            .map(|primary| (primary.key, primary.epoch))
     }
 
     pub fn encryption(&self) -> &[Jid] {
@@ -222,6 +243,10 @@ impl DmSignalAddressing {
 impl crate::stats::HeapSize for DmSignalAddressing {
     fn heap_bytes(&self) -> usize {
         (self.encryption.len() + self.lock_keys.len()) * size_of::<Jid>()
+            + self
+                .peer_primary
+                .as_ref()
+                .map_or(0, |_| size_of::<DmPeerPrimary>())
             + self
                 .encryption
                 .iter()

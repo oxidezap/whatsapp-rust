@@ -304,10 +304,11 @@ impl Client {
 
     pub(super) async fn filter_dm_repair_addressing(
         &self,
+        chat: &Jid,
         wire: &Jid,
         devices: Vec<Jid>,
         outcome: Option<&ColdLidOutcome>,
-        original_peer: Option<&Jid>,
+        original_peer: Option<&DmOriginalPeer>,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<DmRepairAddressing, SendError> {
         let encryption = self
@@ -326,6 +327,17 @@ impl Client {
         } else {
             true
         };
+        let upgraded_peer = if !matches!(outcome, Some(ColdLidOutcome::NativePhone(_)))
+            && let Some(original) = original_peer
+            && original.address.server.is_pn_family()
+            && same_dm_peer(&original.address, chat)
+            && let Some((key, epoch)) = original.primary
+        {
+            self.dm_repair_lid_upgrade(chat, wire, &key, epoch, scope)
+                .await?
+        } else {
+            None
+        };
         let mut retained = DmRepairAddressing {
             devices: Vec::with_capacity(devices.len()),
             encryption: Vec::with_capacity(encryption.len()),
@@ -339,7 +351,11 @@ impl Client {
                 .any(|own| same_dm_peer(&device, own));
             if peer
                 && (!native_still_current
-                    || !original_peer.is_some_and(|original| same_dm_peer(&signal, original)))
+                    || !(original_peer
+                        .is_some_and(|original| same_dm_peer(&signal, &original.address))
+                        || upgraded_peer
+                            .as_ref()
+                            .is_some_and(|lid| same_dm_peer(&signal, lid))))
             {
                 continue;
             }
@@ -348,6 +364,66 @@ impl Client {
             retained.encryption.push(signal);
         }
         Ok(retained)
+    }
+
+    pub(super) async fn scoped_dm_primary_key(
+        &self,
+        peer: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<[u8; 32]>, SendError> {
+        use futures::FutureExt as _;
+
+        let anchor = wacore::types::jid::adv_account_jid(peer).to_protocol_address();
+        let backend = self.persistence_manager.backend();
+        let read = self
+            .signal_cache
+            .get_identity(&anchor, backend.as_ref())
+            .fuse();
+        futures::pin_mut!(read);
+        let key = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+            key = read.as_mut() => key,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        Ok(key
+            .ok()
+            .flatten()
+            .and_then(|key| key.as_ref().try_into().ok()))
+    }
+
+    async fn dm_repair_lid_upgrade(
+        &self,
+        chat: &Jid,
+        wire: &Jid,
+        original_key: &[u8; 32],
+        epoch: u64,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<Jid>, SendError> {
+        let Some(lid) = self.scoped_dm_forward_lid(chat, scope).await? else {
+            return Ok(None);
+        };
+        let lid = Jid::lid(lid);
+        if wire.server.is_lid_family() && !same_dm_peer(wire, &lid) {
+            return Ok(None);
+        }
+        let continuity = &self.signal_cache.identity_continuity;
+        let users = [chat.user.as_str(), lid.user.as_str()];
+        if !continuity.unchanged_primary_for(Some(epoch), users) {
+            return Ok(None);
+        }
+
+        // A current directory pair can represent a recycled number. Compare
+        // against the send's key even if first discovery moved the PN anchor.
+        if self.scoped_dm_primary_key(&lid, scope).await?.as_ref() != Some(original_key)
+            || self
+                .scoped_pair_verdict(&chat.user, &lid.user, scope)
+                .await?
+                != crate::client::PairVerdict::Current
+            || !continuity.unchanged_primary_for(Some(epoch), users)
+        {
+            return Ok(None);
+        }
+        Ok(Some(lid))
     }
 
     #[inline(never)]
