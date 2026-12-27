@@ -776,7 +776,7 @@ mod tests {
         // A re-link: pass a handoff key so the prologue carries the proof.
         let handoff_key = HandoffKey::from_bytes([0x55u8; 32]);
         let assertion = Assertion {
-            assertion_json: crate::PasskeyAssertionJson::from_vec(
+            assertion_json: crate::passkey::PasskeyAssertionJson::from_vec(
                 br#"{"type":"public-key"}"#.to_vec(),
             ),
             credential_id: CredentialId::from_vec(b"cred-id".to_vec()),
@@ -1080,7 +1080,7 @@ mod tests {
     fn prologue_node_wire_shape() {
         let node = build_prologue_node(
             CredentialId::from_vec(b"cred-id".to_vec()),
-            crate::PasskeyAssertionJson::from_vec(b"{\"type\":\"public-key\"}".to_vec()),
+            crate::passkey::PasskeyAssertionJson::from_vec(b"{\"type\":\"public-key\"}".to_vec()),
             b"prologue-proto".to_vec(),
             Some(PairingHandoffProof::from_bytes([0x42; 32])),
         );
@@ -1099,7 +1099,7 @@ mod tests {
 
         let fresh = build_prologue_node(
             CredentialId::from_vec(b"c".to_vec()),
-            crate::PasskeyAssertionJson::from_vec(b"a".to_vec()),
+            crate::passkey::PasskeyAssertionJson::from_vec(b"a".to_vec()),
             b"p".to_vec(),
             None,
         );

@@ -30,7 +30,8 @@
 //! All three implement [`PasskeyAuthenticator`]; the default build ships only the
 //! generic [`CallbackAuthenticator`] (host provides the assertion) so no platform
 //! dependency leaks into headless/library builds.
-use wacore::types::byte_roles::{CredentialId, PasskeyAssertionJson, PasskeyChallenge};
+use wacore::types::byte_roles::CredentialId;
+pub use wacore::types::byte_roles::{PasskeyAssertionJson, PasskeyChallenge};
 
 pub mod flow;
 
@@ -151,7 +152,7 @@ impl std::fmt::Debug for PasskeyError {
 ///     Box::pin(async move {
 ///         // Replace these fixture bytes with the platform authenticator's result.
 ///         Ok(Assertion::new(
-///             whatsapp_rust::PasskeyAssertionJson::from_vec(b"{}".to_vec()),
+///             whatsapp_rust::passkey::PasskeyAssertionJson::from_vec(b"{}".to_vec()),
 ///             whatsapp_rust::CredentialId::from_vec(vec![1]),
 ///         ))
 ///     })
