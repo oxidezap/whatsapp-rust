@@ -152,6 +152,108 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
 }
 
 #[tokio::test]
+async fn paired_status_refresh_drains_requested_alias_cleanup_after_sender_replacement() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103213");
+    let old_lid = Jid::lid("100000000000213");
+    let new_lid = Jid::lid("100000000000214");
+    let peer = Jid::pn("15550103215");
+    let peer_lid = Jid::lid("100000000000215");
+    let unrelated = Jid::pn("15550103216");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(old_lid)),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    client
+        .add_lid_pn_mapping(
+            &peer_lid.user,
+            &peer.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let cleanup = |user| RetainedDeviceCleanup {
+        user,
+        removals: vec![(7, None)],
+        reset: None,
+        pending_registry_invalidation: None,
+        in_flight: false,
+    };
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![cleanup(peer_lid.clone()), cleanup(unrelated.clone())],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+        .await;
+    assert_eq!(
+        client.device_sync_account_and_revision(),
+        (account.clone(), revision)
+    );
+
+    let query = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &new_lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad(), peer],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let pending = |user| {
+        client.pending_device_sync.has_cleanup(
+            &[user].into_iter().collect(),
+            account.as_ref(),
+            None,
+            revision,
+        )
+    };
+    assert!(!pending(peer_lid));
+    assert!(pending(unrelated));
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", &peer)
+                    .children([NodeBuilder::new("devices")
+                        .children([NodeBuilder::new("device-list")
+                            .children([NodeBuilder::new("device").attr("id", "0").build()])
+                            .build()])
+                        .build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &response).await;
+    let devices = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the requested recipient no longer has cleanup debt");
+    assert_eq!(devices, [peer]);
+}
+
+#[tokio::test]
 async fn paired_status_cleanup_cancels_a_retired_sender_roster_read() {
     assert_paired_cleanup_keeps_replacement_marks("get_devices_batch", false).await;
 }

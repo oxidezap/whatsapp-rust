@@ -2025,11 +2025,21 @@ impl Client {
         })
     }
 
-    async fn drain_paired_sender_cleanup(
+    async fn drain_paired_refresh_cleanup(
         &self,
+        users: &[Jid],
         scope: &DeviceRefreshScope,
     ) -> Result<(), DeviceSyncError> {
-        let aliases: std::collections::HashSet<_> = scope.sender_cleanup_aliases().collect();
+        if !self.pending_device_sync.has_bound_cleanup(
+            scope.account.as_ref(),
+            None,
+            scope.account_revision,
+        ) {
+            return Ok(());
+        }
+        let aliases = self
+            .race_refresh_read(scope, self.refresh_cleanup_targets(users, scope))
+            .await?;
         match self.drain_refresh_cleanup(aliases, scope).await? {
             RefreshCleanup::Complete => Ok(()),
             RefreshCleanup::Blocked(error) => Err(error),
@@ -2862,7 +2872,7 @@ impl Client {
             .transpose()?;
         let sender_scope = sender_scope.as_ref();
         if let Some(scope) = sender_scope {
-            self.drain_paired_sender_cleanup(scope).await?;
+            self.drain_paired_refresh_cleanup(jids, scope).await?;
         }
         let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
         let mode = match freshness {
@@ -2968,9 +2978,9 @@ impl Client {
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
-        self.drain_paired_sender_cleanup(&scope).await?;
         let mut users: Vec<_> = users.into_iter().map(Jid::into_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
+        self.drain_paired_refresh_cleanup(&users, &scope).await?;
         let mut devices = self
             .fetch_user_devices_with_freshness(users.into(), freshness, None, Some(&scope))
             .await?;
@@ -8043,9 +8053,16 @@ impl Client {
         // owns (or restored after failing) for these users means
         // this refresh cannot report success over cleanup still
         // owed, even though its own roster landed.
-        if let Some(scope) = context.refresh_scope {
-            let mut cleanup_users = self.cleanup_users_with_aliases(&planned_users).await;
-            cleanup_users.extend(scope.sender_cleanup_aliases());
+        if let Some(scope) = context.refresh_scope
+            && self.pending_device_sync.has_bound_cleanup(
+                scope.account.as_ref(),
+                scope.requires_flush_ack().then_some(scope.epoch),
+                scope.account_revision,
+            )
+        {
+            let cleanup_users = self
+                .race_refresh_read(scope, self.refresh_cleanup_targets(&planned_users, scope))
+                .await?;
             if self.pending_device_sync.has_cleanup(
                 &cleanup_users,
                 scope.account.as_ref(),
@@ -8319,6 +8336,16 @@ impl Client {
             }
         }
         seen
+    }
+
+    async fn refresh_cleanup_targets(
+        &self,
+        users: &[Jid],
+        scope: &DeviceRefreshScope,
+    ) -> std::collections::HashSet<Jid> {
+        let mut targets = self.cleanup_users_with_aliases(users).await;
+        targets.extend(scope.sender_cleanup_aliases());
+        targets
     }
 
     /// Run cleanup owed by a durable publish, removing each entry

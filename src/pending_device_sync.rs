@@ -534,6 +534,31 @@ impl PendingDeviceSync {
         expected_epoch: Option<u64>,
         expected_revision: u64,
     ) -> bool {
+        self.has_cleanup_matching(
+            Some(users),
+            expected_account,
+            expected_epoch,
+            expected_revision,
+        )
+    }
+
+    pub(crate) fn has_bound_cleanup(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: Option<u64>,
+        expected_revision: u64,
+    ) -> bool {
+        self.has_cleanup_matching(None, expected_account, expected_epoch, expected_revision)
+    }
+
+    #[inline(never)]
+    fn has_cleanup_matching(
+        &self,
+        users: Option<&HashSet<Jid>>,
+        expected_account: Option<&Jid>,
+        expected_epoch: Option<u64>,
+        expected_revision: u64,
+    ) -> bool {
         let guard = self.lock();
         let Some(state) = guard.as_ref() else {
             return false;
@@ -544,7 +569,7 @@ impl PendingDeviceSync {
             && state
                 .cleanup
                 .iter()
-                .any(|entry| users.contains(&entry.user))
+                .any(|entry| users.is_none_or(|users| users.contains(&entry.user)))
     }
 
     /// Begin draining retained cleanup for `users` under exactly
