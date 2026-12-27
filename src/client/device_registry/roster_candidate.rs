@@ -328,6 +328,37 @@ impl Client {
         })
     }
 
+    pub(crate) async fn group_device_wire_users(
+        &self,
+        users: &[Jid],
+        routing: &wacore::client::context::GroupRoutingInfo,
+        scope: &ColdFetchScope,
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
+        let candidates: Vec<_> = users
+            .iter()
+            .enumerate()
+            .filter(|(_, user)| user.is_lid())
+            .filter_map(|(position, lid)| {
+                let pn = routing.phone_jid_for_lid_user(&lid.user)?;
+                (routing.lid_user_for_phone_user(&pn.user) == Some(&lid.user))
+                    .then_some((position, pn, lid))
+            })
+            .collect();
+        let pairs: Vec<_> = candidates
+            .iter()
+            .map(|(_, pn, lid)| (pn.user.as_str(), lid.user.as_str()))
+            .collect();
+        let mut wire = users.to_vec();
+        let verdicts = race_scope_shutdown(scope, self.current_pairs(&pairs)).await?;
+        scope.ensure_current(self)?;
+        for ((position, pn, _), verdict) in candidates.into_iter().zip(verdicts) {
+            if verdict == crate::client::PairVerdict::Current {
+                wire[position] = pn.to_non_ad();
+            }
+        }
+        Ok(wire)
+    }
+
     /// Relabel native PN devices to the LID the group snapshot maps
     /// them to, but only while that pair is still current: the
     /// snapshot can carry a superseded LID, and relabeling the PN

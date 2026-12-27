@@ -13674,6 +13674,14 @@ mod tests {
         for user in [&own, &own_lid, &member, &member_pn] {
             crate::test_utils::seed_adv_primary(&client, user).await;
         }
+        client
+            .add_lid_pn_mapping(
+                &member.user,
+                &member_pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
         let group: Jid = "120363000000000042@g.us".parse().unwrap();
         client
             .get_group_cache()

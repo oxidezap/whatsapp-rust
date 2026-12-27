@@ -2221,7 +2221,7 @@ impl Client {
         // `unresolved` and never re-enter `pending`. The captured scope is
         // rechecked after every wait and reread, before any claim, merge,
         // or return.
-        Box::pin(self.get_user_devices_cold(scope, jids, probe, probe_seq, group)).await
+        Box::pin(self.get_user_devices_cold(scope, jids, probe, probe_seq, group, routing)).await
     }
 
     /// Cold miss loop for `get_user_devices_cached_first`, behind one
@@ -2235,6 +2235,7 @@ impl Client {
         probe: crate::client::DeviceRegistryProbe,
         mut probe_seq: u64,
         group: bool,
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
         let (mut all_devices, mut pending, mut certain) =
             race_scope_shutdown(&scope, self.complete_device_registry_probe(probe, None)).await?;
@@ -2365,6 +2366,7 @@ impl Client {
                 lease.clone(),
                 lease.as_ref().map(|lease| lease.flight.clone()),
                 &mut all_devices,
+                routing,
             ))
             .await?;
             certain &= observed;
@@ -2402,6 +2404,7 @@ impl Client {
         lease_share: Option<FlightLeaseShare>,
         flight: Option<std::sync::Arc<DeviceListFlight>>,
         all_devices: &mut Vec<Jid>,
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
     ) -> Result<(std::borrow::Cow<'a, [Jid]>, Vec<Jid>, bool), DeviceSyncError> {
         // Recheck uncovered users only when topology moved during
         // the probe gap. Unrelated updates move it too, so this is
@@ -2440,6 +2443,7 @@ impl Client {
                         &led,
                         crate::cache::Freshness::CachePreferred,
                         lease_share.clone(),
+                        routing,
                     ))
                     .await
                 } else {
@@ -2812,28 +2816,9 @@ impl Client {
         let mut users: Vec<_> = jids.iter().map(Jid::to_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
         let mut result = self
-            .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None)
+            .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None, routing)
             .await?;
-        let mut candidates = Self::group_primary_fallback_candidates(&jids, &result.devices);
-        if let Some((routing, scope)) = routing.zip(scope.as_ref())
-            && candidates.iter().any(|user| {
-                user.server.is_lid_family() && routing.phone_jid_for_lid_user(&user.user).is_some()
-            })
-        {
-            // Only unresolved users may recover a saved roster. Freshly
-            // published lists keep their precedence over saved aliases.
-            scope.ensure_current(self)?;
-            let recover = async {
-                let probe = self
-                    .probe_device_registry_cache(&candidates, Some(routing))
-                    .await;
-                self.complete_device_registry_probe(probe, None).await
-            };
-            let (devices, missing, certain) = race_scope_shutdown(scope, recover).await?;
-            result.devices.extend(devices);
-            result.certain &= certain;
-            candidates = missing;
-        }
+        let candidates = Self::group_primary_fallback_candidates(&jids, &result.devices);
         let fallbacks = self.group_primary_fallback_devices(candidates).await;
         result.certain &= fallbacks.is_empty();
         result.devices.extend(fallbacks);
@@ -2848,6 +2833,7 @@ impl Client {
         jids: &[Jid],
         freshness: crate::cache::Freshness,
         lease: Option<FlightLeaseShare>,
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
     ) -> Result<DeviceListPublication, DeviceSyncError> {
         if jids.is_empty() {
             return Ok(DeviceListPublication {
@@ -2873,6 +2859,8 @@ impl Client {
             self.drain_paired_refresh_cleanup(jids, scope).await?;
         }
         let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
+        let routing_scope = routing.map(|_| ColdFetchScope::capture(self));
+        let verified_routing = routing.zip(routing_scope.as_ref());
         let mode = match freshness {
             crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
             crate::cache::Freshness::Refresh => DeviceListApplyMode::StrictGroupRefresh,
@@ -2889,9 +2877,16 @@ impl Client {
             let generation = self.device_topology.current();
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
             let attempt = pending.as_deref().unwrap_or(jids);
-            // The sender's phone selects the wire query, but the decoded reply
-            // keeps that identity for authentication, topology CAS and storage.
-            let mut wire_users = attempt.to_vec();
+            // Alternate subjects only select the wire query. Registry
+            // publication and the group's audience still use their original identities.
+            let roster_users = match verified_routing {
+                Some((routing, scope)) => {
+                    self.group_device_wire_users(attempt, routing, scope)
+                        .await?
+                }
+                None => attempt.to_vec(),
+            };
+            let mut wire_users = roster_users.clone();
             if let Some(sender) = sender
                 && let Some(user) = wire_users
                     .iter_mut()
@@ -2912,6 +2907,15 @@ impl Client {
                     return Err(wrap_server_refusal(error.into(), attempt, false));
                 }
             };
+            if let Some((routing, scope)) = verified_routing
+                && roster_users.as_slice() != attempt
+                && self
+                    .group_device_wire_users(attempt, routing, scope)
+                    .await?
+                    != roster_users
+            {
+                continue;
+            }
             if let Some(sender) = sender {
                 response.lid_mappings.retain(|pair| {
                     (pair.phone_number != sender.phone.user && pair.lid != sender.lid.user)
@@ -2926,7 +2930,7 @@ impl Client {
                 sender_scope,
             )
             .await?;
-            if let Some(result) = self
+            if let Some(mut result) = self
                 .apply_device_list_response_in_epoch(
                     &response,
                     mode,
@@ -2940,6 +2944,19 @@ impl Client {
             {
                 if sender_scope.is_some_and(|scope| !scope.is_live(self)) {
                     return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
+                if let Some((routing, scope)) = verified_routing {
+                    let fill = self.fill_missing_group_device_rosters(
+                        jids,
+                        routing,
+                        scope,
+                        sender,
+                        &mut result,
+                    );
+                    match sender_scope {
+                        Some(refresh) => self.wait_in_refresh_scope(refresh, fill).await??,
+                        None => fill.await?,
+                    }
                 }
                 return Ok(result);
             }
@@ -2962,6 +2979,35 @@ impl Client {
             pending = Some(missing);
         }
         Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
+    }
+
+    #[inline(never)]
+    async fn fill_missing_group_device_rosters(
+        &self,
+        users: &[Jid],
+        routing: &wacore::client::context::GroupRoutingInfo,
+        scope: &ColdFetchScope,
+        sender: Option<&GroupSenderRoster>,
+        result: &mut DeviceListPublication,
+    ) -> Result<(), DeviceSyncError> {
+        let mut missing = Self::group_primary_fallback_candidates(users, &result.devices);
+        missing.retain(|user| {
+            user.server.is_lid_family()
+                && sender.is_none_or(|sender| !user.is_same_chat_as(&sender.lid))
+                && routing.phone_jid_for_lid_user(&user.user).is_some()
+        });
+        if !missing.is_empty() {
+            let recover = async {
+                let probe = self
+                    .probe_device_registry_cache(&missing, Some(routing))
+                    .await;
+                self.complete_device_registry_probe(probe, None).await
+            };
+            let (devices, _, certain) = race_scope_shutdown(scope, recover).await?;
+            result.devices.extend(devices);
+            result.certain &= certain;
+        }
+        scope.ensure_current(self)
     }
 
     pub(crate) async fn fetch_status_devices_for_paired_sender(
