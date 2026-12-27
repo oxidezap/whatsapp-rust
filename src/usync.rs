@@ -3,7 +3,7 @@
 //! Device list IQ specification is defined in `wacore::iq::usync`.
 use wacore::types::byte_roles::IdentityKeyBytes;
 
-use crate::client::{Client, SignalMaintenance};
+use crate::client::{Client, SignalMaintenance, UserLookupKeys};
 use crate::request::IqError;
 use log::{debug, warn};
 use wacore::iq::usync::{DeviceListResponse, DeviceListSpec};
@@ -2994,40 +2994,67 @@ impl Client {
         publication: Option<&'a crate::client::device_topology::DeviceRegistryMutationGuard<'_>>,
     ) -> wacore::runtime::BoxFuture<'a, Result<SavedSenderRoster, DeviceSyncError>> {
         Box::pin(async move {
-            use futures::FutureExt as _;
-
             let sender = scope
                 .group_sender
                 .as_deref()
                 .ok_or(DeviceSyncErrorKind::StaleDeviceResponse)?;
-            let read = self
-                .get_saved_paired_roster(&sender.lid, &sender.phone, publication)
-                .fuse();
-            let sender_retired = async {
-                loop {
-                    let changed = self.persistence_manager.save_notification().listen();
-                    if !scope.is_live(self) {
-                        return;
-                    }
-                    changed.await;
-                }
-            }
-            .fuse();
-            futures::pin_mut!(read, sender_retired);
-            let roster = futures::select_biased! {
-                _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => {
-                    return Err(not_connected_error());
-                }
-                _ = sender_retired => {
-                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-                }
-                result = read => result?,
-            };
-            if !scope.is_live(self) {
-                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-            }
-            Ok(roster)
+            self.race_refresh_read(
+                scope,
+                self.get_saved_paired_roster(&sender.lid, &sender.phone, publication),
+            )
+            .await?
         })
+    }
+
+    fn ensure_refresh_scope(
+        &self,
+        scope: Option<&DeviceRefreshScope>,
+    ) -> Result<(), DeviceSyncError> {
+        if scope.is_some_and(|scope| !scope.is_live(self)) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        Ok(())
+    }
+
+    async fn race_refresh_read<T>(
+        &self,
+        scope: &DeviceRefreshScope,
+        read: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
+    ) -> Result<T, DeviceSyncError> {
+        let mut read = std::pin::pin!(read);
+        self.race_refresh_read_erased(scope, read.as_mut()).await
+    }
+
+    #[inline(never)]
+    async fn race_refresh_read_erased<T>(
+        &self,
+        scope: &DeviceRefreshScope,
+        mut read: crate::PinnedFuture<'_, T>,
+    ) -> Result<T, DeviceSyncError> {
+        use std::task::Poll;
+
+        let mut retired = std::pin::pin!(async {
+            loop {
+                let changed = self.persistence_manager.save_notification().listen();
+                if !scope.is_live(self) {
+                    return;
+                }
+                changed.await;
+            }
+        });
+        let mut shutdown = std::pin::pin!(wacore::runtime::wait_for_shutdown(&scope.shutdown));
+        let result = std::future::poll_fn(|cx| {
+            if shutdown.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(not_connected_error()));
+            }
+            if retired.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(DeviceSyncErrorKind::StaleDeviceResponse.into()));
+            }
+            read.as_mut().poll(cx).map(Ok)
+        })
+        .await?;
+        self.ensure_refresh_scope(Some(scope))?;
+        Ok(result)
     }
 
     pub(crate) fn capture_paired_sender_scope(
@@ -8375,89 +8402,65 @@ impl Client {
         guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
         scope: Option<&DeviceRefreshScope>,
     ) -> Result<(), DeviceSyncError> {
-        if entry.in_flight {
-            // Durable read, not the cache: after a failed backend
-            // write with unconfirmed eviction the cache can hold
-            // the new roster while the durable row still lists
-            // the device — trusting the cache would delete state
-            // the surviving roster owns. The backend read takes
-            // no registry guard, so no reacquire deadlock. A
-            // failed read is not a missing roster: the entry
-            // stays queued and nothing is deleted unchecked.
-            let current = if self
-                .paired_device_registry_keys(&entry.user.user, Some(entry.user.server))
-                .is_some()
-            {
-                self.load_durable_paired_roster(&entry.user).await?
-            } else {
-                let backend = self.persistence_manager.backend();
-                let mut current = None;
-                for key in self.device_registry_lookup_keys(&entry.user.user).await {
-                    if let Some(row) = backend.get_devices(&key).await? {
-                        current = Some(row);
-                        break;
+        // Take the cleanup address and its durable evidence together.
+        // Every operation below uses those same aliases, even if the
+        // published pairing changes while a storage write is in flight.
+        let read = self.load_retained_cleanup_view(&entry.user, entry.in_flight, scope);
+        let (lookup, current) = match scope {
+            Some(scope) => self.race_refresh_read(scope, read).await??,
+            None => read.await?,
+        };
+        if let Some(current) = &current {
+            entry.removals.retain(|(device_id, key_index)| {
+                !current.devices.iter().any(|device| {
+                    device.device_id() == *device_id && device.key_index() == *key_index
+                })
+            });
+            // A reset's own replacement landing does not
+            // prove its cleanup finished; only a roster
+            // matching neither side is a later update that
+            // supersedes the step. The pending invalidation
+            // judges by the evidence it carried from the
+            // consumed reset the same way, so a successor
+            // roster is never deleted as the doomed row.
+            // A reset with a replacement runs only once the saved
+            // row matches that replacement: while the row still
+            // matches `previous`, the replacement never landed
+            // (e.g. a rejected write) and clearing the previous
+            // sessions would strand the surviving roster. The
+            // retry query replans the reset if the replacement
+            // lands later. Reset-only entries (no replacement)
+            // keep the previous-row match.
+            let own_commit = |reset: &crate::pending_device_sync::RetainedIdentityReset| {
+                match &reset.replacement {
+                    Some(replacement) => {
+                        PlannedDeviceRecord::from_record(replacement).matches(current)
                     }
+                    None => PlannedDeviceRecord::from_record(&reset.previous).matches(current),
                 }
-                current
             };
-            // The read awaited; an account change during it
-            // must not let this drain delete current state.
-            if let Some(scope) = scope
-                && !scope.is_live(self)
-            {
-                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            if entry.reset.as_ref().is_some_and(|reset| !own_commit(reset)) {
+                entry.reset = None;
             }
-            if let Some(current) = &current {
-                entry.removals.retain(|(device_id, key_index)| {
-                    !current.devices.iter().any(|device| {
-                        device.device_id() == *device_id && device.key_index() == *key_index
-                    })
-                });
-                // A reset's own replacement landing does not
-                // prove its cleanup finished; only a roster
-                // matching neither side is a later update that
-                // supersedes the step. The pending invalidation
-                // judges by the evidence it carried from the
-                // consumed reset the same way, so a successor
-                // roster is never deleted as the doomed row.
-                // A reset with a replacement runs only once the saved
-                // row matches that replacement: while the row still
-                // matches `previous`, the replacement never landed
-                // (e.g. a rejected write) and clearing the previous
-                // sessions would strand the surviving roster. The
-                // retry query replans the reset if the replacement
-                // lands later. Reset-only entries (no replacement)
-                // keep the previous-row match.
-                let own_commit =
-                    |reset: &crate::pending_device_sync::RetainedIdentityReset| match &reset
-                        .replacement
-                    {
-                        Some(replacement) => {
-                            PlannedDeviceRecord::from_record(replacement).matches(current)
-                        }
-                        None => PlannedDeviceRecord::from_record(&reset.previous).matches(current),
-                    };
-                if entry.reset.as_ref().is_some_and(|reset| !own_commit(reset)) {
-                    entry.reset = None;
-                }
-                if entry
-                    .pending_registry_invalidation
-                    .as_ref()
-                    .is_some_and(|reset| !own_commit(reset))
-                {
-                    entry.pending_registry_invalidation = None;
-                }
+            if entry
+                .pending_registry_invalidation
+                .as_ref()
+                .is_some_and(|reset| !own_commit(reset))
+            {
+                entry.pending_registry_invalidation = None;
             }
         }
         while let Some(&(device_id, _)) = entry.removals.first() {
             let outcome = async {
+                self.ensure_refresh_scope(scope)?;
                 if device_id != 0 {
                     let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
-                    self.delete_sessions_for_devices_unflushed(&entry.user.user, &[device_id])
+                    self.delete_sessions_for_lookup_unflushed(&lookup, &[device_id])
                         .await;
                     maintenance.flush().await?;
+                    self.ensure_refresh_scope(scope)?;
                 }
-                self.delete_sender_key_rows_for_device(&entry.user.user, device_id)
+                self.delete_sender_key_rows_for_lookup(&lookup, device_id)
                     .await
                     .map_err(DeviceSyncError::from)
             }
@@ -8477,9 +8480,10 @@ impl Client {
             let outcome = async {
                 let reset = entry.reset.as_ref().expect("reset checked present");
                 for device in &reset.previous.devices {
+                    self.ensure_refresh_scope(scope)?;
                     if device.device_id() != 0
                         && let Err(e) = self
-                            .delete_sender_key_rows_for_device(&entry.user.user, device.device_id())
+                            .delete_sender_key_rows_for_lookup(&lookup, device.device_id())
                             .await
                     {
                         self.sender_key_device_cache
@@ -8488,9 +8492,10 @@ impl Client {
                         return Err(DeviceSyncError::from(e));
                     }
                 }
+                self.ensure_refresh_scope(scope)?;
                 maintenance
                     .ok_or(DeviceListMaintenanceRequired)?
-                    .clear_device_record(&entry.user.user, &reset.previous)
+                    .clear_device_record_for_lookup(&entry.user.user, &lookup, &reset.previous)
                     .await
                     .map_err(DeviceSyncError::from)
             }
@@ -8507,12 +8512,57 @@ impl Client {
             }
         }
         if entry.pending_registry_invalidation.is_some() {
-            self.try_invalidate_device_cache_guarded(&entry.user.user, guard)
+            self.ensure_refresh_scope(scope)?;
+            self.try_invalidate_device_cache_for_lookup_guarded(&entry.user.user, &lookup, guard)
                 .await
                 .map_err(DeviceSyncError::from)?;
             entry.pending_registry_invalidation = None;
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    async fn load_retained_cleanup_view(
+        &self,
+        user: &Jid,
+        recheck: bool,
+        scope: Option<&DeviceRefreshScope>,
+    ) -> Result<
+        (
+            UserLookupKeys,
+            Option<wacore::store::traits::DeviceListRecord>,
+        ),
+        wacore::store::error::StoreError,
+    > {
+        let paired = scope
+            .and_then(|scope| scope.group_sender.as_deref())
+            .filter(|sender| sender.contains_address(user))
+            .map(|sender| UserLookupKeys::LidWithPn {
+                lid: sender.lid.user.clone(),
+                pn: sender.phone.user.clone(),
+            })
+            .or_else(|| self.paired_device_registry_keys(&user.user, Some(user.server)));
+        if let Some(lookup) = paired {
+            let current = if recheck {
+                self.load_durable_paired_roster(&lookup).await?
+            } else {
+                None
+            };
+            return Ok((lookup, current));
+        }
+
+        let lookup = self.resolve_lookup_keys(&user.user).await;
+        let mut current = None;
+        if recheck {
+            let backend = self.persistence_manager.backend_ref();
+            for key in lookup.all_keys() {
+                if let Some(row) = backend.get_devices(key).await? {
+                    current = Some(row);
+                    break;
+                }
+            }
+        }
+        Ok((lookup, current))
     }
 
     /// Re-sync own device list from the server. Mirrors WA Web `syncMyDeviceList`:

@@ -152,6 +152,134 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
 }
 
 #[tokio::test]
+async fn paired_status_cleanup_cancels_a_retired_sender_roster_read() {
+    assert_paired_cleanup_keeps_replacement_marks("get_devices_batch", false).await;
+}
+
+#[tokio::test]
+async fn paired_status_cleanup_keeps_replacement_marks_after_a_parked_flush() {
+    assert_paired_cleanup_keeps_replacement_marks("delete_sessions_batch", true).await;
+}
+
+async fn assert_paired_cleanup_keeps_replacement_marks(method: &'static str, release_flush: bool) {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut probe, _) = ProbeBackend::new();
+    let storage = probe.backend.clone();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (entered, parked) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    probe.gate_method = method;
+    probe.gate_enabled = Some(enabled.clone());
+    probe.gate_once = true;
+    probe.entered = Some(entered);
+    probe.gate = Some(gate);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+
+    let phone = Jid::pn("15550103211");
+    let lid = Jid::lid("100000000000211");
+    let replacement = Jid::lid("100000000000212");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let group = "120363000000000212@g.us";
+    let companion = replacement.with_device(7).to_string();
+    storage
+        .set_sender_key_status(group, &[(&companion, true)])
+        .await
+        .unwrap();
+    storage
+        .update_device_list(DeviceListRecord {
+            user: replacement.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let cleanup_users = [phone.to_non_ad()].into_iter().collect();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: phone.to_non_ad(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    enabled.store(true, Ordering::Release);
+
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .expect("the pending cleanup reaches its gated operation")
+        .unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(replacement)))
+        .await;
+    if release_flush {
+        release.send(()).await.unwrap();
+    }
+
+    let error = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("cleanup releases the retired scope")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    assert_eq!(
+        storage.get_sender_key_devices(group).await.unwrap(),
+        [(companion, true)]
+    );
+    assert!(client.pending_device_sync.has_cleanup(
+        &cleanup_users,
+        account.as_ref(),
+        None,
+        revision
+    ));
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.device_topology.lock_registry(),
+        )
+        .await
+        .unwrap(),
+    );
+}
+
+#[tokio::test]
 async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
     for freshness in [
         crate::cache::Freshness::CachePreferred,

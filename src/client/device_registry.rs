@@ -1319,19 +1319,21 @@ impl Client {
 
     pub(crate) async fn load_durable_paired_roster(
         &self,
-        user: &Jid,
+        lookup: &UserLookupKeys,
     ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
     {
-        let Some(lookup) = self.paired_device_registry_keys(&user.user, Some(user.server)) else {
-            return Ok(None);
-        };
         let keys: Vec<_> = lookup.all_keys().collect();
         let rows = self
             .persistence_manager
             .backend_ref()
             .get_devices_batch(&keys)
             .await?;
-        Ok(self.select_registry_row(&lookup, &rows).cloned())
+        Ok(newest_paired_roster(
+            lookup
+                .all_keys()
+                .filter_map(|key| rows.iter().find(|record| record.user.as_ref() == key)),
+        )
+        .cloned())
     }
 
     /// Resolve a user identifier to its lookup keys with type information.
@@ -2450,8 +2452,18 @@ impl Client {
         user: &str,
         guard: &DeviceRegistryMutationGuard<'_>,
     ) -> Result<(), wacore::store::error::StoreError> {
-        let mut failure = None;
         let lookup = self.resolve_lookup_keys(user).await;
+        self.try_invalidate_device_cache_for_lookup_guarded(user, &lookup, guard)
+            .await
+    }
+
+    pub(crate) async fn try_invalidate_device_cache_for_lookup_guarded(
+        &self,
+        user: &str,
+        lookup: &UserLookupKeys,
+        guard: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        let mut failure = None;
 
         // Writers invalidate before refetching, so no remembered verdict
         // for this account may survive into that refetch. Cache-only
@@ -3615,7 +3627,7 @@ impl Client {
             .await;
     }
 
-    async fn delete_sessions_for_lookup_unflushed(
+    pub(crate) async fn delete_sessions_for_lookup_unflushed(
         &self,
         lookup: &UserLookupKeys,
         device_ids: &[u16],
@@ -3912,7 +3924,7 @@ impl Client {
             .await
     }
 
-    async fn delete_sender_key_rows_for_lookup(
+    pub(crate) async fn delete_sender_key_rows_for_lookup(
         &self,
         lookup: &UserLookupKeys,
         device_id: u16,

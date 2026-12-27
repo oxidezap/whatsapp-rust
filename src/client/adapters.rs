@@ -74,7 +74,7 @@ impl SignalMaintenance<'_> {
     pub(crate) fn clear_device_record_for_lookup<'a>(
         &'a self,
         user: &'a str,
-        lookup: &'a device_registry::UserLookupKeys,
+        lookup: &'a UserLookupKeys,
         record: &'a wacore::store::traits::DeviceListRecord,
     ) -> wacore::runtime::BoxFuture<'a, Result<(), SignalMaintenanceError>> {
         Box::pin(async move {
