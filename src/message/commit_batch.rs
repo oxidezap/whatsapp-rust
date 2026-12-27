@@ -2479,7 +2479,7 @@ impl Client {
         // acceptance, and fails the receipt scopes otherwise.
         let (ack_tx, ack_rx) = futures::channel::oneshot::channel::<Option<bool>>();
         let mut ack_tx = Some(ack_tx);
-        {
+        let ack_tracked = {
             let client = Arc::downgrade(self);
             let connection = self.connection_shutdown_signal();
             // The ack task must not pin retention charges: admission for
@@ -2526,8 +2526,8 @@ impl Client {
                         .collect();
                     client.flush_offline_receipts_for(&infos);
                 }
-            });
-        }
+            })
+        };
         let had_cleanup = cleanup.is_some();
         if let Some(rows) = cleanup {
             // The hook has committed the complete batch. Publish and finalize
@@ -2690,6 +2690,13 @@ impl Client {
         };
         if let Some(tx) = ack_tx.take() {
             if accepted {
+                // The ack task above is tracked until `tx` resolves, so a
+                // shutdown that closed the scope after publication is still
+                // flushing on that guard: this synchronous ack is its child,
+                // exactly like the ack task's own late path. Without this,
+                // the receipt admission raced the close and was dropped
+                // while the flush reported Completed.
+                let _children = ack_tracked.then(|| self.outbound_flush.allow_children());
                 self.acknowledge_pending_batch(&pending, acknowledge);
                 if is_drain {
                     self.flush_offline_receipts();
@@ -4627,6 +4634,54 @@ mod tests {
                 .iter()
                 .all(|payload| payload.producer.is_none())
         );
+    }
+
+    /// Publication makes the message visible before the synchronous ack
+    /// runs, so a shutdown can close the outbound scope in between. The
+    /// ack task was tracked before publication and the flush is waiting
+    /// on it, so the receipt must still be admitted as its child —
+    /// dropping it reported a Completed drain with the receipt lost
+    /// (E2E `concurrent_disconnect_with_pending_receipts`).
+    #[tokio::test]
+    async fn receipt_survives_outbound_close_during_publication() {
+        struct CloseOnPublish(Arc<crate::flush_scope::FlushScope>);
+        impl wacore::types::events::EventHandler for CloseOnPublish {
+            fn handle_event(&self, event: Arc<Event>) {
+                if matches!(&*event, Event::Messages(_)) {
+                    self.0.close();
+                }
+            }
+        }
+
+        let client = create_test_client_with_failing_http("ack_close_on_publish").await;
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(CloseOnPublish(Arc::clone(&client.outbound_flush))));
+        let mut receipt =
+            client.wait_for_sent_node(crate::NodeFilter::tag("receipt").attr("id", "ACK-CLOSE"));
+        let outcome = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(item("ACK-CLOSE"))].into(),
+                BatchOrigin::Live,
+                None,
+                true,
+            )
+            .await;
+        assert!(outcome.delivered);
+        assert!(client.outbound_flush.is_closed());
+        assert_eq!(
+            client
+                .outbound_flush
+                .flush(&*client.runtime, Duration::from_secs(5))
+                .await,
+            crate::flush_scope::DrainOutcome::Completed
+        );
+        let node = receipt
+            .try_recv()
+            .expect("receipt waiter must not be canceled")
+            .expect("receipt must be marshalled before the drain completes");
+        assert_eq!(node.as_node_ref().tag.as_ref(), "receipt");
     }
 
     #[tokio::test]

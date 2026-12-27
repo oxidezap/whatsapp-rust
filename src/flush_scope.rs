@@ -131,19 +131,22 @@ impl FlushScope {
 
     /// Spawn a tracked task. The counter decrements on completion OR if the
     /// future is dropped (e.g. aborted, or dropped before its first poll), so
-    /// `flush` can never deadlock waiting on a cancelled task.
+    /// `flush` can never deadlock waiting on a cancelled task. Returns
+    /// whether the task was tracked; `false` means the scope was already
+    /// closed and the future was dropped unpolled.
     // `Spawnable` (not a hardcoded `Send`) so this compiles on wasm, where the
     // single-threaded runtime accepts !Send futures (see `wacore::runtime`).
-    pub fn spawn<F>(self: &Arc<Self>, rt: &dyn Runtime, fut: F)
+    pub fn spawn<F>(self: &Arc<Self>, rt: &dyn Runtime, fut: F) -> bool
     where
         F: Future<Output = ()> + Spawnable,
     {
         let Some(guard) = self.try_track() else {
-            return;
+            return false;
         };
         // Map owns the guard before the first poll and stores the future once.
         // An async move wrapper reserves space for both the capture and the await.
         rt.spawn(Box::pin(fut.map(move |()| drop(guard)))).detach();
+        true
     }
 
     /// Wait until every tracked task has finished or the timeout elapses.
