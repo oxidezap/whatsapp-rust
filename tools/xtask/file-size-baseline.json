@@ -76,7 +76,7 @@
     "src/message/msg_secret.rs": 2071,
     "src/message/raw_pending.rs": 1195,
     "src/message/receive.rs": 4943,
-    "src/message/tests.rs": 28842,
+    "src/message/tests.rs": 28835,
     "src/message/tests/pdo_alias_tests.rs": 1178,
     "src/mobile/primary.rs": 6167,
     "src/mobile/primary/code.rs": 809,
