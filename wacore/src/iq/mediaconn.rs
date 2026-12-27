@@ -22,7 +22,7 @@ use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Server};
-use wacore_binary::{Node, NodeContent, NodeRef};
+use wacore_binary::{NodeContent, NodeRef};
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -52,6 +52,9 @@ impl crate::protocol::ProtocolNodeErrorFactory for MediaConnParseError {
         match error {
             crate::protocol::ProtocolNodeError::MissingAttribute { name: "auth" } => {
                 Self::MissingAuth
+            }
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "hostname" } => {
+                Self::MissingHostname
             }
             crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
                 Self::UnexpectedTag { expected, actual }
@@ -122,9 +125,10 @@ impl MediaConnHost {
 
 /// Which transfers a media host serves, from its `<upload>`/`<download>`
 /// children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MediaHostCapabilities {
+    #[default]
     Neither,
     UploadOnly,
     DownloadOnly,
@@ -150,18 +154,49 @@ impl MediaHostCapabilities {
     }
 }
 
+impl crate::protocol::derive_support::PresencePair for MediaHostCapabilities {
+    fn from_presence(upload: bool, download: bool) -> Self {
+        Self::from_children(upload, download)
+    }
+
+    fn allows_first(&self) -> bool {
+        self.allows_upload()
+    }
+
+    fn allows_second(&self) -> bool {
+        self.allows_download()
+    }
+}
+
+impl crate::protocol::derive_support::ChildGate for MediaHostCapabilities {
+    fn is_open(&self) -> bool {
+        self.allows_download()
+    }
+}
+
 /// Extended media connection host with all attributes (for server-side responses).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "host", error = "MediaConnParseError")]
 pub struct MediaConnHostExtended {
+    #[attr(name = "hostname")]
     pub hostname: String,
+    #[attr(name = "type", string_enum, default = "primary")]
     pub host_type: HostType,
+    #[attr(name = "fallback_hostname", optional)]
     pub fallback_hostname: Option<String>,
+    #[attr(name = "ip4", optional)]
     pub ip4: Option<String>,
+    #[attr(name = "ip6", optional)]
     pub ip6: Option<String>,
+    #[attr(name = "fallback_ip4", optional)]
     pub fallback_ip4: Option<String>,
+    #[attr(name = "fallback_ip6", optional)]
     pub fallback_ip6: Option<String>,
+    #[child(name = "download", presence_pair = "upload")]
     pub capabilities: MediaHostCapabilities,
+    #[child(name = "download", dynamic_tags)]
     pub download_categories: Vec<String>,
+    #[child(name = "download_buckets", dynamic_tags, requires = "capabilities")]
     pub download_buckets: Vec<String>,
 }
 
@@ -203,128 +238,6 @@ impl MediaConnHostExtended {
             download_categories,
             download_buckets,
         }
-    }
-}
-
-impl ProtocolNode for MediaConnHostExtended {
-    type Error = MediaConnParseError;
-
-    fn tag(&self) -> &'static str {
-        "host"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("host")
-            .attr("hostname", &self.hostname)
-            .attr("type", self.host_type.as_str());
-
-        if let Some(ref fallback_hostname) = self.fallback_hostname {
-            builder = builder.attr("fallback_hostname", fallback_hostname);
-        }
-        if let Some(ref ip4) = self.ip4 {
-            builder = builder.attr("ip4", ip4);
-        }
-        if let Some(ref ip6) = self.ip6 {
-            builder = builder.attr("ip6", ip6);
-        }
-        if let Some(ref fallback_ip4) = self.fallback_ip4 {
-            builder = builder.attr("fallback_ip4", fallback_ip4);
-        }
-        if let Some(ref fallback_ip6) = self.fallback_ip6 {
-            builder = builder.attr("fallback_ip6", fallback_ip6);
-        }
-
-        // Build children nodes if upload/download are enabled
-        let mut children = Vec::new();
-
-        if self.capabilities.allows_upload() {
-            children.push(NodeBuilder::new("upload").build());
-        }
-
-        if self.capabilities.allows_download() {
-            // Build download categories
-            let download_cat_nodes: Vec<Node> = self
-                .download_categories
-                .iter()
-                .map(|cat| NodeBuilder::new_dynamic(cat.clone()).build())
-                .collect();
-
-            // Build download buckets
-            let download_bucket_nodes: Vec<Node> = self
-                .download_buckets
-                .iter()
-                .map(|bucket| NodeBuilder::new_dynamic(bucket.clone()).build())
-                .collect();
-
-            children.push(
-                NodeBuilder::new("download")
-                    .children(download_cat_nodes)
-                    .build(),
-            );
-
-            if !download_bucket_nodes.is_empty() {
-                children.push(
-                    NodeBuilder::new("download_buckets")
-                        .children(download_bucket_nodes)
-                        .build(),
-                );
-            }
-        }
-
-        if !children.is_empty() {
-            builder = builder.children(children);
-        }
-
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "host" {
-            return Err(MediaConnParseError::UnexpectedTag {
-                expected: "host",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let mut attrs = node.attrs();
-        let hostname = attrs
-            .optional_string("hostname")
-            .ok_or(MediaConnParseError::MissingHostname)?
-            .into_owned();
-        let host_type = attrs
-            .optional_string("type")
-            .map(|s| HostType::from(s.as_ref()))
-            .unwrap_or(HostType::Primary);
-
-        Ok(Self {
-            hostname,
-            host_type,
-            fallback_hostname: attrs
-                .optional_string("fallback_hostname")
-                .map(|s| s.into_owned()),
-            ip4: attrs.optional_string("ip4").map(|s| s.into_owned()),
-            ip6: attrs.optional_string("ip6").map(|s| s.into_owned()),
-            fallback_ip4: attrs
-                .optional_string("fallback_ip4")
-                .map(|s| s.into_owned()),
-            fallback_ip6: attrs
-                .optional_string("fallback_ip6")
-                .map(|s| s.into_owned()),
-            capabilities: MediaHostCapabilities::from_children(
-                node.get_optional_child("upload").is_some(),
-                node.get_optional_child("download").is_some(),
-            ),
-            download_categories: node
-                .get_optional_child("download")
-                .and_then(|d| d.children())
-                .map(|children| children.iter().map(|c| c.tag.to_string()).collect())
-                .unwrap_or_default(),
-            download_buckets: node
-                .get_optional_child("download_buckets")
-                .and_then(|d| d.children())
-                .map(|children| children.iter().map(|c| c.tag.to_string()).collect())
-                .unwrap_or_default(),
-        })
     }
 }
 
@@ -589,6 +502,31 @@ mod tests {
         );
         assert_eq!(parsed.download_categories.len(), 2);
         assert_eq!(parsed.download_buckets.len(), 1);
+    }
+
+    #[test]
+    fn test_media_conn_host_capabilities_round_trip() {
+        for capabilities in [
+            MediaHostCapabilities::Neither,
+            MediaHostCapabilities::UploadOnly,
+            MediaHostCapabilities::DownloadOnly,
+            MediaHostCapabilities::UploadAndDownload,
+        ] {
+            let mut host =
+                MediaConnHostExtended::simple("mmg.whatsapp.net".to_string(), HostType::Primary);
+            host.capabilities = capabilities;
+            host.download_categories = vec!["image".to_string()];
+            host.download_buckets = vec!["0".to_string()];
+
+            let node = host.into_node();
+            let parsed = MediaConnHostExtended::try_from_node(&node).unwrap();
+            assert_eq!(parsed.capabilities, capabilities);
+            // Categories and buckets ride the download child: without
+            // it they are not emitted, exactly as the explicit impl did.
+            let expected = usize::from(capabilities.allows_download());
+            assert_eq!(parsed.download_categories.len(), expected);
+            assert_eq!(parsed.download_buckets.len(), expected);
+        }
     }
 
     #[test]
