@@ -13,7 +13,7 @@ use wacore_binary::CompactString;
 
 use crate::cache::Cache;
 use crate::cache_config::{CacheConfig, CacheEntryConfig};
-use crate::cache_store::{CacheResult, TypedCache};
+use crate::cache_store::TypedCache;
 use wacore::types::{LearningSource, LidPnEntry};
 
 /// Namespaces used in the custom store.
@@ -674,7 +674,7 @@ impl LidPnCache {
     pub(crate) async fn get_current_lid_checked(
         &self,
         phone: &str,
-    ) -> CacheResult<Option<CompactString>> {
+    ) -> crate::cache_store::CacheResult<Option<CompactString>> {
         Ok(self
             .pn_to_entry
             .get_checked(phone)
@@ -818,7 +818,10 @@ impl LidPnCache {
             .map(|e| e.phone_number.to_string())
     }
 
-    pub(crate) async fn get_phone_number_checked(&self, lid: &str) -> CacheResult<Option<String>> {
+    pub(crate) async fn get_phone_number_checked(
+        &self,
+        lid: &str,
+    ) -> crate::cache_store::CacheResult<Option<String>> {
         Ok(self
             .lid_to_entry
             .get_checked(lid)
@@ -918,7 +921,7 @@ impl LidPnCache {
     pub(crate) async fn get_entry_by_phone_checked(
         &self,
         phone: &str,
-    ) -> CacheResult<Option<LidPnEntry>> {
+    ) -> crate::cache_store::CacheResult<Option<LidPnEntry>> {
         Ok(self
             .pn_to_entry
             .get_checked(phone)
