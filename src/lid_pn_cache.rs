@@ -5,7 +5,9 @@
 
 mod implementation;
 
-pub(crate) use implementation::{LidPnMutationGuard, PictureHashMatch, yield_once};
+pub(crate) use implementation::{
+    LidPnMutationGuard, PictureHashCandidate, PictureHashMatch, yield_once,
+};
 
 pub use wacore::types::{LearningSource, LidPnEntry};
 

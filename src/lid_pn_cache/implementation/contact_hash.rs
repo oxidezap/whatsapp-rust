@@ -1,8 +1,9 @@
-use super::{CachedMapping, LidPnCache};
+use super::{CachedMapping, LearningSource, LidPnCache};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::store::cache::CacheResult;
+use wacore::store::traits::LidPnMappingEntry;
 mod phone_witness;
 use phone_witness::PhoneWitness;
 pub(super) use phone_witness::PhoneWitnesses;
@@ -218,15 +219,39 @@ impl Drop for DurableMappingWrite<'_> {
     }
 }
 
+impl CachedMapping {
+    fn picture_correction_time(&self) -> Option<i64> {
+        // A peer message or historical observation can seed an empty cache.
+        // Only sources that can correct a current pair can displace storage.
+        matches!(
+            self.learning_source,
+            LearningSource::Usync
+                | LearningSource::RecipientLatestLid
+                | LearningSource::MigrationSyncLatest
+        )
+        .then_some(self.created_at)
+    }
+}
+
 impl LidPnCache {
-    pub(crate) async fn picture_phone_retired(&self, lid: &str, phone: &str) -> CacheResult<bool> {
-        if let Some(reverse) = self.lid_to_entry.get_checked(lid).await? {
-            return Ok(reverse.phone_number.as_ref() != phone);
+    pub(crate) async fn picture_phone_retired(
+        &self,
+        durable: &LidPnMappingEntry,
+    ) -> CacheResult<bool> {
+        if let Some(reverse) = self.lid_to_entry.get_checked(durable.lid.as_str()).await? {
+            return Ok(
+                reverse.phone_number.as_ref() != durable.phone_number.as_str()
+                    && reverse
+                        .picture_correction_time()
+                        .is_some_and(|at| at >= durable.updated_at),
+            );
         }
         Ok(!self.has_custom_store()
-            && self
-                .contact_phone_witnesses
-                .names_different_phone(lid, phone))
+            && self.contact_phone_witnesses.supersedes(
+                &durable.lid,
+                &durable.phone_number,
+                durable.updated_at,
+            ))
     }
 
     /// Keep a phone observation alive with its hash entry, independently of
@@ -321,7 +346,7 @@ impl LidPnCache {
         self.remember_contact_hash(
             entry.phone_hash_key(),
             &entry.lid,
-            Some(&entry.phone_number),
+            Some((&entry.phone_number, entry.picture_correction_time())),
         )
         .await;
     }
@@ -330,19 +355,24 @@ impl LidPnCache {
         &self,
         key: u32,
         lid: &Arc<str>,
-        phone: Option<&Arc<str>>,
+        phone: Option<(&Arc<str>, Option<i64>)>,
     ) {
         let mut entry = self.contact_hash_entry(key).await;
         let witness = match phone {
-            Some(phone) => match self.contact_phone_witnesses.observe(lid, phone) {
-                Some(witness) => Some(witness),
-                None => {
-                    entry.remove_picture_phone(phone);
-                    entry.device_lid = Some(Arc::clone(lid));
-                    self.contact_hash_to_lid.insert(key, entry).await;
-                    return;
+            Some((phone, correction_at)) => {
+                match self
+                    .contact_phone_witnesses
+                    .observe(lid, phone, correction_at)
+                {
+                    Some(witness) => Some(witness),
+                    None => {
+                        entry.remove_picture_phone(phone);
+                        entry.device_lid = Some(Arc::clone(lid));
+                        self.contact_hash_to_lid.insert(key, entry).await;
+                        return;
+                    }
                 }
-            },
+            }
             None => None,
         };
         entry.add(ContactHashBinding {
@@ -449,7 +479,9 @@ mod tests {
             })
             .collect();
         for (lid, phone) in &competing {
-            cache.remember_contact_hash(key, lid, Some(phone)).await;
+            cache
+                .remember_contact_hash(key, lid, Some((phone, None)))
+                .await;
         }
         assert!(matches!(
             cache.picture_hash_match(hash).await,
@@ -565,7 +597,11 @@ mod tests {
                 .unwrap()
         );
         cache
-            .remember_contact_hash(pack_contact_hash(hash), &hint.lid, Some(&Arc::from(phone)))
+            .remember_contact_hash(
+                pack_contact_hash(hash),
+                &hint.lid,
+                Some((&Arc::from(phone), None)),
+            )
             .await;
         assert!(matches!(
             cache.picture_hash_match(hash).await,
@@ -582,7 +618,9 @@ mod tests {
         let second: Arc<str> = "222222222222222".into();
         let phone: Arc<str> = "12025550111".into();
         cache.remember_contact_hash(key, &first, None).await;
-        cache.remember_contact_hash(key, &first, Some(&phone)).await;
+        cache
+            .remember_contact_hash(key, &first, Some((&phone, None)))
+            .await;
         cache
             .mark_picture_hash_checked(
                 hash,
@@ -597,7 +635,7 @@ mod tests {
         ));
 
         cache
-            .remember_contact_hash(key, &second, Some(&phone))
+            .remember_contact_hash(key, &second, Some((&phone, None)))
             .await;
         assert!(matches!(
             cache.picture_hash_match(hash).await,

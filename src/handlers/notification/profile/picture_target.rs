@@ -93,10 +93,10 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             && !hint.has_lid
             && let Some(phone) = hint.phone()
         {
-            match cache.revalidate_picture_phone_hint(hint, phone).await {
+            match revalidate_cached_phone(client, hint, phone).await {
                 Ok(true) => {}
                 Ok(false) => candidate = None,
-                Err(error) => result = Err(picture_alias_cache_error(error)),
+                Err(error) => result = Err(error),
             }
         }
         if cache.mutation_generation() == generation
@@ -142,6 +142,33 @@ fn picture_alias_cache_error(
     wacore::store::error::StoreError::Io(std::io::Error::other("contact alias cache read failed"))
 }
 
+async fn revalidate_cached_phone(
+    client: &Client,
+    hint: &crate::lid_pn_cache::PictureHashCandidate,
+    phone: &str,
+) -> StoreResult<bool> {
+    let cache = &client.lid_pn_cache;
+    if !cache
+        .revalidate_picture_phone_hint(hint, phone)
+        .await
+        .map_err(picture_alias_cache_error)?
+    {
+        return Ok(false);
+    }
+    let durable = client
+        .persistence_manager
+        .backend()
+        .get_lid_mapping(&hint.lid)
+        .await?;
+    if let Some(durable) = durable.filter(|mapping| mapping.phone_number != phone) {
+        return cache
+            .picture_phone_retired(&durable)
+            .await
+            .map_err(picture_alias_cache_error);
+    }
+    Ok(true)
+}
+
 async fn read_durable_picture_target(
     client: &Client,
     hash: [u8; 3],
@@ -165,7 +192,7 @@ async fn read_durable_picture_target(
         && let Some(mapping) = backend.get_pn_mapping(phone).await?
         && !client
             .lid_pn_cache
-            .picture_phone_retired(&mapping.lid, phone)
+            .picture_phone_retired(&mapping)
             .await
             .map_err(picture_alias_cache_error)?
     {
@@ -251,6 +278,57 @@ mod tests {
                 resolve_durable_picture_target(&client, scope, hash).await,
                 Ok(None)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_picture_alias_does_not_override_the_durable_phone() {
+        use crate::lid_pn_cache::LearningSource;
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use std::sync::atomic::Ordering;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let lid = "111111111111111";
+        let old = "12025550111";
+        let current = "12025550112";
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: current.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .learn_lid_pn_mapping_fast(lid, old, LearningSource::PeerLidMessage, true)
+            .await;
+        assert_eq!(
+            client.lid_pn_cache.get_phone_number(lid).await.as_deref(),
+            Some(old)
+        );
+        let shutdown = client.connection_shutdown_signal();
+        let scope = NotificationScope::new(
+            client.connection_generation.load(Ordering::Acquire),
+            &shutdown,
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                resolve_durable_picture_target(&client, scope, contact_notification_hash(current))
+                    .await,
+                Ok(Some(Jid::lid(lid)))
+            );
+            assert_eq!(
+                resolve_durable_picture_target(&client, scope, contact_notification_hash(old))
+                    .await,
+                Ok(None)
+            );
+            client.lid_pn_cache.evict_reverse_for_tests(lid).await;
         }
     }
 

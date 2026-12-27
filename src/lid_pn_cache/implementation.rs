@@ -18,10 +18,10 @@ use crate::cache_store::TypedCache;
 use wacore::types::{LearningSource, LidPnEntry};
 
 mod contact_hash;
-pub(crate) use contact_hash::PictureHashMatch;
 use contact_hash::{
     ContactHashEntry, DurableMappingFence, PhoneWitnesses, contact_hash_key, pack_contact_hash,
 };
+pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch};
 
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
@@ -971,12 +971,13 @@ impl LidPnCache {
             self.invalidate_persisted(&entry.phone_number, previous_pn.as_deref())
                 .await;
         }
-        if reverse_changed && let Some(previous) = &previous_lid {
-            if self.is_persisted(&previous.phone_number, &entry.lid).await {
-                let phone = &previous.phone_number;
-                let owner = self.pn_to_entry.get(&**phone).await;
-                self.invalidate_persisted(phone, owner.as_deref()).await;
-            }
+        if reverse_changed
+            && let Some(previous) = &previous_lid
+            && self.is_persisted(&previous.phone_number, &entry.lid).await
+        {
+            let phone = &previous.phone_number;
+            let owner = self.pn_to_entry.get(&**phone).await;
+            self.invalidate_persisted(phone, owner.as_deref()).await;
         }
         let aliases = [
             Some(&*entry.lid),
@@ -990,7 +991,6 @@ impl LidPnCache {
             self.identity_continuity
                 .changing(aliases.into_iter().flatten())
         });
-
         let track_startup = record_topology && !self.startup_finished();
         let protected_lid = if write_lid {
             None
@@ -1067,7 +1067,7 @@ impl LidPnCache {
                     self.remember_contact_hash(
                         existing.phone_hash_key(),
                         owner.as_ref().map_or(&existing.lid, |owner| &owner.lid),
-                        Some(&existing.phone_number),
+                        Some((&existing.phone_number, None)),
                     )
                     .await;
                 }

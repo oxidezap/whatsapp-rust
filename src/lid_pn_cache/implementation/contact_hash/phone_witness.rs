@@ -2,7 +2,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-type WitnessMap = Mutex<HashMap<Arc<str>, Weak<PhoneWitness>>>;
+type WitnessMap = Mutex<HashMap<Arc<str>, WitnessEntry>>;
+
+struct WitnessEntry {
+    witness: Weak<PhoneWitness>,
+    correction_at: Option<i64>,
+}
 
 /// A LID's last observed phone, retained only while a hash binding uses it.
 #[derive(Default)]
@@ -27,7 +32,7 @@ impl Drop for PhoneWitness {
             let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
             if entries
                 .get(&self.lid)
-                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+                .is_some_and(|entry| std::ptr::eq(entry.witness.as_ptr(), self))
             {
                 entries.remove(&self.lid);
             }
@@ -36,23 +41,34 @@ impl Drop for PhoneWitness {
 }
 
 impl PhoneWitnesses {
-    pub(super) fn names_different_phone(&self, lid: &str, phone: &str) -> bool {
+    pub(super) fn supersedes(&self, lid: &str, phone: &str, updated_at: i64) -> bool {
         let current = self.0.get().and_then(|index| {
             index
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(lid)
-                .and_then(Weak::upgrade)
+                .filter(|entry| entry.correction_at.is_some_and(|at| at >= updated_at))
+                .and_then(|entry| entry.witness.upgrade())
         });
         current.is_some_and(|entry| entry.is_current() && entry.phone.as_ref() != phone)
     }
 
-    pub(super) fn observe(&self, lid: &Arc<str>, phone: &Arc<str>) -> Option<Arc<PhoneWitness>> {
+    pub(super) fn observe(
+        &self,
+        lid: &Arc<str>,
+        phone: &Arc<str>,
+        correction_at: Option<i64>,
+    ) -> Option<Arc<PhoneWitness>> {
         let index = self.0.get_or_init(Arc::default);
         let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
-        let previous = entries.get(lid).and_then(Weak::upgrade);
+        let previous = entries.get(lid).and_then(|entry| entry.witness.upgrade());
         let witness = match &previous {
-            Some(entry) if entry.phone == *phone => Some(Arc::clone(entry)),
+            Some(entry) if entry.phone == *phone => {
+                if let Some(indexed) = entries.get_mut(lid) {
+                    indexed.correction_at = indexed.correction_at.max(correction_at);
+                }
+                Some(Arc::clone(entry))
+            }
             Some(_) => None,
             None => {
                 let entry = Arc::new(PhoneWitness {
@@ -61,7 +77,13 @@ impl PhoneWitnesses {
                     revoked: AtomicBool::new(false),
                     index: Arc::downgrade(index),
                 });
-                entries.insert(Arc::clone(lid), Arc::downgrade(&entry));
+                entries.insert(
+                    Arc::clone(lid),
+                    WitnessEntry {
+                        witness: Arc::downgrade(&entry),
+                        correction_at,
+                    },
+                );
                 Some(entry)
             }
         };
@@ -76,7 +98,7 @@ impl PhoneWitnesses {
             .get()?
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let entry = entries.get(lid)?.upgrade()?;
+        let entry = entries.get(lid)?.witness.upgrade()?;
         let retired = (entry.phone.as_ref() != phone).then(|| {
             entry.revoked.store(true, Ordering::Release);
             entries.remove(lid);
@@ -90,7 +112,10 @@ impl PhoneWitnesses {
         if let Some(index) = self.0.get() {
             let entries =
                 std::mem::take(&mut *index.lock().unwrap_or_else(|error| error.into_inner()));
-            for entry in entries.into_values().filter_map(|entry| entry.upgrade()) {
+            for entry in entries
+                .into_values()
+                .filter_map(|entry| entry.witness.upgrade())
+            {
                 entry.revoked.store(true, Ordering::Release);
             }
         }
@@ -100,7 +125,7 @@ impl PhoneWitnesses {
         self.0.get().map_or(0, |index| {
             let entries = index.lock().unwrap_or_else(|error| error.into_inner());
             size_of::<WitnessMap>()
-                + entries.capacity() * size_of::<(Arc<str>, Weak<PhoneWitness>)>()
+                + entries.capacity() * size_of::<(Arc<str>, WitnessEntry)>()
                 + entries.len() * size_of::<PhoneWitness>()
         })
     }
@@ -115,7 +140,7 @@ mod tests {
         let index = PhoneWitnesses::default();
         let lid = Arc::from("111111111111111");
         let phone = Arc::from("12025550111");
-        let witness = index.observe(&lid, &phone).unwrap();
+        let witness = index.observe(&lid, &phone, None).unwrap();
         assert_eq!(index.0.get().unwrap().lock().unwrap().len(), 1);
         drop(witness);
         assert!(index.0.get().unwrap().lock().unwrap().is_empty());
