@@ -1352,6 +1352,7 @@ struct DeviceListIdentityContext<'a> {
 struct DeviceListPlanEvidence<'a> {
     proofs: Option<&'a [Option<VerifiedDeviceListEnvelope>]>,
     stale_priors: Option<&'a [Option<(Jid, wacore::store::traits::DeviceListRecord)>]>,
+    cleanup_sender: Option<CleanupSenderOrigin>,
 }
 
 #[derive(Default)]
@@ -1656,7 +1657,33 @@ impl FinalAccountType {
     }
 }
 
+struct CleanupSenderOrigin {
+    device: std::sync::Arc<crate::store::Device>,
+    revision: u64,
+}
+
+impl CleanupSenderOrigin {
+    fn capture(client: &Client) -> Self {
+        let (device, revision) = client
+            .persistence_manager
+            .get_device_snapshot_and_group_sender_revision();
+        Self { device, revision }
+    }
+
+    fn revision_for(&self, user: &Jid) -> Option<u64> {
+        self.device
+            .pn
+            .iter()
+            .chain(&self.device.lid)
+            .any(|own| {
+                own.user == user.user && own.server.user_server() == user.server.user_server()
+            })
+            .then_some(self.revision)
+    }
+}
+
 struct DeviceListPlan<'a> {
+    cleanup_sender: CleanupSenderOrigin,
     fetched_devices: Vec<Jid>,
     device_records: Vec<wacore::store::traits::DeviceListRecord>,
     account_type_updates: Vec<wacore::store::traits::DeviceAccountTypeUpdate>,
@@ -4394,6 +4421,7 @@ impl Client {
             {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
+            let cleanup_sender = CleanupSenderOrigin::capture(self);
             let recovered_identity = identities.recovered;
             let group_sender = identities
                 .refresh_scope
@@ -4703,6 +4731,7 @@ impl Client {
                 DeviceListPlanEvidence {
                     proofs: proofs.as_deref(),
                     stale_priors: stale_priors.as_deref(),
+                    cleanup_sender: Some(cleanup_sender),
                 },
             ))
             .await?;
@@ -6707,7 +6736,9 @@ impl Client {
         let DeviceListPlanEvidence {
             proofs,
             stale_priors,
+            cleanup_sender,
         } = evidence;
+        let cleanup_sender = cleanup_sender.unwrap_or_else(|| CleanupSenderOrigin::capture(self));
         let recovered_identity = context.recovered;
         let mut fetched_devices = Vec::new();
         if !mode.is_group() {
@@ -7785,6 +7816,7 @@ impl Client {
         }
 
         Ok(DeviceListPlan {
+            cleanup_sender,
             fetched_devices,
             device_records,
             planned_users,
@@ -7799,11 +7831,19 @@ impl Client {
         &self,
         reset: &PendingIdentityReset<'_>,
         maintenance: &SignalMaintenance<'_>,
+        scope: Option<&DeviceRefreshScope>,
+        sender_revision: Option<u64>,
+        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
     ) -> Result<(), DeviceSyncError> {
+        let lookup = self.resolve_lookup_keys_for_jid(reset.user).await;
+        let revision = self
+            .cleanup_execution_revision(&lookup, sender_revision)
+            .ok_or(DeviceSyncErrorKind::StaleDeviceResponse)?;
         for device in &reset.previous.devices {
+            self.ensure_device_cleanup_scope(scope, Some(revision))?;
             if device.device_id() != 0
                 && let Err(e) = self
-                    .delete_sender_key_rows_for_device(&reset.user.user, device.device_id())
+                    .delete_sender_key_rows_for_lookup(&lookup, device.device_id())
                     .await
             {
                 self.sender_key_device_cache
@@ -7812,9 +7852,15 @@ impl Client {
                 return Err(e.into());
             }
         }
+        self.ensure_device_cleanup_scope(scope, Some(revision))?;
         maintenance
-            .clear_device_record(&reset.user.user, &reset.previous)
+            .clear_device_record_for_lookup(&reset.user.user, &lookup, &reset.previous)
             .await?;
+        if reset.invalidate_registry {
+            self.ensure_device_cleanup_scope(scope, Some(revision))?;
+            self.try_invalidate_device_cache_for_lookup_guarded(&reset.user.user, &lookup, guard)
+                .await?;
+        }
         Ok(())
     }
 
@@ -7828,6 +7874,7 @@ impl Client {
         maintenance: Option<&SignalMaintenance<'_>>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         let DeviceListPlan {
+            cleanup_sender,
             fetched_devices,
             device_records,
             planned_users,
@@ -7883,12 +7930,15 @@ impl Client {
             .iter()
             .filter(|reset| reset.retire_before_publish)
         {
-            self.retire_device_reset(reset, maintenance.ok_or(DeviceListMaintenanceRequired)?)
-                .await?;
-            if reset.invalidate_registry {
-                self.try_invalidate_device_cache_guarded(&reset.user.user, guard)
-                    .await?;
-            }
+            let sender_revision = cleanup_sender.revision_for(reset.user);
+            self.retire_device_reset(
+                reset,
+                maintenance.ok_or(DeviceListMaintenanceRequired)?,
+                context.refresh_scope,
+                sender_revision,
+                guard,
+            )
+            .await?;
         }
         pending_identity_resets.retain(|reset| !reset.retire_before_publish);
 
@@ -7978,6 +8028,7 @@ impl Client {
             pending_removals,
             pending_identity_resets,
             committed_users.as_ref(),
+            &cleanup_sender,
         );
         let cleanup_result = self
             .run_device_list_cleanup(&mut cleanup, maintenance, guard, context.refresh_scope)
@@ -8319,6 +8370,7 @@ impl Client {
         pending_removals: Vec<(Option<usize>, &Jid, u16, Option<u32>)>,
         pending_identity_resets: Vec<PendingIdentityReset<'_>>,
         committed_users: Option<&std::collections::HashSet<Jid>>,
+        cleanup_sender: &CleanupSenderOrigin,
     ) -> (
         Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
         Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
@@ -8336,7 +8388,9 @@ impl Client {
             entries: &'a mut Vec<RetainedDeviceCleanup>,
             index: &mut std::collections::HashMap<Jid, usize>,
             user: &Jid,
+            cleanup_sender: &CleanupSenderOrigin,
         ) -> &'a mut RetainedDeviceCleanup {
+            let sender_revision = cleanup_sender.revision_for(user);
             let user = user.to_non_ad();
             match index.get(&user) {
                 Some(&position) => &mut entries[position],
@@ -8347,6 +8401,7 @@ impl Client {
                         removals: Vec::new(),
                         reset: None,
                         pending_registry_invalidation: None,
+                        sender_revision,
                         in_flight: false,
                     });
                     entries.last_mut().expect("entry just pushed")
@@ -8361,7 +8416,7 @@ impl Client {
             } else {
                 (&mut run_now, &mut run_index)
             };
-            entry_for(entries, index, user)
+            entry_for(entries, index, user, cleanup_sender)
                 .removals
                 .push((device_id, key_index));
         }
@@ -8373,11 +8428,12 @@ impl Client {
             } else {
                 (&mut run_now, &mut run_index)
             };
-            entry_for(entries, index, reset.user).reset = Some(RetainedIdentityReset {
-                previous: reset.previous,
-                replacement: reset.replacement,
-                invalidate_registry: reset.invalidate_registry,
-            });
+            entry_for(entries, index, reset.user, cleanup_sender).reset =
+                Some(RetainedIdentityReset {
+                    previous: reset.previous,
+                    replacement: reset.replacement,
+                    invalidate_registry: reset.invalidate_registry,
+                });
         }
         (run_now, retain_later)
     }
@@ -8490,6 +8546,48 @@ impl Client {
         }
     }
 
+    fn cleanup_sender_is_current(&self, revision: Option<u64>) -> bool {
+        revision.is_none_or(|revision| self.persistence_manager.group_sender_revision() == revision)
+    }
+
+    fn cleanup_execution_revision(
+        &self,
+        lookup: &UserLookupKeys,
+        origin: Option<u64>,
+    ) -> Option<u64> {
+        let (device, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_group_sender_revision();
+        match origin {
+            Some(origin) => (origin == revision).then_some(revision),
+            None => {
+                // An unbound lookup can cover several Signal namespaces.
+                // If it now intersects our pairing, its old peer ownership
+                // cannot authorize deleting current sender state.
+                let touches_sender = lookup.all_keys().any(|key| {
+                    device
+                        .pn
+                        .iter()
+                        .chain(&device.lid)
+                        .any(|own| own.user.as_str() == key)
+                });
+                (!touches_sender).then_some(revision)
+            }
+        }
+    }
+
+    fn ensure_device_cleanup_scope(
+        &self,
+        scope: Option<&DeviceRefreshScope>,
+        sender_revision: Option<u64>,
+    ) -> Result<(), DeviceSyncError> {
+        self.ensure_refresh_scope(scope)?;
+        if !self.cleanup_sender_is_current(sender_revision) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        Ok(())
+    }
+
     /// Run one retained cleanup entry to completion or to its first
     /// failing step.
     ///
@@ -8509,6 +8607,18 @@ impl Client {
         guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
         scope: Option<&DeviceRefreshScope>,
     ) -> Result<(), DeviceSyncError> {
+        self.ensure_refresh_scope(scope)?;
+        let retire = |entry: &mut crate::pending_device_sync::RetainedDeviceCleanup| {
+            entry.removals.clear();
+            entry.reset = None;
+            entry.pending_registry_invalidation = None;
+        };
+        if entry.in_flight && !self.cleanup_sender_is_current(entry.sender_revision) {
+            // A replacement can reuse the phone and device ID from this debt.
+            retire(entry);
+            return Ok(());
+        }
+        self.ensure_device_cleanup_scope(scope, entry.sender_revision)?;
         // Take the cleanup address and its durable evidence together.
         // Every operation below uses those same aliases, even if the
         // published pairing changes while a storage write is in flight.
@@ -8517,6 +8627,15 @@ impl Client {
             Some(scope) => self.wait_in_refresh_scope(scope, read).await??,
             None => read.await?,
         };
+        let Some(revision) = self.cleanup_execution_revision(&lookup, entry.sender_revision) else {
+            self.ensure_refresh_scope(scope)?;
+            if entry.in_flight {
+                retire(entry);
+                return Ok(());
+            }
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        };
+        self.ensure_device_cleanup_scope(scope, Some(revision))?;
         if let Some(current) = &current {
             entry.removals.retain(|(device_id, key_index)| {
                 !current.devices.iter().any(|device| {
@@ -8559,13 +8678,13 @@ impl Client {
         }
         while let Some(&(device_id, _)) = entry.removals.first() {
             let outcome = async {
-                self.ensure_refresh_scope(scope)?;
+                self.ensure_device_cleanup_scope(scope, Some(revision))?;
                 if device_id != 0 {
                     let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
                     self.delete_sessions_for_lookup_unflushed(&lookup, &[device_id])
                         .await;
                     maintenance.flush().await?;
-                    self.ensure_refresh_scope(scope)?;
+                    self.ensure_device_cleanup_scope(scope, Some(revision))?;
                 }
                 self.delete_sender_key_rows_for_lookup(&lookup, device_id)
                     .await
@@ -8587,7 +8706,7 @@ impl Client {
             let outcome = async {
                 let reset = entry.reset.as_ref().expect("reset checked present");
                 for device in &reset.previous.devices {
-                    self.ensure_refresh_scope(scope)?;
+                    self.ensure_device_cleanup_scope(scope, Some(revision))?;
                     if device.device_id() != 0
                         && let Err(e) = self
                             .delete_sender_key_rows_for_lookup(&lookup, device.device_id())
@@ -8599,7 +8718,7 @@ impl Client {
                         return Err(DeviceSyncError::from(e));
                     }
                 }
-                self.ensure_refresh_scope(scope)?;
+                self.ensure_device_cleanup_scope(scope, Some(revision))?;
                 maintenance
                     .ok_or(DeviceListMaintenanceRequired)?
                     .clear_device_record_for_lookup(&entry.user.user, &lookup, &reset.previous)
@@ -8619,7 +8738,7 @@ impl Client {
             }
         }
         if entry.pending_registry_invalidation.is_some() {
-            self.ensure_refresh_scope(scope)?;
+            self.ensure_device_cleanup_scope(scope, Some(revision))?;
             self.try_invalidate_device_cache_for_lookup_guarded(&entry.user.user, &lookup, guard)
                 .await
                 .map_err(DeviceSyncError::from)?;
@@ -8658,7 +8777,7 @@ impl Client {
             return Ok((lookup, current));
         }
 
-        let lookup = self.resolve_lookup_keys(&user.user).await;
+        let lookup = self.resolve_lookup_keys_for_jid(user).await;
         let mut current = None;
         if recheck {
             let backend = self.persistence_manager.backend_ref();
@@ -19302,6 +19421,7 @@ mod tests {
                 removals: vec![(7, Some(7))],
                 reset: None,
                 pending_registry_invalidation: None,
+                sender_revision: None,
                 in_flight: false,
             }],
             account.as_ref(),
@@ -19381,6 +19501,7 @@ mod tests {
             removals: vec![(7, Some(7))],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         };
         assert!(client.pending_device_sync.retain_cleanup(
@@ -19450,6 +19571,7 @@ mod tests {
                 invalidate_registry: true,
             }),
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         }
     }
@@ -19617,6 +19739,7 @@ mod tests {
             removals: vec![(7, Some(7))],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         };
         let seed_divergent = |user: &Jid| {

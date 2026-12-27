@@ -51,6 +51,7 @@ async fn omitted_sender_refresh_does_not_ack_retained_cleanup() {
             removals: vec![(7, Some(1))],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.group_sender_revision()),
             in_flight: false,
         }],
         scope.account.as_ref(),
@@ -109,6 +110,7 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
             removals: vec![(7, None)],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.group_sender_revision()),
             in_flight: false,
         }],
         account.as_ref(),
@@ -185,6 +187,7 @@ async fn paired_status_refresh_drains_requested_alias_cleanup_after_sender_repla
         removals: vec![(7, None)],
         reset: None,
         pending_registry_invalidation: None,
+        sender_revision: None,
         in_flight: false,
     };
     assert!(client.pending_device_sync.retain_cleanup(
@@ -291,6 +294,7 @@ async fn paired_status_refresh_ignores_cleanup_for_the_previous_sender_alias() {
             removals: vec![(7, None)],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         }],
         account.as_ref(),
@@ -405,6 +409,7 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
             removals: vec![(7, None)],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         }],
         account.as_ref(),
@@ -483,6 +488,129 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
 }
 
 #[tokio::test]
+async fn paired_sender_cleanup_debt_cannot_retire_the_replacement_companion() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::types::jid::JidExt as _;
+
+    for paired_drain in [false, true] {
+        let (client, transport) = create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let phone = Jid::pn("15550103231");
+        let old_lid = Jid::lid("100000000000231");
+        let new_lid = Jid::lid("100000000000232");
+        for command in [
+            DeviceCommand::SetId(Some(phone.clone())),
+            DeviceCommand::SetLid(Some(old_lid)),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        let old_sender = CleanupSenderOrigin::capture(&client);
+        let (debt, deferred) = Client::retained_cleanup(
+            vec![(None, &phone, 7, Some(1)), (None, &new_lid, 7, Some(0))],
+            Vec::new(),
+            None,
+            &old_sender,
+        );
+        assert!(deferred.is_empty());
+        assert_eq!(debt[0].sender_revision, Some(old_sender.revision));
+        assert_eq!(debt[1].sender_revision, None);
+        let (account, revision) = client.device_sync_account_and_revision();
+        assert!(client.pending_device_sync.retain_cleanup(
+            debt,
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+            .await;
+        assert_eq!(
+            client.device_sync_account_and_revision(),
+            (account.clone(), revision)
+        );
+        let current_sender = CleanupSenderOrigin::capture(&client);
+        let (current_debt, _) = Client::retained_cleanup(
+            vec![(None, &phone, 8, Some(3))],
+            Vec::new(),
+            None,
+            &current_sender,
+        );
+        assert!(client.pending_device_sync.retain_cleanup(
+            current_debt,
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: new_lid.user.as_str().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(2))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        let companion = new_lid.with_device(7);
+        crate::test_utils::seed_peer_session(&client, &companion).await;
+        let group = "120363000000000235@g.us";
+        let marked = companion.to_string();
+        let phone_mark = phone.with_device(7).to_string();
+        let removed_mark = new_lid.with_device(8).to_string();
+        backend
+            .set_sender_key_status(
+                group,
+                &[(&marked, true), (&phone_mark, true), (&removed_mark, true)],
+            )
+            .await
+            .unwrap();
+
+        let epoch = client.pending_device_sync.bound_epoch(&phone, revision);
+        let scope = if paired_drain {
+            client
+                .capture_paired_sender_scope(&new_lid, &phone, revision)
+                .unwrap()
+        } else {
+            client
+                .capture_device_refresh_scope(
+                    &account,
+                    epoch,
+                    revision,
+                    client
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+                .unwrap()
+        };
+        let users = [phone].into_iter().collect();
+        assert!(matches!(
+            client.drain_refresh_cleanup(users, &scope).await.unwrap(),
+            RefreshCleanup::Complete
+        ));
+        assert!(!client.pending_device_sync.has_bound_cleanup(
+            account.as_ref(),
+            Some(epoch),
+            revision
+        ));
+        let marks = backend.get_sender_key_devices(group).await.unwrap();
+        assert_eq!(marks.len(), 2);
+        assert!(marks.contains(&(marked, true)));
+        assert!(marks.contains(&(phone_mark, true)));
+        assert!(
+            client
+                .signal_cache
+                .has_session(&companion.to_protocol_address(), backend.as_ref())
+                .await
+                .unwrap()
+        );
+        assert_eq!(transport.sent_count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn paired_status_cleanup_cancels_a_retired_sender_roster_read() {
     assert_paired_cleanup_keeps_replacement_marks("get_devices_batch", false).await;
 }
@@ -546,6 +674,7 @@ async fn assert_paired_cleanup_keeps_replacement_marks(method: &'static str, rel
             removals: vec![(7, None)],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.group_sender_revision()),
             in_flight: false,
         }],
         account.as_ref(),

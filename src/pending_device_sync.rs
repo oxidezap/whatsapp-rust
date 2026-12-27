@@ -55,6 +55,7 @@ pub(crate) struct RetainedDeviceCleanup {
     /// roster the invalidation was planned against from a successor
     /// roster that landed since.
     pub(crate) pending_registry_invalidation: Option<RetainedIdentityReset>,
+    pub(crate) sender_revision: Option<u64>,
     /// A drain currently owns this entry. It stays visible while in
     /// flight so a concurrent refresh cannot mistake cleanup in
     /// progress for cleanup completed; only the drain's settle
@@ -103,7 +104,7 @@ struct PendingQueueState {
     /// the queue on rebind and terminal clearing: the state it would
     /// delete belongs to the old account's store.
     cleanup: Vec<RetainedDeviceCleanup>,
-    /// First position of each cleanup user in `cleanup`. The vec
+    /// First position of each cleanup user and sender revision in `cleanup`. The vec
     /// keeps stored order for drains; this index turns the per-entry
     /// merge lookups in retain/settle from scans of the whole vec
     /// into one hash lookup each, so repeated failures over a large
@@ -112,7 +113,7 @@ struct PendingQueueState {
     /// still push a second entry for a user whose first entry is in
     /// flight under another drain; the index keeps pointing at the
     /// first entry, and merges scan past it only in that case.
-    cleanup_index: HashMap<Jid, usize>,
+    cleanup_index: HashMap<(Jid, Option<u64>), usize>,
 }
 
 /// Push the removals `kept` does not have yet, in incoming order.
@@ -442,7 +443,7 @@ impl PendingDeviceSync {
     /// the cleanup before it may retire the user. A producer whose
     /// account moved is rejected like [`Self::add_offline`]: its
     /// cleanup belongs to the old account's store. Entries for a user
-    /// merge, so repeated failures keep one record per user.
+    /// merge within the same sender revision so different pairings never share debt.
     #[inline(never)]
     pub(crate) fn retain_cleanup(
         &self,
@@ -465,33 +466,41 @@ impl PendingDeviceSync {
         let state = guard.get_or_insert_with(Box::default);
         Self::bind(state, current.as_ref(), current_revision);
         for entry in entries {
-            state.offline.insert(entry.user.clone());
-            match state.cleanup_index.get(&entry.user).copied() {
-                Some(position) => {
-                    let kept = &mut state.cleanup[position];
-                    debug_assert_eq!(kept.user, entry.user, "cleanup index desync");
-                    Self::merge_cleanup_entry(kept, entry);
-                }
-                None => {
-                    state
-                        .cleanup_index
-                        .insert(entry.user.clone(), state.cleanup.len());
-                    state.cleanup.push(entry);
-                }
-            }
+            Self::insert_cleanup(state, entry);
         }
         true
     }
 
-    /// Rebuild `cleanup_index` from `cleanup` after removals shifted
-    /// positions. First position per user wins, matching the merge
-    /// scan this index replaces.
+    fn insert_cleanup(state: &mut PendingQueueState, entry: RetainedDeviceCleanup) {
+        state.offline.insert(entry.user.clone());
+        let key = (entry.user.clone(), entry.sender_revision);
+        let target = match state.cleanup_index.get(&key).copied() {
+            Some(position) if !state.cleanup[position].in_flight => Some(position),
+            Some(_) => state.cleanup.iter().position(|kept| {
+                kept.user == entry.user
+                    && kept.sender_revision == entry.sender_revision
+                    && !kept.in_flight
+            }),
+            None => None,
+        };
+        if let Some(position) = target {
+            Self::merge_cleanup_entry(&mut state.cleanup[position], entry);
+        } else {
+            state
+                .cleanup_index
+                .entry(key)
+                .or_insert(state.cleanup.len());
+            state.cleanup.push(entry);
+        }
+    }
+
+    /// Rebuild the first positions after a drain removes entries.
     fn rebuild_cleanup_index(state: &mut PendingQueueState) {
         state.cleanup_index.clear();
         for (position, entry) in state.cleanup.iter().enumerate() {
             state
                 .cleanup_index
-                .entry(entry.user.clone())
+                .entry((entry.user.clone(), entry.sender_revision))
                 .or_insert(position);
         }
     }
@@ -650,34 +659,7 @@ impl PendingDeviceSync {
         }
         for mut entry in remaining {
             entry.in_flight = false;
-            state.offline.insert(entry.user.clone());
-            // The merge target is the first entry for the user that
-            // is not in flight. The index points at the first entry
-            // overall; only when that entry is in flight under
-            // another drain does the scan for a later duplicate run.
-            let target = match state.cleanup_index.get(&entry.user).copied() {
-                Some(position) if !state.cleanup[position].in_flight => Some(position),
-                Some(_) => state
-                    .cleanup
-                    .iter()
-                    .position(|kept| kept.user == entry.user && !kept.in_flight),
-                None => None,
-            };
-            match target {
-                Some(position) => {
-                    let kept = &mut state.cleanup[position];
-                    debug_assert_eq!(kept.user, entry.user, "cleanup index desync");
-                    Self::merge_cleanup_entry(kept, entry);
-                }
-                None => {
-                    let position = state.cleanup.len();
-                    state
-                        .cleanup_index
-                        .entry(entry.user.clone())
-                        .or_insert(position);
-                    state.cleanup.push(entry);
-                }
-            }
+            Self::insert_cleanup(state, entry);
         }
     }
 
@@ -1092,6 +1074,7 @@ mod tests {
             removals,
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         };
         assert!(
@@ -1207,6 +1190,7 @@ mod tests {
                 removals: vec![(n as u16, None)],
                 reset: None,
                 pending_registry_invalidation: None,
+                sender_revision: None,
                 in_flight: false,
             })
             .collect();
@@ -1264,6 +1248,7 @@ mod tests {
             removals: vec![(device, None)],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         };
         assert!(pending.retain_cleanup(
