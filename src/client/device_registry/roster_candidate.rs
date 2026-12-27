@@ -25,12 +25,13 @@ impl<'a> LidGroupAudience<'a> {
                         .is_lid_family()
                         .then_some(member.user.as_str())
                 });
-                let duplicate = if let Some(lid) = named_lid {
-                    audience.lids.insert(lid, false).is_some()
-                } else {
-                    // Unpinned phones remain subject to addressing-mode filtering.
-                    member.server.is_pn_family()
-                        && !audience.unpinned_phones.insert(member.user.as_str())
+                let duplicate = match named_lid {
+                    Some(lid) => audience.lids.insert(lid, false).is_some(),
+                    None => {
+                        // Unpinned phones remain subject to addressing-mode filtering.
+                        member.server.is_pn_family()
+                            && !audience.unpinned_phones.insert(member.user.as_str())
+                    }
                 };
                 if duplicate {
                     continue;

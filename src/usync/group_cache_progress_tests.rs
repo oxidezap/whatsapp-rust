@@ -368,7 +368,10 @@ async fn assert_group_sender_phone_query(
         | SenderRosterReply::EqualBound => 8,
         SenderRosterReply::StorageFailure => {
             let error = result.expect_err("missing sender roster cannot mask a storage failure");
-            assert!(error.to_string().contains("get_devices_batch"));
+            assert!(matches!(
+                error.kind(),
+                DeviceSyncErrorKind::Store(wacore::store::error::StoreError::Io(_))
+            ));
             return;
         }
         SenderRosterReply::Omitted => 7,

@@ -491,3 +491,38 @@ async fn paired_registry_reads_release_the_guard_on_disconnect() {
         );
     }
 }
+
+#[tokio::test]
+async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
+    use crate::store::commands::DeviceCommand;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    backend.fail_before_method = Some(("update_device_list", failing.clone()));
+    let (client, _) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103196");
+    let lid = Jid::lid("100000000000196");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    setup_device_record(&client, &lid.user, &[0, 8]).await;
+
+    failing.store(true, Ordering::Release);
+    assert!(!client.patch_device_remove(&lid.user, 8).await);
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.devices.iter().any(|device| device.device_id() == 8));
+    let visible = client.get_devices_from_registry(&phone).await.unwrap();
+    assert_eq!(device_ids_of(&visible, &phone.user), [0]);
+}

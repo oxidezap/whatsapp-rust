@@ -2834,7 +2834,7 @@ impl Client {
                 jids.iter().any(|jid| jid.is_same_chat_as(lid))
                     && !jids.iter().any(|jid| jid.is_same_chat_as(phone))
             })
-            .map(|(lid, phone)| self.capture_group_sender_scope(lid, phone, account_revision))
+            .map(|(lid, phone)| self.capture_paired_sender_scope(lid, phone, account_revision))
             .transpose()?;
         let sender_scope = sender_scope.as_ref();
         let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
@@ -2928,7 +2928,32 @@ impl Client {
         Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
     }
 
-    fn capture_group_sender_scope(
+    pub(crate) async fn fetch_status_devices_for_paired_sender(
+        &self,
+        lid: &Jid,
+        phone: &Jid,
+        users: Vec<Jid>,
+        freshness: crate::cache::Freshness,
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
+        let (_, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let scope = self.capture_paired_sender_scope(lid, phone, revision)?;
+        if !scope.is_live(self) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        let mut users: Vec<_> = users.into_iter().map(Jid::into_non_ad).collect();
+        wacore::types::jid::sort_dedup_by_user(&mut users);
+        let devices = self
+            .fetch_user_devices_with_freshness(users.into(), freshness, None, Some(&scope))
+            .await?;
+        if !scope.is_live(self) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        Ok(devices)
+    }
+
+    fn capture_paired_sender_scope(
         &self,
         lid: &Jid,
         phone: &Jid,
@@ -6513,9 +6538,13 @@ impl Client {
             Jid,
             wacore::store::traits::DeviceListRecord,
         )> = Vec::new();
-        let group_sender = context
-            .refresh_scope
-            .and_then(|scope| scope.group_sender.as_deref());
+        let group_sender = if mode.is_group() {
+            context
+                .refresh_scope
+                .and_then(|scope| scope.group_sender.as_deref())
+        } else {
+            None
+        };
         let track_subjects = response.device_lists.len() > 1 || group_sender.is_some();
         let mut accepted_subjects = Vec::new();
         let mut accepted_stored_types: Vec<Option<waproto::whatsapp::ADVEncryptionType>> =

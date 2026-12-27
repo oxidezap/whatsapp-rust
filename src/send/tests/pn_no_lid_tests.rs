@@ -497,6 +497,15 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
 
 #[tokio::test]
 async fn cold_status_sender_roster_queries_the_paired_phone() {
+    assert_status_sender_phone_query(false).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_cannot_publish_after_repairing() {
+    assert_status_sender_phone_query(true).await;
+}
+
+async fn assert_status_sender_phone_query(repair: bool) {
     let (client, transport) = crate::test_utils::create_iq_test_client().await;
     crate::test_utils::authenticate_iq_test_client(&client);
     let phone = Jid::pn(OWN_PN);
@@ -525,12 +534,31 @@ async fn cold_status_sender_roster_queries_the_paired_phone() {
         .collect();
     assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let new_lid = Jid::lid("100000000000197");
+    if repair {
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+            .await;
+    }
     crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&phone, Some(2))).await;
-    let devices = tokio::time::timeout(std::time::Duration::from_secs(5), result)
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), result)
         .await
         .expect("the PN query resolves the sender's status roster")
-        .unwrap()
         .unwrap();
+    if repair {
+        assert!(result.is_err());
+        for address in [&phone, &lid, &new_lid] {
+            assert!(
+                client
+                    .get_native_devices_from_registry(address)
+                    .await
+                    .is_none()
+            );
+        }
+        return;
+    }
+    let devices = result.unwrap();
     assert!(devices.contains(&lid.with_device(2)));
     assert!(devices.iter().all(|device| device.is_same_chat_as(&lid)));
 }

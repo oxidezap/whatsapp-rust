@@ -1107,16 +1107,20 @@ impl Client {
         };
         let stored = durable.as_deref().unwrap_or_default();
         let ordered = keys.into_iter().flat_map(|key| {
-            // A same-key tie belongs to the durable row. A cached row
-            // can still win with a strictly newer ordering bound.
-            stored
-                .iter()
-                .chain(cached.iter().map(Arc::as_ref))
-                .filter(move |record| {
-                    record.user.as_ref() == key
-                        && (matches!(read_kind, PairedRosterRead::AllRecords)
-                            || !record.devices.is_empty())
-                })
+            let durable = stored.iter().find(|row| row.user.as_ref() == key);
+            let cached = cached.iter().find(|row| row.user.as_ref() == key);
+            // A same-key tie belongs to storage unless the visible row
+            // is a local publication whose durable write has not settled.
+            let rows = if cached
+                .is_some_and(|row| self.device_topology.paired_roster_write_pending(row))
+            {
+                [cached.map(Arc::as_ref), durable]
+            } else {
+                [durable, cached.map(Arc::as_ref)]
+            };
+            rows.into_iter().flatten().filter(move |record| {
+                matches!(read_kind, PairedRosterRead::AllRecords) || !record.devices.is_empty()
+            })
         });
         let roster = newest_paired_roster(ordered).cloned();
         (roster, durable.map(|_| ()))
@@ -1657,18 +1661,28 @@ impl Client {
             .await?;
         // Preserve cache-first publication while surfacing a failed cache
         // write for durable reconciliation.
+        let cached = Arc::new(record.clone());
+        let paired_write = (!self.device_registry_cache.is_custom()
+            && self.registry_lookup_is_paired(&resolved.lookup))
+        .then(|| Arc::downgrade(&cached));
         let cache_result = self
             .device_registry_cache
             .try_insert(
                 guard,
                 Arc::clone(&resolved.canonical_key),
-                Arc::new(record.clone()),
+                cached,
                 resolved
                     .lookup
                     .all_keys()
                     .chain(std::iter::once(&*resolved.original_user)),
             )
             .await;
+        if cache_result.is_ok()
+            && let Some(roster) = &paired_write
+        {
+            self.device_topology
+                .mark_paired_roster_write(guard, roster.clone());
+        }
         let write_result = self
             .persist_guarded_write_backend(
                 record,
@@ -1678,6 +1692,13 @@ impl Client {
                 cache_result.is_ok(),
             )
             .await;
+        if cache_result.is_ok()
+            && write_result.is_ok()
+            && let Some(roster) = &paired_write
+        {
+            self.device_topology
+                .confirm_paired_roster_write(guard, roster);
+        }
         if let Err(cache_error) = cache_result {
             let evicted = self
                 .evict_lookup_aliases(&resolved.lookup, &resolved.original_user, false)

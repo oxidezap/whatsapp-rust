@@ -3014,7 +3014,13 @@ impl Client {
             Some(devices) => devices,
             None => {
                 require_sender_pair().await?;
-                self.get_user_devices_owned(vec![phone.to_non_ad()]).await?
+                self.fetch_status_devices_for_paired_sender(
+                    lid,
+                    phone,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await?
             }
         };
         require_sender_pair().await?;
@@ -3046,11 +3052,11 @@ impl Client {
         };
 
         let is_lid_mode = group_info.addressing_mode == AddressingMode::Lid;
-        let own_phone = if is_lid_mode && freshness == crate::cache::Freshness::CachePreferred {
-            group_info.phone_jid_for_lid_user(&own_sending_jid.user)
-        } else {
-            None
-        };
+        let bound_phone = is_lid_mode
+            .then(|| group_info.phone_jid_for_lid_user(&own_sending_jid.user))
+            .flatten();
+        let own_phone =
+            bound_phone.filter(|_| freshness == crate::cache::Freshness::CachePreferred);
         let jids_to_resolve: Vec<Jid> = group_info
             .participants
             .iter()
@@ -3070,7 +3076,18 @@ impl Client {
             crate::cache::Freshness::CachePreferred => {
                 self.get_user_devices_owned(jids_to_resolve).await
             }
-            crate::cache::Freshness::Refresh => self.refresh_user_devices(jids_to_resolve).await,
+            crate::cache::Freshness::Refresh => match bound_phone {
+                Some(phone) => {
+                    self.fetch_status_devices_for_paired_sender(
+                        own_sending_jid,
+                        phone,
+                        jids_to_resolve,
+                        freshness,
+                    )
+                    .await
+                }
+                None => self.refresh_user_devices(jids_to_resolve).await,
+            },
         };
         match resolved {
             Ok(mut devices) => {

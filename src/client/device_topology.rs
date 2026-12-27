@@ -86,16 +86,14 @@ struct TopologyLog {
     /// under this log's mutex. The allocation retires when the last
     /// queued operation drops its lease.
     registry: Weak<async_lock::Mutex<()>>,
-    /// Lazily created pending sender-key cold-cleanup registry. The
-    /// state exists only after a rollback cold write has failed once
-    /// on this client, so idle clients allocate nothing for it. It
-    /// lives here rather than inline in `SenderKeyDeviceCache`
-    /// because this struct is already behind an `Arc` in the client,
-    /// while the cache type's inline size is pinned. The slot is paid
-    /// for by admitting the registry weak handle under the log mutex
-    /// instead of a second mutex, so the topology keeps its
-    /// pre-pending size.
-    sender_key_pending: Option<Arc<crate::sender_key_device_cache::PendingColdState>>,
+    /// Allocated only while either cache needs to retain publication evidence.
+    pending: Option<Box<PendingTopology>>,
+}
+
+#[derive(Default)]
+struct PendingTopology {
+    sender_keys: Option<Arc<crate::sender_key_device_cache::PendingColdState>>,
+    paired_roster: Option<Weak<wacore::store::traits::DeviceListRecord>>,
 }
 
 impl TopologyLog {
@@ -176,7 +174,7 @@ impl DeviceTopology {
                 fingerprints: 0,
                 floor: 0,
                 registry: Weak::new(),
-                sender_key_pending: None,
+                pending: None,
             }),
         })
     }
@@ -195,15 +193,18 @@ impl DeviceTopology {
         self.log
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .sender_key_pending
-            .clone()
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.sender_keys.clone())
     }
 
     fn sender_key_pending_or_init(&self) -> Arc<crate::sender_key_device_cache::PendingColdState> {
         self.log
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .sender_key_pending
+            .pending
+            .get_or_insert_with(Box::default)
+            .sender_keys
             .get_or_insert_with(
                 || Arc::new(crate::sender_key_device_cache::PendingColdState::new()),
             )
@@ -297,6 +298,62 @@ impl DeviceTopology {
     pub(crate) fn sender_key_pending_bytes(&self) -> u64 {
         self.sender_key_pending_arc()
             .map_or(0, |state| state.retained_bytes())
+    }
+
+    pub(crate) fn mark_paired_roster_write(
+        &self,
+        _guard: &DeviceRegistryMutationGuard<'_>,
+        roster: Weak<wacore::store::traits::DeviceListRecord>,
+    ) {
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        log.pending.get_or_insert_with(Box::default).paired_roster = Some(roster);
+    }
+
+    pub(crate) fn confirm_paired_roster_write(
+        &self,
+        _guard: &DeviceRegistryMutationGuard<'_>,
+        roster: &Weak<wacore::store::traits::DeviceListRecord>,
+    ) {
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pending) = &mut log.pending
+            && pending
+                .paired_roster
+                .as_ref()
+                .is_some_and(|entry| Weak::ptr_eq(entry, roster))
+        {
+            pending.paired_roster = None;
+            if pending.sender_keys.is_none() {
+                log.pending = None;
+            }
+        }
+    }
+
+    pub(crate) fn paired_roster_write_pending(
+        &self,
+        roster: &Arc<wacore::store::traits::DeviceListRecord>,
+    ) -> bool {
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.paired_roster.as_ref())
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(roster)))
+    }
+
+    fn pending_topology_bytes(&self) -> u64 {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pending) = &log.pending else {
+            return 0;
+        };
+        let expired_roster = pending
+            .paired_roster
+            .as_ref()
+            .is_some_and(|entry| entry.strong_count() == 0);
+        (size_of::<PendingTopology>()
+            + usize::from(expired_roster)
+                * (size_of::<wacore::store::traits::DeviceListRecord>() + 2 * size_of::<usize>()))
+            as u64
     }
 
     /// Share one mutex across holders and queued acquisitions, retaining
@@ -810,7 +867,9 @@ impl DeviceRegistryCache {
         use wacore::stats::HeapSize;
         // The key is the record's own `user` string, one allocation shared
         // between them, so only `heap_bytes` counts it.
-        self.cache.memory_stats(|_k, v| v.heap_bytes()).await
+        let mut stats = self.cache.memory_stats(|_k, v| v.heap_bytes()).await;
+        stats.bytes += self.topology.pending_topology_bytes();
+        stats
     }
 
     /// Sweep expired records (in-process backend only; a custom store expires
@@ -861,7 +920,7 @@ mod tests {
                 fingerprints: 0,
                 floor: 0,
                 registry: std::sync::Weak::new(),
-                sender_key_pending: None,
+                pending: None,
             });
             let mutex = std::sync::Arc::new(async_lock::Mutex::new(()));
             slot.lock().unwrap().registry = std::sync::Arc::downgrade(&mutex);
