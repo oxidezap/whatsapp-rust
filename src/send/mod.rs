@@ -10871,11 +10871,11 @@ mod tests {
         assert_eq!(unschedule_cancel_frames(&transport).await, 2);
     }
 
-    async fn set_client_account(client: &Arc<Client>, pn: Option<Jid>) {
-        client
-            .persistence_manager
-            .process_command(DeviceCommand::SetId(pn))
-            .await;
+    async fn set_client_account(client: &Arc<Client>, pair: Option<(Jid, Jid)>) {
+        let (pn, lid) = pair.map_or((None, None), |(pn, lid)| (Some(pn), Some(lid)));
+        for command in [DeviceCommand::SetId(pn), DeviceCommand::SetLid(lid)] {
+            client.persistence_manager.process_command(command).await;
+        }
     }
 
     #[tokio::test]
@@ -10885,7 +10885,14 @@ mod tests {
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let account_a = client.require_pn().unwrap();
+        let account_a_lid = client
+            .persistence_manager
+            .get_device_snapshot()
+            .lid
+            .clone()
+            .unwrap();
         let account_b = Jid::pn(format!("{}9", account_a.user));
+        let account_b_lid = Jid::lid("222222222229");
         assert!(!account_b.is_same_user_as(&account_a));
 
         let (first, _) =
@@ -10907,10 +10914,10 @@ mod tests {
         // resolution waits on the mock transport after its first request
         // frame. The barrier observes that fresh frame, which a cache
         // replay under account_a could never produce.
-        set_client_account(&client, Some(account_b.clone())).await;
+        set_client_account(&client, Some((account_b.clone(), account_b_lid))).await;
         unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
 
-        set_client_account(&client, Some(account_a)).await;
+        set_client_account(&client, Some((account_a, account_a_lid))).await;
         let frames_before = unschedule_cancel_frames(&transport).await;
         assert_eq!(
             repeat_unschedule(&client, &target, "test-key")
@@ -10929,13 +10936,20 @@ mod tests {
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let account_a = client.require_pn().unwrap();
+        let account_a_lid = client
+            .persistence_manager
+            .get_device_snapshot()
+            .lid
+            .clone()
+            .unwrap();
         let account_b = Jid::pn(format!("{}9", account_a.user));
+        let account_b_lid = Jid::lid("222222222229");
 
         let scheduled = client.scheduled();
         let mut in_flight: UnscheduleFuture<'_> =
             Box::pin(scheduled.unschedule(&target, "test-key"));
         let stanza_id = drive_until_cancel_frame(&mut in_flight, &client, &transport).await;
-        set_client_account(&client, Some(account_b.clone())).await;
+        set_client_account(&client, Some((account_b.clone(), account_b_lid))).await;
         deliver_unschedule_ack(&client, &stanza_id, UnscheduleAck::Accepted);
         let settled = in_flight.await.unwrap();
         assert_eq!(
@@ -10948,7 +10962,7 @@ mod tests {
         // must not come back as a recorded replay under account_b either.
         unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
 
-        set_client_account(&client, Some(account_a)).await;
+        set_client_account(&client, Some((account_a, account_a_lid))).await;
         let frames_before = unschedule_cancel_frames(&transport).await;
         let (under_a, _) =
             unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
