@@ -51,7 +51,11 @@ fn store_prekeys_batch(bencher: Bencher, count: usize) {
     bencher
         .with_inputs(|| (InMemoryBackend::new(), batch(1, count)))
         .bench_refs(|(backend, keys)| {
-            block_on(backend.store_prekeys_batch(keys, false)).unwrap();
+            block_on(
+                backend
+                    .store_prekeys_batch(keys, wacore::store::traits::PreKeyUploadState::Pending),
+            )
+            .unwrap();
             black_box(&backend);
         });
 }
@@ -63,12 +67,20 @@ fn store_prekeys_batch_populated(bencher: Bencher) {
     bencher
         .with_inputs(|| {
             let backend = InMemoryBackend::new();
-            block_on(backend.store_prekeys_batch(&batch(1, CONNECT_BATCH), true)).unwrap();
+            block_on(backend.store_prekeys_batch(
+                &batch(1, CONNECT_BATCH),
+                wacore::store::traits::PreKeyUploadState::Uploaded,
+            ))
+            .unwrap();
             let next = batch(CONNECT_BATCH as u32 + 1, CONNECT_BATCH);
             (backend, next)
         })
         .bench_refs(|(backend, keys)| {
-            block_on(backend.store_prekeys_batch(keys, false)).unwrap();
+            block_on(
+                backend
+                    .store_prekeys_batch(keys, wacore::store::traits::PreKeyUploadState::Pending),
+            )
+            .unwrap();
             black_box(&backend);
         });
 }
@@ -87,8 +99,11 @@ fn store_packed_prekey_upload(bencher: Bencher, refill: bool) {
         .with_inputs(|| {
             let backend = InMemoryBackend::new();
             let next = if refill {
-                block_on(backend.store_packed_prekeys(packed(1, CONNECT_BATCH), true))
-                    .expect("store initial packed prekey batch");
+                block_on(backend.store_packed_prekeys(
+                    packed(1, CONNECT_BATCH),
+                    wacore::store::traits::PreKeyUploadState::Uploaded,
+                ))
+                .expect("store initial packed prekey batch");
                 block_on(backend.remove_prekeys_batch(&(1..=600).collect::<Vec<_>>()))
                     .expect("consume fixture prekeys before refill");
                 packed(CONNECT_BATCH as u32 + 1, 600)
@@ -98,8 +113,11 @@ fn store_packed_prekey_upload(bencher: Bencher, refill: bool) {
             (backend, next)
         })
         .bench_values(|(backend, keys)| {
-            block_on(backend.store_packed_prekeys(keys, false))
-                .expect("store measured packed prekey batch");
+            block_on(
+                backend
+                    .store_packed_prekeys(keys, wacore::store::traits::PreKeyUploadState::Pending),
+            )
+            .expect("store measured packed prekey batch");
             black_box(backend)
         });
 }
@@ -115,7 +133,13 @@ fn consume_packed_prekey_run(bencher: Bencher) {
                 .collect();
             let packed = wacore::store::traits::PackedPreKeys::new(1, bytes, ends)
                 .expect("valid packed batch");
-            block_on(backend.store_packed_prekeys(packed, true)).expect("store packed batch");
+            block_on(
+                backend.store_packed_prekeys(
+                    packed,
+                    wacore::store::traits::PreKeyUploadState::Uploaded,
+                ),
+            )
+            .expect("store packed batch");
             backend
         })
         .bench_refs(|backend| {

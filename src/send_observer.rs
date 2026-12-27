@@ -20,7 +20,10 @@ pub(crate) enum InternalSendObserver {
     Scheduled(ScheduledWriteObserver),
     OnDemandHistory(OnDemandHistoryGuard),
     PdoAttempt(PdoAttemptGuard),
-    HistoryRetry(HistoryRetryObserver),
+    // Boxed: the cache handle and pending write make this variant several
+    // times larger than the rest, and every queued observer pays the enum's
+    // full allocation in the socket job.
+    HistoryRetry(Box<HistoryRetryObserver>),
     Repair(RepairPublication),
     HistoryDeadline(HistoryDeadlineObserver),
 }

@@ -234,18 +234,44 @@ pub struct DecryptedMessageResult {
     pub skdm: Option<wa::message::SenderKeyDistributionMessage>,
     /// Protocol-level messages that require special handling.
     pub protocol_message: Option<ProtocolMessageInfo>,
-    /// True if the message contains only SKDM with no user-visible content.
-    /// These should not be surfaced as user events.
-    pub is_skdm_only: bool,
-    /// True if a DeviceSentMessage wrapper was present but the sender was
-    /// not "from me" (protocol violation — should be logged as a warning).
-    pub has_invalid_dsm: bool,
+    /// Whether the message carries user-visible content or only SKDM.
+    pub content: DecryptedContent,
+    /// Whether a DeviceSentMessage wrapper, when present, was legitimate.
+    pub dsm: DsmValidity,
+}
+
+/// What a decrypted message carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecryptedContent {
+    UserVisible,
+    /// Only SKDM, no user-visible content. These should not be surfaced
+    /// as user events.
+    SkdmOnly,
+}
+
+/// Whether the DeviceSentMessage wrapper matched the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DsmValidity {
+    Valid,
+    /// A wrapper was present but the sender was not "from me" (protocol
+    /// violation — should be logged as a warning).
+    InvalidWrapper,
+}
+
+/// Who sent a decrypted message, for wrapper validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageSender {
+    FromMe,
+    FromPeer,
 }
 
 /// Classify a decrypted (and decoded) plaintext message into its component parts.
 ///
 /// This is a pure function that:
-/// 1. Validates DeviceSentMessage presence against `is_from_me`
+/// 1. Validates DeviceSentMessage presence against `sender`
 /// 2. Unwraps DeviceSentMessage wrappers (self-sent message sync)
 /// 3. Extracts SKDM, protocol messages, and user content
 /// 4. Determines whether the message is SKDM-only
@@ -257,12 +283,16 @@ pub struct DecryptedMessageResult {
 pub fn process_decrypted_plaintext(
     padded_plaintext: &[u8],
     padding_version: u8,
-    is_from_me: bool,
+    sender: MessageSender,
 ) -> Result<DecryptedMessageResult, crate::messages::PlaintextDecodeError> {
     let original_msg = crate::messages::decode_plaintext(padded_plaintext, padding_version)?;
 
     // Validate DSM presence against sender identity
-    let has_invalid_dsm = original_msg.device_sent_message.is_set() && !is_from_me;
+    let dsm = if original_msg.device_sent_message.is_set() && sender == MessageSender::FromPeer {
+        DsmValidity::InvalidWrapper
+    } else {
+        DsmValidity::Valid
+    };
 
     // Unwrap DeviceSentMessage wrapper
     let mut msg = crate::messages::unwrap_device_sent(original_msg);
@@ -271,7 +301,11 @@ pub fn process_decrypted_plaintext(
     let skdm = msg.sender_key_distribution_message.as_option().cloned();
 
     // Check if SKDM-only
-    let is_skdm_only = crate::messages::is_sender_key_distribution_only(&mut msg);
+    let content = if crate::messages::is_sender_key_distribution_only(&mut msg) {
+        DecryptedContent::SkdmOnly
+    } else {
+        DecryptedContent::UserVisible
+    };
 
     // Extract protocol message info
     let protocol_message = msg
@@ -290,8 +324,8 @@ pub fn process_decrypted_plaintext(
         message: msg,
         skdm,
         protocol_message,
-        is_skdm_only,
-        has_invalid_dsm,
+        content,
+        dsm,
     })
 }
 
@@ -547,12 +581,12 @@ mod tests {
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
         assert_eq!(result.message.conversation.as_deref(), Some("hello"));
         assert!(result.skdm.is_none());
         assert!(result.protocol_message.is_none());
-        assert!(!result.is_skdm_only);
-        assert!(!result.has_invalid_dsm);
+        assert_eq!(result.content, DecryptedContent::UserVisible);
+        assert_eq!(result.dsm, DsmValidity::Valid);
     }
 
     #[test]
@@ -573,9 +607,9 @@ mod tests {
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
         assert!(result.skdm.is_some());
-        assert!(!result.is_skdm_only); // has conversation content too
+        assert_eq!(result.content, DecryptedContent::UserVisible); // has conversation content too
     }
 
     #[test]
@@ -595,9 +629,9 @@ mod tests {
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
         assert!(result.skdm.is_some());
-        assert!(result.is_skdm_only);
+        assert_eq!(result.content, DecryptedContent::SkdmOnly);
     }
 
     #[test]
@@ -620,9 +654,9 @@ mod tests {
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        // is_from_me = false but DSM is present => invalid
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
-        assert!(result.has_invalid_dsm);
+        // FromPeer but DSM is present => invalid
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
+        assert_eq!(result.dsm, DsmValidity::InvalidWrapper);
         // The inner message should still be unwrapped
         assert_eq!(result.message.conversation.as_deref(), Some("inner"));
     }
@@ -647,9 +681,9 @@ mod tests {
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        // is_from_me = true and DSM is present => valid
-        let result = process_decrypted_plaintext(&padded, 2, true).unwrap();
-        assert!(!result.has_invalid_dsm);
+        // FromMe and DSM is present => valid
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromMe).unwrap();
+        assert_eq!(result.dsm, DsmValidity::Valid);
         assert_eq!(result.message.conversation.as_deref(), Some("self-sent"));
     }
 }

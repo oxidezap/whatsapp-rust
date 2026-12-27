@@ -977,7 +977,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             extra_nodes: &[],
             devices: &d.devices,
             pre_encoded: None,
-            pq_fanout: false,
+            pq_fanout: wacore::send::PqFanout::ClassicOnly,
             session_guard: wacore::client::context::SessionLockGuard::none(),
         },
     ))

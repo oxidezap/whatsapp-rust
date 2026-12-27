@@ -101,8 +101,8 @@ mod tests {
         assert_eq!(stanza_type_from_message(&clear), "media");
         assert_eq!(media_type_from_message(&clear), Some("chat_theme"));
         assert!(message_meta_from_message(&msg).is_none());
-        assert!(should_hide_decrypt_fail(&msg));
-        assert!(should_hide_decrypt_fail(&build_clear_chat_theme_message(1)));
+        assert!(decrypt_fail_visibility(&msg).is_hidden());
+        assert!(decrypt_fail_visibility(&clear).is_hidden());
     }
 
     #[test]

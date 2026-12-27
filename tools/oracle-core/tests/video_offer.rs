@@ -287,8 +287,8 @@ fn video_offer_matches_the_vendor_engine() -> Result<()> {
         capability: Some(&CAPABILITY_VIDEO_OFFER),
         device_identity: None,
         id: Some("1"),
-        multi_device: false,
-        video: true,
+        addressing: wacore::stanza::call::OfferAddressing::SingleDevice,
+        media: wacore::types::call::CallMedia::Video,
         audio_rates: &["8000", "16000"],
     });
     let Some(NodeContent::Nodes(nodes)) = &rust_call.content else {

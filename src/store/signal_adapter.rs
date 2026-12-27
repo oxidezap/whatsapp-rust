@@ -795,6 +795,7 @@ impl wacore::libsignal::protocol::SenderKeyStore for SenderKeyAdapter {
 mod tests {
     use super::*;
     use wacore::store::in_memory::InMemoryBackend;
+    use wacore::store::traits::PreKeyUploadState;
 
     const PREKEY_ID: u32 = 7777;
 
@@ -1045,7 +1046,7 @@ mod tests {
     async fn buffer_consumed_prekey_defers_backend_delete_to_flush() {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         backend
-            .store_prekey(PREKEY_ID, b"durable-prekey", false)
+            .store_prekey(PREKEY_ID, b"durable-prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
 
@@ -1081,7 +1082,7 @@ mod tests {
     async fn remove_pre_key_deletes_immediately() {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         backend
-            .store_prekey(PREKEY_ID, b"durable-prekey", false)
+            .store_prekey(PREKEY_ID, b"durable-prekey", PreKeyUploadState::Pending)
             .await
             .unwrap();
 

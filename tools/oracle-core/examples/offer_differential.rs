@@ -148,8 +148,8 @@ fn rust_offer() -> Node {
         capability: Some(&[0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x5b]),
         device_identity: None,
         id: Some("1"),
-        multi_device: false,
-        video: false,
+        addressing: wacore::stanza::call::OfferAddressing::SingleDevice,
+        media: wacore::types::call::CallMedia::Audio,
         audio_rates: &["8000", "16000"],
     })
 }

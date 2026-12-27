@@ -885,7 +885,7 @@ impl SignalStore for GatedSessionRead<'_> {
         &self,
         id: u32,
         record: &[u8],
-        uploaded: bool,
+        uploaded: PreKeyUploadState,
     ) -> crate::store::error::Result<()> {
         self.inner.store_prekey(id, record, uploaded).await
     }

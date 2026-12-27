@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use wacore::{
-    iq::groups::MemberShareHistoryMode,
+    iq::groups::{MemberShareHistoryMode, ParticipantType},
     iq::{abprops, props::GroupPropsResponse},
     store::ab_props::AbPropsSnapshot,
 };
@@ -354,28 +354,35 @@ pub(crate) enum GroupHistoryPolicyError {
     InvalidLimit(&'static str),
 }
 
+/// Which history-share gate applies. The direct-add and post-join flows
+/// differ in both the `has_group_history` requirement and the announcement
+/// subgroup rule, and the two always move together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryShareGate {
+    DirectAdd,
+    PostJoin,
+}
+
 /// Mirror WA Web's `canCurrentUserShareHistory`: admins and superadmins can
 /// always share, while ordinary members require the explicit all-member mode.
 pub(crate) fn can_current_user_share_history(
-    is_admin: bool,
-    is_super_admin: bool,
+    role: ParticipantType,
     mode: Option<MemberShareHistoryMode>,
 ) -> bool {
-    is_admin || is_super_admin || mode == Some(MemberShareHistoryMode::AllMemberShare)
+    role.is_admin() || mode == Some(MemberShareHistoryMode::AllMemberShare)
 }
 
 /// Mirror WA Web's `WAWebGroupHistoryPostJoinEligibility.canCurrentUserShareHistory`:
 /// admins and superadmins can always share; ordinary members require `AllMemberShare`
 /// and cannot share in linked announcement groups.
 pub(crate) fn can_current_user_share_post_join_history(
-    is_admin: bool,
-    is_super_admin: bool,
-    is_announcement_subgroup: bool,
+    role: ParticipantType,
+    subgroup: crate::features::groups::SubgroupKind,
     mode: Option<MemberShareHistoryMode>,
 ) -> bool {
-    is_admin
-        || is_super_admin
-        || (!is_announcement_subgroup && mode == Some(MemberShareHistoryMode::AllMemberShare))
+    role.is_admin()
+        || (subgroup != crate::features::groups::SubgroupKind::Announcement
+            && mode == Some(MemberShareHistoryMode::AllMemberShare))
 }
 
 // Keep runtime checks borrowed; waproto's generated_api test checks these lists
@@ -886,7 +893,7 @@ mod tests {
         cache.begin_generation(1).await;
         cache
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 props
                     .iter()
                     .map(|(code, value)| (*code, CompactString::from(*value))),
@@ -1032,17 +1039,21 @@ mod tests {
 
     #[test]
     fn history_permission_matches_wa_web_role_and_member_mode_gate() {
-        assert!(can_current_user_share_history(true, false, None));
-        assert!(can_current_user_share_history(false, true, None));
+        assert!(can_current_user_share_history(ParticipantType::Admin, None));
         assert!(can_current_user_share_history(
-            false,
-            false,
+            ParticipantType::SuperAdmin,
+            None
+        ));
+        assert!(can_current_user_share_history(
+            ParticipantType::Member,
             Some(MemberShareHistoryMode::AllMemberShare)
         ));
-        assert!(!can_current_user_share_history(false, false, None));
         assert!(!can_current_user_share_history(
-            false,
-            false,
+            ParticipantType::Member,
+            None
+        ));
+        assert!(!can_current_user_share_history(
+            ParticipantType::Member,
             Some(MemberShareHistoryMode::AdminShare)
         ));
     }
@@ -1617,28 +1628,30 @@ mod tests {
 
     #[test]
     fn can_current_user_share_post_join_history_enforces_announcement_subgroup_rule() {
+        use crate::features::groups::SubgroupKind;
         assert!(can_current_user_share_post_join_history(
-            true, false, true, None
+            ParticipantType::Admin,
+            SubgroupKind::Announcement,
+            None
         ));
         assert!(can_current_user_share_post_join_history(
-            false, true, true, None
+            ParticipantType::SuperAdmin,
+            SubgroupKind::Announcement,
+            None
         ));
         assert!(can_current_user_share_post_join_history(
-            false,
-            false,
-            false,
+            ParticipantType::Member,
+            SubgroupKind::Regular,
             Some(MemberShareHistoryMode::AllMemberShare)
         ));
         assert!(!can_current_user_share_post_join_history(
-            false,
-            false,
-            true,
+            ParticipantType::Member,
+            SubgroupKind::Announcement,
             Some(MemberShareHistoryMode::AllMemberShare)
         ));
         assert!(!can_current_user_share_post_join_history(
-            false,
-            false,
-            false,
+            ParticipantType::Member,
+            SubgroupKind::Regular,
             Some(MemberShareHistoryMode::AdminShare)
         ));
     }
