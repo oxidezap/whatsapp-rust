@@ -387,11 +387,12 @@ impl DeviceTopology {
                         .iter()
                         .all(|prior| durable.iter().any(|row| same_device_record(prior, row)))
             }
-            PairedRosterSnapshot::Selected(prior) => match (prior.as_deref(), select(durable)) {
-                (Some(prior), Some(row)) => same_device_record(prior, row),
-                (None, None) => true,
-                _ => false,
-            },
+            PairedRosterSnapshot::Selected(prior) => {
+                super::device_registry::same_optional_device_record(
+                    prior.as_deref(),
+                    select(durable),
+                )
+            }
         });
         if !unchanged {
             // A different saved row retired this proposal, including writes

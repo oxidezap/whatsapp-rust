@@ -551,7 +551,7 @@ async fn cold_status_sender_roster_releases_read_when_paired_device_changes() {
 
     let lookup = tokio::spawn({
         let client = client.clone();
-        let phone = phone.to_non_ad();
+        let phone = phone.clone();
         let lid = lid.clone();
         async move { client.resolve_status_sender_devices(&lid, &phone).await }
     });
@@ -595,6 +595,16 @@ fn omitted_status_roster_answer() -> Node {
         .build()
 }
 
+#[tokio::test]
+async fn cold_status_sender_roster_rejects_phone_device_replaced_before_query() {
+    assert_status_sender_phone_query(StatusSenderChange::BeforeQueryPhoneDevice).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_uses_host_cache_after_omitted_retry() {
+    assert_status_sender_phone_query(StatusSenderChange::OmittedRetryHostCache).await;
+}
+
 #[derive(Clone, Copy)]
 enum StatusSenderChange {
     None,
@@ -603,19 +613,35 @@ enum StatusSenderChange {
     Registry,
     OmittedRetry,
     CacheWrite,
+    BeforeQueryPhoneDevice,
+    OmittedRetryHostCache,
 }
 
 async fn assert_status_sender_phone_query(change: StatusSenderChange) {
-    let failing_cache = matches!(change, StatusSenderChange::CacheWrite)
-        .then(|| Arc::new(crate::test_utils::FailingCacheStore::default()));
+    let use_host_cache = matches!(
+        change,
+        StatusSenderChange::CacheWrite | StatusSenderChange::OmittedRetryHostCache
+    );
+    let durable_read_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing_cache =
+        use_host_cache.then(|| Arc::new(crate::test_utils::FailingCacheStore::default()));
     let (client, transport) = match &failing_cache {
         Some(cache) => {
             let config = crate::cache_config::CacheConfig::default().with_cache_stores(
                 crate::cache_config::CacheStores::default()
                     .with_device_registry_cache(cache.clone()),
             );
+            let backend: Arc<dyn wacore::store::traits::Backend> =
+                if matches!(change, StatusSenderChange::OmittedRetryHostCache) {
+                    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+                    backend.fail_before_method =
+                        Some(("get_devices_batch", durable_read_fails.clone()));
+                    Arc::new(backend)
+                } else {
+                    crate::test_utils::create_test_backend().await
+                };
             crate::test_utils::create_iq_test_client_with_runtime_and_config(
-                crate::test_utils::create_test_backend().await,
+                backend,
                 Arc::new(crate::runtime_impl::TokioRuntime),
                 config,
             )
@@ -634,9 +660,37 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
     }
     crate::test_utils::seed_adv_primary(&client, &phone).await;
     let wire_phone = phone.to_non_ad();
+    if matches!(change, StatusSenderChange::BeforeQueryPhoneDevice) {
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(phone.with_device(4))))
+            .await;
+        let info = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+            vec![lid.to_non_ad()],
+            AddressingMode::Lid,
+            [(lid.user.clone(), wire_phone)].into_iter().collect(),
+        );
+        let error = client
+            .resolve_status_skdm_targets(
+                "status@broadcast",
+                &info,
+                &phone,
+                &lid,
+                crate::cache::Freshness::Refresh,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            crate::usync::DeviceSyncErrorKind::StaleDeviceResponse
+        ));
+        assert_eq!(transport.sent_count(), 0);
+        return;
+    }
     let result = tokio::spawn({
         let client = client.clone();
-        let phone = wire_phone.clone();
+        let phone = phone.clone();
         let lid = lid.clone();
         async move { client.resolve_status_sender_devices(&lid, &phone).await }
     });
@@ -671,7 +725,7 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
                 .process_command(DeviceCommand::SetLid(Some(lid.with_device(4))))
                 .await;
         }
-        StatusSenderChange::OmittedRetry => {
+        StatusSenderChange::OmittedRetry | StatusSenderChange::OmittedRetryHostCache => {
             use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
             client
@@ -690,7 +744,7 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
             .unwrap()
             .fail_set
             .store(true, std::sync::atomic::Ordering::Release),
-        StatusSenderChange::None => {}
+        StatusSenderChange::None | StatusSenderChange::BeforeQueryPhoneDevice => {}
     }
     let answer = dm_device_list_answer(&wire_phone, Some(2));
     crate::test_utils::answer_iq(&client, &id, &answer).await;
@@ -699,8 +753,11 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
             let retry = request_id_of(&transport, 1).await;
             crate::test_utils::answer_iq(&client, &retry, &answer).await;
         }
-        StatusSenderChange::OmittedRetry => {
+        StatusSenderChange::OmittedRetry | StatusSenderChange::OmittedRetryHostCache => {
             let retry = request_id_of(&transport, 1).await;
+            if matches!(change, StatusSenderChange::OmittedRetryHostCache) {
+                durable_read_fails.store(true, std::sync::atomic::Ordering::Release);
+            }
             crate::test_utils::answer_iq(&client, &retry, &omitted_status_roster_answer()).await;
         }
         _ => {}

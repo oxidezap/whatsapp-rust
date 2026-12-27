@@ -515,7 +515,10 @@ impl PendingDeviceSync {
     /// leaves the entries for their own binding's flush; the rebind
     /// that supersedes them clears them with the queue.
     /// Whether cleanup is retained for any of `users` under exactly
-    /// this binding, without removing it. Lets a drain skip the
+    /// this account and revision, without removing it. A claimed
+    /// drain also supplies its queue epoch. A foreground refresh
+    /// observes new debt under its live account even if the queue
+    /// was empty when it started. Lets a drain skip the
     /// maintenance/registry waits when nothing is owed, and take the
     /// work only once those waits are done. `users` is the alias
     /// index the caller already built for this drain, passed to all
@@ -528,7 +531,7 @@ impl PendingDeviceSync {
         &self,
         users: &HashSet<Jid>,
         expected_account: Option<&Jid>,
-        expected_epoch: u64,
+        expected_epoch: Option<u64>,
         expected_revision: u64,
     ) -> bool {
         let guard = self.lock();
@@ -536,7 +539,7 @@ impl PendingDeviceSync {
             return false;
         };
         state.account.as_ref() == expected_account
-            && state.epoch == expected_epoch
+            && expected_epoch.is_none_or(|epoch| state.epoch == epoch)
             && state.account_revision == expected_revision
             && state
                 .cleanup
@@ -1058,6 +1061,7 @@ mod tests {
         let account_a = Jid::pn("12025550821");
         let account_b = Jid::pn("12025550822");
         let user = Jid::pn("12025550831");
+        let epoch_before_cleanup = pending.bound_epoch(&account_a, 0);
         let entry = |removals: Vec<(u16, Option<u32>)>| RetainedDeviceCleanup {
             user: user.clone(),
             removals,
@@ -1092,7 +1096,14 @@ mod tests {
         assert_eq!(taken[0].removals, vec![(7, None), (8, None)]);
         // In flight stays visible and is not handed out twice; a
         // concurrent refresh must not read it as completed cleanup.
-        assert!(pending.has_cleanup(&user_set, Some(&account_a), epoch, revision));
+        assert!(pending.has_cleanup(&user_set, Some(&account_a), Some(epoch), revision));
+        assert!(!pending.has_cleanup(
+            &user_set,
+            Some(&account_a),
+            Some(epoch_before_cleanup),
+            revision
+        ));
+        assert!(pending.has_cleanup(&user_set, Some(&account_a), None, revision));
         assert!(
             pending
                 .begin_cleanup(&user_set, Some(&account_a), epoch, revision)
@@ -1118,7 +1129,7 @@ mod tests {
             revision,
             || (Some(account_a.clone()), 0),
         );
-        assert!(!pending.has_cleanup(&user_set, Some(&account_a), epoch, revision));
+        assert!(!pending.has_cleanup(&user_set, Some(&account_a), Some(epoch), revision));
 
         // Rebinding to another account drops retained cleanup with the queue.
         assert!(
@@ -1153,7 +1164,7 @@ mod tests {
         let fresh = PendingDeviceSync::new();
         let account = Jid::pn("12025550861");
         let empty: HashSet<Jid> = HashSet::new();
-        assert!(!fresh.has_cleanup(&empty, Some(&account), 0, 0));
+        assert!(!fresh.has_cleanup(&empty, Some(&account), Some(0), 0));
         assert!(fresh.begin_cleanup(&empty, Some(&account), 0, 0).is_empty());
         fresh.settle_cleanup(&empty, Vec::new(), Some(&account), 0, 0, || {
             (Some(account.clone()), 0)
@@ -1182,7 +1193,7 @@ mod tests {
         for user in users.iter().rev() {
             reversed.insert(user.clone());
         }
-        assert!(pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        assert!(pending.has_cleanup(&reversed, Some(&account), Some(epoch), revision));
         let taken = pending.begin_cleanup(&reversed, Some(&account), epoch, revision);
         let taken_users: Vec<Jid> = taken.iter().map(|entry| entry.user.clone()).collect();
         assert_eq!(
@@ -1201,7 +1212,7 @@ mod tests {
             revision,
             || (Some(account.clone()), 0),
         );
-        assert!(pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        assert!(pending.has_cleanup(&reversed, Some(&account), Some(epoch), revision));
         let retaken = pending.begin_cleanup(&reversed, Some(&account), epoch, revision);
         assert_eq!(retaken.len(), 1);
         assert_eq!(retaken[0].user, users[1]);
@@ -1213,7 +1224,7 @@ mod tests {
             revision,
             || (Some(account.clone()), 0),
         );
-        assert!(!pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        assert!(!pending.has_cleanup(&reversed, Some(&account), Some(epoch), revision));
     }
 
     #[test]

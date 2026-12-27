@@ -2732,6 +2732,7 @@ impl Client {
                 self.resolve_status_skdm_targets(
                     &to_str,
                     &group_info,
+                    own_jid,
                     own_lid,
                     options.device_freshness,
                     force_skdm,
@@ -3042,6 +3043,7 @@ impl Client {
         &self,
         group_jid: &str,
         group_info: &wacore::client::context::GroupRoutingInfo,
+        published_phone: &Jid,
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
         force_distribution: bool,
@@ -3055,7 +3057,8 @@ impl Client {
         let is_lid_mode = group_info.addressing_mode == AddressingMode::Lid;
         let bound_phone = is_lid_mode
             .then(|| group_info.phone_jid_for_lid_user(&own_sending_jid.user))
-            .flatten();
+            .flatten()
+            .map(|_| published_phone);
         let own_phone =
             bound_phone.filter(|_| freshness == crate::cache::Freshness::CachePreferred);
         let jids_to_resolve: Vec<Jid> = group_info
@@ -3090,7 +3093,7 @@ impl Client {
                 None => self.refresh_user_devices(jids_to_resolve).await,
             },
         };
-        match resolved {
+        let targets = match resolved {
             Ok(mut devices) => {
                 if let Some(phone) = own_phone {
                     let scope = crate::usync::ColdFetchScope::capture(self);
@@ -3152,7 +3155,17 @@ impl Client {
                 Ok(None)
             }
             Err(error) => Err(error),
+        };
+        if let Some(phone) = bound_phone
+            && {
+                let published = self.persistence_manager.get_device_snapshot();
+                published.pn.as_ref() != Some(phone)
+                    || published.lid.as_ref() != Some(own_sending_jid)
+            }
+        {
+            return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
+        targets
     }
 
     /// SKDM target resolution for cached-group sends: the full device set
@@ -14572,6 +14585,7 @@ mod tests {
             .resolve_status_skdm_targets(
                 group_jid,
                 &group_info,
+                &Jid::pn("15550103198"),
                 &own_lid,
                 crate::cache::Freshness::CachePreferred,
                 false,

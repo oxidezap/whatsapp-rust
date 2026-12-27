@@ -1944,7 +1944,7 @@ impl Client {
         if self.pending_device_sync.has_cleanup(
             &cleanup_users,
             scope.account.as_ref(),
-            scope.epoch,
+            Some(scope.epoch),
             scope.account_revision,
         ) {
             if !scope.is_live(self) {
@@ -2004,7 +2004,7 @@ impl Client {
                     if !self.pending_device_sync.has_cleanup(
                         &expanded,
                         scope.account.as_ref(),
-                        scope.epoch,
+                        Some(scope.epoch),
                         scope.account_revision,
                     ) {
                         queryable.push(user.clone());
@@ -2943,17 +2943,11 @@ impl Client {
         users: Vec<Jid>,
         freshness: crate::cache::Freshness,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        let (own, revision) = self
+        let revision = self
             .persistence_manager
-            .get_device_snapshot_and_account_revision();
-        let Some(paired_phone) = own
-            .pn
-            .as_ref()
-            .filter(|paired| paired.is_same_chat_as(phone))
-        else {
-            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-        };
-        let scope = self.capture_paired_sender_scope(lid, paired_phone, revision)?;
+            .lock_published_snapshot()
+            .account_revision();
+        let scope = self.capture_paired_sender_scope(lid, phone, revision)?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
@@ -2967,7 +2961,7 @@ impl Client {
         }
         if !devices
             .iter()
-            .any(|device| device.is_same_chat_as(lid) || device.is_same_chat_as(paired_phone))
+            .any(|device| device.is_same_chat_as(lid) || device.is_same_chat_as(phone))
         {
             let (saved, _) = self.saved_sender_roster_in_scope(&scope, None).await?;
             devices.extend(saved.into_iter().flatten());
@@ -2988,19 +2982,9 @@ impl Client {
                 .group_sender
                 .as_deref()
                 .ok_or(DeviceSyncErrorKind::StaleDeviceResponse)?;
-            let read = async {
-                let guard;
-                let publication = match publication {
-                    Some(guard) => guard,
-                    None => {
-                        guard = self.device_topology.lock_registry().await;
-                        &guard
-                    }
-                };
-                self.get_saved_paired_roster(&sender.lid, &sender.phone, publication)
-                    .await
-            }
-            .fuse();
+            let read = self
+                .get_saved_paired_roster(&sender.lid, &sender.phone, publication)
+                .fuse();
             let sender_retired = async {
                 loop {
                     let changed = self.persistence_manager.save_notification().listen();
@@ -8019,7 +8003,7 @@ impl Client {
             if self.pending_device_sync.has_cleanup(
                 &cleanup_users,
                 scope.account.as_ref(),
-                scope.epoch,
+                scope.requires_flush_ack().then_some(scope.epoch),
                 scope.account_revision,
             ) {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());

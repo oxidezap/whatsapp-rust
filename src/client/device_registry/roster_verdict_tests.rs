@@ -636,9 +636,31 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     assert_eq!(device_ids_of(&visible.unwrap(), &phone.user), [0, 7]);
     assert!(!certain);
 
-    let mut replacement = stored;
+    let mut replacement = stored.clone();
     replacement.edit_devices(|devices| devices.retain(|device| device.device_id() == 0));
     storage.update_device_list(replacement).await.unwrap();
+    let visible = client.get_devices_from_registry(&phone).await.unwrap();
+    assert_eq!(device_ids_of(&visible, &phone.user), [0]);
+
+    let mut stale_proposal = stored.clone();
+    stale_proposal.edit_devices(|devices| devices.retain(|device| device.device_id() != 8));
+    let mapping = client.lid_pn_cache.lock_mutation().await;
+    let guard = client.device_topology.lock_registry().await;
+    let saved = client
+        .publish_record_phased(
+            stale_proposal,
+            wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+            None,
+            &lid.user,
+            &lookup,
+            Some(stored),
+            mapping,
+            guard,
+            Some(&lookup),
+            None,
+        )
+        .await;
+    assert!(!saved);
     let visible = client.get_devices_from_registry(&phone).await.unwrap();
     assert_eq!(device_ids_of(&visible, &phone.user), [0]);
 

@@ -581,14 +581,14 @@ impl Client {
         &self,
         lid: &Jid,
         phone: &Jid,
-        guard: &DeviceRegistryMutationGuard<'_>,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         let lookup = UserLookupKeys::LidWithPn {
             lid: lid.user.clone(),
             pn: phone.user.clone(),
         };
         let visible = self
-            .load_visible_paired_roster(&lookup, Some(guard), PairedRosterRead::UsableRoster)
+            .load_visible_paired_roster(&lookup, publication, PairedRosterRead::UsableRoster)
             .await;
         match (visible.record, visible.read) {
             (None, Err(error)) => Err(error.into()),

@@ -97,6 +97,17 @@ pub(crate) fn same_device_record(
         && left.raw_id == right.raw_id
 }
 
+pub(super) fn same_optional_device_record(
+    left: Option<&wacore::store::traits::DeviceListRecord>,
+    right: Option<&wacore::store::traits::DeviceListRecord>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => same_device_record(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Host callbacks may reenter migration or flush Signal state. Run them
 /// after the durable move releases maintenance and both guards.
 struct MigrationCachePublish {
@@ -1802,7 +1813,19 @@ impl Client {
                 .get_devices_batch(&keys)
                 .await
             {
-                Ok(rows) => Some(PairedRosterSnapshot::Rows(rows.into_boxed_slice())),
+                Ok(rows) => {
+                    if let GuardedWriteBasis::Selected(prior) = &basis
+                        && !same_optional_device_record(
+                            prior.as_ref(),
+                            self.select_registry_row(&resolved.lookup, &rows),
+                        )
+                    {
+                        return Err(wacore::store::error::StoreError::Validation(
+                            "paired roster publication base changed".into(),
+                        ));
+                    }
+                    Some(PairedRosterSnapshot::Rows(rows.into_boxed_slice()))
+                }
                 Err(_) => match basis {
                     GuardedWriteBasis::Unobserved => None,
                     GuardedWriteBasis::Selected(row) => {
@@ -2896,11 +2919,7 @@ impl Client {
                 return false;
             }
         };
-        let base_intact = match (&base_snapshot, &durable_now) {
-            (Some(base), Some(current)) => same_device_record(base, current),
-            (None, None) => true,
-            _ => false,
-        };
+        let base_intact = same_optional_device_record(base_snapshot.as_ref(), durable_now.as_ref());
         let untouched = self
             .device_topology
             .touch_count_since(gen_snapshot, &members)
