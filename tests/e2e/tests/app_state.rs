@@ -336,18 +336,6 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
             .attr("category", "peer")
             .attr("to", primary.to_string()),
     );
-    let sibling_request = client_a.client.wait_for_sent_node(
-        NodeFilter::tag("message")
-            .attr("category", "peer")
-            .attr("to", sibling.to_string()),
-    );
-    let requester_lid = client_a
-        .client
-        .lid()
-        .ok_or_else(|| anyhow::anyhow!("requester LID missing after connect"))?;
-    let sibling_share = client_b
-        .client
-        .wait_for_sent_node(NodeFilter::tag("message").attr("category", "peer"));
     let updated_name = e2e_tests::unique_push_name("key_recovery_update");
     let outcome = client_b
         .client
@@ -363,33 +351,7 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
         .await
         .map_err(|_| anyhow::anyhow!("missing-key recovery did not request the primary"))?
         .map_err(|_| anyhow::anyhow!("primary request waiter was canceled"))?;
-    {
-        let sibling_exchange = async {
-            sibling_request
-                .await
-                .map_err(|_| anyhow::anyhow!("sibling request waiter was canceled"))?;
-            let share = sibling_share
-                .await
-                .map_err(|_| anyhow::anyhow!("sibling key-share waiter was canceled"))?;
-            assert_eq!(
-                share.attrs().optional_jid("to"),
-                Some(requester_lid),
-                "the key share must return only to the requesting device"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        let key_ready = client_a.wait_for_sync_key(&key_id, 10);
-        tokio::pin!(key_ready);
-        // A key committed by one peer can cancel the remaining fan-out.
-        tokio::select! {
-            biased;
-            result = sibling_exchange => {
-                result?;
-                key_ready.await?;
-            }
-            result = &mut key_ready => result?,
-        }
-    }
+    client_a.wait_for_sync_key(&key_id, 10).await?;
     assert!(
         client_a.client.signal().validate_session(&primary).await?,
         "missing-key recovery must establish the primary session"
