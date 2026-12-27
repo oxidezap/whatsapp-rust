@@ -67,7 +67,7 @@
     "src/lid_pn_cache/implementation.rs": 2537,
     "src/mediaconn.rs": 1074,
     "src/message.rs": 996,
-    "src/message/commit_batch.rs": 5576,
+    "src/message/commit_batch.rs": 5574,
     "src/message/dispatch.rs": 1051,
     "src/message/durability.rs": 816,
     "src/message/edit_revoke.rs": 1003,
