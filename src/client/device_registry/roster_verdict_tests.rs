@@ -513,7 +513,7 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     ] {
         client.persistence_manager.process_command(command).await;
     }
-    let idle_bytes = client.device_registry_cache.memory_stats().await.bytes;
+    let idle_bytes = client.device_topology.pending_topology_bytes();
     client
         .update_device_list(DeviceListRecord {
             user: lid.user.as_str().into(),
@@ -532,6 +532,7 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
 
     failing.store(true, Ordering::Release);
     assert!(!client.patch_device_remove(&lid.user, 8).await);
+    assert!(client.device_topology.pending_topology_bytes() > idle_bytes);
     let stored = client
         .persistence_manager
         .backend()
@@ -560,8 +561,5 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
         .await;
     drop(guard);
     client.device_registry_cache.run_pending_tasks().await;
-    assert_eq!(
-        client.device_registry_cache.memory_stats().await.bytes,
-        idle_bytes
-    );
+    assert_eq!(client.device_topology.pending_topology_bytes(), idle_bytes);
 }

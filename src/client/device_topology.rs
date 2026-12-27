@@ -393,7 +393,7 @@ impl DeviceTopology {
             .retire_paired_roster_where(|entry| entry.proposed.strong_count() == 0);
     }
 
-    fn pending_topology_bytes(&self) -> u64 {
+    pub(super) fn pending_topology_bytes(&self) -> u64 {
         use wacore::stats::HeapSize;
 
         let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
