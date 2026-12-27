@@ -4570,15 +4570,17 @@ impl Client {
         // is exactly the rebind that replaces the historical edge,
         // and its own anchor/reciprocal checks decide it. Without a
         // proposal, an alias that moved on makes this list stale.
+        // Only a positive pointer elsewhere contradicts: a reverse
+        // cache miss (`alias_for(alias)` is `None`) is absence of
+        // evidence, not evidence the alias moved on.
+        let historical_edge_elsewhere = |user: &Jid| {
+            staged_mapping(&one_way, user).is_some_and(|alias| {
+                alias_for(alias).is_some_and(|back| back != user)
+                    || staged_mapping(&one_way, alias).is_some_and(|back| back != user)
+            })
+        };
         let historical_contradiction = |user: &Jid| {
-            // Only a positive pointer elsewhere contradicts: a
-            // reverse cache miss (`alias_for(alias)` is `None`) is
-            // absence of evidence, not evidence the alias moved on.
-            staged_mapping(&proposed, user).is_none()
-                && staged_mapping(&one_way, user).is_some_and(|alias| {
-                    alias_for(alias).is_some_and(|back| back != user)
-                        || staged_mapping(&one_way, alias).is_some_and(|back| back != user)
-                })
+            staged_mapping(&proposed, user).is_none() && historical_edge_elsewhere(user)
         };
         for mapping in &response.lid_mappings {
             let pn = Jid::pn(mapping.phone_number.as_str());
@@ -5029,6 +5031,47 @@ impl Client {
                     && accounts.row(user).is_none_or(|row| !row.empty)
             })
         });
+        // A proposed mapping exempted its users from the historical
+        // check above; if that mapping was just dropped (empty or
+        // stale counterpart row), the exemption is gone and a stale
+        // roster must not ride through on it.
+        let accepted_mapping_users: std::collections::HashSet<Jid> = accepted
+            .lid_mappings
+            .iter()
+            .flat_map(|mapping| {
+                [
+                    Jid::pn(mapping.phone_number.as_str()),
+                    Jid::lid(mapping.lid.as_str()),
+                ]
+            })
+            .collect();
+        let mut dropped_exemption = false;
+        for list in &response.device_lists {
+            let user = list.user.with_device(0);
+            if !staged_rejected(&accounts, &user)
+                && !accepted_mapping_users.contains(&user)
+                && historical_edge_elsewhere(&user)
+            {
+                accounts.reject(&user);
+                dropped_exemption = true;
+            }
+        }
+        if dropped_exemption {
+            accepted
+                .device_lists
+                .retain(|list| !staged_rejected(&accounts, &list.user.with_device(0)));
+            accepted.lid_mappings.retain(|mapping| {
+                [
+                    Jid::pn(mapping.phone_number.as_str()),
+                    Jid::lid(mapping.lid.as_str()),
+                ]
+                .iter()
+                .all(|user| !staged_rejected(&accounts, user))
+            });
+            if !mode.is_group() {
+                return Err(DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into());
+            }
+        }
         if metadata_only {
             // Cold mapped contacts can share a response with a different peer
             // that acquired history while the IQ was in flight. Admission must

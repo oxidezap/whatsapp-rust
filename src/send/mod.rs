@@ -4115,11 +4115,21 @@ impl Client {
     ) -> Option<(Jid, Vec<Jid>)> {
         let recipient_bare = self.resolve_dm_wire_jid(chat).await;
         // A repair must not address a pair the verdict vetoes; the
-        // original send's identity gate has no say here.
+        // original send's identity gate has no say here. On an
+        // unmigrated account the wire stays PN while Signal still
+        // resolves to the cached LID, so that LID is the one to
+        // check, not only a LID wire address.
+        let repair_lid = if recipient_bare.server.is_lid_family() {
+            Some(recipient_bare.user.clone())
+        } else if chat.server.is_pn_family() {
+            self.lid_pn_cache.get_current_lid(&chat.user).await
+        } else {
+            None
+        };
         if chat.server.is_pn_family()
-            && recipient_bare.server.is_lid_family()
+            && let Some(lid) = repair_lid
             && matches!(
-                self.pair_verdict(&chat.user, &recipient_bare.user).await,
+                self.pair_verdict(&chat.user, &lid).await,
                 crate::client::PairVerdict::Conflict
                     | crate::client::PairVerdict::Absent
                     | crate::client::PairVerdict::Superseded { .. }
@@ -6244,8 +6254,13 @@ impl Client {
             self.ensure_cold_lid_scope_ref_current(scope)?;
             match cached {
                 Some(lid) => lid,
-                // No LID anywhere: the PN fallback the outcome
-                // already decided on (answered-empty gates later).
+                // No cached LID: only the PN fallback a failed or
+                // answered-empty lookup decided on may proceed. A
+                // resolved server LID that never landed in cache
+                // must not silently encrypt to the PN instead.
+                None if matches!(outcome, ColdLidOutcome::Resolved(_)) => {
+                    return Err(SendInternalError::DmRecipientIdentityConflict.into());
+                }
                 None => return Ok(()),
             }
         };
@@ -6622,12 +6637,6 @@ impl Client {
                 }
             };
 
-            if let Some(outcome) = &cold_lid_outcome {
-                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
-                Box::pin(self.ensure_dm_identity_consistent(to, &recipient_bare, outcome, &scope))
-                    .await?;
-            }
-
             let stanza_to = dm_stanza_to(&recipient_bare, to);
 
             let peer_recipient_pn = if !is_status_addon {
@@ -6666,6 +6675,16 @@ impl Client {
                 } else {
                     dm_devices
                 };
+
+            // Identity gate at the last decision point before
+            // Signal addressing is built: roster warmup or refresh
+            // above can learn a different pair than the cold reply
+            // confirmed, and only this check compares them.
+            if let Some(outcome) = &cold_lid_outcome {
+                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+                Box::pin(self.ensure_dm_identity_consistent(to, &recipient_bare, outcome, &scope))
+                    .await?;
+            }
 
             // Resolved once per memo entry, parallel to `devices()`; a
             // memo refusal still serves this send from the local value.
