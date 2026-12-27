@@ -51,6 +51,18 @@ macro_rules! dispatch {
 }
 
 impl SendObserver for InternalSendObserver {
+    fn permits_write(&self) -> bool {
+        match self {
+            Self::Group { routing, inner } => {
+                routing.roster_is_current() && inner.as_ref().is_none_or(|o| o.permits_write())
+            }
+            Self::HistoryDeadline(deadline) => {
+                deadline.inner.as_ref().is_none_or(|o| o.permits_write())
+            }
+            _ => true,
+        }
+    }
+
     fn should_discard(&self) -> bool {
         if let Self::Group { routing, .. } = self
             && !routing.roster_is_current()

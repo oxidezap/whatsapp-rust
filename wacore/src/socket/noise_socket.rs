@@ -103,6 +103,12 @@ pub trait SendObserver: crate::sync_marker::MaybeSendSync {
         false
     }
 
+    /// Recheck revocable permissions after sealing. Denial retires the
+    /// connection because the batch has already consumed its counters.
+    fn permits_write(&self) -> bool {
+        true
+    }
+
     /// Flush through this frame before evaluating any later observer.
     fn flush_after(&self) -> bool {
         false
@@ -406,7 +412,14 @@ impl NoiseSocket {
 
             // Flush the batch to the transport.
             let batch_wire_len = out_buf.len();
-            let transport_result = if batch_wire_len != 0 {
+            let transport_result = if waiters
+                .iter()
+                .any(|(_, _, observer)| observer.as_ref().is_some_and(|o| !o.permits_write()))
+            {
+                // A sealed frame cannot be removed without leaving a gap
+                // in the peer's counters. Use the failed-write teardown.
+                Err("frame permission revoked before transport write".into())
+            } else if batch_wire_len != 0 {
                 // split().freeze() yields an immutable Bytes over the packed
                 // frames without copying, leaving `out_buf` empty with its
                 // capacity intact for the next batch.
@@ -746,6 +759,78 @@ mod tests {
             SocketError::Cipher(NoiseError::CounterExhausted)
         ));
     }
+    #[tokio::test]
+    async fn revoked_write_after_sealing_retires_batch_before_transport() {
+        use crate::socket::error::EncryptSendErrorKind;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Revoked;
+        impl SendObserver for Revoked {
+            fn permits_write(&self) -> bool {
+                false
+            }
+            fn sending(&self) {
+                panic!("revoked batch reached the writer")
+            }
+            fn sent(&self) {
+                panic!("revoked batch was acknowledged")
+            }
+        }
+        #[derive(Default)]
+        struct TransportProbe(AtomicBool);
+        #[async_trait]
+        impl Transport for TransportProbe {
+            async fn send(
+                &self,
+                _: bytes::Bytes,
+            ) -> std::result::Result<(), crate::net::TransportError> {
+                panic!("revoked batch reached transport")
+            }
+            async fn disconnect(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let transport = Arc::new(TransportProbe::default());
+        let (sender, receiver) = async_channel::bounded(3);
+        let mut outcomes = Vec::new();
+        for size in [1, INLINE_ENCRYPT_THRESHOLD + 1, MAX_BATCH_WIRE_BYTES] {
+            let (response_tx, response_rx) = oneshot::channel();
+            sender
+                .try_send(ObservedSendJob {
+                    job: SendJob {
+                        plaintext: bytes::Bytes::from(vec![0; size]),
+                        response_tx,
+                    },
+                    observer: (size == 1).then_some(Arc::new(Revoked) as Arc<dyn SendObserver>),
+                })
+                .ok()
+                .unwrap();
+            outcomes.push(response_rx);
+        }
+        drop(sender);
+        NoiseSocket::sender_task(
+            Arc::new(TestRuntime),
+            transport.clone(),
+            FrameEncoder::new(NoiseCipher::new(&[0; 32]).unwrap()),
+            receiver,
+            SendObservers::default(),
+        )
+        .await;
+        assert!(transport.0.load(Ordering::Acquire));
+        let [revoked, batched, next] = <[_; 3]>::try_from(outcomes).unwrap();
+        for result in [revoked, batched] {
+            assert!(matches!(
+                NoiseSocket::await_send(result).await.unwrap_err().kind(),
+                EncryptSendErrorKind::Transport
+            ));
+        }
+        assert!(matches!(
+            NoiseSocket::await_send(next).await.unwrap_err().kind(),
+            EncryptSendErrorKind::Poisoned
+        ));
+    }
+
     #[tokio::test]
     async fn flush_boundary_invalidates_a_later_frame_before_encryption() {
         use crate::socket::error::EncryptSendErrorKind;
