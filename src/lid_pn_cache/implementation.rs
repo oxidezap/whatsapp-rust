@@ -19,17 +19,11 @@ use wacore::types::{LearningSource, LidPnEntry};
 
 mod contact_hash;
 pub(crate) use contact_hash::PictureHashMatch;
-use contact_hash::{ContactHashEntry, DurableMappingFence};
+use contact_hash::{ContactHashEntry, DurableMappingFence, contact_hash_key, pack_contact_hash};
 
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
 const NS_PN: &str = "lid_pn_by_pn";
-
-/// An integer key allocates nothing and stays `Display` for the store path.
-#[inline]
-fn pack_contact_hash(hash: [u8; 3]) -> u32 {
-    u32::from_be_bytes([0, hash[0], hash[1], hash[2]])
-}
 
 fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
     let prefix = b"pending:";
@@ -40,11 +34,6 @@ fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
     buf[..prefix.len()].copy_from_slice(prefix);
     buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
     Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
-}
-
-#[inline]
-fn contact_hash_key(user: &str) -> u32 {
-    pack_contact_hash(wacore::crypto::contact_notification_hash(user))
 }
 
 const STATE_UNPERSISTED: u8 = 0;
@@ -1045,7 +1034,13 @@ impl LidPnCache {
                     .await;
             }
             if should_update_pn {
-                self.remember_phone_hash(&shared).await;
+                if write_lid
+                    || previous_lid
+                        .as_ref()
+                        .is_none_or(|row| row.phone_number == shared.phone_number)
+                {
+                    self.remember_phone_hash(&shared).await;
+                }
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1078,7 +1073,13 @@ impl LidPnCache {
             if !should_update_pn && let Some(existing) = &previous_pn {
                 self.remember_contact_hash(existing.lid_hash_key(), &existing.lid, None)
                     .await;
-                self.remember_phone_hash(existing).await;
+                if write_lid
+                    || previous_lid.as_ref().is_none_or(|row| {
+                        row.lid != existing.lid || row.phone_number == existing.phone_number
+                    })
+                {
+                    self.remember_phone_hash(existing).await;
+                }
             }
         }
 

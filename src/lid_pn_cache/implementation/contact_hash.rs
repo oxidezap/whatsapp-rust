@@ -1,11 +1,22 @@
-use super::{CachedMapping, LidPnCache, pack_contact_hash};
+use super::{CachedMapping, LidPnCache};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use wacore::store::cache::CacheResult;
 use wacore::store::signal_cache::{IdentityContinuity, IdentityContinuityChange};
 
 // Keep a bound per cache key as well as the configured bound on cache keys.
 const MAX_BINDINGS_PER_HASH: usize = 4;
+
+#[inline]
+pub(super) fn pack_contact_hash(hash: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, hash[0], hash[1], hash[2]])
+}
+
+#[inline]
+pub(super) fn contact_hash_key(user: &str) -> u32 {
+    pack_contact_hash(wacore::crypto::contact_notification_hash(user))
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ContactHashBinding {
@@ -212,23 +223,21 @@ impl LidPnCache {
         &self,
         hint: &PictureHashCandidate,
         phone: &str,
-    ) -> Option<bool> {
+    ) -> CacheResult<bool> {
         let lid = hint.lid.as_ref();
-        let unchanged = self
-            .contact_hash_continuity()
-            .unchanged_for(Some(hint.observed_at), [lid, phone]);
-        if unchanged && !self.has_custom_store() {
-            return Some(true);
-        }
-        let forward = self.get_current_lid(phone).await;
-        let reverse = self.get_phone_number_compact(lid).await;
-        match (forward.as_deref(), reverse.as_deref()) {
-            (Some(other), _) if other != lid => Some(false),
-            (_, Some(other)) if other != phone => Some(false),
-            (Some(_), Some(_)) => Some(true),
-            _ if unchanged => Some(true),
-            _ => None,
-        }
+        let forward = self.pn_to_entry.get_checked(phone).await?;
+        let reverse = self.lid_to_entry.get_checked(lid).await?;
+        Ok(match (forward.as_deref(), reverse.as_deref()) {
+            (Some(other), _) if other.lid.as_ref() != lid => false,
+            (_, Some(other)) if other.phone_number.as_ref() != phone => false,
+            (Some(_), Some(_)) => true,
+            _ => {
+                !self.has_custom_store()
+                    && self
+                        .contact_hash_continuity()
+                        .unchanged_for(Some(hint.observed_at), [lid, phone])
+            }
+        })
     }
 
     pub(super) fn mutation_guard<'a>(
@@ -355,6 +364,9 @@ impl LidPnCache {
         generation: u64,
         durable_generation: u64,
     ) {
+        if self.has_custom_store() {
+            return;
+        }
         let Some(_admission) = self.try_lock_mutation() else {
             return;
         };
@@ -400,9 +412,20 @@ mod tests {
         cache.lid_to_entry.clear().await;
         cache.pn_to_entry.clear().await;
         assert!(cache.reciprocal_lid(phone).await.is_none());
-        assert_eq!(
-            cache.revalidate_picture_phone_hint(&hint, phone).await,
-            Some(true)
+        assert!(
+            cache
+                .revalidate_picture_phone_hint(&hint, phone)
+                .await
+                .unwrap()
+        );
+        for _ in 0..1025 {
+            drop(cache.contact_mapping_changes(["unrelated"].into_iter()));
+        }
+        assert!(
+            !cache
+                .revalidate_picture_phone_hint(&hint, phone)
+                .await
+                .unwrap()
         );
 
         cache
@@ -413,9 +436,24 @@ mod tests {
                 LearningSource::Usync,
             ))
             .await;
-        assert_eq!(
-            cache.revalidate_picture_phone_hint(&hint, phone).await,
-            Some(false)
+        assert!(
+            !cache
+                .revalidate_picture_phone_hint(&hint, phone)
+                .await
+                .unwrap()
+        );
+        cache
+            .remember_contact_hash(pack_contact_hash(hash), &hint.lid, hint.phone.as_ref())
+            .await;
+        let PictureHashMatch::Candidate(stale_snapshot) = cache.picture_hash_match(hash).await
+        else {
+            panic!("the snapshot phone still has a hash candidate");
+        };
+        assert!(
+            !cache
+                .revalidate_picture_phone_hint(&stale_snapshot, phone)
+                .await
+                .unwrap()
         );
     }
 

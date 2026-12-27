@@ -79,7 +79,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => Some(lid),
             PictureHashMatch::Missing => None,
         };
-        let result = read_durable_picture_target(client, hash).await;
+        let mut result = read_durable_picture_target(client, hash).await;
         match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
@@ -94,9 +94,13 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             && let Some(phone) = &hint.phone
         {
             match cache.revalidate_picture_phone_hint(hint, phone).await {
-                Some(true) => {}
-                Some(false) => candidate = None,
-                None => continue,
+                Ok(true) => {}
+                Ok(false) => candidate = None,
+                Err(_) => {
+                    result = Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                        "contact alias cache read failed",
+                    )))
+                }
             }
         }
         if cache.mutation_generation() == generation
