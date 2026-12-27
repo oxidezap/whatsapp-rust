@@ -1,5 +1,6 @@
 //! Expand the published macros in a downstream crate, including on WASM.
 
+use core::convert::Infallible;
 use wacore::protocol::ProtocolNode;
 
 #[derive(Debug, PartialEq, wacore::ProtocolNode)]
