@@ -24,7 +24,7 @@
     "src/client/iq_ops.rs": 2655,
     "src/client/lid_pn.rs": 6768,
     "src/client/lifecycle.rs": 6750,
-    "src/client/messaging.rs": 1258,
+    "src/client/messaging.rs": 1256,
     "src/client/node_io.rs": 7132,
     "src/client/offline_resume.rs": 2130,
     "src/client/sender_keys.rs": 1706,

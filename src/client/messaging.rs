@@ -64,8 +64,6 @@ impl Client {
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
-        // The one trait-object coercion for internal observers: the socket
-        // job in `wacore` cannot name this crate's closed observer enum.
         let observer = observer
             .map(|observer| observer as Box<dyn wacore::socket::noise_socket::SendObserver>);
         // Account-bound admission is decided at queue insertion,
