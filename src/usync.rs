@@ -4699,10 +4699,11 @@ impl Client {
                     if signed && reverse.is_none() && (hosted_sibling || proposed_pair) {
                         proposed_only.push((user.clone(), plain, alias.clone()));
                     }
-                    if !hosted_sibling && !proposed_pair && !evicted_reverse {
-                        if let Some(partner) = &reverse {
-                            accounts.track(partner);
-                        }
+                    let contradicts_mapping = !hosted_sibling && !proposed_pair && !evicted_reverse;
+                    if contradicts_mapping && let Some(partner) = &reverse {
+                        accounts.track(partner);
+                    }
+                    if contradicts_mapping {
                         contradictory.push((user.clone(), alias.clone(), reverse));
                     }
                 }
