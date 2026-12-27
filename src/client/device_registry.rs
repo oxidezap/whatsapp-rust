@@ -837,6 +837,18 @@ impl Client {
             }
             recipient_cached = self.get_devices_from_registry(recipient_bare).await;
         }
+        // The registry lookup follows the cached alias, so a
+        // roster found through it is only usable when the pair
+        // still owns both namespaces; a superseded or conflicting
+        // pair must not relabel the old roster under this LID.
+        if recipient_cached.is_some()
+            && recipient_bare.server.is_lid_family()
+            && to.server.is_pn_family()
+            && self.pair_verdict(&to.user, &recipient_bare.user).await
+                != crate::client::PairVerdict::Current
+        {
+            recipient_cached = None;
+        }
         if recipient_cached.is_none()
             && recipient_bare.server.is_lid_family()
             && to.server.is_pn_family()

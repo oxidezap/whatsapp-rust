@@ -36,12 +36,24 @@ impl Client {
         if let Some(row) = &by_pn
             && row.lid != lid
         {
-            let cache_outranks = cached.as_ref().is_some_and(|entry| {
-                entry.lid.as_ref() == lid && row.updated_at <= entry.created_at
-            });
-            if cache_outranks {
-                // One-way forward evidence never proves ownership.
-                return if reverse.as_deref() == Some(pn) {
+            // A cached pair learned no earlier than the durable
+            // row is not superseded by it, whichever LID it names:
+            // the row only wins when strictly newer than the cache.
+            let cache_not_older = cached
+                .as_ref()
+                .is_some_and(|entry| row.updated_at <= entry.created_at);
+            if cache_not_older {
+                // One-way forward evidence never proves ownership,
+                // and a durable row naming another owner for this
+                // LID vetoes the pair.
+                let entry = cached.as_ref().expect("cache_not_older");
+                let lid_owner_ok = by_lid.as_ref().is_none_or(|owner| {
+                    owner.lid == lid && owner.phone_number == pn
+                });
+                return if entry.lid.as_ref() == lid
+                    && reverse.as_deref() == Some(pn)
+                    && lid_owner_ok
+                {
                     PairVerdict::Current
                 } else {
                     PairVerdict::Conflict

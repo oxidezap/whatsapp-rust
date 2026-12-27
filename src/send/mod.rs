@@ -6237,7 +6237,17 @@ impl Client {
                 verdict = verdict.as_mut() => verdict,
             };
             self.ensure_cold_lid_scope_ref_current(scope)?;
-            if verdict != crate::client::PairVerdict::Current {
+            // A durable-only Current does not prove adoption
+            // installed the pair: a declined worker leaves the
+            // retired LID cached, and encryption would keep it
+            // while the wire moves. Require the cache to name
+            // the adopted LID before continuing.
+            let adopted = self
+                .lid_pn_cache
+                .get_current_lid(&to.user)
+                .await
+                .is_some_and(|current| current.as_str() == newer.as_str());
+            if verdict != crate::client::PairVerdict::Current || !adopted {
                 return Ok(true);
             }
         }

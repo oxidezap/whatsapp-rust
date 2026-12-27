@@ -1197,6 +1197,13 @@ impl Client {
             if !still_selected {
                 return Ok(PersistedMappingBatch::default());
             }
+            // Admission checked the scope before the verdict
+            // reads; a connection that retired during them must
+            // not start the write.
+            if let Some(scope) = &scope {
+                self.ensure_cold_lid_scope_current(scope)
+                    .map_err(|_| ScopedLearnError::Stale)?;
+            }
         }
         if mode.is_resume_only() {
             // Repair only the still-current reciprocal pair; a

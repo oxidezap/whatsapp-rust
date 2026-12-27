@@ -4538,6 +4538,7 @@ impl Client {
             }
         }
         let mut current = HashMap::new();
+        let mut one_way = HashMap::new();
         let initial_users: Vec<_> = accounts.rows.iter().map(|row| row.user.clone()).collect();
         for user in initial_users {
             if let Some(alias) = self.device_list_identity_alias(&user).await {
@@ -4549,6 +4550,12 @@ impl Client {
                     edges.push((user.clone(), alias.clone()));
                     current.insert(alias.clone(), user.clone());
                     current.insert(user, alias.clone());
+                } else {
+                    // Kept out of `current` so it never reads as
+                    // ownership, but a historical alias pointing
+                    // into a pair that moved on is still a
+                    // contradiction staging must reject on.
+                    one_way.insert(user, alias.clone());
                 }
                 accounts.track(&alias);
             }
@@ -4572,6 +4579,8 @@ impl Client {
                 .into_iter()
                 .chain(staged_mapping(&current, &pn))
                 .chain(staged_mapping(&current, &lid))
+                .chain(staged_mapping(&one_way, &pn))
+                .chain(staged_mapping(&one_way, &lid))
             {
                 if let Some(key) = staged_identity(&accounts, address) {
                     if anchor.is_some_and(|anchor| anchor != key) {
@@ -4602,7 +4611,10 @@ impl Client {
                 accounts.reject(&user);
                 continue;
             };
-            if alias_for(&user).is_some_and(|alias| alias_for(alias) != Some(&user)) {
+            if alias_for(&user).is_some_and(|alias| alias_for(alias) != Some(&user))
+                || staged_mapping(&one_way, &user)
+                    .is_some_and(|alias| alias_for(alias) != Some(&user))
+            {
                 accounts.reject(&user);
             }
             let (live, conflict) = account_identity(&accounts, &user);
