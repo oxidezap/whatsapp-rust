@@ -27,7 +27,7 @@ use wacore_binary::NodeRef;
 ///   <delete jid="user@s.whatsapp.net"/>
 /// </notification>
 /// ```
-pub(crate) fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
+pub(crate) async fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
     let from = crate::require_from_jid!(
         node,
         target: "Client/Picture",
@@ -42,15 +42,9 @@ pub(crate) fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'
     // - With `hash` attr (no `jid`): side contact, resolved via contact hash lookup
     let (jid, author, removed, picture_id) = if let Some(set_node) = node.get_optional_child("set")
     {
-        let jid = set_node.attrs().optional_jid("jid").unwrap_or_else(|| {
-            if set_node.attrs().optional_string("hash").is_some() {
-                debug!(
-                    target: "Client/Picture",
-                    "Hash-based picture notification (no jid), using from={}", from.observe()
-                );
-            }
-            from.clone()
-        });
+        let Some(jid) = resolve_picture_target(client, &from, set_node).await else {
+            return;
+        };
         let author = set_node.attrs().optional_jid("author");
         let pic_id = set_node
             .attrs()
@@ -58,10 +52,9 @@ pub(crate) fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'
             .map(|s| s.to_string());
         (jid, author, false, pic_id)
     } else if let Some(delete_node) = node.get_optional_child("delete") {
-        let jid = delete_node
-            .attrs()
-            .optional_jid("jid")
-            .unwrap_or_else(|| from.clone());
+        let Some(jid) = resolve_picture_target(client, &from, delete_node).await else {
+            return;
+        };
         let author = delete_node.attrs().optional_jid("author");
         (jid, author, true, None)
     } else {
@@ -105,6 +98,38 @@ pub(crate) fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'
             .build(),
     );
     client.core.event_bus.dispatch(event);
+}
+
+/// The chat whose picture changed is the child's `jid`. A child without `jid`
+/// names a side contact by hash instead; `from` is only the sender.
+/// WA Web (`WAWebHandleProfilePicNotification`) looks that hash up and does
+/// nothing when the contact is unknown.
+async fn resolve_picture_target(
+    client: &Arc<Client>,
+    from: &Jid,
+    child: &NodeRef<'_>,
+) -> Option<Jid> {
+    if let Some(jid) = child.attrs().optional_jid("jid") {
+        return Some(jid);
+    }
+    let Some(hash) = child.attrs().optional_string("hash") else {
+        return Some(from.clone());
+    };
+    let Some(parsed) = wacore::crypto::parse_contact_notification_hash(hash.as_ref()) else {
+        debug!(
+            target: "Client/Picture",
+            "Ignoring picture notification with unusable contact hash"
+        );
+        return None;
+    };
+    let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(parsed).await else {
+        debug!(
+            target: "Client/Picture",
+            "Ignoring picture notification for an unknown contact hash"
+        );
+        return None;
+    };
+    Some(Jid::new(lid.as_ref(), wacore_binary::Server::Lid))
 }
 
 /// Handle status/about text change notifications.
@@ -413,5 +438,83 @@ mod tests {
                 other => panic!("unexpected event for raw={raw:?}: {other:?}"),
             }
         }
+    }
+
+    fn picture_updates(events: &[Arc<Event>]) -> Vec<PictureUpdate> {
+        events
+            .iter()
+            .filter_map(|event| match event.as_ref() {
+                Event::PictureUpdate(update) => Some(update.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn hash_only_picture_notification_uses_the_resolved_contact() {
+        let client = create_test_client().await;
+        client
+            .add_lid_pn_mapping("111111111111111", "100000000000001", LearningSource::Usync)
+            .await
+            .unwrap();
+        let events = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+
+        let node = NodeBuilder::new("notification")
+            .attr("type", "picture")
+            .attr("from", "222222222222222@lid")
+            .attr("t", "1700000000")
+            .attr("id", "PIC1")
+            .children([NodeBuilder::new("set").attr("hash", "s7oK").build()])
+            .build();
+        handle_picture_notification(&client, &node.as_node_ref()).await;
+
+        let updates = picture_updates(&events.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid.user.as_str(), "111111111111111");
+        assert!(updates[0].jid.is_lid());
+        assert!(!updates[0].removed);
+    }
+
+    #[tokio::test]
+    async fn unknown_picture_hash_does_not_attribute_the_sender() {
+        let client = create_test_client().await;
+        let events = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+
+        let node = NodeBuilder::new("notification")
+            .attr("type", "picture")
+            .attr("from", "222222222222222@lid")
+            .attr("t", "1700000000")
+            .attr("id", "PIC2")
+            .children([NodeBuilder::new("delete").attr("hash", "s7oK").build()])
+            .build();
+        handle_picture_notification(&client, &node.as_node_ref()).await;
+
+        assert!(picture_updates(&events.events()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn picture_notification_with_jid_keeps_that_chat() {
+        let client = create_test_client().await;
+        let events = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+
+        let node = NodeBuilder::new("notification")
+            .attr("type", "picture")
+            .attr("from", "222222222222222@lid")
+            .attr("t", "1700000000")
+            .attr("id", "PIC3")
+            .children([NodeBuilder::new("set")
+                .attr("jid", "333333333333333@lid")
+                .attr("id", "9")
+                .build()])
+            .build();
+        handle_picture_notification(&client, &node.as_node_ref()).await;
+
+        let updates = picture_updates(&events.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid.user.as_str(), "333333333333333");
+        assert_eq!(updates[0].picture_id.as_deref(), Some("9"));
     }
 }
