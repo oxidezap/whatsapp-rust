@@ -107,7 +107,7 @@
     "src/socket/noise_socket.rs": 1782,
     "src/store/persistence_manager.rs": 4551,
     "src/store/signal_adapter.rs": 1790,
-    "src/test_utils.rs": 1859,
+    "src/test_utils.rs": 1860,
     "src/upload.rs": 1850,
     "src/usync.rs": 21191,
     "src/usync/device_list_flights_tests.rs": 2195,
