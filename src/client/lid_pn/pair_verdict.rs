@@ -23,12 +23,16 @@ impl Client {
     /// the cached pair; any conflicting owner vetoes; a read error
     /// is `Unknown`, never absence.
     pub(crate) async fn pair_verdict(&self, pn: &str, lid: &str) -> PairVerdict {
-        use crate::client::device_registry::UserLookupKeys;
-        if let Some(UserLookupKeys::PnWithLid { lid: own_lid, .. }) =
-            self.paired_device_registry_keys(pn, Some(wacore_binary::Server::Pn))
-            && own_lid.as_str() == lid
         {
-            return PairVerdict::Current;
+            let published = self.persistence_manager.lock_published_snapshot();
+            let device = published.device();
+            if let Some((own_phone, own_lid)) = device.pn.as_ref().zip(device.lid.as_ref()) {
+                match (own_phone.user.as_str() == pn, own_lid.user.as_str() == lid) {
+                    (true, true) => return PairVerdict::Current,
+                    (true, false) | (false, true) => return PairVerdict::Conflict,
+                    (false, false) => {}
+                }
+            }
         }
         let backend = self.persistence_manager.backend();
         let Ok(snapshot) = backend.get_lid_pn_mapping_snapshot(pn, lid).await else {

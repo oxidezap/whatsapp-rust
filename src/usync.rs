@@ -4651,8 +4651,8 @@ impl Client {
                         // Omission can recover only a native roster belonging to
                         // the paired account, including an unmigrated phone row.
                         match self
-                            .get_saved_group_sender_roster(sender, &registry_guard)
-                            .await
+                            .get_saved_paired_roster(&sender.lid, &sender.phone, &registry_guard)
+                            .await?
                         {
                             Some(saved) => roster.extend(saved),
                             None => {
@@ -4687,28 +4687,6 @@ impl Client {
                 }))
             }
         })
-    }
-
-    async fn get_saved_group_sender_roster(
-        &self,
-        sender: &GroupSenderRoster,
-        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
-    ) -> Option<Vec<Jid>> {
-        if let Some(roster) = self
-            .get_native_devices_from_registry_under(&sender.lid, Some(guard))
-            .await
-        {
-            return Some(roster);
-        }
-        let mut roster = self
-            .get_native_devices_from_registry_under(&sender.phone, Some(guard))
-            .await?;
-        for device in &mut roster {
-            *device = sender
-                .lid
-                .with_device_hosting(device.device, device.is_hosted());
-        }
-        Some(roster)
     }
 
     /// Revalidate every recovery before mappings or cleanup, including replies

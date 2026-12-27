@@ -526,16 +526,7 @@ impl Client {
     /// Roster under the query's own key only, cache then durable:
     /// the fallback a rejected alias roster must not shadow.
     pub(crate) async fn get_native_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
-        self.get_native_devices_from_registry_under(jid, None).await
-    }
-
-    pub(crate) async fn get_native_devices_from_registry_under(
-        &self,
-        jid: &Jid,
-        publication: Option<&DeviceRegistryMutationGuard<'_>>,
-    ) -> Option<Vec<Jid>> {
-        if (publication.is_none() || !self.device_registry_cache.is_custom())
-            && let Some(record) = self.device_registry_cache.get(&jid.user).await
+        if let Some(record) = self.device_registry_cache.get(&jid.user).await
             && !record.devices.is_empty()
         {
             return Some(Self::reconstruct_device_jids(jid, &record));
@@ -547,7 +538,7 @@ impl Client {
                     include_empty: false,
                     checked: false,
                 },
-                publication,
+                None,
             )
             .await
         {
@@ -559,6 +550,24 @@ impl Client {
                 None
             }
         }
+    }
+
+    pub(crate) async fn get_saved_paired_roster(
+        &self,
+        lid: &Jid,
+        phone: &Jid,
+        guard: &DeviceRegistryMutationGuard<'_>,
+    ) -> Result<Option<Vec<Jid>>, wacore::store::error::StoreError> {
+        let keys = [lid.user.as_str(), phone.user.as_str()];
+        let rows = self
+            .read_device_registry_rows(&keys, RegistryReadKind::Batch, Some(guard))
+            .await?;
+        let ordered = keys.into_iter().filter_map(|key| {
+            rows.iter()
+                .map(Arc::as_ref)
+                .find(|record| record.user.as_ref() == key)
+        });
+        Ok(newest_paired_roster(ordered).map(|record| Self::reconstruct_device_jids(lid, record)))
     }
 }
 

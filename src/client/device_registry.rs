@@ -120,6 +120,18 @@ fn migration_canonical_wins(
     }
 }
 
+fn newest_paired_roster<'a>(
+    candidates: impl IntoIterator<Item = &'a wacore::store::traits::DeviceListRecord>,
+) -> Option<&'a wacore::store::traits::DeviceListRecord> {
+    candidates.into_iter().reduce(|preferred, alternate| {
+        if migration_canonical_wins(preferred, alternate) {
+            preferred
+        } else {
+            alternate
+        }
+    })
+}
+
 /// Outcome of one batched durable-row selection over owned rows.
 /// `selected[position]` indexes `rows` for the durable row chosen
 /// for that record, when one exists under any alias.
@@ -1042,7 +1054,11 @@ impl Client {
         // Check if user is a LID (has a phone number mapping). The `user`-derived
         // key is built inline via CompactString (LID/PN are short), avoiding a
         // heap String per member on every group send.
-        if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(user).await {
+        if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(user).await
+            && self
+                .paired_device_registry_keys(&pn, Some(Server::Pn))
+                .is_none()
+        {
             return UserLookupKeys::LidWithPn {
                 lid: user.into(),
                 pn,
@@ -1050,7 +1066,11 @@ impl Client {
         }
 
         // Check if user is a PN (has a LID mapping)
-        if let Some(lid) = self.lid_pn_cache.get_current_lid(user).await {
+        if let Some(lid) = self.lid_pn_cache.get_current_lid(user).await
+            && self
+                .paired_device_registry_keys(&lid, Some(Server::Lid))
+                .is_none()
+        {
             return UserLookupKeys::PnWithLid {
                 lid,
                 pn: user.into(),
@@ -1071,7 +1091,11 @@ impl Client {
             return keys;
         }
         if jid.server == Server::Lid {
-            if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await {
+            if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await
+                && self
+                    .paired_device_registry_keys(&pn, Some(Server::Pn))
+                    .is_none()
+            {
                 return UserLookupKeys::LidWithPn {
                     lid: jid.user.as_str().into(),
                     pn,
@@ -1082,7 +1106,11 @@ impl Client {
             };
         }
         if jid.server == Server::Pn {
-            if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await {
+            if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await
+                && self
+                    .paired_device_registry_keys(&lid, Some(Server::Lid))
+                    .is_none()
+            {
                 return UserLookupKeys::PnWithLid {
                     lid,
                     pn: jid.user.as_str().into(),
@@ -2163,14 +2191,24 @@ impl Client {
             rows: Vec::new(),
             selected: vec![None; records.len()],
         };
-        if !backend.supports_device_account_types() {
+        let supports_account_types = backend.supports_device_account_types();
+        let paired: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(position, record)| {
+                let record = record.as_ref()?;
+                self.paired_device_registry_keys(&record.user, None)
+                    .map(|keys| (position, keys))
+            })
+            .collect();
+        if !supports_account_types && paired.is_empty() {
             return Ok(selection);
         }
         // Resolved keys by record position: dense indices, so slots
         // replace a position-keyed hash map. Sized lazily on first
         // insert so a batch with nothing to resolve allocates none.
         let mut lookups: Vec<Option<UserLookupKeys>> = Vec::new();
-        if prefer_canonical {
+        if prefer_canonical && supports_account_types {
             for (position, slot) in records.iter().enumerate() {
                 if let Some(existing) = slot {
                     let lookup = match (position, first_lookup) {
@@ -2184,7 +2222,12 @@ impl Client {
                 }
             }
         }
-        let keys: Vec<&str> = if prefer_canonical {
+        let keys: Vec<&str> = if !supports_account_types {
+            paired
+                .iter()
+                .flat_map(|(_, keys)| keys.all_keys())
+                .collect()
+        } else if prefer_canonical {
             // Union the resolved keys with each loaded record's own
             // key, so a one-direction lookup still fetches both rows.
             let mut keys: Vec<&str> = Vec::new();
@@ -2204,13 +2247,14 @@ impl Client {
                 .iter()
                 .flatten()
                 .map(|record| record.user.as_ref())
+                .chain(paired.iter().flat_map(|(_, keys)| keys.all_keys()))
                 .collect()
         };
         if keys.is_empty() {
             return Ok(selection);
         }
         selection.rows = backend.get_devices_batch(&keys).await?;
-        if !prefer_canonical {
+        if !prefer_canonical && supports_account_types {
             let missing: Vec<usize> = {
                 let present: HashSet<&str> =
                     selection.rows.iter().map(|row| row.user.as_ref()).collect();
@@ -2251,7 +2295,19 @@ impl Client {
             .enumerate()
             .map(|(index, row)| (row.user.as_ref(), index))
             .collect();
+        let mut paired_positions = paired.into_iter().peekable();
         for (position, slot) in records.iter().enumerate() {
+            if let Some((_, keys)) = paired_positions.next_if(|(index, _)| *index == position) {
+                let rows = keys
+                    .all_keys()
+                    .filter_map(|key| by_user.get(key).map(|index| &selection.rows[*index]));
+                selection.selected[position] = newest_paired_roster(rows)
+                    .and_then(|record| by_user.get(record.user.as_ref()).copied());
+                continue;
+            }
+            if !supports_account_types {
+                continue;
+            }
             let Some(existing) = slot else {
                 continue;
             };
@@ -3899,18 +3955,28 @@ impl Client {
             Vec::with_capacity(users.len());
         let mut canonicals: Vec<wacore_binary::CompactString> =
             Vec::with_capacity(if want_canonicals { users.len() } else { 0 });
-        let mut pending: Vec<(usize, UserLookupKeys)> = Vec::new();
+        let mut pending = Vec::new();
         for (index, jid) in users.iter().enumerate() {
-            let lookup = match proposed.get(&jid.with_device(0)) {
-                Some(alias) if jid.server == Server::Pn => UserLookupKeys::PnWithLid {
-                    lid: alias.user.clone(),
-                    pn: jid.user.clone(),
-                },
-                Some(alias) if jid.server == Server::Lid => UserLookupKeys::LidWithPn {
-                    lid: jid.user.clone(),
-                    pn: alias.user.clone(),
-                },
-                _ => self.resolve_lookup_keys_for_jid(jid).await,
+            let paired = self.paired_device_registry_keys(&jid.user, Some(jid.server));
+            let needs_paired_selection = paired.is_some();
+            let lookup = if let Some(keys) = paired {
+                keys
+            } else {
+                let proposed_alias = proposed.get(&jid.with_device(0)).filter(|alias| {
+                    self.paired_device_registry_keys(&alias.user, Some(alias.server))
+                        .is_none()
+                });
+                match proposed_alias {
+                    Some(alias) if jid.server == Server::Pn => UserLookupKeys::PnWithLid {
+                        lid: alias.user.clone(),
+                        pn: jid.user.clone(),
+                    },
+                    Some(alias) if jid.server == Server::Lid => UserLookupKeys::LidWithPn {
+                        lid: jid.user.clone(),
+                        pn: alias.user.clone(),
+                    },
+                    _ => self.resolve_lookup_keys_for_jid(jid).await,
+                }
             };
             if want_canonicals {
                 canonicals.push(lookup.canonical_key().into());
@@ -3923,8 +3989,8 @@ impl Client {
                     break;
                 }
             }
-            if cached.is_none() {
-                pending.push((index, lookup));
+            if cached.is_none() || needs_paired_selection {
+                pending.push((index, lookup, needs_paired_selection));
             }
             out.push(cached);
         }
@@ -3933,15 +3999,23 @@ impl Client {
         }
         let keys: Vec<&str> = pending
             .iter()
-            .flat_map(|(_, lookup)| lookup.all_keys())
+            .flat_map(|(_, lookup, _)| lookup.all_keys())
             .collect();
         let rows = match self.fetch_registry_rows_checked(&keys, publication).await {
             Ok(rows) => rows,
             Err(e) => return (out, canonicals, Err(e)),
         };
-        for (index, lookup) in &pending {
-            if let Some(record) = lookup.all_keys().find_map(|key| rows.get(key)) {
-                out[*index] = Some((**record).clone());
+        for (index, lookup, paired) in &pending {
+            let mut candidates = lookup
+                .all_keys()
+                .filter_map(|key| rows.get(key).map(Arc::as_ref));
+            let record = if *paired {
+                newest_paired_roster(candidates)
+            } else {
+                candidates.next()
+            };
+            if let Some(record) = record {
+                out[*index] = Some(record.clone());
             }
         }
         (out, canonicals, Ok(()))

@@ -105,7 +105,14 @@ async fn assert_group_sender_phone_query(
             prior.timestamp = 1_800_000_000;
             prior.phash = Some(mark_signed_phash(None));
         }
-        backend.update_device_lists(vec![prior]).await.unwrap();
+        let mut records = vec![prior];
+        if matches!(reply, SenderRosterReply::Older) {
+            let mut earlier = registry_record_with_device(&lid, 7);
+            earlier.timestamp = 1_600_000_000;
+            earlier.phash = Some(mark_signed_phash(None));
+            records.push(earlier);
+        }
+        backend.update_device_lists(records).await.unwrap();
     }
     if matches!(
         reply,
@@ -145,6 +152,28 @@ async fn assert_group_sender_phone_query(
                 foreign_lid.user.as_str(),
                 phone.user.as_str(),
                 100,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+    }
+    let foreign_phone = Jid::pn("15550103192");
+    if matches!(reply, SenderRosterReply::ConflictingAlias) {
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.user.to_string(),
+                phone_number: foreign_phone.user.to_string(),
+                created_at: 101,
+                updated_at: 101,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lid.user.as_str(),
+                foreign_phone.user.as_str(),
+                101,
                 crate::lid_pn_cache::LearningSource::Usync,
             ))
             .await;
@@ -263,10 +292,25 @@ async fn assert_group_sender_phone_query(
     assert!(!devices.devices().contains(&lid.with_device(9)));
     if let Some(peer) = &peer {
         assert!(devices.devices().contains(&peer.with_device(3)));
+        assert_eq!(
+            client.pair_verdict(&foreign_phone.user, &lid.user).await,
+            crate::client::PairVerdict::Conflict
+        );
+        assert!(
+            client
+                .get_devices_from_registry(&foreign_phone)
+                .await
+                .is_none()
+        );
+    }
+    if matches!(reply, SenderRosterReply::Older) {
+        assert!(!devices.devices().contains(&lid.with_device(2)));
+        let newer = backend.get_devices(&phone.user).await.unwrap().unwrap();
+        assert_eq!(record_device_ids(&newer), [0, 8]);
     }
     if matches!(
         reply,
-        SenderRosterReply::Current | SenderRosterReply::Older | SenderRosterReply::ConflictingAlias
+        SenderRosterReply::Current | SenderRosterReply::ConflictingAlias
     ) {
         let phone_devices = client.get_devices_from_registry(&phone).await.unwrap();
         assert!(phone_devices.contains(&phone.with_device(expected)));
