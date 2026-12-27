@@ -96,7 +96,7 @@
     "src/prekeys.rs": 4368,
     "src/prekeys/adv_bootstrap_tests.rs": 3088,
     "src/receipt.rs": 5269,
-    "src/request.rs": 1957,
+    "src/request.rs": 1969,
     "src/retry.rs": 17008,
     "src/send/group_repair.rs": 1275,
     "src/send/mod.rs": 24107,
