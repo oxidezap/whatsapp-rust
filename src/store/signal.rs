@@ -332,7 +332,11 @@ impl PreKeyStore for Device {
     ) -> Result<(), StoreError> {
         let bytes = waproto::codec::pre_key_record_to_vec(&record);
         self.backend
-            .store_prekey(prekey_id, &bytes, uploaded)
+            .store_prekey(
+                prekey_id,
+                &bytes,
+                wacore::store::traits::PreKeyUploadState::from_uploaded(uploaded),
+            )
             .await
             .map_err(|e| Box::new(e) as StoreError)
     }

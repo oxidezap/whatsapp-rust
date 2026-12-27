@@ -86,7 +86,7 @@ fn modify_action<'a>(
     info: &GroupRoutingInfo,
     old: &wacore_binary::Jid,
     new_participant: &'a GroupParticipantInfo,
-    is_lid_addressing_mode: bool,
+    addressing_mode: AddressingMode,
     author_pn: Option<&wacore_binary::Jid>,
 ) -> Option<ModifyAction<'a>> {
     let snapshot_is_lid = info.addressing_mode == AddressingMode::Lid;
@@ -127,7 +127,7 @@ fn modify_action<'a>(
     } else {
         None
     };
-    if !(snapshot_is_lid == is_lid_addressing_mode
+    if !(info.addressing_mode == addressing_mode
         && is_bare_user_jid(old)
         && is_bare_user_jid(&new_participant.jid)
         && in_snapshot_family(old)
@@ -1117,7 +1117,7 @@ pub(crate) async fn handle_group_notification(
                                 &info,
                                 old,
                                 new_participant,
-                                notification.is_lid_addressing_mode,
+                                notification.addressing_mode,
                                 notification.participant_pn.as_ref(),
                             ) {
                                 let (patched_info, evict) = match action {
@@ -1226,7 +1226,7 @@ pub(crate) async fn handle_group_notification(
                             is_last_action,
                         ))
                         .timestamp(timestamp)
-                        .is_lid_addressing_mode(notification.is_lid_addressing_mode)
+                        .addressing_mode(notification.addressing_mode)
                         .has_incomplete_participant_information(
                             notification.has_incomplete_participant_information,
                         )
@@ -1894,7 +1894,7 @@ mod tests {
 
         let state = HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let mut patch = waproto::whatsapp::SyncdPatch::default();
@@ -1970,7 +1970,7 @@ mod tests {
                     name.as_str(),
                     wacore::appstate::hash::HashState {
                         version: 1,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                 )
@@ -2555,7 +2555,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -2615,7 +2615,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -2930,7 +2930,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -3289,7 +3289,7 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 wacore::appstate::hash::HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -3661,7 +3661,7 @@ mod tests {
             author_pn: Option<&str>,
             newcomer: &str,
             phone: Option<&str>,
-            lid_flag: bool,
+            mode: AddressingMode,
         ) -> String {
             let old_jid: Jid = old.parse().unwrap();
             let author_pn_jid: Option<Jid> = author_pn.map(|p| p.parse().unwrap());
@@ -3669,13 +3669,7 @@ mod tests {
                 .jid(newcomer.parse().unwrap())
                 .maybe_phone_number(phone.map(|p| p.parse::<Jid>().unwrap()))
                 .build();
-            match modify_action(
-                info,
-                &old_jid,
-                &participant,
-                lid_flag,
-                author_pn_jid.as_ref(),
-            ) {
+            match modify_action(info, &old_jid, &participant, mode, author_pn_jid.as_ref()) {
                 None => "fallback".to_string(),
                 Some(ModifyAction::Preserve) => "preserve".to_string(),
                 Some(ModifyAction::Backfill { phone }) => {
@@ -3703,31 +3697,31 @@ mod tests {
 
         let pn = |roster: &[&str]| routing(roster, Pn, &[]);
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, false),
+            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, Pn),
             "replace:none"
         );
         assert_eq!(
-            label(&pn(&[OTHER, NEW]), OLD, None, NEW, None, false),
+            label(&pn(&[OTHER, NEW]), OLD, None, NEW, None, Pn),
             "preserve"
         );
         assert_eq!(
-            label(&pn(&[OTHER, THIRD]), OLD, None, NEW, None, false),
+            label(&pn(&[OTHER, THIRD]), OLD, None, NEW, None, Pn),
             "fallback"
         );
         assert_eq!(
-            label(&pn(&[OLD, NEW, OTHER]), OLD, None, NEW, None, false),
+            label(&pn(&[OLD, NEW, OTHER]), OLD, None, NEW, None, Pn),
             "replace:none"
         );
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, OLD, None, false),
+            label(&pn(&[OLD, OTHER]), OLD, None, OLD, None, Pn),
             "preserve"
         );
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, true),
+            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, Lid),
             "fallback"
         );
         assert_eq!(
-            label(&pn(&[OLD, OTHER]), OLD, None, LID_B, None, false),
+            label(&pn(&[OLD, OTHER]), OLD, None, LID_B, None, Pn),
             "fallback"
         );
         assert_eq!(
@@ -3737,7 +3731,7 @@ mod tests {
                 None,
                 "12025550110:3@s.whatsapp.net",
                 None,
-                false
+                Pn
             ),
             "fallback"
         );
@@ -3747,7 +3741,7 @@ mod tests {
             &[(LID_O, OTHER)],
         );
         assert_eq!(
-            label(&foreign, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&foreign, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
         let foreign_new = routing(
@@ -3756,7 +3750,7 @@ mod tests {
             &[(LID_A, PN0)],
         );
         assert_eq!(
-            label(&foreign_new, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&foreign_new, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
         let foreign_old = routing(
@@ -3765,12 +3759,12 @@ mod tests {
             &[(LID_B, PN2)],
         );
         assert_eq!(
-            label(&foreign_old, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&foreign_old, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
         let device_old = routing(&["100000000000001:3@lid", LID_O], Lid, &[(LID_O, OTHER)]);
         assert_eq!(
-            label(&device_old, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            label(&device_old, LID_A, Some(PN0), LID_B, Some(PN1), Lid),
             "fallback"
         );
 
@@ -3782,7 +3776,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             format!("replace:{}", PN1.split('@').next().unwrap())
         );
@@ -3793,7 +3787,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "preserve"
         );
@@ -3804,7 +3798,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             format!("backfill:{}", PN1.split('@').next().unwrap())
         );
@@ -3815,7 +3809,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3826,7 +3820,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(LID_B),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3840,7 +3834,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3854,7 +3848,7 @@ mod tests {
                 Some(PN0),
                 LID_B,
                 Some(PN1),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3865,7 +3859,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             format!("backfill:{}", PN2.split('@').next().unwrap())
         );
@@ -3876,7 +3870,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "preserve"
         );
@@ -3887,7 +3881,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3898,7 +3892,7 @@ mod tests {
                 None,
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3909,7 +3903,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 None,
-                true
+                Lid
             ),
             "fallback"
         );
@@ -3920,7 +3914,7 @@ mod tests {
                 Some(PN1),
                 LID_A,
                 Some(PN2),
-                true
+                Lid
             ),
             "fallback"
         );

@@ -105,7 +105,7 @@ pub use media_stats::{AudioSilenceReason, CallMediaStats, MediaStatsCell};
 #[cfg(feature = "voip-mlow")]
 pub use mlow::{MlowDecoder, MlowEncoder};
 pub use opus_packet::{OpusBandwidth, OpusMode, OpusPacketShape, opus_packet_shape};
-pub use registry::{CallRegistry, PeerVideoTransition, VideoUpgradeToken};
+pub use registry::{AppliedVideoTransition, CallRegistry, PeerVideoTransition, VideoUpgradeToken};
 pub use session::{
     CallDirection, CallPhase, CallSession, MediaPipeline, MediaPipelineParams, VideoPipeline,
     VideoPipelineParams, VideoReassemblyStats,

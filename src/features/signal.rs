@@ -848,7 +848,7 @@ impl<'a> Signal<'a> {
 
         let plaintext = MessageUtils::encode_and_pad(message);
         let mediatype = wacore::send::media_type_from_message(message);
-        let hide_decrypt_fail = wacore::send::should_hide_decrypt_fail(message);
+        let decrypt_fail = wacore::send::decrypt_fail_visibility(message);
 
         let result = {
             let mut adapter = self
@@ -863,7 +863,7 @@ impl<'a> Signal<'a> {
                     self.client,
                     &device_jids,
                     &plaintext,
-                    hide_decrypt_fail,
+                    decrypt_fail,
                     mediatype,
                     session_guard,
                 )
@@ -1793,7 +1793,7 @@ mod tests {
     async fn device_fanout_forwards_the_runtime_provider_inline_and_in_spawned_chunks() {
         use crate::test_utils::{create_test_client_with_runtime, crypto::CountingCrypto};
         use wacore::runtime::CryptoRuntime;
-        use wacore::send::{SessionPlan, encrypt_for_devices_with_sessions};
+        use wacore::send::{DecryptFailVisibility, SessionPlan, encrypt_for_devices_with_sessions};
         let provider = Arc::new(CountingCrypto::default());
         let client = create_test_client_with_runtime(
             "fanout-provider",
@@ -1818,7 +1818,7 @@ mod tests {
                 &mut adapter.as_signal_stores(),
                 &devices,
                 b"fanout provider contract",
-                false,
+                DecryptFailVisibility::Visible,
                 None,
                 SessionPlan::assume_ready(devices.len()),
             )

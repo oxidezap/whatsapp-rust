@@ -17,6 +17,67 @@ use wacore_binary::OwnedNodeRef;
 use wacore_binary::{Jid, MessageId};
 use waproto::whatsapp as wa;
 
+/// Whether an app-state mutation arrived as part of a full sync (snapshot
+/// replay) or as a live incremental patch.
+///
+/// Serializes as the historical `from_full_sync` boolean so the JSON event
+/// shape does not change; the typed form is what Rust consumers match on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AppStateSyncOrigin {
+    /// A live incremental patch.
+    #[default]
+    Incremental,
+    /// A full-sync snapshot replay.
+    FullSync,
+}
+
+impl AppStateSyncOrigin {
+    #[inline]
+    pub fn is_full_sync(self) -> bool {
+        matches!(self, Self::FullSync)
+    }
+
+    #[inline]
+    pub fn from_full_sync(full_sync: bool) -> Self {
+        if full_sync {
+            Self::FullSync
+        } else {
+            Self::Incremental
+        }
+    }
+}
+
+/// Event provenance and logging mode for one app-state dispatch batch.
+///
+/// They agree on every path except the 409 conflict absorb, which replays a
+/// snapshot at full-sync log volume without claiming the events came from a
+/// full sync. Keeping both origins in one value makes that split explicit
+/// instead of two booleans a caller can transpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppStateDispatchProvenance {
+    /// Origin stamped on every emitted event.
+    pub event: AppStateSyncOrigin,
+    /// Origin selecting the per-mutation log level.
+    pub log: AppStateSyncOrigin,
+}
+
+impl AppStateDispatchProvenance {
+    #[inline]
+    pub fn uniform(origin: AppStateSyncOrigin) -> Self {
+        Self {
+            event: origin,
+            log: origin,
+        }
+    }
+}
+
+impl Serialize for AppStateSyncOrigin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.is_full_sync())
+    }
+}
+
 /// A lazily-parsed history sync blob.
 ///
 /// Carries the original **compressed** payload (one immutable `Bytes`,
@@ -650,6 +711,13 @@ struct CapturedEvent {
 /// existed.
 const MAX_CAPTURED_EVENTS: usize = 2048;
 
+/// Single-drainer election state for the capture queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainerState {
+    Idle,
+    Draining,
+}
+
 /// Capture machinery behind a pointer that stays `None` until a guaranteed
 /// section opens or a refusal is retained, and is taken back when the last
 /// section finishes with an empty queue, so an idle bus allocates no capture
@@ -659,7 +727,7 @@ const MAX_CAPTURED_EVENTS: usize = 2048;
 struct CaptureState {
     queue: std::collections::VecDeque<CapturedEvent>,
     drained_seq: Option<u64>,
-    draining: bool,
+    drainer: DrainerState,
     /// Sequence ranges a full capture queue dropped, coalesced. A section
     /// whose range overlaps one must not acknowledge: its drain reports
     /// [`SectionDrain::Dropped`] instead of pretending delivery completed.
@@ -680,7 +748,7 @@ impl Default for CaptureState {
         Self {
             queue: std::collections::VecDeque::new(),
             drained_seq: None,
-            draining: false,
+            drainer: DrainerState::Idle,
             overflow: std::collections::VecDeque::new(),
             active_starts: Vec::new(),
             progress: Arc::new(event_listener::Event::new()),
@@ -695,7 +763,7 @@ impl CaptureState {
         self.queue.is_empty()
             && self.active_starts.is_empty()
             && self.overflow.is_empty()
-            && !self.draining
+            && self.drainer == DrainerState::Idle
     }
 }
 
@@ -1151,18 +1219,18 @@ impl CoreEventBus {
     /// next event, a sync it is gating): the mailbox only frees when
     /// callbacks return, so that shape deadlocks until shutdown.
     pub fn begin_guaranteed_section(&self) -> GuaranteedSection {
-        self.begin_section(false)
+        self.begin_section(SectionKind::Producer)
     }
 
     /// A section covering everything currently retained, for a producer
     /// that owes acceptance of an earlier abandoned drain (an empty
     /// app-state batch after a cancelled one) rather than its own events.
     pub fn begin_retained_drain_section(&self) -> GuaranteedSection {
-        self.begin_section(true)
+        self.begin_section(SectionKind::RetainedDrain)
     }
 
     #[inline(never)]
-    fn begin_section(&self, drain_through_overflow: bool) -> GuaranteedSection {
+    fn begin_section(&self, kind: SectionKind) -> GuaranteedSection {
         let start_seq = {
             let mut guard = self.inner.lock_capture();
             let next_seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
@@ -1171,7 +1239,7 @@ impl CoreEventBus {
             // event: overflow before it was already reported to its
             // producer and must not block this drain. An ordinary
             // section starts at the next sequence, owing only its own.
-            let start_seq = if drain_through_overflow {
+            let start_seq = if kind == SectionKind::RetainedDrain {
                 capture.queue.front().map_or(next_seq, |entry| entry.seq)
             } else {
                 next_seq
@@ -1183,10 +1251,8 @@ impl CoreEventBus {
         GuaranteedSection {
             bus: self.clone(),
             start_seq,
-            target: None,
-            closed: false,
-            final_outcome: None,
-            drain_through_overflow,
+            phase: SectionPhase::Open,
+            kind,
         }
     }
 
@@ -1265,16 +1331,38 @@ pub enum SectionDrain {
 pub struct GuaranteedSection {
     bus: CoreEventBus,
     start_seq: u64,
-    /// Last sequence this section waits for, fixed at first close so later
-    /// producers cannot extend its acknowledgement boundary.
-    target: Option<u64>,
-    closed: bool,
-    /// Set once the outcome is decided; only then may overflow records
-    /// for this section's range be pruned.
-    final_outcome: Option<SectionDrain>,
-    /// Retained-drain sections deliver the queue even when overflow
-    /// already decided the outcome; ordinary producers exit early.
-    drain_through_overflow: bool,
+    phase: SectionPhase,
+    kind: SectionKind,
+}
+
+/// Lifecycle of a [`GuaranteedSection`]: the close target and the decided
+/// outcome exist only in the phases that have earned them, so a finished
+/// section cannot be observed without its outcome and an open one cannot
+/// carry a stale target.
+#[derive(Clone, Copy)]
+enum SectionPhase {
+    Open,
+    /// Closed; `target` is the last sequence this section waits for, fixed
+    /// at first close so later producers cannot extend its acknowledgement
+    /// boundary.
+    Closed {
+        target: Option<u64>,
+    },
+    /// Outcome decided; only then may overflow records for this section's
+    /// range be pruned. The target is retained because a cached `Dropped`
+    /// still owes delivery of the retained queue through it.
+    Finished {
+        target: Option<u64>,
+        outcome: SectionDrain,
+    },
+}
+
+/// What a section owes. Retained-drain sections deliver the queue even when
+/// overflow already decided the outcome; ordinary producers exit early.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionKind {
+    Producer,
+    RetainedDrain,
 }
 
 /// Releases the single-drainer election on drop, including cancellation, and
@@ -1288,7 +1376,7 @@ impl Drop for DrainerGuard {
         {
             let mut capture = self.inner.lock_capture();
             if let Some(state) = capture.as_deref_mut() {
-                state.draining = false;
+                state.drainer = DrainerState::Idle;
             }
             CoreEventBusInner::release_capture_if_idle(&mut capture);
         }
@@ -1297,17 +1385,29 @@ impl Drop for DrainerGuard {
 }
 
 impl GuaranteedSection {
-    fn close(&mut self) -> Option<u64> {
-        if !self.closed {
-            self.closed = true;
-            // Under the capture lock, which also serializes sequence
-            // assignment: a refusal either records its overflow before
-            // this target is fixed, or takes a sequence past it.
-            let _capture = self.bus.inner.lock_capture();
-            self.target =
-                (self.bus.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK).checked_sub(1);
+    fn final_outcome(&self) -> Option<SectionDrain> {
+        match self.phase {
+            SectionPhase::Finished { outcome, .. } => Some(outcome),
+            SectionPhase::Open | SectionPhase::Closed { .. } => None,
         }
-        self.target
+    }
+
+    fn close(&mut self) -> Option<u64> {
+        match self.phase {
+            SectionPhase::Closed { target } | SectionPhase::Finished { target, .. } => target,
+            SectionPhase::Open => {
+                // Under the capture lock, which also serializes sequence
+                // assignment: a refusal either records its overflow before
+                // this target is fixed, or takes a sequence past it.
+                let target = {
+                    let _capture = self.bus.inner.lock_capture();
+                    (self.bus.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK)
+                        .checked_sub(1)
+                };
+                self.phase = SectionPhase::Closed { target };
+                target
+            }
+        }
     }
 
     /// Last sequence this section waits for, fixing its close first.
@@ -1320,8 +1420,15 @@ impl GuaranteedSection {
     /// `active_starts`, even after close, so a newer section opening
     /// cannot prune the evidence this drain still has to report.
     fn finish(&mut self, outcome: SectionDrain) -> SectionDrain {
-        if self.final_outcome.is_none() {
-            self.final_outcome = Some(outcome);
+        if let Some(decided) = self.final_outcome() {
+            return decided;
+        }
+        {
+            let target = match self.phase {
+                SectionPhase::Closed { target } => target,
+                SectionPhase::Open | SectionPhase::Finished { .. } => None,
+            };
+            self.phase = SectionPhase::Finished { target, outcome };
             let mut guard = self.bus.inner.lock_capture();
             if let Some(capture) = guard.as_deref_mut()
                 && let Some(position) = capture
@@ -1336,11 +1443,11 @@ impl GuaranteedSection {
             }
             CoreEventBusInner::release_capture_if_idle(&mut guard);
         }
-        self.final_outcome.expect("just recorded")
+        outcome
     }
 
     fn outcome(&self, capture: Option<&CaptureState>, target: u64) -> SectionDrain {
-        if let Some(outcome) = self.final_outcome {
+        if let Some(outcome) = self.final_outcome() {
             return outcome;
         }
         // No capture state means the queue drained and every overflow
@@ -1359,7 +1466,7 @@ impl GuaranteedSection {
     /// not reported abandoned.
     #[inline(never)]
     pub fn completed_outcome(&mut self) -> Option<SectionDrain> {
-        if let Some(outcome) = self.final_outcome {
+        if let Some(outcome) = self.final_outcome() {
             return Some(outcome);
         }
         let Some(target) = self.close() else {
@@ -1378,7 +1485,7 @@ impl GuaranteedSection {
         // producers exits instead of piling up behind a stuck consumer.
         // Retained events stay queued for the next drain.
         if capture.is_some_and(|capture| capture.overflowed(self.start_seq, target))
-            && !self.drain_through_overflow
+            && self.kind == SectionKind::Producer
         {
             drop(guard);
             return Some(self.finish(SectionDrain::Dropped));
@@ -1411,7 +1518,7 @@ impl GuaranteedSection {
         // A cached Dropped outcome still owes delivery of the retained
         // queue through this section's target; only Accepted is final
         // without draining.
-        if self.final_outcome == Some(SectionDrain::Accepted) {
+        if self.final_outcome() == Some(SectionDrain::Accepted) {
             return SectionDrain::Accepted;
         }
         let Some(target) = self.close() else {
@@ -1445,10 +1552,10 @@ impl GuaranteedSection {
                     drop(guard);
                     return self.finish(outcome);
                 }
-                if capture.draining {
+                if capture.drainer == DrainerState::Draining {
                     false
                 } else {
-                    capture.draining = true;
+                    capture.drainer = DrainerState::Draining;
                     true
                 }
             };
@@ -1637,10 +1744,10 @@ impl GuaranteedSection {
 
 impl Drop for GuaranteedSection {
     fn drop(&mut self) {
-        if !self.closed {
+        if matches!(self.phase, SectionPhase::Open) {
             self.close();
         }
-        if self.final_outcome.is_none() {
+        if self.final_outcome().is_none() {
             let _ = self.finish(SectionDrain::Dropped);
         }
     }
@@ -2245,7 +2352,8 @@ pub struct DeviceAgentUpdate {
     pub agent_id: String,
     /// None on hard removal. Soft deletes retain the agent.
     pub agent: Option<BusinessAgent>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -2254,7 +2362,8 @@ pub struct ChatAssignmentUpdate {
     pub chat_jid: Jid,
     /// None on unassignment.
     pub agent_id: Option<String>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// Match this notification to a retained envelope by reveal key ID and chat.
@@ -3815,8 +3924,8 @@ pub struct GroupUpdate {
     pub participant_country_code: Option<String>,
     /// When the change occurred
     pub timestamp: Timestamp,
-    /// Whether the group uses LID addressing mode
-    pub is_lid_addressing_mode: bool,
+    /// The group's addressing mode.
+    pub addressing_mode: crate::types::message::AddressingMode,
     /// Whether participant identity information was incomplete in the source stanza.
     #[builder(default)]
     pub has_incomplete_participant_information: bool,
@@ -3840,7 +3949,8 @@ pub struct ContactUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::ContactAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3854,7 +3964,8 @@ pub struct PinUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::PinAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3868,7 +3979,8 @@ pub struct MuteUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::MuteAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3883,7 +3995,8 @@ pub struct LockChatUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::LockChatAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3897,7 +4010,8 @@ pub struct ArchiveUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::ArchiveChatAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3916,7 +4030,8 @@ pub struct StarUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::StarAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3930,7 +4045,8 @@ pub struct MarkChatAsReadUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::MarkChatAsReadAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -3949,7 +4065,8 @@ pub struct DeleteChatUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::DeleteChatAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A chat's messages were cleared (kept) on a linked device.
@@ -3971,7 +4088,8 @@ pub struct ClearChatUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::ClearChatAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A contact/group/newsletter's status updates were muted/unmuted on a linked device.
@@ -3988,7 +4106,8 @@ pub struct UserStatusMuteUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::UserStatusMuteAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, bon::Builder)]
@@ -4005,7 +4124,8 @@ pub struct DeleteMessageForMeUpdate {
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::DeleteMessageForMeAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A label was created, renamed/recolored, or deleted on a linked device.
@@ -4021,11 +4141,12 @@ pub struct LabelEditUpdate {
     /// The mutation's timestamp in milliseconds, converted without a fallback.
     /// `None` when absent or outside `Timestamp`'s range; explicit zero is
     /// `Some` of the Unix epoch. This is not a server receipt time and does
-    /// not classify a mutation as replayed or live. See `from_full_sync` for
+    /// not classify a mutation as replayed or live. See `sync_origin` for
     /// whether the event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::LabelEditAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A label was associated with or removed from a chat on a linked device.
@@ -4043,11 +4164,12 @@ pub struct LabelAssociationUpdate {
     /// The mutation's timestamp in milliseconds, converted without a fallback.
     /// `None` when absent or outside `Timestamp`'s range; explicit zero is
     /// `Some` of the Unix epoch. This is not a server receipt time and does
-    /// not classify a mutation as replayed or live. See `from_full_sync` for
+    /// not classify a mutation as replayed or live. See `sync_origin` for
     /// whether the event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::LabelAssociationAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A change to the entry keyed by `(predefined_id, chat_jid)` in a sublist.
@@ -4088,7 +4210,8 @@ pub struct LabelSublistUpdate {
     pub action_timestamp: Option<Timestamp>,
     /// Whether dispatch came from a full sync. `false` can also describe
     /// recovery/replay and does not guarantee a live change.
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// The primary phone's answer to a `FULL_HISTORY_SYNC_ON_DEMAND` peer data
@@ -4125,11 +4248,12 @@ pub struct MessageLabelAssociationUpdate {
     /// The mutation's timestamp in milliseconds, converted without a fallback.
     /// `None` when absent or outside `Timestamp`'s range; explicit zero is
     /// `Some` of the Unix epoch. This is not a server receipt time and does
-    /// not classify a mutation as replayed or live. See `from_full_sync` for
+    /// not classify a mutation as replayed or live. See `sync_origin` for
     /// whether the event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::LabelAssociationAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A quick reply was created, edited, or deleted on a linked device.
@@ -4149,11 +4273,12 @@ pub struct QuickReplyUpdate {
     /// The mutation's timestamp converted without a fallback. `None` when
     /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
     /// Unix epoch. This is not a server receipt time and does not classify a
-    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// mutation as replayed or live. See `sync_origin` for whether the
     /// event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::QuickReplyAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A WhatsApp Business contact note was created, edited, or deleted on a
@@ -4175,11 +4300,12 @@ pub struct NoteEditUpdate {
     /// The mutation's timestamp converted without a fallback. `None` when
     /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
     /// Unix epoch. This is not a server receipt time and does not classify a
-    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// mutation as replayed or live. See `sync_origin` for whether the
     /// event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::NoteEditAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A sticker was favorited or unfavorited on a linked device
@@ -4199,14 +4325,15 @@ pub struct FavoriteStickerUpdate {
     /// The mutation's timestamp converted without a fallback. `None` when
     /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
     /// Unix epoch. This is not a server receipt time and does not classify a
-    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// mutation as replayed or live. See `sync_origin` for whether the
     /// event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     /// `is_favorite` plus the media fields (`direct_path`, `media_key`,
     /// `file_enc_sha256`, `mimetype`, `width`, `height`) needed to download a
     /// newly favorited sticker.
     pub action: Box<wa::sync_action_value::StickerAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A sticker was removed from the recent-stickers list on a linked device
@@ -4223,13 +4350,14 @@ pub struct RemoveRecentStickerUpdate {
     /// The mutation's timestamp converted without a fallback. `None` when
     /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
     /// Unix epoch. This is not a server receipt time and does not classify a
-    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// mutation as replayed or live. See `sync_origin` for whether the
     /// event was dispatched during a full sync.
     pub action_timestamp: Option<Timestamp>,
     /// `last_sticker_sent_ts`: WA Web drops its recent entry only when that
     /// entry is not newer than this, and unconditionally when it is `None`.
     pub action: Box<wa::sync_action_value::RemoveRecentStickerAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// The favorite chats list changed on a linked device (`favorites`).
@@ -4243,7 +4371,8 @@ pub struct FavoritesUpdate {
     /// `favorites`, in the order the phone shows them; each entry's `id` is
     /// a chat JID string.
     pub action: Box<wa::sync_action_value::FavoritesAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// The account's status audience changed on a linked device (`status_privacy`).
@@ -4257,7 +4386,8 @@ pub struct StatusPrivacyUpdate {
     /// Timestamp on the mutation, if it was present and representable.
     pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::StatusPrivacyAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// The account-wide "disable link previews" privacy setting changed on a linked
@@ -4270,7 +4400,8 @@ pub struct DisableLinkPreviewsUpdate {
     pub previews_disabled: bool,
     pub timestamp: Timestamp,
     pub action: Box<wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// The account-wide "Keep chats archived" setting changed on a linked device
@@ -4287,7 +4418,8 @@ pub struct UnarchiveChatsSettingUpdate {
     pub unarchive_chats: bool,
     pub timestamp: Timestamp,
     pub action: Box<wa::sync_action_value::UnarchiveChatsSetting>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A saved contact was deleted on a linked device.
@@ -4305,7 +4437,8 @@ pub struct ContactRemoved {
     /// or one outside `Timestamp`'s range: `timestamp` then holds a fallback
     /// (the Unix epoch or the dispatch time), not an instant the server sent.
     pub action_timestamp: Option<Timestamp>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A call placed or received on the primary device, synced through app state.
@@ -4344,7 +4477,8 @@ pub struct CallLogSync {
     /// back to the moment it was received, as every other app-state event does.
     pub timestamp: Timestamp,
     pub record: Box<wa::CallLogRecord>,
-    pub from_full_sync: bool,
+    #[serde(rename = "from_full_sync")]
+    pub sync_origin: AppStateSyncOrigin,
 }
 
 /// A call record from the phone's pairing-time compressed history (field 13).
@@ -4535,7 +4669,7 @@ mod tests {
         let update = GroupUpdate::builder()
             .group_jid("120363000000000001@g.us".parse().unwrap())
             .timestamp(Timestamp::UNIX_EPOCH)
-            .is_lid_addressing_mode(false)
+            .addressing_mode(crate::types::message::AddressingMode::Pn)
             .action(Box::new(
                 crate::stanza::groups::GroupNotificationAction::Unlocked,
             ))

@@ -8,6 +8,7 @@
 
 use wacore_binary::Jid;
 
+use crate::types::call::CallMedia;
 use crate::types::group_call::GroupCallUpdate;
 use crate::voip_control::MediaAudioFormat;
 
@@ -41,7 +42,7 @@ pub struct CallSession {
     pub peer_jid: Jid,
     pub call_creator: Jid,
     pub direction: CallDirection,
-    pub is_video: bool,
+    pub media: CallMedia,
     /// The single media profile selected for this call, as the neutral flat format.
     pub audio_format: Option<MediaAudioFormat>,
     /// For an OUTGOING call: the callee device JIDs the offer rang, so when one accepts/rejects the
@@ -60,7 +61,7 @@ pub struct CallSession {
     /// The rotation the peer announced on the `<offer>`'s `<video>` child, with
     /// the device that announced it -- a group call stamps rotation per sending
     /// device, so the bare user JID would hand the same rotation to every
-    /// sibling. Rides the session for the same reason [`Self::is_video`] does:
+    /// sibling. Rides the session for the same reason [`Self::media`] does:
     /// both are facts the offer states and the engine needs. What happens to it
     /// afterwards is `CallEntry::peer_video_orientations`, which holds one such
     /// pair per announcer.
@@ -75,7 +76,7 @@ impl CallSession {
             peer_jid,
             call_creator,
             direction: CallDirection::Outgoing,
-            is_video: false,
+            media: CallMedia::Audio,
             audio_format: None,
             ring_devices: Vec::new(),
             answering_device: None,
@@ -91,7 +92,7 @@ impl CallSession {
             peer_jid,
             call_creator,
             direction: CallDirection::Incoming,
-            is_video: false,
+            media: CallMedia::Audio,
             audio_format: None,
             ring_devices: Vec::new(),
             answering_device: None,
@@ -99,6 +100,10 @@ impl CallSession {
             peer_video_orientation: None,
             phase: CallPhase::Ringing,
         }
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.media.is_video()
     }
 
     pub fn phase(&self) -> CallPhase {

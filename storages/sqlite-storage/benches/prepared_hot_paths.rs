@@ -8,7 +8,7 @@ use portable_atomic::{AtomicU32, AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::time::Duration;
 use wacore::store::traits::{
-    MsgSecretEntry, MsgSecretStore, ProtocolStore, SignalStore, TcTokenEntry,
+    MsgSecretEntry, MsgSecretStore, PreKeyUploadState, ProtocolStore, SignalStore, TcTokenEntry,
 };
 use whatsapp_rust_sqlite_storage::SqliteStore;
 
@@ -169,7 +169,7 @@ fn prekey_write(bencher: divan::Bencher, storage: &str, update: bool) {
         .collect();
     fixture
         .runtime
-        .block_on(store.store_prekeys_batch(&seeded, false))
+        .block_on(store.store_prekeys_batch(&seeded, PreKeyUploadState::Pending))
         .expect("seed prekeys");
     bencher
         .with_inputs(|| {
@@ -188,7 +188,9 @@ fn prekey_write(bencher: divan::Bencher, storage: &str, update: bool) {
         .bench_values(|entries| {
             fixture
                 .runtime
-                .block_on(store.store_prekeys_batch(black_box(&entries), true))
+                .block_on(
+                    store.store_prekeys_batch(black_box(&entries), PreKeyUploadState::Uploaded),
+                )
                 .expect("write prekeys")
         });
 }

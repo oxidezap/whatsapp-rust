@@ -392,7 +392,7 @@ async fn start_direct_accept(
         call_creator.clone(),
     );
     session.audio_format = Some(plan.wire_format);
-    session.is_video = video.is_some();
+    session.media = wacore::types::call::CallMedia::from_is_video(video.is_some());
     session.peer_video_orientation = incoming
         .video_orientation
         .map(|orientation| (incoming.from.clone(), orientation));
@@ -409,8 +409,8 @@ async fn start_direct_accept(
     let (preaccept, accept) = build_answer_signaling(
         incoming,
         plan.wire_format,
-        video.is_some(),
-        false,
+        wacore::types::call::CallMedia::from_is_video(video.is_some()),
+        wacore::types::call::AnswerScope::Direct,
         &client.generate_request_id(),
         &client.generate_request_id(),
     )?;
@@ -455,8 +455,13 @@ async fn start_direct_accept(
                 registration.registry.set_group_invite_self_device(
                     &handle.call_id,
                     handle.generation,
-                    GroupCallDevice::new(own_lid)
-                        .with_capability(1, offer_capability(has_video, plan.wire_format)),
+                    GroupCallDevice::new(own_lid).with_capability(
+                        1,
+                        offer_capability(
+                            wacore::types::call::CallMedia::from_is_video(has_video),
+                            plan.wire_format,
+                        ),
+                    ),
                 );
                 if let Some(peer) = incoming.media().and_then(|media| media.peer_device.clone()) {
                     registration.registry.set_group_invite_peer_device(
@@ -753,7 +758,7 @@ async fn start_group_accept(
     let mut session =
         wacore::voip_control::CallSession::new_incoming(call_id, peer_jid, call_creator.clone());
     session.audio_format = Some(wire_format);
-    session.is_video = has_video;
+    session.media = wacore::types::call::CallMedia::from_is_video(has_video);
     // Why this has to survive registration: `CallEntry::peer_video_orientations`.
     // Keyed by the offering device, which for a group offer rides the outer
     // `<call participant>` rather than its group-wrapper `from`.
@@ -813,8 +818,12 @@ async fn start_group_accept(
     let (preaccept, accept) = build_answer_signaling(
         incoming,
         wire_format,
-        has_video,
-        is_group,
+        wacore::types::call::CallMedia::from_is_video(has_video),
+        if is_group {
+            wacore::types::call::AnswerScope::Group
+        } else {
+            wacore::types::call::AnswerScope::Direct
+        },
         &preaccept_id,
         &accept_id,
     )?;
@@ -1286,8 +1295,13 @@ async fn start_group_call(
 
     let devices = group.user_devices(&targets).await?;
     let mut participants = Vec::with_capacity(targets.len() + 1);
-    let self_device = GroupCallDevice::new(own_lid.clone())
-        .with_capability(1, offer_capability(video.is_some(), audio.config().format));
+    let self_device = GroupCallDevice::new(own_lid.clone()).with_capability(
+        1,
+        offer_capability(
+            wacore::types::call::CallMedia::from_is_video(video.is_some()),
+            audio.config().format,
+        ),
+    );
     participants.push(GroupCallParticipant::new(own_user, vec![self_device]));
     for target in &targets {
         let target_devices = devices
@@ -1328,7 +1342,7 @@ async fn start_group_call(
         own_lid.clone(),
     );
     session.audio_format = Some(audio.config().format);
-    session.is_video = video.is_some();
+    session.media = wacore::types::call::CallMedia::from_is_video(video.is_some());
     let _ = session.transition_to(CallPhase::Calling);
     // Register before the offer reaches the wire. A creator-authenticated group update can
     // overtake the ACK on the independent call-stanza path, and must have a generation where
@@ -1907,16 +1921,16 @@ fn ensure_call_link_admitted_snapshot(
 fn build_answer_signaling(
     incoming: &IncomingCall,
     audio: AudioFormat,
-    video: bool,
-    is_group: bool,
+    media: wacore::types::call::CallMedia,
+    scope: wacore::types::call::AnswerScope,
     preaccept_id: &str,
     accept_id: &str,
 ) -> Result<(wacore_binary::Node, wacore_binary::Node), CallError> {
     wacore::voip_control::signaling_plan::build_answer_signaling(
         incoming,
         audio,
-        video,
-        is_group,
+        media,
+        scope,
         preaccept_id,
         accept_id,
     )
@@ -1929,7 +1943,7 @@ async fn send_answer_signaling_with_ids(
     client: &Client,
     incoming: &IncomingCall,
     audio: AudioFormat,
-    video: bool,
+    media: wacore::types::call::CallMedia,
     registration: &RegisteredCall,
     teardown: &mut AnswerTeardown,
     ids: (&str, &str),
@@ -1937,8 +1951,12 @@ async fn send_answer_signaling_with_ids(
     let (preaccept, accept) = build_answer_signaling(
         incoming,
         audio,
-        video,
-        incoming.group.is_some(),
+        media,
+        if incoming.group.is_some() {
+            wacore::types::call::AnswerScope::Group
+        } else {
+            wacore::types::call::AnswerScope::Direct
+        },
         ids.0,
         ids.1,
     )?;
@@ -2367,13 +2385,20 @@ async fn place_call_prepared(
         call_creator,
         device_keys: &device_keys,
         privacy_token: privacy_token.as_ref(),
-        capability: Some(offer_capability(video.is_some(), audio.config().format)),
+        capability: Some(offer_capability(
+            wacore::types::call::CallMedia::from_is_video(video.is_some()),
+            audio.config().format,
+        )),
         device_identity: device_identity.as_ref(),
         id: Some(&offer_stanza_id),
         // Keep the addressed `<destination>` shape for a multi-device callee even if encryption
         // failures left a single surviving key, so that key stays tied to its device.
-        multi_device,
-        video: video.is_some(),
+        addressing: if multi_device {
+            wacore::stanza::call::OfferAddressing::MultiDevice
+        } else {
+            wacore::stanza::call::OfferAddressing::SingleDevice
+        },
+        media: wacore::types::call::CallMedia::from_is_video(video.is_some()),
         audio_rates: &audio_rates,
     });
 
@@ -2392,7 +2417,7 @@ async fn place_call_prepared(
         call_creator.clone(),
     );
     session.audio_format = Some(audio.config().format);
-    session.is_video = video.is_some();
+    session.media = wacore::types::call::CallMedia::from_is_video(video.is_some());
     // The rung device set lives on the session so an inbound <accept>/<reject> from one callee device
     // can dismiss the rest (caller-driven accepted_elsewhere); it is dropped automatically whenever the
     // call deregisters (every end path removes the registry entry). Use the FULL server-rung set, NOT
@@ -2413,8 +2438,13 @@ async fn place_call_prepared(
     registry.set_group_invite_self_device(
         &call_id,
         generation,
-        GroupCallDevice::new(own_lid.clone())
-            .with_capability(1, offer_capability(video.is_some(), audio.config().format)),
+        GroupCallDevice::new(own_lid.clone()).with_capability(
+            1,
+            offer_capability(
+                wacore::types::call::CallMedia::from_is_video(video.is_some()),
+                audio.config().format,
+            ),
+        ),
     );
 
     let muted = Arc::new(AtomicBool::new(false));
@@ -4440,7 +4470,7 @@ fn current_group_invite_offer_context(
         .ok_or(CallError::Media(
             "active device capabilities are not ready for group promotion",
         ))?;
-    Ok((participants, session.is_video))
+    Ok((participants, session.is_video()))
 }
 
 fn group_video_upgrade_allowed(group: &wacore::voip_control::group::GroupCallState) -> bool {
@@ -7172,7 +7202,7 @@ mod tests {
             incoming.from.clone(),
             incoming.action.call_creator().clone(),
         );
-        session.is_video = true;
+        session.media = wacore::types::call::CallMedia::Video;
         session.group = incoming.group.as_deref().cloned();
         let generation = client
             .call_registry()
@@ -7569,7 +7599,7 @@ mod tests {
             &client,
             &incoming,
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
+            wacore::types::call::CallMedia::Audio,
             &registration,
             &mut teardown,
             ("PREACCEPT-TERMINATED-ID", "ACCEPT-TERMINATED-ID"),
@@ -7590,8 +7620,8 @@ mod tests {
         let (preaccept, accept) = build_answer_signaling(
             &incoming_offer(false),
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
-            false,
+            wacore::types::call::CallMedia::Audio,
+            wacore::types::call::AnswerScope::Direct,
             "PREACCEPT-ID",
             "ACCEPT-ID",
         )
@@ -7653,8 +7683,8 @@ mod tests {
         let (preaccept, accept) = build_answer_signaling(
             &incoming,
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
-            true,
+            wacore::types::call::CallMedia::Audio,
+            wacore::types::call::AnswerScope::Group,
             "PREACCEPT-GROUP-ID",
             "ACCEPT-GROUP-ID",
         )
@@ -7687,7 +7717,7 @@ mod tests {
             &client,
             &incoming,
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
+            wacore::types::call::CallMedia::Audio,
             &registration,
             &mut teardown,
             ("PREACCEPT-ORDER-ID", "ACCEPT-ORDER-ID"),
@@ -7752,8 +7782,8 @@ mod tests {
         let (preaccept, _accept) = build_answer_signaling(
             &incoming,
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
-            false,
+            wacore::types::call::CallMedia::Audio,
+            wacore::types::call::AnswerScope::Direct,
             "PREACCEPT-EARLY-ID",
             "ACCEPT-AFTER-PREPARE-ID",
         )
@@ -7802,8 +7832,8 @@ mod tests {
         let (preaccept, accept) = build_answer_signaling(
             &incoming,
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
-            false,
+            wacore::types::call::CallMedia::Audio,
+            wacore::types::call::AnswerScope::Direct,
             "PREACCEPT-PEER-END-ID",
             "ACCEPT-PEER-END-ID",
         )
@@ -7862,7 +7892,7 @@ mod tests {
             &client,
             &incoming,
             AudioFormat::MLOW_16KHZ_60MS,
-            false,
+            wacore::types::call::CallMedia::Audio,
             &registration,
             &mut teardown,
             ("PREACCEPT-FAIL-ID", "ACCEPT-FAIL-ID"),
@@ -7898,8 +7928,8 @@ mod tests {
         let (preaccept, accept) = build_answer_signaling(
             &incoming_offer(true),
             AudioFormat::OPUS_RFC7587_16KHZ_60MS,
-            true,
-            false,
+            wacore::types::call::CallMedia::Video,
+            wacore::types::call::AnswerScope::Direct,
             "PREACCEPT-VIDEO-ID",
             "ACCEPT-VIDEO-ID",
         )
@@ -12761,8 +12791,8 @@ mod tests {
             let (_, accept) = build_answer_signaling(
                 &incoming,
                 AudioFormat::MLOW_16KHZ_60MS,
-                false,
-                false,
+                wacore::types::call::CallMedia::Audio,
+                wacore::types::call::AnswerScope::Direct,
                 "CANCEL-PREACCEPT",
                 "CANCEL-ACCEPT",
             )
@@ -13128,19 +13158,31 @@ mod tests {
     #[test]
     fn outgoing_offer_capability_matches_audio_profile() {
         assert_eq!(
-            offer_capability(false, AudioFormat::MLOW_16KHZ_60MS),
+            offer_capability(
+                wacore::types::call::CallMedia::Audio,
+                AudioFormat::MLOW_16KHZ_60MS
+            ),
             CAPABILITY_OFFER
         );
         assert_eq!(
-            offer_capability(true, AudioFormat::MLOW_16KHZ_60MS),
+            offer_capability(
+                wacore::types::call::CallMedia::Video,
+                AudioFormat::MLOW_16KHZ_60MS
+            ),
             CAPABILITY_VIDEO_OFFER
         );
         assert_eq!(
-            offer_capability(false, AudioFormat::OPUS_16KHZ_60MS),
+            offer_capability(
+                wacore::types::call::CallMedia::Audio,
+                AudioFormat::OPUS_16KHZ_60MS
+            ),
             CAPABILITY_STANDARD_OPUS_OFFER
         );
         assert_eq!(
-            offer_capability(true, AudioFormat::OPUS_16KHZ_60MS),
+            offer_capability(
+                wacore::types::call::CallMedia::Video,
+                AudioFormat::OPUS_16KHZ_60MS
+            ),
             CAPABILITY_STANDARD_OPUS_VIDEO_OFFER
         );
     }
@@ -13434,11 +13476,11 @@ mod tests {
         // Enabled, from the offer, while the call is still ringing. The direction
         // check alone would take that for a call that can be told about a
         // rotation.
-        assert!(
-            client
-                .call_registry()
-                .set_is_video("CID-FACADE", handle.generation, true)
-        );
+        assert!(client.call_registry().set_media(
+            "CID-FACADE",
+            handle.generation,
+            wacore::types::call::CallMedia::Video,
+        ));
         assert_eq!(
             client
                 .call_registry()
@@ -13609,7 +13651,7 @@ mod tests {
                 .call_registry()
                 .snapshot("CID-FACADE")
                 .expect("session")
-                .is_video,
+                .is_video(),
             "start_video must mark the session as video"
         );
         handle.hangup_local().await;
@@ -14059,7 +14101,7 @@ mod tests {
             "the video endpoints must be detached after a failed upgrade"
         );
         assert!(
-            !registry.snapshot("CID-FACADE").expect("session").is_video,
+            !registry.snapshot("CID-FACADE").expect("session").is_video(),
             "a failed upgrade must clear the video flag"
         );
     }
@@ -14138,7 +14180,7 @@ mod tests {
         assert!(handle.accept_video(request, source, sink).await.is_err());
         assert_eq!(sent.load(Ordering::SeqCst), 2);
         assert!(video.sink_slot.lock().unwrap().is_none());
-        assert!(!registry.snapshot("CID-FACADE").unwrap().is_video);
+        assert!(!registry.snapshot("CID-FACADE").unwrap().is_video());
     }
 
     #[tokio::test]
@@ -14157,7 +14199,7 @@ mod tests {
                     handle.generation,
                     VideoState::UpgradeCancel,
                 ),
-                wacore::voip::PeerVideoTransition::Applied { .. }
+                wacore::voip::PeerVideoTransition::Applied(_)
             ));
             match handle.client_registry.apply_peer_video_state(
                 &handle.call_id,
@@ -14259,7 +14301,7 @@ mod tests {
                 .as_deref(),
             Some("9")
         );
-        assert!(!registry.snapshot("CID-FACADE").unwrap().is_video);
+        assert!(!registry.snapshot("CID-FACADE").unwrap().is_video());
         assert_eq!(
             registry.video_states("CID-FACADE", generation),
             Some((VideoState::Disabled, VideoState::Disabled))
@@ -14279,7 +14321,7 @@ mod tests {
                 handle.generation,
                 VideoState::Paused,
             ),
-            wacore::voip::PeerVideoTransition::Applied { .. }
+            wacore::voip::PeerVideoTransition::Applied(_)
         ));
     }
 
@@ -14399,7 +14441,7 @@ mod tests {
             "an unanswered upgrade against an active peer stands down locally, it does not cancel both"
         );
         assert!(
-            registry.snapshot("CID-FACADE").unwrap().is_video,
+            registry.snapshot("CID-FACADE").unwrap().is_video(),
             "the peer's direction keeps the call video"
         );
         assert_eq!(
@@ -14425,10 +14467,9 @@ mod tests {
                 handle.generation,
                 VideoState::UpgradeAccept,
             ),
-            wacore::voip::PeerVideoTransition::Applied {
-                enable_plane: true,
-                ..
-            }
+            wacore::voip::PeerVideoTransition::Applied(
+                wacore::voip::AppliedVideoTransition::EnablePlane
+            )
         ));
     }
 
@@ -14489,7 +14530,7 @@ mod tests {
                 .call_registry()
                 .snapshot(&handle.call_id)
                 .expect("session")
-                .is_video
+                .is_video()
         );
         handle.hangup_local().await;
     }
@@ -14606,7 +14647,7 @@ mod tests {
             let _guard = transition_lock.lock().await;
             assert!(matches!(
                 registry.apply_peer_video_state("CID-FACADE", generation, VideoState::Enabled,),
-                wacore::voip::PeerVideoTransition::Applied { .. }
+                wacore::voip::PeerVideoTransition::Applied(_)
             ));
         }
 
@@ -14617,7 +14658,7 @@ mod tests {
             registry.video_states("CID-FACADE", generation),
             Some((VideoState::Stopped, VideoState::Enabled))
         );
-        assert!(registry.snapshot("CID-FACADE").unwrap().is_video);
+        assert!(registry.snapshot("CID-FACADE").unwrap().is_video());
         handle.hangup_local().await;
     }
 
@@ -14679,7 +14720,7 @@ mod tests {
                 .call_registry()
                 .snapshot("CID-FACADE")
                 .expect("session")
-                .is_video,
+                .is_video(),
             "stop_video must clear the session's video flag"
         );
 
@@ -14732,7 +14773,7 @@ mod tests {
             registry.video_states(&call_id, handle.generation),
             Some((VideoState::Stopped, VideoState::Enabled))
         );
-        assert!(registry.snapshot(&call_id).unwrap().is_video);
+        assert!(registry.snapshot(&call_id).unwrap().is_video());
         handle.hangup_local().await;
     }
 
