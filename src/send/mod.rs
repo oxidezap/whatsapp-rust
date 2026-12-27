@@ -199,6 +199,8 @@ pub enum SendInternalError {
     PeerIdentityChangedAfterProof,
     #[error("LID not set, cannot send to group")]
     MissingOwnLidForGroup,
+    #[error("restricted chat prevents linked devices from sending to this group")]
+    RestrictedChat,
     #[error("connection changed while preparing group message")]
     ConnectionChangedDuringGroupPrepare,
     #[error("group membership changed before sender key distribution")]
@@ -5413,6 +5415,9 @@ impl Client {
                 .groups()
                 .routing_for_send(to, group_metadata_freshness)
                 .await?;
+            if routing.info.is_restricted_chat() {
+                return Err(SendInternalError::RestrictedChat.into());
+            }
             let group_info = std::sync::Arc::clone(&routing.info);
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
@@ -12440,6 +12445,68 @@ mod tests {
             needs.contains(&member),
             "the member that spoke must be back on the distribution list"
         );
+    }
+
+    #[tokio::test]
+    async fn restricted_chat_blocks_group_send_before_distribution() {
+        use crate::test_utils::{answer_iq, pending_group_query};
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let group = &fixture.group;
+        let answer = async |index, setting: &'static str| {
+            let id = pending_group_query(&fixture.transport, index).await;
+            let reply = NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "result")
+                .attr("from", group)
+                .children([NodeBuilder::new("group")
+                    .attr("id", group.to_string())
+                    .children([
+                        NodeBuilder::new("participant")
+                            .attr("jid", &fixture.member)
+                            .build(),
+                        NodeBuilder::new(setting).build(),
+                    ])
+                    .build()])
+                .build();
+            answer_iq(client, &id, &reply).await;
+        };
+        client.get_group_cache().invalidate(group).await;
+        let send = client.send_message(group.clone(), wa::Message::text("blocked"));
+        let (result, ()) = tokio::join!(send, answer(0, "limit_companion_sharing_enabled"));
+        let cached = client
+            .send_message(group.clone(), wa::Message::text("still blocked"))
+            .await;
+        for outcome in [result, cached] {
+            assert!(
+                matches!(outcome, Err(SendError::Preparation(source)) if matches!(source.as_ref(), SendInternalError::RestrictedChat))
+            );
+        }
+        assert_eq!(fixture.transport.sent_count(), 1, "only the metadata IQ");
+        assert_eq!(fixture.member_has_sender_key().await, None);
+        let key = SenderKeyName::from_parts(
+            &group.to_string(),
+            fixture.own_sending.to_protocol_address().as_str(),
+        );
+        let backend = client.persistence_manager.backend();
+        assert!(
+            client
+                .signal_cache
+                .get_sender_key(&key, backend.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(client.lock_group_metadata(group).await.invalidate().await);
+        tokio::join!(
+            fixture.send_text("allowed"),
+            answer(1, "limit_sharing_enabled")
+        );
+        assert_eq!(fixture.stanza(2).await.get().tag, "message");
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
     }
 
     #[tokio::test]

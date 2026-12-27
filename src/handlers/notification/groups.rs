@@ -18,7 +18,7 @@ use wacore::types::events::{
 };
 use wacore::types::message::AddressingMode;
 use wacore_binary::NodeContentRef;
-use wacore_binary::{NodeRef, OwnedNodeRef};
+use wacore_binary::{JidExt, NodeRef, OwnedNodeRef};
 
 #[inline]
 fn clone_or_take_last<T: Clone>(value: &mut Option<T>, is_last: bool) -> Option<T> {
@@ -1490,6 +1490,25 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
     let stanza_id = attrs.optional_string("id").map(|s| s.into_owned());
     let offline = attrs.optional_string("offline").map(|s| s.into_owned());
     let op_name = op_name.into_owned();
+
+    // A replay can predate the cached settings. Suppress both copies before
+    // dispatch, then let the next full group reply settle the current value.
+    if op_name == "NotificationGroupLimitSharingPropertyUpdate"
+        && let Some(group) = from.as_ref()
+        && group.is_group()
+        && !group.user.is_empty()
+        && group.device == 0
+        && payload
+            .get("data")
+            .and_then(|data| data.get("xwa2_notify_group_on_prop_change"))
+            .and_then(|change| change.get("properties"))
+            .and_then(|properties| properties.get("limit_sharing"))
+            .and_then(|settings| settings.get("limit_companion_sharing_enabled"))
+            .is_some_and(serde_json::Value::is_boolean)
+    {
+        client.suppress_group_metadata(group);
+        handle_groups_dirty(client, vec![group.clone()]);
+    }
 
     debug!(
         target: "Client/Mex",

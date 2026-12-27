@@ -982,6 +982,9 @@ pub struct GroupMetadataResponse {
     /// Whether limit sharing is enabled.
     #[child(name = "limit_sharing_enabled", presence)]
     pub is_limit_sharing_enabled: bool,
+    /// Restricted chat prevents linked devices from using this group.
+    #[child(name = "limit_companion_sharing_enabled", presence)]
+    pub is_limit_companion_sharing_enabled: bool,
     /// Source trigger for limit-sharing enablement.
     #[child(
         name = "limit_sharing_enabled",

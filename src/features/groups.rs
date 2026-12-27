@@ -1210,6 +1210,8 @@ pub struct GroupMetadata {
     pub participant_label_enabled: bool,
     /// Whether limit sharing is enabled.
     pub is_limit_sharing_enabled: bool,
+    /// Restricted chat prevents linked devices from using this group.
+    pub is_limit_companion_sharing_enabled: bool,
     pub limit_sharing_trigger: Option<u32>,
 }
 
@@ -1293,6 +1295,7 @@ impl GroupMetadata {
             has_group_safety_check: false,
             participant_label_enabled: false,
             is_limit_sharing_enabled: false,
+            is_limit_companion_sharing_enabled: false,
             limit_sharing_trigger: None,
         }
     }
@@ -1436,6 +1439,7 @@ impl From<GroupMetadataResponse> for GroupMetadata {
             has_group_safety_check: group.has_group_safety_check,
             participant_label_enabled: group.participant_label_enabled,
             is_limit_sharing_enabled: group.is_limit_sharing_enabled,
+            is_limit_companion_sharing_enabled: group.is_limit_companion_sharing_enabled,
             limit_sharing_trigger: group.limit_sharing_trigger,
         }
     }
@@ -1751,6 +1755,11 @@ impl GroupMetadataRegistry {
 }
 
 impl Client {
+    pub(crate) fn suppress_group_metadata(&self, jid: &Jid) {
+        recovery_state::blob_remember(self, jid);
+        recovery_state::warm_rejected_remember(self, jid);
+    }
+
     /// Record a `groups_dirty` notice at receipt and return its sequence.
     /// The handler calls this before spawning the detached drain, so the
     /// sequence exists even while the drain is still queued behind other
@@ -3293,8 +3302,7 @@ impl GroupMetadataGuard<'_> {
     /// `mark_blob_unusable` for failed writes behind a newer warm roster.
     #[inline(never)]
     fn reject_marks(&self) {
-        recovery_state::blob_remember(self.client, self.jid);
-        recovery_state::warm_rejected_remember(self.client, self.jid);
+        self.client.suppress_group_metadata(self.jid);
     }
 
     async fn read_group_metadata_logged(
@@ -4164,6 +4172,7 @@ mod recovery_state {
             roster: Weak<super::GroupRoutingInfo>,
             routing: BlobId,
             announcement: Option<bool>,
+            restricted_chat: bool,
         },
     }
 
@@ -4221,6 +4230,7 @@ mod recovery_state {
                         members
                     },
                     announcement: info.is_community_announce,
+                    restricted_chat: info.is_restricted_chat(),
                 })
             })
         } else {
@@ -4256,8 +4266,13 @@ mod recovery_state {
                 Self::Full {
                     routing: digest,
                     announcement,
+                    restricted_chat,
                     ..
-                } => info.is_community_announce == *announcement && routing(info) == Some(*digest),
+                } => {
+                    info.is_community_announce == *announcement
+                        && info.is_restricted_chat() == *restricted_chat
+                        && routing(info) == Some(*digest)
+                }
             }
         }
     }
@@ -4372,12 +4387,14 @@ mod recovery_state {
                         PeerProof::Full {
                             routing: digest,
                             announcement,
+                            restricted_chat,
                             ..
                         },
                     ) => {
                         let next = reply.unwrap_or(prior);
                         next.is_community_announce
                             .is_none_or(|flag| Some(flag) == *announcement)
+                            && next.is_restricted_chat() == *restricted_chat
                             && routing(prior) == Some(*digest)
                             && reply.is_none_or(|info| routing(info) == Some(*digest))
                     }
@@ -5764,6 +5781,7 @@ impl<'a> Groups<'a> {
                     && id == expected
                     && saved.addressing_mode == info.addressing_mode
                     && saved.participants == info.participants
+                    && saved.is_restricted_chat() == info.is_restricted_chat()
                     && saved
                         .is_community_announce
                         .is_none_or(|flag| Some(flag) == info.is_community_announce)
@@ -5836,6 +5854,7 @@ impl<'a> Groups<'a> {
 
         let mut info = GroupRoutingInfo::new(participants, group.addressing_mode);
         info.is_community_announce = Some(group.is_default_sub_group);
+        info.is_limit_companion_sharing_enabled = Some(group.is_limit_companion_sharing_enabled);
         (info, lid_to_pn_map)
     }
 
@@ -9175,6 +9194,44 @@ mod tests {
         );
         assert_eq!(share[0].jid.user.as_str(), "111111111111");
         assert!(share[0].jid.is_lid());
+    }
+
+    #[test]
+    fn restricted_chat_metadata_is_independent_of_limit_sharing() {
+        use wacore::protocol::ProtocolNode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let legacy = GroupRoutingInfo::new(Vec::new(), AddressingMode::Pn);
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        let cached: GroupRoutingInfo = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cached.is_limit_companion_sharing_enabled, None);
+        assert!(!cached.is_restricted_chat());
+
+        for generic in [false, true] {
+            for companion in [false, true] {
+                let node = NodeBuilder::new("group")
+                    .attr("id", "120363000000000010@g.us")
+                    .children(
+                        [
+                            generic.then(|| NodeBuilder::new("limit_sharing_enabled").build()),
+                            companion.then(|| {
+                                NodeBuilder::new("limit_companion_sharing_enabled").build()
+                            }),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    )
+                    .build();
+                let response = GroupMetadataResponse::try_from_node(&node).unwrap();
+                let metadata = GroupMetadata::from(response.clone());
+                assert_eq!(metadata.is_limit_sharing_enabled, generic);
+                assert_eq!(metadata.is_limit_companion_sharing_enabled, companion);
+                let (routing, _) = Groups::build_routing_info(response);
+                let bytes = serde_json::to_vec(&routing).unwrap();
+                let cached: GroupRoutingInfo = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(cached.is_limit_companion_sharing_enabled, Some(companion));
+            }
+        }
     }
 
     #[test]

@@ -198,6 +198,9 @@ pub struct GroupRoutingInfo {
     /// predates the field, so the answer is unknown and callers must re-query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_community_announce: Option<bool>,
+    /// A legacy snapshot has no evidence about linked-device restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_limit_companion_sharing_enabled: Option<bool>,
     /// LID→PN mappings sorted by LID user, binary-searched. A sorted slice,
     /// not a `HashMap` (half a 1024-member map's buckets were empty slots);
     /// serialized as the same `lid_to_pn_map` object as before.
@@ -240,6 +243,8 @@ struct GroupRoutingInfoDe {
     #[serde(default)]
     is_community_announce: Option<bool>,
     #[serde(default)]
+    is_limit_companion_sharing_enabled: Option<bool>,
+    #[serde(default)]
     lid_to_pn_map: HashMap<CompactString, Jid>,
     #[serde(default)]
     publication_token: u64,
@@ -259,6 +264,7 @@ impl From<GroupRoutingInfoDe> for GroupRoutingInfo {
             participants: d.participants,
             addressing_mode: d.addressing_mode,
             is_community_announce: d.is_community_announce,
+            is_limit_companion_sharing_enabled: d.is_limit_companion_sharing_enabled,
             lid_pn,
             pn_order,
             publication_token: d.publication_token,
@@ -279,6 +285,7 @@ impl GroupRoutingInfo {
             participants,
             addressing_mode,
             is_community_announce: None,
+            is_limit_companion_sharing_enabled: None,
             lid_pn: Box::default(),
             pn_order: Box::default(),
             publication_token,
@@ -311,6 +318,12 @@ impl GroupRoutingInfo {
         self.publication_token = counter;
     }
 
+    /// Only an explicit restriction blocks a send. Legacy snapshots leave
+    /// the decision to the server.
+    pub fn is_restricted_chat(&self) -> bool {
+        self.is_limit_companion_sharing_enabled == Some(true)
+    }
+
     /// Whether both values carry the same roster content, publication
     /// identity aside. Retention checks use this where a reread or a
     /// later promotion may hold the same roster under a different
@@ -319,6 +332,7 @@ impl GroupRoutingInfo {
         self.participants == other.participants
             && self.addressing_mode == other.addressing_mode
             && self.is_community_announce == other.is_community_announce
+            && self.is_limit_companion_sharing_enabled == other.is_limit_companion_sharing_enabled
             && self.lid_pn == other.lid_pn
     }
 
@@ -336,6 +350,7 @@ impl GroupRoutingInfo {
             participants,
             addressing_mode,
             is_community_announce: None,
+            is_limit_companion_sharing_enabled: None,
             lid_pn,
             pn_order,
             publication_token,
