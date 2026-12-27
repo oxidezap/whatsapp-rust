@@ -51,6 +51,17 @@ macro_rules! dispatch {
 }
 
 impl SendObserver for InternalSendObserver {
+    fn requires_single_write(&self) -> bool {
+        match self {
+            Self::Group { .. } => true,
+            Self::HistoryDeadline(deadline) => deadline
+                .inner
+                .as_ref()
+                .is_some_and(|o| o.requires_single_write()),
+            _ => false,
+        }
+    }
+
     fn permits_write(&self) -> bool {
         match self {
             Self::Group { routing, inner } => {

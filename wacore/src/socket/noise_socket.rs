@@ -103,8 +103,13 @@ pub trait SendObserver: crate::sync_marker::MaybeSendSync {
         false
     }
 
-    /// Recheck revocable permissions after sealing. Denial retires the
-    /// connection because the batch has already consumed its counters.
+    /// Isolate a revocable frame from unrelated traffic in both directions.
+    fn requires_single_write(&self) -> bool {
+        false
+    }
+
+    /// Recheck an isolated frame after sealing. Denial retires the
+    /// connection because the frame has already consumed its counter.
     fn permits_write(&self) -> bool {
         true
     }
@@ -365,7 +370,9 @@ impl NoiseSocket {
                         .await
                     {
                         Ok(wire_len) => {
-                            let flush_after = observer.as_ref().is_some_and(|o| o.flush_after());
+                            let flush_after = observer
+                                .as_ref()
+                                .is_some_and(|o| o.requires_single_write() || o.flush_after());
                             waiters.push((response_tx, wire_len, observer));
                             if let Some(plaintext) = to_observe {
                                 observed.push(plaintext);
@@ -399,7 +406,11 @@ impl NoiseSocket {
                         // than encrypting it into this one.
                         let estimated_wire = frame_wire_len(next.job.plaintext.len());
                         if !waiters.is_empty()
-                            && batch_wire_len + estimated_wire > MAX_BATCH_WIRE_BYTES
+                            && (batch_wire_len + estimated_wire > MAX_BATCH_WIRE_BYTES
+                                || next
+                                    .observer
+                                    .as_ref()
+                                    .is_some_and(|o| o.requires_single_write()))
                         {
                             carry_over = Some(next);
                             break None;
@@ -412,14 +423,32 @@ impl NoiseSocket {
 
             // Flush the batch to the transport.
             let batch_wire_len = out_buf.len();
-            let transport_result = if waiters
-                .iter()
-                .any(|(_, _, observer)| observer.as_ref().is_some_and(|o| !o.permits_write()))
+            if let [(_, _, Some(observer))] = waiters.as_slice()
+                && !observer.permits_write()
             {
-                // A sealed frame cannot be removed without leaving a gap
-                // in the peer's counters. Use the failed-write teardown.
-                Err("frame permission revoked before transport write".into())
-            } else if batch_wire_len != 0 {
+                // A sealed frame cannot be skipped. Retire this sender and
+                // release all waiters before the close write can block.
+                send_job_rx.close();
+                for (tx, _, _) in waiters.drain(..) {
+                    let _ = tx.send(Err(EncryptSendError::transport(
+                        "frame permission revoked before transport write",
+                    )));
+                }
+                while let Ok(queued) = send_job_rx.try_recv() {
+                    let _ = queued
+                        .job
+                        .response_tx
+                        .send(Err(EncryptSendError::poisoned()));
+                }
+                let _ = Box::pin(crate::runtime::timeout(
+                    &*runtime,
+                    std::time::Duration::from_secs(2),
+                    transport.disconnect(),
+                ))
+                .await;
+                return;
+            }
+            let transport_result = if batch_wire_len != 0 {
                 // split().freeze() yields an immutable Bytes over the packed
                 // frames without copying, leaving `out_buf` empty with its
                 // capacity intact for the next batch.
@@ -760,12 +789,15 @@ mod tests {
         ));
     }
     #[tokio::test]
-    async fn revoked_write_after_sealing_retires_batch_before_transport() {
+    async fn revoked_write_preserves_the_previous_frame_and_releases_waiters_before_close() {
         use crate::socket::error::EncryptSendErrorKind;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct Revoked;
         impl SendObserver for Revoked {
+            fn requires_single_write(&self) -> bool {
+                true
+            }
             fn permits_write(&self) -> bool {
                 false
             }
@@ -777,24 +809,26 @@ mod tests {
             }
         }
         #[derive(Default)]
-        struct TransportProbe(AtomicBool);
+        struct TransportProbe(AtomicBool, AtomicBool);
         #[async_trait]
         impl Transport for TransportProbe {
             async fn send(
                 &self,
                 _: bytes::Bytes,
             ) -> std::result::Result<(), crate::net::TransportError> {
-                panic!("revoked batch reached transport")
+                assert!(!self.0.swap(true, Ordering::AcqRel));
+                Ok(())
             }
             async fn disconnect(&self) {
-                self.0.store(true, Ordering::Release);
+                self.1.store(true, Ordering::Release);
+                std::future::pending().await
             }
         }
 
         let transport = Arc::new(TransportProbe::default());
         let (sender, receiver) = async_channel::bounded(3);
         let mut outcomes = Vec::new();
-        for size in [1, INLINE_ENCRYPT_THRESHOLD + 1, MAX_BATCH_WIRE_BYTES] {
+        for size in [1, INLINE_ENCRYPT_THRESHOLD + 1, 2] {
             let (response_tx, response_rx) = oneshot::channel();
             sender
                 .try_send(ObservedSendJob {
@@ -802,33 +836,39 @@ mod tests {
                         plaintext: bytes::Bytes::from(vec![0; size]),
                         response_tx,
                     },
-                    observer: (size == 1).then_some(Arc::new(Revoked) as Arc<dyn SendObserver>),
+                    observer: (size > INLINE_ENCRYPT_THRESHOLD)
+                        .then_some(Arc::new(Revoked) as Arc<dyn SendObserver>),
                 })
                 .ok()
                 .unwrap();
             outcomes.push(response_rx);
         }
-        drop(sender);
-        NoiseSocket::sender_task(
+        let writer = NoiseSocket::sender_task(
             Arc::new(TestRuntime),
             transport.clone(),
             FrameEncoder::new(NoiseCipher::new(&[0; 32]).unwrap()),
             receiver,
             SendObservers::default(),
-        )
-        .await;
-        assert!(transport.0.load(Ordering::Acquire));
-        let [revoked, batched, next] = <[_; 3]>::try_from(outcomes).unwrap();
-        for result in [revoked, batched] {
-            assert!(matches!(
-                NoiseSocket::await_send(result).await.unwrap_err().kind(),
-                EncryptSendErrorKind::Transport
-            ));
+        );
+        tokio::pin!(writer);
+        let [first, revoked, next] = <[_; 3]>::try_from(outcomes).unwrap();
+        tokio::select! {
+            _ = &mut writer => panic!("writer exited before the stalled close was released"),
+            _ = async {
+                NoiseSocket::await_send(first).await.unwrap();
+                assert!(matches!(
+                    NoiseSocket::await_send(revoked).await.unwrap_err().kind(),
+                    EncryptSendErrorKind::Transport
+                ));
+                assert!(matches!(
+                    NoiseSocket::await_send(next).await.unwrap_err().kind(),
+                    EncryptSendErrorKind::Poisoned
+                ));
+            } => {}
         }
-        assert!(matches!(
-            NoiseSocket::await_send(next).await.unwrap_err().kind(),
-            EncryptSendErrorKind::Poisoned
-        ));
+        assert!(transport.0.load(Ordering::Acquire));
+        assert!(transport.1.load(Ordering::Acquire));
+        assert!(sender.is_closed());
     }
 
     #[tokio::test]
