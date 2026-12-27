@@ -102,7 +102,7 @@ impl std::fmt::Debug for SecretDecryptError {
 pub fn decrypt(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     original_msg_id: &str,
     original_sender_jid: &Jid,
     editor_jid: &Jid,
@@ -133,7 +133,7 @@ pub fn decrypt(
 pub fn decrypt_with_fallback(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     original_msg_id: &str,
     original_sender_jid: &Jid,
     editor_jid: &Jid,
@@ -469,7 +469,7 @@ fn secret_envelope<'a>(
 pub fn decrypt_secret_encrypted(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     kind: SecretEncKind,
     original_msg_id: &str,
     original_sender_jid: &Jid,
@@ -527,7 +527,7 @@ pub fn decrypt_secret_encrypted(
 pub fn decrypt_secret_encrypted_with_fallback(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     kind: SecretEncKind,
     original_msg_id: &str,
     original_sender_jid: &Jid,

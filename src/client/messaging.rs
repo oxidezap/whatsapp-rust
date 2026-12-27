@@ -503,7 +503,7 @@ impl Client {
         &self,
         to: impl Into<Jid>,
         original_id: impl Into<String>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         new_content: wa::Message,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         let id = crate::MessageId::try_from(original_id.into())?;
@@ -524,7 +524,7 @@ impl Client {
         &self,
         to: Jid,
         original_id: String,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         new_content: wa::Message,
         original_creator: Option<&Jid>,
         request_id: Option<String>,
@@ -920,7 +920,7 @@ fn build_secret_message_edit_at(
     participant: Option<String>,
     creator_jid_str: &str,
     self_jid_str: &str,
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     new_content: wa::Message,
     timestamp_ms: i64,
 ) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
@@ -995,7 +995,7 @@ fn build_secret_message_edit(
     participant: Option<String>,
     creator_jid_str: &str,
     self_jid_str: &str,
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     new_content: wa::Message,
 ) -> Result<wa::Message, wacore::secret_enc_addon::AddonError> {
     build_secret_message_edit_at(

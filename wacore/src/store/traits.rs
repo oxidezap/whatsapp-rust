@@ -2451,19 +2451,18 @@ pub trait MsgSecretStore: Send + Sync {
         msg_id: &str,
     ) -> Result<Option<StoredMessageSecret>>;
 
-    /// Explicit byte-only interoperability projection. Prefer
-    /// [`Self::get_stored_msg_secret`] when the parent time matters. Even this
-    /// projection validates the persisted bytes through the named read.
+    /// Secret-only projection. Prefer [`Self::get_stored_msg_secret`] when
+    /// the parent time matters.
     async fn get_msg_secret(
         &self,
         chat: &str,
         sender: &str,
         msg_id: &str,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<MessageSecret>> {
         Ok(self
             .get_stored_msg_secret(chat, sender, msg_id)
             .await?
-            .map(|stored| stored.secret.into_bytes().to_vec()))
+            .map(|stored| stored.secret))
     }
 
     /// Delete rows whose non-zero `expires_at` is at or before

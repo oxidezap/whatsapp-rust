@@ -51,6 +51,10 @@ macro_rules! fixed_role {
                 &self.0
             }
 
+            pub const fn as_slice(&self) -> &[u8] {
+                &self.0
+            }
+
             pub const fn into_bytes(self) -> [u8; $len] {
                 self.0
             }

@@ -7,14 +7,12 @@ use crate::types::byte_roles::PollOptionHash;
 use sha2::{Digest, Sha256};
 
 use crate::secret_enc_addon::{
-    AddonContext, MESSAGE_SECRET_SIZE, ModificationType, build_aad, decrypt_addon, encrypt_addon,
+    AddonContext, ModificationType, build_aad, decrypt_addon, encrypt_addon,
 };
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PollVoteError {
-    #[error("message_secret must be 32 bytes, got {0}")]
-    InvalidSecretSize(usize),
     #[error("Invalid IV size: expected 12, got {0}")]
     InvalidIvSize(usize),
     #[error("Encrypted payload too short: need at least 16 bytes for tag, got {0}")]
@@ -63,11 +61,11 @@ pub fn compute_option_hash(option_name: &str) -> PollOptionHash {
 /// [`secret_enc_addon::derive_use_case_secret`](crate::secret_enc_addon::derive_use_case_secret)
 /// with `ModificationType::PollVote`.
 pub fn derive_vote_encryption_key(
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     poll_creator_jid: &str,
     voter_jid: &str,
-) -> Result<[u8; 32]> {
+) -> Result<crate::secret_enc_addon::UseCaseSecret> {
     Ok(crate::secret_enc_addon::derive_use_case_secret(
         message_secret,
         &poll_vote_addon_ctx(stanza_id, poll_creator_jid, voter_jid),
@@ -78,7 +76,7 @@ pub fn derive_vote_encryption_key(
 /// `(payload_with_tag, iv)`.
 pub fn encrypt_poll_vote_with_secret(
     selected_option_hashes: &[Vec<u8>],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     poll_creator_jid: &str,
     voter_jid: &str,
@@ -115,7 +113,7 @@ fn encode_selected_options(selected_option_hashes: &[Vec<u8>]) -> Vec<u8> {
 pub fn decrypt_poll_vote(
     enc_payload: &[u8],
     iv: &[u8],
-    encryption_key: &[u8; 32],
+    encryption_key: &crate::secret_enc_addon::UseCaseSecret,
     stanza_id: &str,
     voter_jid: &str,
 ) -> Result<Vec<Vec<u8>>> {
@@ -132,8 +130,14 @@ pub fn decrypt_poll_vote(
     let aad = build_aad(&poll_vote_addon_ctx(stanza_id, "", voter_jid));
 
     let mut plaintext = Vec::with_capacity(enc_payload.len().saturating_sub(GCM_TAG_SIZE));
-    aes_256_gcm_decrypt(encryption_key, nonce, &aad, enc_payload, &mut plaintext)
-        .map_err(|_| PollVoteError::AuthenticationFailed)?;
+    aes_256_gcm_decrypt(
+        encryption_key.as_bytes(),
+        nonce,
+        &aad,
+        enc_payload,
+        &mut plaintext,
+    )
+    .map_err(|_| PollVoteError::AuthenticationFailed)?;
 
     decode_selected_options(&plaintext)
 }
@@ -161,7 +165,7 @@ pub struct PollVoteCiphertext<'a> {
 /// this single fallback; resolving multiple PN/LID aliases is its responsibility.
 pub fn decrypt_poll_vote_with_fallback(
     ciphertext: PollVoteCiphertext<'_>,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     primary: PollVoteAddressing<'_>,
     fallback: Option<PollVoteAddressing<'_>>,
@@ -198,7 +202,7 @@ pub fn decrypt_poll_vote_with_fallback(
 pub fn visit_decrypted_poll_vote_with_fallback<F>(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     primary: PollVoteAddressing<'_>,
     fallback: Option<PollVoteAddressing<'_>>,
@@ -240,7 +244,7 @@ where
 /// over the legacy two-step path that splits derive+decrypt.
 pub fn decrypt_poll_vote_with_secret(
     ciphertext: PollVoteCiphertext<'_>,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     poll_creator_jid: &str,
     voter_jid: &str,
@@ -261,14 +265,11 @@ pub fn decrypt_poll_vote_with_secret(
 /// fields unknown to this version of the core.
 pub fn decrypt_poll_vote_payload_with_secret(
     ciphertext: PollVoteCiphertext<'_>,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     poll_creator_jid: &str,
     voter_jid: &str,
 ) -> Result<Vec<u8>> {
-    if message_secret.len() != MESSAGE_SECRET_SIZE {
-        return Err(PollVoteError::InvalidSecretSize(message_secret.len()));
-    }
     decrypt_addon(
         ciphertext.enc_payload,
         ciphertext.enc_iv,
@@ -281,7 +282,7 @@ pub fn decrypt_poll_vote_payload_with_secret(
 fn visit_poll_vote_with_secret<F>(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     poll_creator_jid: &str,
     voter_jid: &str,
@@ -364,7 +365,7 @@ mod tests {
     fn vote_encrypt_decrypt_roundtrip() {
         use waproto::protobuf::Message;
 
-        let secret = [0xCDu8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0xCDu8; 32]);
         let stanza_id = "3EB0ABCD1234";
         let creator = "creator@s.whatsapp.net";
         let voter = "voter@s.whatsapp.net";
@@ -409,27 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn payload_decrypt_rejects_invalid_message_secret_before_ciphertext() {
-        let error = decrypt_poll_vote_payload_with_secret(
-            PollVoteCiphertext {
-                enc_payload: &[],
-                enc_iv: &[],
-            },
-            &[0u8; MESSAGE_SECRET_SIZE - 1],
-            "id",
-            "creator@s.whatsapp.net",
-            "voter@s.whatsapp.net",
-        )
-        .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("message_secret must be 32 bytes")
-        );
-    }
-
-    #[test]
     fn selected_option_encoding_matches_message_encoding() {
         use waproto::protobuf::Message;
 
@@ -448,7 +428,7 @@ mod tests {
 
     #[test]
     fn legacy_decrypt_path_still_works() {
-        let secret = [0xCDu8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0xCDu8; 32]);
         let stanza_id = "3EB0ABCD1234";
         let creator = "creator@s.whatsapp.net";
         let voter = "voter@s.whatsapp.net";
@@ -464,7 +444,7 @@ mod tests {
 
     #[test]
     fn wrong_voter_fails() {
-        let secret = [0xEFu8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0xEFu8; 32]);
         let (enc, iv) = encrypt_poll_vote_with_secret(
             &[compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
@@ -492,7 +472,7 @@ mod tests {
     #[test]
     fn fallback_recovers_across_addressing() {
         // Vote encrypted under the PN pair (creator + voter both PN)...
-        let secret = [0x33u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x33u8; 32]);
         let stanza_id = "3EB0FALLBACK";
         let creator_pn = "5511999999999@s.whatsapp.net";
         let voter_pn = "5511888888888@s.whatsapp.net";
@@ -531,7 +511,7 @@ mod tests {
 
     #[test]
     fn visit_fallback_yields_selected_hashes() {
-        let secret = [0x34u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x34u8; 32]);
         let stanza_id = "3EB0VISIT";
         let creator_pn = "5511999999999@s.whatsapp.net";
         let voter_pn = "5511888888888@s.whatsapp.net";
@@ -568,7 +548,7 @@ mod tests {
 
     #[test]
     fn fallback_primary_succeeds_without_using_fallback() {
-        let secret = [0x44u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x44u8; 32]);
         let stanza_id = "id";
         let creator = "c@s.whatsapp.net";
         let voter = "v@s.whatsapp.net";
@@ -604,7 +584,7 @@ mod tests {
 
     #[test]
     fn fallback_combined_error_when_both_fail() {
-        let secret = [0x55u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x55u8; 32]);
         let stanza_id = "id";
         let (enc, iv) = encrypt_poll_vote_with_secret(
             &[compute_option_hash("A").as_bytes().to_vec()],
@@ -639,7 +619,7 @@ mod tests {
 
     #[test]
     fn fallback_none_propagates_primary_error() {
-        let secret = [0x66u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x66u8; 32]);
         let (enc, iv) = encrypt_poll_vote_with_secret(
             &[compute_option_hash("A").as_bytes().to_vec()],
             &secret,
@@ -668,7 +648,7 @@ mod tests {
 
     #[test]
     fn empty_vote_roundtrip() {
-        let secret = [0xEFu8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0xEFu8; 32]);
         let (enc, iv) = encrypt_poll_vote_with_secret(
             &[],
             &secret,

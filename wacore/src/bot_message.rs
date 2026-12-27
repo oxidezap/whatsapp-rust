@@ -33,9 +33,6 @@ const BOT_MESSAGE_INFO: &[u8] = b"Bot Message";
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum BotMessageError {
-    /// Our stored `messageSecret` is not a 32-byte key.
-    #[error("invalid messageSecret length: expected {expected}, got {got}")]
-    InvalidSecretLength { expected: usize, got: usize },
     /// `enc_iv` is not a 12-byte GCM nonce.
     #[error("invalid enc_iv length: expected {expected}, got {got}")]
     InvalidIvLength { expected: usize, got: usize },
@@ -73,7 +70,7 @@ impl BotMessageError {
             Self::InvalidIvLength { .. } | Self::PayloadTooShort { .. } => {
                 BotMessageFailure::Envelope
             }
-            Self::InvalidSecretLength { .. } | Self::KeyDerivation(_) => BotMessageFailure::Secret,
+            Self::KeyDerivation(_) => BotMessageFailure::Secret,
             Self::AuthenticationFailed | Self::EncryptionFailed(_) => {
                 BotMessageFailure::Authentication
             }
@@ -98,15 +95,11 @@ pub struct BotMessageContext<'a> {
 }
 
 /// Pass 1: base bot key.
-fn derive_base_bot_key(message_secret: &[u8]) -> Result<[u8; KEY_SIZE], BotMessageError> {
-    if message_secret.len() != KEY_SIZE {
-        return Err(BotMessageError::InvalidSecretLength {
-            expected: KEY_SIZE,
-            got: message_secret.len(),
-        });
-    }
+fn derive_base_bot_key(
+    message_secret: &crate::types::message_secret::MessageSecret,
+) -> Result<[u8; KEY_SIZE], BotMessageError> {
     let mut out = [0u8; KEY_SIZE];
-    crate::crypto::hkdf_sha256_into(message_secret, None, BOT_MESSAGE_INFO, &mut out)
+    crate::crypto::hkdf_sha256_into(message_secret.as_bytes(), None, BOT_MESSAGE_INFO, &mut out)
         .map_err(|e| BotMessageError::KeyDerivation(e.to_string()))?;
     Ok(out)
 }
@@ -146,7 +139,7 @@ fn build_aad(ctx: &BotMessageContext<'_>) -> Vec<u8> {
 /// On success returns the plaintext bytes (a serialised `wa::Message` protobuf,
 /// **with no PKCS7 padding** — Signal-style padding is not used for msmsg).
 pub fn decrypt_bot_message(
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     enc_iv: &[u8],
     enc_payload: &[u8],
     ctx: &BotMessageContext<'_>,
@@ -176,7 +169,7 @@ pub fn decrypt_bot_message(
 
 fn encrypt_bot_message_with_aad(
     plaintext: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &BotMessageContext<'_>,
     aad: &[u8],
     iv: [u8; GCM_IV_SIZE],
@@ -194,7 +187,7 @@ fn encrypt_bot_message_with_aad(
 #[allow(dead_code)]
 pub fn encrypt_bot_message(
     plaintext: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &BotMessageContext<'_>,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), BotMessageError> {
     use rand::Rng;
@@ -213,7 +206,7 @@ pub fn encrypt_bot_message(
 /// - `AAD = msg_id || 0x00 || own_lid_user_jid`
 pub fn encrypt_wasa_message(
     plaintext: &[u8],
-    root_secret: &[u8],
+    root_secret: &crate::types::message_secret::MessageSecret,
     msg_id: &str,
     own_lid_user_jid: &str,
     bot_user_jid: &str,
@@ -234,7 +227,7 @@ pub fn encrypt_wasa_message(
 
 fn encrypt_wasa_message_with_iv(
     plaintext: &[u8],
-    root_secret: &[u8],
+    root_secret: &crate::types::message_secret::MessageSecret,
     msg_id: &str,
     own_lid_user_jid: &str,
     bot_user_jid: &str,
@@ -253,8 +246,8 @@ fn encrypt_wasa_message_with_iv(
 mod tests {
     use super::*;
 
-    fn vec_secret(byte: u8) -> [u8; 32] {
-        [byte; 32]
+    fn vec_secret(byte: u8) -> crate::types::message_secret::MessageSecret {
+        crate::types::message_secret::MessageSecret::from_bytes([byte; 32])
     }
 
     fn sample_ctx() -> BotMessageContext<'static> {

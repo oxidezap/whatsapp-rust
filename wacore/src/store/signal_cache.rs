@@ -10191,7 +10191,7 @@ mod cold_read_race_tests {
                 result.is_err(),
                 "the original storage error must remain observable"
             );
-            let expected = (!retire).then_some([1; 32]);
+            let expected = (!retire).then_some(IdentityKeyBytes::from_bytes([1; 32]));
             assert_eq!(
                 cache
                     .get_identity(&address, &backend)
@@ -10346,7 +10346,7 @@ mod cold_read_race_tests {
             backend.pause_identity_write.store(false, Ordering::Relaxed);
             backend.identity_write_release.wait().await;
             assert!(write.await.is_err());
-            let expected = (!retire).then_some([1; 32]);
+            let expected = (!retire).then_some(IdentityKeyBytes::from_bytes([1; 32]));
             assert_eq!(
                 cache
                     .get_identity(&address, backend.as_ref())
@@ -10358,7 +10358,7 @@ mod cold_read_race_tests {
             );
             assert_eq!(
                 backend.load_identity(address.as_str()).await.unwrap(),
-                (!retire).then_some([2; 32])
+                (!retire).then_some(IdentityKeyBytes::from_bytes([2; 32]))
             );
             backend
                 .fail_identity_after_write
@@ -10476,7 +10476,7 @@ mod cold_read_race_tests {
     async fn verified_identity_cas_reloads_an_evicted_anchor_before_claiming_a_conflict() {
         for previous in [Some(IdentityKeyBytes::from_bytes([1; 32])), None] {
             let backend = Arc::new(GatedColdRead::new(1));
-            *backend.identity.lock().unwrap() = previous.map(|key| key.into_bytes());
+            *backend.identity.lock().unwrap() = previous;
             let cache = Arc::new(SignalStoreCache::new());
             let address = ProtocolAddress::new("12025550186", 0.into());
             let flush = cache.flush_lock.lock().await;
@@ -10535,7 +10535,7 @@ mod cold_read_race_tests {
     async fn verified_identity_cas_finishes_under_continuous_cache_eviction() {
         for previous in [Some(IdentityKeyBytes::from_bytes([1; 32])), None] {
             let backend = Arc::new(GatedColdRead::new(0));
-            *backend.identity.lock().unwrap() = previous.map(|key| key.into_bytes());
+            *backend.identity.lock().unwrap() = previous;
             let cache = Arc::new(SignalStoreCache::with_max_entries(0));
             let expected: Vec<_> = (0..=high_watermark(0))
                 .map(|index| {
@@ -10665,7 +10665,7 @@ mod cold_read_race_tests {
             ));
             assert!(futures::poll!(write.as_mut()).is_pending());
             let pending = backend.pending_identity.lock().unwrap().take().unwrap();
-            assert_eq!(pending, [1; 32]);
+            assert_eq!(pending, IdentityKeyBytes::from_bytes([1; 32]));
             if commit_point == 0 {
                 *backend.identity.lock().unwrap() = Some(pending);
             }
@@ -12712,7 +12712,14 @@ mod identity_continuity_tests {
                 .unwrap();
             if case == "equal" || case == "conflict_to" {
                 backend
-                    .put_identity(to.as_str(), if case == "equal" { [1; 32] } else { [2; 32] })
+                    .put_identity(
+                        to.as_str(),
+                        IdentityKeyBytes::from_bytes(if case == "equal" {
+                            [1; 32]
+                        } else {
+                            [2; 32]
+                        }),
+                    )
                     .await
                     .unwrap();
             }

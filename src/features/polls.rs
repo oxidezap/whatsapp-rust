@@ -213,7 +213,7 @@ impl<'a> Polls<'a> {
         chat_jid: impl Into<Jid>,
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         option_names: &[String],
     ) -> Result<SendResult, PollError> {
         let chat = chat_jid.into();
@@ -295,7 +295,7 @@ impl<'a> Polls<'a> {
     pub async fn decrypt_vote_raw(
         &self,
         ciphertext: PollVoteCiphertext<'_>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
         voter_jid: &Jid,
@@ -335,7 +335,7 @@ impl<'a> Polls<'a> {
     /// then try each distinct combination of aliases already known locally.
     fn decrypt_with_known_aliases(
         ciphertext: PollVoteCiphertext<'_>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         poll_msg_id: &str,
         primary: poll::PollVoteAddressing<'_>,
         creator_alt: Option<&str>,
@@ -390,7 +390,7 @@ impl<'a> Polls<'a> {
         &self,
         poll_options: &[String],
         votes: &[(&Jid, PollVoteCiphertext<'_>)],
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
     ) -> Result<Vec<PollOptionResult>, PollError> {

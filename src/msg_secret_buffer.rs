@@ -359,14 +359,15 @@ impl MsgSecretWriteBuffer {
         }
     }
 
-    /// Byte-only projection for the crypto paths that do not use parent time.
-    pub(crate) fn lookup(&self, chat: &str, sender: &str, msg_id: &str) -> Option<(Vec<u8>, i64)> {
-        self.lookup_stored(chat, sender, msg_id).map(|stored| {
-            (
-                stored.secret.into_bytes().to_vec(),
-                stored.message_ts.unwrap_or(0),
-            )
-        })
+    /// Secret-only projection for the crypto paths that do not use parent time.
+    pub(crate) fn lookup(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Option<(crate::MessageSecret, i64)> {
+        self.lookup_stored(chat, sender, msg_id)
+            .map(|stored| (stored.secret, stored.message_ts.unwrap_or(0)))
     }
 
     /// Buffered-first read with the same validated shape as the backend.
@@ -701,11 +702,11 @@ mod tests {
             "the queued secret must be buffered before measuring"
         );
 
-        // The result Vec costs exactly one allocation; an owned lookup key would
-        // add one allocation per component every time.
+        // The typed secret is inline; an owned lookup key would add one
+        // allocation per component every time.
         let min_delta =
             crate::test_alloc::min_allocs(1, || buf.lookup("g@g.us", "a@s.whatsapp.net", "M1"));
-        assert_eq!(min_delta, 1, "only the returned secret Vec may allocate");
+        assert_eq!(min_delta, 0, "lookup must not allocate");
 
         buf.wait_flushed().await;
     }

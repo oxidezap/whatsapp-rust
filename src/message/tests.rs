@@ -22013,10 +22013,7 @@ fn a_stored_bot_secret_that_will_not_derive_is_storage_not_a_missing_secret() {
     use wacore::bot_message::BotMessageError;
 
     assert_eq!(
-        msmsg_failure_reason(&BotMessageError::InvalidSecretLength {
-            expected: 32,
-            got: 20
-        }),
+        msmsg_failure_reason(&BotMessageError::KeyDerivation("hkdf".into())),
         EncDecryptFailureReason::StorageFailure,
     );
     assert_eq!(

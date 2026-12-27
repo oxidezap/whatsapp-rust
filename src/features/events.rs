@@ -151,7 +151,7 @@ impl<'a> Events<'a> {
         chat_jid: impl Into<Jid>,
         event_msg_id: &str,
         event_creator_jid: &Jid,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         response: EventResponseType,
         extra_guest_count: Option<i32>,
     ) -> Result<SendResult, SendError> {
