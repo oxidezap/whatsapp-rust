@@ -17,6 +17,10 @@ use crate::cache_config::{CacheConfig, CacheEntryConfig};
 use crate::cache_store::TypedCache;
 use wacore::types::{LearningSource, LidPnEntry};
 
+mod contact_hash;
+use contact_hash::ContactHashEntry;
+pub(crate) use contact_hash::PictureHashMatch;
+
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
 const NS_PN: &str = "lid_pn_by_pn";
@@ -288,8 +292,7 @@ pub struct LidPnCache {
     pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
-    /// Contact hash -> LID for `<devices>` hash updates, in-process.
-    contact_hash_to_lid: TypedCache<u32, Arc<str>>,
+    contact_hash_to_lid: Cache<u32, ContactHashEntry>,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
 }
@@ -301,7 +304,7 @@ pub struct LidPnMemory {
     pub lid: wacore::stats::CollectionStats,
     /// PN → entry; bytes cover only entries the LID map no longer shares.
     pub pn: wacore::stats::CollectionStats,
-    /// Contact hash → LID, structural bytes only (the LID is the entry's).
+    /// Contact hash index, including an upper bound on alias bytes when maps can evict.
     pub contact_hash: wacore::stats::CollectionStats,
     /// Persisted pairs and any separate marker table bytes.
     pub persisted: wacore::stats::CollectionStats,
@@ -417,7 +420,7 @@ impl LidPnCache {
                 // Always in-memory: tracks per-process persist state, never the
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
-                contact_hash_to_lid: TypedCache::from_local(config.build_with_tti()),
+                contact_hash_to_lid: config.build_with_tti(),
                 topology: std::sync::OnceLock::new(),
             },
             None => Self {
@@ -431,7 +434,7 @@ impl LidPnCache {
                 identity_continuity,
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
-                contact_hash_to_lid: TypedCache::from_local(config.build_with_tti()),
+                contact_hash_to_lid: config.build_with_tti(),
                 topology: std::sync::OnceLock::new(),
             },
         }
@@ -593,13 +596,7 @@ impl LidPnCache {
                 }
             })
             .await;
-        // Both side maps hold only `Arc<str>`s the entries above already own
-        // (`contact_hash_to_lid` clones the entry's LID; `persisted` takes the
-        // entry's own pair), so their payload is charged once, at the entry.
-        // What they add is table structure, which `memory_stats` charges
-        // itself — and that is the part that grows with the contact count for
-        // the whole process lifetime, which is why they are reported at all.
-        let contact_hash = self.contact_hash_to_lid.structural_stats().await;
+        let contact_hash = self.contact_hash_stats().await;
         let persisted = match &self.persisted {
             // Persisted markers share the entry's strings, but
             // migration-pending markers allocate their own prefixed
@@ -1035,14 +1032,11 @@ impl LidPnCache {
                 self.lid_to_entry
                     .insert(shared.lid.clone(), Arc::clone(&shared))
                     .await;
-                self.contact_hash_to_lid
-                    .insert(shared.lid_hash_key(), Arc::clone(&shared.lid))
+                self.remember_contact_hash(shared.lid_hash_key(), &shared.lid, None)
                     .await;
             }
             if should_update_pn {
-                self.contact_hash_to_lid
-                    .insert(shared.phone_hash_key(), Arc::clone(&shared.lid))
-                    .await;
+                self.remember_phone_hash(&shared).await;
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1060,29 +1054,22 @@ impl LidPnCache {
         // need the always-local hash index rebuilt, without rewriting either map.
         if !record_topology {
             if !write_lid && let Some(existing) = &previous_lid {
-                self.contact_hash_to_lid
-                    .insert(existing.lid_hash_key(), Arc::clone(&existing.lid))
+                self.remember_contact_hash(existing.lid_hash_key(), &existing.lid, None)
                     .await;
                 if existing.phone_number != entry.phone_number {
                     let owner = self.pn_to_entry.get(&*existing.phone_number).await;
-                    self.contact_hash_to_lid
-                        .insert(
-                            existing.phone_hash_key(),
-                            owner.as_ref().map_or_else(
-                                || Arc::clone(&existing.lid),
-                                |owner| Arc::clone(&owner.lid),
-                            ),
-                        )
-                        .await;
+                    self.remember_contact_hash(
+                        existing.phone_hash_key(),
+                        owner.as_ref().map_or(&existing.lid, |owner| &owner.lid),
+                        Some(&existing.phone_number),
+                    )
+                    .await;
                 }
             }
             if !should_update_pn && let Some(existing) = &previous_pn {
-                self.contact_hash_to_lid
-                    .insert(existing.lid_hash_key(), Arc::clone(&existing.lid))
+                self.remember_contact_hash(existing.lid_hash_key(), &existing.lid, None)
                     .await;
-                self.contact_hash_to_lid
-                    .insert(existing.phone_hash_key(), Arc::clone(&existing.lid))
-                    .await;
+                self.remember_phone_hash(existing).await;
             }
         }
 
@@ -1096,11 +1083,6 @@ impl LidPnCache {
             topology.record([&*entry.lid, &*entry.phone_number]);
         }
         guard.mark_visible();
-    }
-
-    /// Resolve the contact a `<devices>` `<update hash>` refers to.
-    pub(crate) async fn lid_for_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
-        self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
     }
 
     /// Whether this process has durably persisted exactly `phone -> lid`.

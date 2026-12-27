@@ -1,4 +1,5 @@
 use crate::client::{Client, NotificationScope};
+use crate::lid_pn_cache::PictureHashMatch;
 use std::time::Duration;
 use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash};
 use wacore::store::error::Result as StoreResult;
@@ -21,10 +22,17 @@ pub(super) async fn resolve_picture_target(
         log::debug!(target: "Client/Picture", "Ignoring unusable contact hash");
         return Ok(None);
     };
-    if let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(hash).await {
-        return Ok(Some(Jid::lid(lid.as_ref())));
+    match scope
+        .run(client, client.lid_pn_cache.picture_hash_match(hash))
+        .await
+    {
+        Some(PictureHashMatch::Verified(lid)) => Ok(Some(Jid::lid(lid.as_ref()))),
+        Some(PictureHashMatch::Ambiguous) => Ok(None),
+        Some(PictureHashMatch::Missing | PictureHashMatch::Candidate(_)) => {
+            resolve_durable_picture_target(client, scope, hash).await
+        }
+        None => Err(()),
     }
-    resolve_durable_picture_target(client, scope, hash).await
 }
 
 #[inline(never)]
@@ -65,21 +73,55 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
         // Sample before the second cache read so a publish between the fast
         // miss and storage cannot turn a known, memory-only contact into absence.
         let generation = cache.mutation_generation();
-        if let Some(lid) = cache.lid_for_contact_hash(hash).await {
-            return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
-        }
+        let mut candidate = match cache.picture_hash_match(hash).await {
+            PictureHashMatch::Verified(lid) => {
+                return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
+            }
+            PictureHashMatch::Ambiguous => return Ok(ColdTarget::Stable(None)),
+            PictureHashMatch::Candidate(lid) => Some(lid),
+            PictureHashMatch::Missing => None,
+        };
         let result = read_durable_picture_target(client, hash).await;
-        if let Some(lid) = cache.lid_for_contact_hash(hash).await {
-            return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
+        match cache.picture_hash_match(hash).await {
+            PictureHashMatch::Verified(lid) => {
+                return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
+            }
+            PictureHashMatch::Ambiguous => return Ok(ColdTarget::Stable(None)),
+            PictureHashMatch::Candidate(lid) => candidate = Some(lid),
+            PictureHashMatch::Missing => {}
         }
         if generation & 1 == 0 && cache.mutation_generation() == generation {
-            return result.map(ColdTarget::Stable);
+            let target = match result? {
+                DurableHashMatch::Ambiguous => None,
+                DurableHashMatch::Missing => candidate.as_deref().map(Jid::lid),
+                DurableHashMatch::Unique(lid)
+                    if candidate.as_deref().is_none_or(|hint| hint == lid) =>
+                {
+                    Some(Jid::lid(lid))
+                }
+                DurableHashMatch::Unique(_) => None,
+            };
+            if let Some(target) = &target {
+                cache
+                    .mark_picture_hash_checked(hash, &target.user, generation)
+                    .await;
+            }
+            return Ok(ColdTarget::Stable(target));
         }
     }
     Ok(ColdTarget::MappingChanged)
 }
 
-async fn read_durable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResult<Option<Jid>> {
+enum DurableHashMatch {
+    Missing,
+    Unique(String),
+    Ambiguous,
+}
+
+async fn read_durable_picture_target(
+    client: &Client,
+    hash: [u8; 3],
+) -> StoreResult<DurableHashMatch> {
     let backend = client.persistence_manager.backend();
     let mut lid = None;
     let mut phone = None;
@@ -87,7 +129,7 @@ async fn read_durable_picture_target(client: &Client, hash: [u8; 3]) -> StoreRes
         for (candidate, matched) in [(mapping.lid, &mut lid), (mapping.phone_number, &mut phone)] {
             if contact_notification_hash(&candidate) == hash {
                 if matched.as_ref().is_some_and(|known| known != &candidate) {
-                    return Ok(None);
+                    return Ok(DurableHashMatch::Ambiguous);
                 }
                 *matched = Some(candidate);
             }
@@ -104,8 +146,9 @@ async fn read_durable_picture_target(client: &Client, hash: [u8; 3]) -> StoreRes
         None
     };
     Ok(match (lid, phone_lid) {
-        (Some(lid), Some(other)) if lid != other => None,
-        (lid, phone_lid) => lid.or(phone_lid).map(Jid::lid),
+        (Some(lid), Some(other)) if lid != other => DurableHashMatch::Ambiguous,
+        (Some(lid), _) | (_, Some(lid)) => DurableHashMatch::Unique(lid),
+        (None, None) => DurableHashMatch::Missing,
     })
 }
 

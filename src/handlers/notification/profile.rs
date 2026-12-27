@@ -90,6 +90,9 @@ pub(super) async fn handle_picture(
         jid.observe(), author, picture_id
     );
 
+    if !scope.is_current(client) {
+        return false;
+    }
     let event = Event::PictureUpdate(
         PictureUpdate::builder()
             .jid(jid)
@@ -651,5 +654,32 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].jid.user.as_str(), "333333333333333");
         assert_eq!(updates[0].picture_id.as_deref(), Some("9"));
+    }
+
+    #[tokio::test]
+    async fn retired_picture_scope_cannot_dispatch_an_update() {
+        let client = create_test_client().await;
+        let events = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        let shutdown = client.connection_shutdown_signal();
+        let stale = crate::client::NotificationScope::new(
+            client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                .wrapping_add(1),
+            &shutdown,
+        );
+        let node = NodeBuilder::new("notification")
+            .attr("type", "picture")
+            .attr("from", "222222222222222@lid")
+            .attr("t", "1700000000")
+            .attr("id", "PIC-RETIRED")
+            .children([NodeBuilder::new("set")
+                .attr("jid", "333333333333333@lid")
+                .build()])
+            .build();
+
+        assert!(!handle_picture(&client, &node.as_node_ref(), stale).await);
+        assert!(picture_updates(&events.events()).is_empty());
     }
 }
