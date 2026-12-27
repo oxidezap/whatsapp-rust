@@ -486,13 +486,20 @@ impl DeviceListFlights {
 /// shutdown branch wins ties, so a probe completing in the same poll as
 /// the signal still stops the operation instead of feeding stale rows
 /// into the next claim.
-#[inline(never)]
 pub(crate) async fn race_scope_shutdown<T>(
     scope: &ColdFetchScope,
-    future: impl Future<Output = T>,
+    future: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
+) -> Result<T, DeviceSyncError> {
+    let mut future = std::pin::pin!(future);
+    race_scope_read(scope, future.as_mut()).await
+}
+
+#[inline(never)]
+async fn race_scope_read<T>(
+    scope: &ColdFetchScope,
+    future: crate::runtime_impl::PinnedFuture<'_, T>,
 ) -> Result<T, DeviceSyncError> {
     use futures::FutureExt as _;
-    futures::pin_mut!(future);
     futures::select_biased! {
         _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => Err(not_connected_error()),
         value = future.fuse() => Ok(value),

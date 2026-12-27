@@ -16,16 +16,8 @@ impl Client {
         lid: &str,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<crate::client::PairVerdict, SendError> {
-        use futures::FutureExt as _;
-
-        let read = self.pair_verdict(phone, lid).fuse();
-        futures::pin_mut!(read);
-        let verdict = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            verdict = read.as_mut() => verdict,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
-        Ok(verdict)
+        self.race_cold_lid_read(scope, self.pair_verdict(phone, lid))
+            .await
     }
 
     #[inline(never)]
@@ -173,16 +165,8 @@ impl Client {
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<crate::cache_store::CacheResult<Option<wacore_binary::CompactString>>, SendError>
     {
-        use futures::FutureExt as _;
-
-        let read = self.lid_pn_cache.get_current_lid_checked(&to.user).fuse();
-        futures::pin_mut!(read);
-        let forward = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            forward = read.as_mut() => forward,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
-        Ok(forward)
+        self.race_cold_lid_read(scope, self.lid_pn_cache.get_current_lid_checked(&to.user))
+            .await
     }
 
     async fn scoped_dm_durable_lid(
@@ -190,16 +174,10 @@ impl Client {
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<Option<wacore_binary::CompactString>, SendError> {
-        use futures::FutureExt as _;
-
         let backend = self.persistence_manager.backend();
-        let read = backend.get_pn_mapping(&to.user).fuse();
-        futures::pin_mut!(read);
-        let row = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            row = read.as_mut() => row?,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
+        let row = self
+            .race_cold_lid_read(scope, backend.get_pn_mapping(&to.user))
+            .await??;
         Ok(row.map(|row| row.lid.into()))
     }
 
@@ -208,16 +186,8 @@ impl Client {
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<Jid, SendError> {
-        use futures::FutureExt as _;
-
-        let read = self.resolve_dm_wire_jid(to).fuse();
-        futures::pin_mut!(read);
-        let wire = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            wire = read.as_mut() => wire,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
-        Ok(wire)
+        self.race_cold_lid_read(scope, self.resolve_dm_wire_jid(to))
+            .await
     }
 
     async fn native_phone_precedence(
@@ -387,20 +357,14 @@ impl Client {
         peer: &Jid,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<Option<std::sync::Arc<[u8]>>, SendError> {
-        use futures::FutureExt as _;
-
         let anchor = wacore::types::jid::adv_account_jid(peer).to_protocol_address();
         let backend = self.persistence_manager.backend();
-        let read = self
-            .signal_cache
-            .get_identity(&anchor, backend.as_ref())
-            .fuse();
-        futures::pin_mut!(read);
-        let key = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            key = read.as_mut() => key,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
+        let key = self
+            .race_cold_lid_read(
+                scope,
+                self.signal_cache.get_identity(&anchor, backend.as_ref()),
+            )
+            .await?;
         Ok(key.ok().flatten())
     }
 

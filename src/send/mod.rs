@@ -6539,6 +6539,31 @@ impl Client {
         }
     }
 
+    async fn race_cold_lid_read<T>(
+        &self,
+        scope: &ColdLidScopeRef<'_>,
+        future: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
+    ) -> Result<T, SendError> {
+        let mut future = std::pin::pin!(future);
+        self.race_cold_lid_read_erased(scope, future.as_mut()).await
+    }
+
+    #[inline(never)]
+    async fn race_cold_lid_read_erased<T>(
+        &self,
+        scope: &ColdLidScopeRef<'_>,
+        future: crate::runtime_impl::PinnedFuture<'_, T>,
+    ) -> Result<T, SendError> {
+        use futures::FutureExt as _;
+
+        let value = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+            value = future.fuse() => value,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        Ok(value)
+    }
+
     /// PN-to-LID resolution for one DM send. Outlined from
     /// `send_dm_branch` so the cold path's locals do not live across
     /// the whole send state machine.
@@ -7625,8 +7650,6 @@ impl Client {
         &self,
         chat: &Jid,
     ) -> Result<Option<Jid>, SendError> {
-        use futures::FutureExt as _;
-
         if !chat.server.is_lid_family() {
             return Ok(None);
         }
@@ -7634,14 +7657,10 @@ impl Client {
             .persistence_manager
             .get_device_snapshot_and_account_revision();
         let scope = self.cold_lid_scope_from_snapshot(&own, revision);
-        let resolve = self.resolve_peer_recipient_pn(chat).fuse();
-        futures::pin_mut!(resolve);
-        let phone = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(&scope).fuse() => return Err(error),
-            phone = resolve.as_mut() => phone,
-        };
-        self.ensure_cold_lid_scope_ref_current(&scope)?;
-        let Some(phone) = phone else {
+        let Some(phone) = self
+            .race_cold_lid_read(&scope, self.resolve_peer_recipient_pn(chat))
+            .await?
+        else {
             return Ok(None);
         };
         if own
