@@ -6552,14 +6552,16 @@ impl Client {
     async fn race_cold_lid_read_erased<T>(
         &self,
         scope: &ColdLidScopeRef<'_>,
-        future: crate::PinnedFuture<'_, T>,
+        mut future: crate::PinnedFuture<'_, T>,
     ) -> Result<T, SendError> {
-        use futures::FutureExt as _;
-
-        let value = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            value = future.fuse() => value,
-        };
+        let mut retired = std::pin::pin!(self.wait_cold_lid_scope_retired(scope));
+        let value = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(error) = retired.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(error));
+            }
+            future.as_mut().poll(cx).map(Ok)
+        })
+        .await?;
         self.ensure_cold_lid_scope_ref_current(scope)?;
         Ok(value)
     }

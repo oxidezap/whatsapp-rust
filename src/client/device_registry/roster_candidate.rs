@@ -3,6 +3,123 @@
 use super::*;
 use crate::usync::{ColdFetchScope, DeviceSyncError, race_scope_shutdown};
 
+impl<'a> LidGroupAudience<'a> {
+    #[inline(never)]
+    pub(super) fn plan(
+        group_info: &'a wacore::client::context::GroupRoutingInfo,
+        own_sending_jid: &'a Jid,
+        is_lid_mode: bool,
+    ) -> (Vec<Jid>, Option<Self>) {
+        let mut lid_audience = is_lid_mode.then(LidGroupAudience::default);
+        let mut jids_to_resolve = Vec::with_capacity(group_info.participants.len() + 1);
+        for member in &group_info.participants {
+            let pinned_lid = if is_lid_mode && member.server.is_pn_family() {
+                group_info.lid_user_for_phone_user(&member.user)
+            } else {
+                None
+            };
+            if let Some(audience) = &mut lid_audience {
+                let named_lid = pinned_lid.map(|lid| lid.as_str()).or_else(|| {
+                    member
+                        .server
+                        .is_lid_family()
+                        .then_some(member.user.as_str())
+                });
+                let duplicate = if let Some(lid) = named_lid {
+                    audience.lids.insert(lid, false).is_some()
+                } else {
+                    // Unpinned phones remain subject to addressing-mode filtering.
+                    member.server.is_pn_family()
+                        && !audience.unpinned_phones.insert(member.user.as_str())
+                };
+                if duplicate {
+                    continue;
+                }
+            }
+            jids_to_resolve
+                .push(pinned_lid.map_or_else(|| member.to_non_ad(), |lid| Jid::lid(lid.clone())));
+        }
+        if !crate::send::includes_sender(&jids_to_resolve, own_sending_jid) {
+            jids_to_resolve.push(own_sending_jid.to_non_ad());
+        }
+        if let Some(audience) = &mut lid_audience {
+            audience.lids.insert(own_sending_jid.user.as_str(), true);
+        }
+        (jids_to_resolve, lid_audience)
+    }
+
+    #[inline(never)]
+    pub(super) fn normalize(
+        devices: Vec<Jid>,
+        is_lid_mode: bool,
+        mut lid_audience: Option<&mut Self>,
+        conversions: &HashMap<wacore_binary::CompactString, wacore_binary::CompactString>,
+        certain: bool,
+    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
+        let mut normalized = Vec::with_capacity(devices.len());
+        let mut frozen: Vec<(Jid, Jid)> = Vec::new();
+        let mut dropped = 0usize;
+        for device in devices {
+            let unpinned_phone = device.server.is_pn_family()
+                && lid_audience.as_ref().is_some_and(|audience| {
+                    audience.unpinned_phones.contains(device.user.as_str())
+                });
+            // `Some(wire)` survives, `None` drops. Only the PN-mode LID
+            // conversion differs from its wire form, so only it records a
+            // frozen pair. The LID-mode PN conversion lands on its own
+            // Signal address, and an already-matching device is its own.
+            let wire = match (is_lid_mode, device.server) {
+                (true, server) if server.is_pn_family() => {
+                    conversions.get(&device.user).map(|lid| {
+                        Jid::lid(lid.clone()).with_device_hosting(device.device, device.is_hosted())
+                    })
+                }
+                (false, server) if server.is_lid_family() => match conversions.get(&device.user) {
+                    Some(pn) => {
+                        let converted = Jid::pn(pn.clone())
+                            .with_device_hosting(device.device, device.is_hosted());
+                        frozen.push((converted.clone(), device));
+                        Some(converted)
+                    }
+                    None => None,
+                },
+                _ if device.server.is_lid_family() == is_lid_mode => Some(device),
+                _ => None,
+            };
+            let Some(wire) = wire else {
+                dropped += 1;
+                continue;
+            };
+            let requires_coverage = lid_audience.is_some() && !unpinned_phone;
+            if let Some(covered) = lid_audience
+                .as_deref_mut()
+                .and_then(|audience| audience.lids.get_mut(wire.user.as_str()))
+            {
+                *covered |= !wire.is_hosted();
+            } else if requires_coverage {
+                dropped += 1;
+                continue;
+            }
+            normalized.push(wire);
+        }
+        if lid_audience.is_some_and(|audience| audience.lids.values().any(|covered| !covered)) {
+            return Err(crate::usync::DeviceSyncErrorKind::UnresolvedGroupAudience.into());
+        }
+        if dropped > 0 {
+            warn!(
+                "Dropped {dropped} incorrectly addressed group device(s) from a {}-mode fan-out",
+                if is_lid_mode { "lid" } else { "pn" }
+            );
+        }
+        // The constructor sorts and deduplicates under the canonical device
+        // key and prunes the frozen pairs to surviving wire devices.
+        Ok((
+            wacore::send::ResolvedGroupDevices::with_frozen_signal_addresses(normalized, frozen),
+            certain && dropped == 0,
+        ))
+    }
+}
+
 /// Bounded overlap for pair-verdict batches.
 const VERDICT_BATCH: usize = 64;
 

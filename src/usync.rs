@@ -497,13 +497,16 @@ pub(crate) async fn race_scope_shutdown<T>(
 #[inline(never)]
 async fn race_scope_read<T>(
     scope: &ColdFetchScope,
-    future: crate::PinnedFuture<'_, T>,
+    mut future: crate::PinnedFuture<'_, T>,
 ) -> Result<T, DeviceSyncError> {
-    use futures::FutureExt as _;
-    futures::select_biased! {
-        _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => Err(not_connected_error()),
-        value = future.fuse() => Ok(value),
-    }
+    let mut shutdown = std::pin::pin!(wacore::runtime::wait_for_shutdown(&scope.shutdown));
+    std::future::poll_fn(|cx| {
+        if shutdown.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(not_connected_error()));
+        }
+        future.as_mut().poll(cx).map(Ok)
+    })
+    .await
 }
 
 /// Wait until every flight ends or the connection ends, whichever comes
