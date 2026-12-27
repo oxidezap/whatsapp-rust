@@ -649,20 +649,13 @@ pub(crate) mod tests {
         (backend, processor, list, action)
     }
 
-    async fn pn_for_lid_chat_patch_scenario(
-        snapshot: bool,
-        install_persistence: bool,
-    ) -> (
-        Arc<MockBackend>,
-        AppStateProcessor<MockBackend>,
-        PatchList,
-        wa::SyncActionValue,
-    ) {
+    async fn lid_pn_patch_scenario(snapshot: bool, contact: bool) -> (Arc<MockBackend>, PatchList) {
         let backend = Arc::new(MockBackend::default());
-        let processor =
-            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let processor = processor
-            .with_optional_mutation_persistence(install_persistence.then(|| backend.clone()));
+        let collection = if contact {
+            WAPatchName::CriticalUnblockLow
+        } else {
+            WAPatchName::Regular
+        };
         let key_id = crate::AppStateKeyId::from_vec(b"pn_for_lid_chat_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
@@ -679,7 +672,7 @@ pub(crate) mod tests {
         if snapshot {
             backend
                 .set_version(
-                    WAPatchName::Regular.as_str(),
+                    collection.as_str(),
                     HashState {
                         version: 1,
                         ..Default::default()
@@ -690,12 +683,18 @@ pub(crate) mod tests {
         }
 
         let mut action = wa::SyncActionValue::default();
-        action.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
-            Some("12025550111@s.whatsapp.net".into());
+        let index: &[u8] = if contact {
+            action.contact_action.get_or_insert_default().lid_jid = Some("100000001@lid".into());
+            br#"["contact","12025550111@s.whatsapp.net"]"#
+        } else {
+            action.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
+                Some("12025550111@s.whatsapp.net".into());
+            br#"["pnForLidChat","100000001@lid"]"#
+        };
         let plaintext = {
             let mut proto = wa::SyncActionData::default();
-            proto.index = Some(br#"["pnForLidChat","100000001@lid"]"#.to_vec());
-            proto.value = waproto::protobuf::MessageField::some(action.clone());
+            proto.index = Some(index.to_vec());
+            proto.value = waproto::protobuf::MessageField::some(action);
             proto
         }
         .encode_to_vec();
@@ -709,7 +708,7 @@ pub(crate) mod tests {
         let version = if snapshot { 2 } else { 1 };
         let list = if snapshot {
             PatchList {
-                name: WAPatchName::Regular,
+                name: collection,
                 has_more_patches: false,
                 patches: Vec::new(),
                 snapshot: Some(
@@ -735,7 +734,7 @@ pub(crate) mod tests {
             }
         } else {
             PatchList {
-                name: WAPatchName::Regular,
+                name: collection,
                 has_more_patches: false,
                 patches: vec![{
                     let mut proto = wa::SyncdPatch::default();
@@ -757,13 +756,14 @@ pub(crate) mod tests {
                 error: None,
             }
         };
-        (backend, processor, list, action)
+        (backend, list)
     }
 
     #[tokio::test]
-    async fn public_processor_learns_pn_for_lid_before_advancing_the_cursor() {
-        for snapshot in [false, true] {
-            let (backend, _, list, _) = pn_for_lid_chat_patch_scenario(snapshot, false).await;
+    async fn public_processor_learns_lid_pn_before_advancing_the_cursor() {
+        for (contact, snapshot) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (backend, list) = lid_pn_patch_scenario(snapshot, contact).await;
+            let collection = list.name.as_str();
             let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
             let (_, state, _) = client
                 .get_app_state_processor()
@@ -776,7 +776,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 backend
-                    .get_version("regular")
+                    .get_version(collection)
                     .await
                     .unwrap()
                     .unwrap()
@@ -796,7 +796,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn public_processor_retries_pn_for_lid_after_a_durable_write_failure() {
         for snapshot in [false, true] {
-            let (backend, _, list, _) = pn_for_lid_chat_patch_scenario(snapshot, false).await;
+            let (backend, list) = lid_pn_patch_scenario(snapshot, false).await;
             let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
             *backend.fail_lid_mappings.lock().await = true;
             let processor = client.get_app_state_processor();

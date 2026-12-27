@@ -10,6 +10,9 @@ use wacore_binary::Jid;
 use wacore_binary::NodeContentRef;
 use wacore_binary::NodeRef;
 
+mod picture_target;
+use picture_target::resolve_picture_target;
+
 /// Handle profile picture change notifications.
 ///
 /// Matches WhatsApp Web's `WAWebHandleProfilePicNotification`.
@@ -27,36 +30,35 @@ use wacore_binary::NodeRef;
 ///   <delete jid="user@s.whatsapp.net"/>
 /// </notification>
 /// ```
-pub(crate) async fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
-    let from = crate::require_from_jid!(
-        node,
-        target: "Client/Picture",
-        "picture notification"
-    );
+pub(super) async fn handle_picture(
+    client: &Arc<Client>,
+    node: &NodeRef<'_>,
+    scope: crate::client::NotificationScope<'_>,
+) -> bool {
+    let Some(from) = node.attrs().optional_jid("from") else {
+        warn!(target: "Client/Picture", "Picture notification missing required 'from' attribute");
+        return true;
+    };
 
     let timestamp = notification_timestamp(node, || client.runtime.wall_time_utc());
 
-    // Look for <set>, <delete>, or <request> child to determine the action.
-    // WhatsApp Web has two formats:
-    // - With `jid` attr: direct update for that JID
-    // - With `hash` attr (no `jid`): side contact, resolved via contact hash lookup
-    let (jid, author, removed, picture_id) = if let Some(set_node) = node.get_optional_child("set")
-    {
-        let Some(jid) = resolve_picture_target(client, &from, set_node).await else {
-            return;
+    let child = node
+        .get_optional_child("set")
+        .map(|child| (child, false))
+        .or_else(|| node.get_optional_child("delete").map(|child| (child, true)));
+    let (jid, author, removed, picture_id) = if let Some((child, removed)) = child {
+        let jid = match resolve_picture_target(client, scope, &from, child).await {
+            Ok(Some(jid)) => jid,
+            Ok(None) => return true,
+            Err(()) => return false,
         };
-        let author = set_node.attrs().optional_jid("author");
-        let pic_id = set_node
-            .attrs()
-            .optional_string("id")
-            .map(|s| s.to_string());
-        (jid, author, false, pic_id)
-    } else if let Some(delete_node) = node.get_optional_child("delete") {
-        let Some(jid) = resolve_picture_target(client, &from, delete_node).await else {
-            return;
+        let mut attrs = child.attrs();
+        let picture_id = if removed {
+            None
+        } else {
+            attrs.optional_string("id").map(|id| id.into_owned())
         };
-        let author = delete_node.attrs().optional_jid("author");
-        (jid, author, true, None)
+        (jid, attrs.optional_jid("author"), removed, picture_id)
     } else {
         // No <set> or <delete> child. Check if notification has no children at all,
         // which WhatsApp uses as a deletion signal (bare notification).
@@ -77,7 +79,7 @@ pub(crate) async fn handle_picture_notification(client: &Arc<Client>, node: &Nod
                 target: "Client/Picture",
                 "Ignoring picture notification with child {:?} from {}", child_tag, from.observe()
             );
-            return;
+            return true;
         }
     };
 
@@ -98,38 +100,7 @@ pub(crate) async fn handle_picture_notification(client: &Arc<Client>, node: &Nod
             .build(),
     );
     client.core.event_bus.dispatch(event);
-}
-
-/// The chat whose picture changed is the child's `jid`. A child without `jid`
-/// names a side contact by hash instead; `from` is only the sender.
-/// WA Web (`WAWebHandleProfilePicNotification`) looks that hash up and does
-/// nothing when the contact is unknown.
-async fn resolve_picture_target(
-    client: &Arc<Client>,
-    from: &Jid,
-    child: &NodeRef<'_>,
-) -> Option<Jid> {
-    if let Some(jid) = child.attrs().optional_jid("jid") {
-        return Some(jid);
-    }
-    let Some(hash) = child.attrs().optional_string("hash") else {
-        return Some(from.clone());
-    };
-    let Some(parsed) = wacore::crypto::parse_contact_notification_hash(hash.as_ref()) else {
-        debug!(
-            target: "Client/Picture",
-            "Ignoring picture notification with unusable contact hash"
-        );
-        return None;
-    };
-    let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(parsed).await else {
-        debug!(
-            target: "Client/Picture",
-            "Ignoring picture notification for an unknown contact hash"
-        );
-        return None;
-    };
-    Some(Jid::new(lid.as_ref(), wacore_binary::Server::Lid))
+    true
 }
 
 /// Handle status/about text change notifications.
@@ -450,6 +421,18 @@ mod tests {
             .collect()
     }
 
+    async fn dispatch_picture(client: &Arc<Client>, node: &wacore_binary::Node) -> bool {
+        super::super::NotificationHandler::handle_scoped(
+            client,
+            crate::test_utils::node_to_owned_ref(node),
+            &client.connection_shutdown_signal(),
+            client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn hash_only_picture_notification_uses_the_resolved_contact() {
         let client = create_test_client().await;
@@ -467,13 +450,78 @@ mod tests {
             .attr("id", "PIC1")
             .children([NodeBuilder::new("set").attr("hash", "s7oK").build()])
             .build();
-        handle_picture_notification(&client, &node.as_node_ref()).await;
+        assert!(dispatch_picture(&client, &node).await);
 
         let updates = picture_updates(&events.events());
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].jid.user.as_str(), "111111111111111");
         assert!(updates[0].jid.is_lid());
         assert!(!updates[0].removed);
+    }
+
+    #[tokio::test]
+    async fn picture_hash_resolves_durable_aliases_without_a_resident_index() {
+        use crate::cache_config::{CacheConfig, CacheEntryConfig};
+        use base64::Engine as _;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client = crate::test_utils::create_test_client_with_config(
+            "picture_hash_cold",
+            Arc::new(crate::test_utils::MockHttpClient),
+            CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 0)),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let lid = "111111111111111";
+        let phone = "12025550111";
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mappings(&[("111111111111110", 1), (lid, 2)].map(|(lid, at)| {
+                LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: phone.into(),
+                    created_at: at,
+                    updated_at: at,
+                    learning_source: "usync".into(),
+                }
+            }))
+            .await
+            .unwrap();
+        let events = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+
+        for user in [lid, phone, lid, phone] {
+            let hash = wacore::crypto::contact_notification_hash(user);
+            assert!(
+                client
+                    .lid_pn_cache
+                    .lid_for_contact_hash(hash)
+                    .await
+                    .is_none()
+            );
+            let node = NodeBuilder::new("notification")
+                .attr("type", "picture")
+                .attr("from", "222222222222222@lid")
+                .attr("t", "1700000000")
+                .attr("id", "PIC-COLD")
+                .children([NodeBuilder::new("delete")
+                    .attr(
+                        "hash",
+                        base64::engine::general_purpose::STANDARD.encode(hash),
+                    )
+                    .build()])
+                .build();
+            assert!(dispatch_picture(&client, &node).await);
+        }
+
+        let updates = picture_updates(&events.events());
+        assert_eq!(updates.len(), 4);
+        assert!(
+            updates
+                .iter()
+                .all(|update| update.jid == Jid::lid(lid) && update.removed)
+        );
     }
 
     #[tokio::test]
@@ -489,9 +537,62 @@ mod tests {
             .attr("id", "PIC2")
             .children([NodeBuilder::new("delete").attr("hash", "s7oK").build()])
             .build();
-        handle_picture_notification(&client, &node.as_node_ref()).await;
+        assert!(dispatch_picture(&client, &node).await);
 
         assert!(picture_updates(&events.events()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn picture_hash_replay_reads_storage_while_startup_is_parked() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let backend = Arc::clone(&probe.backend);
+        let (entered, startup_parked) = async_channel::bounded(1);
+        let (resume_startup, gate) = async_channel::bounded(1);
+        probe.gate_method = "get_all_lid_mappings";
+        probe.gate_once = true;
+        probe.entered = Some(entered);
+        probe.gate = Some(gate);
+        let failed = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("get_all_lid_mappings", Arc::clone(&failed)));
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: "111111111111111".into(),
+                phone_number: "12025550111".into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), startup_parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let events = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        let node = NodeBuilder::new("notification")
+            .attr("type", "picture")
+            .attr("from", "222222222222222@lid")
+            .attr("t", "1700000000")
+            .attr("id", "PIC-REPLAY")
+            .children([NodeBuilder::new("delete").attr("hash", "s7oK").build()])
+            .build();
+
+        assert!(!dispatch_picture(&client, &node).await);
+        assert!(picture_updates(&events.events()).is_empty());
+        failed.store(false, Ordering::Release);
+        assert!(dispatch_picture(&client, &node).await);
+
+        let updates = picture_updates(&events.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid, Jid::lid("111111111111111"));
+        resume_startup.send(()).await.unwrap();
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
     }
 
     #[tokio::test]
@@ -510,7 +611,7 @@ mod tests {
                 .attr("id", "9")
                 .build()])
             .build();
-        handle_picture_notification(&client, &node.as_node_ref()).await;
+        assert!(dispatch_picture(&client, &node).await);
 
         let updates = picture_updates(&events.events());
         assert_eq!(updates.len(), 1);

@@ -119,17 +119,8 @@ async fn handle_notification_impl(client: &Arc<Client>, node: Arc<OwnedNodeRef>)
 
 /// Dispatch notification by type.
 ///
-/// Every asynchronous arm is `Box::pin`ned. Awaiting a plain async fn inlines
-/// its state machine into this one, retained by both the node dispatcher and
-/// the boxed router handler. Without the indirection their futures carry the
-/// union of all the arms, and a
-/// `<notification type="picture">` pays for `handle_devices_notification`'s
-/// locals. Measured on `benches/inbound_stanza`, a `<notification
-/// type="picture">` allocated 2306 bytes before — of which a single 2272-byte
-/// block was this future — and 146 bytes after. The box the arm that actually
-/// runs pays instead is a small block from a hot malloc bin, and only the arm
-/// that runs pays it. Synchronous arms need none of this: a plain call
-/// contributes no state to the caller's future.
+/// Box asynchronous arms so unrelated handlers do not inflate the dispatcher
+/// future retained by each inbound notification.
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(name = "wa.notif.dispatch", level = "debug", skip_all)
@@ -146,6 +137,7 @@ async fn handle_notification_scoped(
     let parsed = notification_type
         .as_deref()
         .and_then(|t| NotificationType::try_from(t).ok());
+    let scope = crate::client::NotificationScope::new(generation, shutdown);
 
     match parsed {
         Some(NotificationType::Encrypt) => Box::pin(handle_encrypt_notification(client, nr)).await,
@@ -175,7 +167,9 @@ async fn handle_notification_scoped(
         Some(NotificationType::Business) => {
             Box::pin(handle_business_notification(client, nr)).await
         }
-        Some(NotificationType::Picture) => Box::pin(handle_picture_notification(client, nr)).await,
+        Some(NotificationType::Picture) => {
+            return Box::pin(handle_picture(client, nr, scope)).await;
+        }
         Some(NotificationType::PrivacyToken) => {
             Box::pin(handle_privacy_token_notification(client, nr)).await
         }
@@ -184,7 +178,6 @@ async fn handle_notification_scoped(
             Box::pin(handle_contacts_notification(client, nr)).await
         }
         Some(NotificationType::WGp2) => {
-            let scope = crate::client::NotificationScope::new(generation, shutdown);
             return Box::pin(handle_group_notification(client, Arc::clone(&node), scope)).await;
         }
         Some(NotificationType::DisappearingMode) => {

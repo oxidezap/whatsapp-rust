@@ -499,10 +499,8 @@ impl Client {
     /// Awaits the persist + any device/session migrations. Hot paths should
     /// prefer `learn_lid_pn_mapping_fast`.
     ///
-    /// Public so embedders can feed in pairs the library never observes
-    /// itself — e.g. app-state `ContactAction` mutations, which carry
-    /// `lidJid`/`pnJid` for the user's address-book contacts — instead of
-    /// writing the backend mapping table behind the cache's back.
+    /// Public so embedders can feed in pairs from external contact sources
+    /// without bypassing cache publication and the mapping ledger.
     ///
     /// `lid` and `phone_number` are bare user parts (no `@lid` /
     /// `@s.whatsapp.net` server, no device suffix). Pick the
