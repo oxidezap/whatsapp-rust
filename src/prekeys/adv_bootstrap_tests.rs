@@ -709,7 +709,7 @@ async fn absent_batch_decision(touch: AbsentBatchTouch) -> bool {
             .identity_continuity
             .primary_snapshot()
             .unwrap(),
-        mapping_epoch: client.lid_pn_cache.identity_continuity.snapshot().unwrap(),
+        mapping_epoch: client.lid_pn_cache.mapping_history_snapshot().unwrap(),
         topology_generation: client.device_topology.current(),
         answered_absent: true,
     };

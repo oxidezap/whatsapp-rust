@@ -22,7 +22,7 @@ impl GroupIdentitySnapshot {
     pub(crate) fn capture(client: &Client) -> Self {
         Self {
             signal: client.signal_cache.identity_continuity.snapshot(),
-            aliases: client.lid_pn_cache.identity_continuity.snapshot(),
+            aliases: client.lid_pn_cache.mapping_history_snapshot(),
         }
     }
 
@@ -33,8 +33,7 @@ impl GroupIdentitySnapshot {
             .unchanged_for(self.signal, [])
             && client
                 .lid_pn_cache
-                .identity_continuity
-                .unchanged_for(self.aliases, [])
+                .mapping_history_unchanged_for(self.aliases, [])
     }
 
     pub(super) async fn unchanged_for(&self, client: &Client, user: &str) -> bool {
@@ -58,9 +57,7 @@ impl GroupIdentitySnapshot {
             .signal_cache
             .identity_continuity
             .unchanged_for(self.signal, users.into_iter().flatten())
-            && cache
-                .identity_continuity
-                .unchanged_for(self.aliases, users.into_iter().flatten())
+            && cache.mapping_history_unchanged_for(self.aliases, users.into_iter().flatten())
     }
 }
 

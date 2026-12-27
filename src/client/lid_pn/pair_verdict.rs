@@ -30,13 +30,12 @@ impl Client {
         let by_pn = snapshot.by_phone;
         let by_lid = snapshot.by_lid;
         let generation = self.lid_pn_cache.mutation_generation();
-        let epoch = self.lid_pn_cache.identity_continuity.snapshot();
+        let epoch = self.lid_pn_cache.mapping_write_snapshot();
         let cache_unchanged = |users: &[&str]| {
             (generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation)
                 || self
                     .lid_pn_cache
-                    .identity_continuity
-                    .unchanged_for(epoch, users.iter().copied())
+                    .mapping_writes_unchanged_for(epoch, users.iter().copied())
         };
         let (cached, reverse) = futures::join!(
             self.lid_pn_cache.get_entry_by_phone(pn),

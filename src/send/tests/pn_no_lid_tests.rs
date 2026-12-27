@@ -2545,6 +2545,73 @@ impl crate::cache_store::CacheStore for GatedCacheStore {
     }
 }
 
+#[tokio::test]
+async fn bounded_alias_cache_distinguishes_related_writes_during_pair_reads() {
+    use crate::client::PairVerdict;
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use std::sync::atomic::Ordering;
+
+    for (changed_phone, expected) in [
+        ("15555550169", PairVerdict::Current),
+        (PEER_PN, PairVerdict::Unknown),
+    ] {
+        let (release, gate) = async_channel::unbounded();
+        let (entered, arrived) = async_channel::unbounded();
+        let store = Arc::new(GatedCacheStore {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gets: portable_atomic::AtomicU64::new(0),
+            entered,
+            release: gate,
+        });
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.cache_stores.lid_pn_cache = Some(store.clone());
+        let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(wacore::store::InMemoryBackend::new()),
+            Arc::new(crate::TokioRuntime),
+            config,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                PEER_LID,
+                PEER_PN,
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+
+        store.armed.store(true, Ordering::SeqCst);
+        assert!(
+            client
+                .lid_pn_cache
+                .get_entry_by_phone(PEER_PN)
+                .await
+                .is_some()
+        );
+        let verdict = tokio::spawn({
+            let client = client.clone();
+            async move { client.pair_verdict(PEER_PN, PEER_LID).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "100000000000169",
+                changed_phone,
+                200,
+                LearningSource::Usync,
+            ))
+            .await;
+        release.send(()).await.unwrap();
+        assert_eq!(verdict.await.unwrap(), expected);
+    }
+}
+
 /// The DM branch reads its device snapshot, then awaits the cache
 /// lookup. Replacing the account LID while that read is parked must
 /// stop the send before any query: the lookup scope is bound to the

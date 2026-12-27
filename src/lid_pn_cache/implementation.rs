@@ -277,7 +277,7 @@ pub struct LidPnCache {
     startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
     /// Bit 0: startup finished; bits 1..: direction-write seqlock (no retained cost).
     startup_and_generation: portable_atomic::AtomicU32,
-    pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
+    mapping_writes: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     /// Contact hash -> LID for `<devices>` hash updates, in-process.
@@ -388,14 +388,6 @@ impl LidPnCache {
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
     ) -> Self {
-        // Eviction and external writers can change resolution without add().
-        // Historical sends cannot prove alias continuity in those configurations.
-        let identity_continuity =
-            if store.is_none() && config.timeout.is_none() && config.capacity == u64::MAX {
-                wacore::store::signal_cache::IdentityContinuity::default()
-            } else {
-                wacore::store::signal_cache::IdentityContinuity::unavailable()
-            };
         match store {
             Some(s) => Self {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
@@ -405,7 +397,7 @@ impl LidPnCache {
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
-                identity_continuity,
+                mapping_writes: Default::default(),
                 // Always in-memory: tracks per-process persist state, never the
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
@@ -420,7 +412,7 @@ impl LidPnCache {
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
-                identity_continuity,
+                mapping_writes: Default::default(),
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: TypedCache::from_local(config.build_with_tti()),
@@ -505,8 +497,39 @@ impl LidPnCache {
     /// before directions are visible and constant when continuity is
     /// unavailable; freshness comes from re-resolving mappings.
     pub(crate) fn mapping_generation(&self) -> u64 {
-        self.identity_continuity.write_generation()
+        if self.is_unbounded_local() {
+            self.mapping_writes.write_generation()
+        } else {
+            u64::MAX
+        }
     }
+    pub(crate) fn mapping_write_snapshot(&self) -> Option<u64> {
+        self.mapping_writes.snapshot()
+    }
+
+    pub(crate) fn mapping_writes_unchanged_for<'a>(
+        &self,
+        snapshot: Option<u64>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        self.mapping_writes.unchanged_for(snapshot, users)
+    }
+
+    /// Eviction and external writers can change a mapping without a local write.
+    pub(crate) fn mapping_history_snapshot(&self) -> Option<u64> {
+        self.is_unbounded_local()
+            .then(|| self.mapping_write_snapshot())
+            .flatten()
+    }
+
+    pub(crate) fn mapping_history_unchanged_for<'a>(
+        &self,
+        snapshot: Option<u64>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        self.is_unbounded_local() && self.mapping_writes_unchanged_for(snapshot, users)
+    }
+
     /// Direction-write seqlock: odd while rows land, even once visible.
     pub(crate) fn mutation_generation(&self) -> u64 {
         u64::from(self.startup_and_generation.load(Ordering::Acquire) >> 1)
@@ -530,7 +553,7 @@ impl LidPnCache {
     pub(crate) async fn evict_reverse_for_tests(&self, lid: &str) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _change = self.identity_continuity.changing([lid]);
+        let _change = self.mapping_writes.changing([lid]);
         self.lid_to_entry.invalidate(lid).await;
     }
 
@@ -538,7 +561,7 @@ impl LidPnCache {
     pub(crate) async fn evict_forward_for_tests(&self, pn: &str) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _change = self.identity_continuity.changing([pn]);
+        let _change = self.mapping_writes.changing([pn]);
         self.pn_to_entry.invalidate(pn).await;
     }
 
@@ -572,7 +595,7 @@ impl LidPnCache {
                 v.heap_bytes()
             })
             .await;
-        lid.bytes += self.identity_continuity.estimated_heap_bytes() as u64;
+        lid.bytes += self.mapping_writes.estimated_heap_bytes() as u64;
         let mut inline_persisted = 0;
         let pn = self
             .pn_to_entry
@@ -952,9 +975,23 @@ impl LidPnCache {
                 .as_ref()
                 .is_none_or(|existing| existing.lid != entry.lid);
         let mapping_changed = reverse_changed || forward_changed;
-        if mapping_changed {
+        let _mapping_change = mapping_changed.then(|| {
+            let change = self.mapping_writes.changing(
+                [
+                    Some(&*entry.lid),
+                    Some(&*entry.phone_number),
+                    previous_pn.as_ref().map(|previous| &*previous.lid),
+                    previous_lid
+                        .as_ref()
+                        .map(|previous| &*previous.phone_number),
+                ]
+                .into_iter()
+                .flatten(),
+            );
             guard.mark_write();
-        }
+            change
+        });
+
         // A durable marker belongs to the current reciprocal pair. Rebinding
         // either direction must revoke it before publishing the new cache row,
         // otherwise a concurrent relearn could return before its backend ACK.
@@ -972,21 +1009,6 @@ impl LidPnCache {
             let owner = self.pn_to_entry.get(&**phone).await;
             self.invalidate_persisted(phone, owner.as_deref()).await;
         }
-        let _identity_change = mapping_changed.then(|| {
-            self.identity_continuity.changing(
-                [
-                    Some(&*entry.lid),
-                    Some(&*entry.phone_number),
-                    previous_pn.as_ref().map(|previous| &*previous.lid),
-                    previous_lid
-                        .as_ref()
-                        .map(|previous| &*previous.phone_number),
-                ]
-                .into_iter()
-                .flatten(),
-            )
-        });
-
         let track_startup = record_topology && !self.startup_finished();
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
@@ -1313,7 +1335,7 @@ impl LidPnCache {
     pub async fn clear(&self) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _identity_change = self.identity_continuity.changing([]);
+        let _identity_change = self.mapping_writes.changing([]);
         self.lid_to_entry.clear().await;
         self.pn_to_entry.clear().await;
         if let Some(cache) = &self.persisted {
@@ -1352,9 +1374,10 @@ mod tests {
             CacheEntryConfig::new(Some(std::time::Duration::from_secs(60)), u64::MAX),
         ] {
             let cache = LidPnCache::with_config(&config, None);
-            assert_eq!(cache.identity_continuity.snapshot(), None);
+            assert_eq!(cache.mapping_history_snapshot(), None);
+            assert!(cache.mapping_write_snapshot().is_some());
         }
-        assert!(LidPnCache::new().identity_continuity.snapshot().is_some());
+        assert!(LidPnCache::new().mapping_history_snapshot().is_some());
     }
 
     #[tokio::test]
@@ -1362,7 +1385,7 @@ mod tests {
         let cache = LidPnCache::new();
         let original = LidPnEntry::new("100000000000001", "15550000001", LearningSource::Usync);
         cache.add(&original).await;
-        let sent = cache.identity_continuity.snapshot();
+        let sent = cache.mapping_history_snapshot();
         let mut replacement = original.clone();
         replacement.lid = "100000000000002".into();
         cache.add(&replacement).await;
@@ -1374,13 +1397,9 @@ mod tests {
             "15550000001",
             "15550000002",
         ] {
-            assert!(!cache.identity_continuity.unchanged_for(sent, [user]));
+            assert!(!cache.mapping_history_unchanged_for(sent, [user]));
         }
-        assert!(
-            cache
-                .identity_continuity
-                .unchanged_for(sent, ["15550000003"])
-        );
+        assert!(cache.mapping_history_unchanged_for(sent, ["15550000003"]));
     }
 
     #[tokio::test]
