@@ -60,7 +60,7 @@
     "src/handlers/notification/groups.rs": 3923,
     "src/handlers/notification/mod.rs": 3081,
     "src/handshake.rs": 1450,
-    "src/history_sync.rs": 4361,
+    "src/history_sync.rs": 4331,
     "src/inbound_queue.rs": 1412,
     "src/keepalive.rs": 1187,
     "src/keepalive/tcp_e2e_tests.rs": 836,
