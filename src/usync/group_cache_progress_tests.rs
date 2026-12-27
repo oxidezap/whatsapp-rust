@@ -13,6 +13,8 @@ enum SenderRosterReply {
     Current,
     Older,
     Omitted,
+    OmittedPhone,
+    ConflictingAlias,
     Retired,
     Refused,
 }
@@ -31,6 +33,24 @@ async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
 async fn omitted_sender_uses_its_saved_lid_roster() {
     assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Omitted)
         .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_keeps_companions_from_the_unmigrated_phone_roster() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::OmittedPhone,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sender_directory_alias_does_not_block_the_group_batch() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::ConflictingAlias,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -75,20 +95,34 @@ async fn assert_group_sender_phone_query(
     }
     crate::test_utils::authenticate_iq_test_client(&client);
     seed_adv_primary(&client, &phone).await;
-    if matches!(reply, SenderRosterReply::Current | SenderRosterReply::Older) {
+    let backend = client.persistence_manager.backend();
+    if matches!(
+        reply,
+        SenderRosterReply::Older | SenderRosterReply::OmittedPhone
+    ) {
         let mut prior = registry_record_with_device(&phone, 8);
         if matches!(reply, SenderRosterReply::Older) {
             prior.timestamp = 1_800_000_000;
             prior.phash = Some(mark_signed_phash(None));
         }
-        client.update_device_list(prior).await.unwrap();
+        backend.update_device_lists(vec![prior]).await.unwrap();
     }
-    if matches!(reply, SenderRosterReply::Omitted) {
-        let foreign_lid = Jid::lid("100000000000189");
+    if matches!(
+        reply,
+        SenderRosterReply::Omitted | SenderRosterReply::ConflictingAlias
+    ) || (matches!(reply, SenderRosterReply::Current)
+        && freshness == crate::cache::Freshness::Refresh)
+    {
         client
             .update_device_list(registry_record_with_device(&lid, 7))
             .await
             .unwrap();
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Omitted | SenderRosterReply::ConflictingAlias
+    ) {
+        let foreign_lid = Jid::lid("100000000000189");
         client
             .update_device_list(registry_record_with_device(&foreign_lid, 9))
             .await
@@ -115,16 +149,24 @@ async fn assert_group_sender_phone_query(
             ))
             .await;
     }
-    let running = client.clone();
-    let sender = lid.clone();
+    let peer =
+        matches!(reply, SenderRosterReply::ConflictingAlias).then(|| Jid::lid("100000000000191"));
+    if let Some(peer) = &peer {
+        seed_adv_primary(&client, peer).await;
+    }
     let group = GroupRoutingInfo::with_lid_to_pn_map(
-        vec![lid.clone()],
+        std::iter::once(lid.clone())
+            .chain(peer.iter().cloned())
+            .collect(),
         AddressingMode::Lid,
         HashMap::new(),
     );
+    let running = client.clone();
+    let sender = lid.clone();
+    let routing = group.clone();
     let operation = tokio::spawn(async move {
         running
-            .resolve_group_devices_uncached(&group, &sender, freshness)
+            .resolve_group_devices_uncached(&routing, &sender, freshness)
             .await
     });
 
@@ -140,13 +182,35 @@ async fn assert_group_sender_phone_query(
         .iter()
         .map(|user| user.attrs().optional_jid("jid").unwrap())
         .collect();
-    assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
+    assert_eq!(requested.len(), 1 + usize::from(peer.is_some()));
+    assert!(requested.contains(&phone));
+    assert!(peer.as_ref().is_none_or(|peer| requested.contains(peer)));
     let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
     let response = match reply {
         SenderRosterReply::Current | SenderRosterReply::Older | SenderRosterReply::Retired => {
             adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2)
         }
-        SenderRosterReply::Omitted => NodeBuilder::new("iq")
+        SenderRosterReply::ConflictingAlias => {
+            let row = |user: &Jid, companion| {
+                adv_wire_response_with_device(user, signed_key_index_bytes(vec![1], 1), companion)
+                    .get_optional_child("usync")
+                    .unwrap()
+                    .get_optional_child("list")
+                    .unwrap()
+                    .children()
+                    .unwrap()[0]
+                    .clone()
+            };
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list")
+                        .children([row(&phone, 2), row(peer.as_ref().unwrap(), 3)])
+                        .build()])
+                    .build()])
+                .build()
+        }
+        SenderRosterReply::Omitted | SenderRosterReply::OmittedPhone => NodeBuilder::new("iq")
             .attr("type", "result")
             .children([NodeBuilder::new("usync")
                 .children([NodeBuilder::new("list").build()])
@@ -171,8 +235,8 @@ async fn assert_group_sender_phone_query(
         .expect("the sender roster request completes")
         .unwrap();
     let expected = match reply {
-        SenderRosterReply::Current => 2,
-        SenderRosterReply::Older => 8,
+        SenderRosterReply::Current | SenderRosterReply::ConflictingAlias => 2,
+        SenderRosterReply::Older | SenderRosterReply::OmittedPhone => 8,
         SenderRosterReply::Omitted => 7,
         SenderRosterReply::Retired => {
             assert!(result.is_err());
@@ -195,25 +259,35 @@ async fn assert_group_sender_phone_query(
     };
     let devices = result.unwrap();
     assert!(devices.devices().contains(&lid.with_device(expected)));
-    assert!(
-        devices
-            .devices()
-            .iter()
-            .all(|device| device.is_same_chat_as(&lid))
-    );
+    assert!(devices.devices().iter().all(|device| device.is_lid()));
     assert!(!devices.devices().contains(&lid.with_device(9)));
-    if matches!(reply, SenderRosterReply::Current | SenderRosterReply::Older) {
-        let saved = client
-            .get_native_devices_from_registry(&phone)
-            .await
-            .unwrap();
-        assert!(saved.contains(&phone.with_device(expected)));
-        assert!(
-            client
-                .get_native_devices_from_registry(&lid)
-                .await
-                .is_none()
-        );
+    if let Some(peer) = &peer {
+        assert!(devices.devices().contains(&peer.with_device(3)));
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Current | SenderRosterReply::Older | SenderRosterReply::ConflictingAlias
+    ) {
+        let phone_devices = client.get_devices_from_registry(&phone).await.unwrap();
+        assert!(phone_devices.contains(&phone.with_device(expected)));
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Current | SenderRosterReply::ConflictingAlias
+    ) {
+        let warm = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.resolve_group_devices_uncached(
+                &group,
+                &lid,
+                crate::cache::Freshness::CachePreferred,
+            ),
+        )
+        .await
+        .expect("the next group uses the saved sender roster")
+        .unwrap();
+        assert!(warm.devices().contains(&lid.with_device(expected)));
+        assert!(!warm.devices().contains(&lid.with_device(7)));
     }
 }
 

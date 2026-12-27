@@ -1838,10 +1838,11 @@ impl DeviceRefreshScope {
         client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
     }
 
-    pub(crate) fn permits_sender_registry_key(&self, source: &str, target: &str) -> bool {
-        self.group_sender
-            .as_ref()
-            .is_none_or(|sender| !sender.contains_key(source) || sender.contains_key(target))
+    pub(crate) fn sender_registry_pair(&self, source: &str) -> Option<(&str, &str)> {
+        let sender = self.group_sender.as_ref()?;
+        sender
+            .contains_key(source)
+            .then_some((sender.lid.user.as_str(), sender.phone.user.as_str()))
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -2877,8 +2878,9 @@ impl Client {
                 &mut recovery_budget,
                 lease.clone(),
                 freshness,
+                sender_scope,
             )
-            .await;
+            .await?;
             if let Some(result) = self
                 .apply_device_list_response_in_epoch(
                     &response,
@@ -2958,7 +2960,11 @@ impl Client {
         budget: &mut GroupAdvRecoveryBudget,
         lease: Option<FlightLeaseShare>,
         freshness: crate::cache::Freshness,
-    ) {
+        scope: Option<&DeviceRefreshScope>,
+    ) -> Result<(), DeviceSyncError> {
+        if scope.is_some_and(|scope| !scope.is_live(self)) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
         for list in &response.device_lists {
             if list.devices.iter().any(|device| device.is_hosted) {
                 continue;
@@ -3002,7 +3008,7 @@ impl Client {
                 std::sync::Arc::from(vec![list.user.clone()]),
                 crate::cache::Freshness::Refresh,
                 lease.clone(),
-                None,
+                scope,
             ))
             .await
             {
@@ -3017,6 +3023,7 @@ impl Client {
                 );
             }
         }
+        Ok(())
     }
 
     /// Keep partial group results and omitted members under one topology CAS.
@@ -4639,24 +4646,23 @@ impl Client {
                         Some(&registry_guard),
                     )
                     .await;
-                if let Some(sender) = group_sender {
-                    if devices.is_empty() {
-                        // Omission cannot be satisfied by a mapping-aware PN read.
-                        if let Some(native) = self
-                            .get_native_devices_from_registry_under(
-                                &sender.lid,
-                                Some(&registry_guard),
-                            )
+                match (group_sender, devices.is_empty()) {
+                    (Some(sender), true) => {
+                        // Omission can recover only a native roster belonging to
+                        // the paired account, including an unmigrated phone row.
+                        match self
+                            .get_saved_group_sender_roster(sender, &registry_guard)
                             .await
                         {
-                            roster.extend(native);
-                        } else {
-                            certain = false;
-                            missing.push(sender.lid.to_non_ad());
+                            Some(saved) => roster.extend(saved),
+                            None => {
+                                certain = false;
+                                missing.push(sender.lid.to_non_ad());
+                            }
                         }
-                    } else {
-                        roster.extend(devices);
                     }
+                    (Some(_), false) => roster.extend(devices),
+                    (None, _) => {}
                 }
                 // For cache-preferred calls, retry only accounts whose
                 // response we dropped and whose cache cannot answer.
@@ -4681,6 +4687,28 @@ impl Client {
                 }))
             }
         })
+    }
+
+    async fn get_saved_group_sender_roster(
+        &self,
+        sender: &GroupSenderRoster,
+        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
+    ) -> Option<Vec<Jid>> {
+        if let Some(roster) = self
+            .get_native_devices_from_registry_under(&sender.lid, Some(guard))
+            .await
+        {
+            return Some(roster);
+        }
+        let mut roster = self
+            .get_native_devices_from_registry_under(&sender.phone, Some(guard))
+            .await?;
+        for device in &mut roster {
+            *device = sender
+                .lid
+                .with_device_hosting(device.device, device.is_hosted());
+        }
+        Some(roster)
     }
 
     /// Revalidate every recovery before mappings or cleanup, including replies
@@ -5841,6 +5869,7 @@ impl Client {
                     scope.account.clone(),
                     scope.epoch,
                     scope.account_revision,
+                    scope.group_sender.clone(),
                 )
             });
             let connection_generation = self.connection_generation.clone();
@@ -5848,8 +5877,15 @@ impl Client {
             let persistence_manager = self.persistence_manager.clone();
             let pending_device_sync = &self.pending_device_sync;
             move || {
-                let Some((generation, shutdown, socket_alive, account, epoch, account_revision)) =
-                    &scoped
+                let Some((
+                    generation,
+                    shutdown,
+                    socket_alive,
+                    account,
+                    epoch,
+                    account_revision,
+                    sender,
+                )) = &scoped
                 else {
                     return true;
                 };
@@ -5864,14 +5900,20 @@ impl Client {
                 }
                 let (snapshot, revision) =
                     persistence_manager.get_device_snapshot_and_account_revision();
-                revision == *account_revision
-                    && crate::store::persistence_manager::effective_paired_identity(
-                        snapshot.pn.as_ref(),
-                        snapshot.lid.as_ref(),
-                    )
-                    .map(|jid| jid.to_non_ad())
-                    .as_ref()
-                        == account.as_ref()
+                if revision != *account_revision {
+                    return false;
+                }
+                if let Some(sender) = sender {
+                    return snapshot.lid.as_ref() == Some(&sender.lid)
+                        && snapshot.pn.as_ref() == Some(&sender.phone);
+                }
+                crate::store::persistence_manager::effective_paired_identity(
+                    snapshot.pn.as_ref(),
+                    snapshot.lid.as_ref(),
+                )
+                .map(|jid| jid.to_non_ad())
+                .as_ref()
+                    == account.as_ref()
                     && pending_device_sync.epoch_current(*epoch)
             }
         };

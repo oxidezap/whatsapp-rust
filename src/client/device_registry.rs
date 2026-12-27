@@ -1005,6 +1005,30 @@ impl Client {
             .collect()
     }
 
+    /// The published pairing owns the local roster; directory aliases cannot rebind it.
+    pub(crate) fn paired_device_registry_keys(
+        &self,
+        user: &str,
+        server: Option<Server>,
+    ) -> Option<UserLookupKeys> {
+        let published = self.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        let (pn, lid) = device.pn.as_ref().zip(device.lid.as_ref())?;
+        if user == pn.user.as_str() && server.is_none_or(Server::is_pn_family) {
+            return Some(UserLookupKeys::PnWithLid {
+                lid: lid.user.clone(),
+                pn: pn.user.clone(),
+            });
+        }
+        if user == lid.user.as_str() && server.is_none_or(Server::is_lid_family) {
+            return Some(UserLookupKeys::LidWithPn {
+                lid: lid.user.clone(),
+                pn: pn.user.clone(),
+            });
+        }
+        None
+    }
+
     /// Resolve a user identifier to its lookup keys with type information.
     ///
     /// Returns a `UserLookupKeys` enum that explicitly represents:
@@ -1012,6 +1036,9 @@ impl Client {
     /// - `PnWithLid`: User is a phone number with known LID mapping
     /// - `Unknown`: No LID-PN mapping exists (could be either type)
     pub(crate) async fn resolve_lookup_keys(&self, user: &str) -> UserLookupKeys {
+        if let Some(keys) = self.paired_device_registry_keys(user, None) {
+            return keys;
+        }
         // Check if user is a LID (has a phone number mapping). The `user`-derived
         // key is built inline via CompactString (LID/PN are short), avoiding a
         // heap String per member on every group send.
@@ -1040,6 +1067,9 @@ impl Client {
     /// probe (one `lid_pn_cache` lookup per member instead of two, on every
     /// group send). Other namespaces keep the two-probe fallback.
     async fn resolve_lookup_keys_for_jid(&self, jid: &Jid) -> UserLookupKeys {
+        if let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
+            return keys;
+        }
         if jid.server == Server::Lid {
             if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await {
                 return UserLookupKeys::LidWithPn {
@@ -1809,15 +1839,14 @@ impl Client {
 
         for (position, mut record) in records.into_iter().enumerate() {
             let original_user = Arc::clone(&record.user);
-            let lookup = self.resolve_lookup_keys(&original_user).await;
+            let lookup = match scope.and_then(|scope| scope.sender_registry_pair(&original_user)) {
+                Some((lid, pn)) => UserLookupKeys::PnWithLid {
+                    lid: lid.into(),
+                    pn: pn.into(),
+                },
+                None => self.resolve_lookup_keys(&original_user).await,
+            };
             let canonical_key: Arc<str> = Arc::from(lookup.canonical_key());
-            if scope.is_some_and(|scope| {
-                !scope.permits_sender_registry_key(&original_user, &canonical_key)
-            }) {
-                return Err(wacore::store::error::StoreError::Validation(
-                    "sender roster publication selected a key outside the bound account".into(),
-                ));
-            }
             record.user = Arc::clone(&canonical_key);
             if canonical_key != original_user
                 && updates
