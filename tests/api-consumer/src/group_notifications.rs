@@ -8,7 +8,7 @@ pub fn fixture() -> GroupNotification {
     GroupNotification::builder()
         .group_jid("100000002@g.us".parse().unwrap())
         .timestamp(42)
-        .is_lid_addressing_mode(false)
+        .addressing_mode(wacore::types::message::AddressingMode::Pn)
         .has_incomplete_participant_information(false)
         .actions(vec![
             GroupNotificationAction::add()

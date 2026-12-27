@@ -35,8 +35,8 @@ impl SignalStore for PendingBackend {
         fn delete_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
         fn has_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<bool>;
         fn has_signal_state_for_user<'s, 'a>(this: &'s Self, user: &'a str) -> Result<bool>;
-        fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: bool) -> Result<()>;
-        fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: bool) -> Result<()>;
+        fn store_prekey<'s, 'a>(this: &'s Self, id: u32, record: &'a [u8], uploaded: PreKeyUploadState) -> Result<()>;
+        fn store_prekeys_batch<'s, 'a>(this: &'s Self, keys: &'a [(u32, Bytes)], uploaded: PreKeyUploadState) -> Result<()>;
         fn load_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<Bytes>>;
         fn load_prekeys_batch<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<Vec<(u32, Bytes)>>;
         fn mark_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;

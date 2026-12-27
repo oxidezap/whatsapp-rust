@@ -9,7 +9,7 @@ use core::mem::size_of;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeRef, Server};
 
-use crate::types::call::CallActionTag;
+use crate::types::call::{CallActionTag, CallMedia};
 use crate::types::group_call::{
     CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, GROUP_CALL_MAX_PARTICIPANTS,
     GroupCallDevice, GroupCallEncRekey, GroupCallParticipant, GroupCallRelay,
@@ -216,7 +216,7 @@ pub fn build_active_group_preaccept(
     call_id: &str,
     call_creator: &Jid,
     request_id: &str,
-    video: bool,
+    media: CallMedia,
 ) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, call_creator)?;
     Ok(build_preaccept(
@@ -225,7 +225,7 @@ pub fn build_active_group_preaccept(
         call_creator,
         request_id,
         &["16000"],
-        video,
+        media,
     ))
 }
 
@@ -235,7 +235,7 @@ pub fn build_active_group_accept(
     call_id: &str,
     call_creator: &Jid,
     request_id: &str,
-    video: bool,
+    media: CallMedia,
 ) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(call_id, request_id, call_creator)?;
     Ok(build_accept(&AcceptParams {
@@ -248,7 +248,7 @@ pub fn build_active_group_accept(
         rte: None,
         voip_settings: None,
         capability: None,
-        video,
+        media,
         peer_abtest_bucket: None,
         peer_abtest_bucket_id_list: None,
     }))
@@ -1990,7 +1990,8 @@ mod tests {
     fn active_group_preaccept_and_accept_use_call_scoped_routing() {
         let creator = jid("111111111111111", 0);
         let preaccept =
-            build_active_group_preaccept("ACTIVE-CALL", &creator, "PRE-ID", true).unwrap();
+            build_active_group_preaccept("ACTIVE-CALL", &creator, "PRE-ID", CallMedia::Video)
+                .unwrap();
         assert_eq!(
             preaccept.as_node_ref().attrs().optional_jid("to").unwrap(),
             Jid::new("ACTIVE-CALL", Server::Call)
@@ -2000,7 +2001,9 @@ mod tests {
             ["audio", "video", "encopt", "capability"]
         );
 
-        let accept = build_active_group_accept("ACTIVE-CALL", &creator, "ACCEPT-ID", true).unwrap();
+        let accept =
+            build_active_group_accept("ACTIVE-CALL", &creator, "ACCEPT-ID", CallMedia::Video)
+                .unwrap();
         assert_eq!(
             accept.as_node_ref().attrs().optional_jid("to").unwrap(),
             Jid::new("ACTIVE-CALL", Server::Call)

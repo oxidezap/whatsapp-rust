@@ -13,7 +13,7 @@ use wacore::libsignal::protocol::{
     SessionRecord, SignalProtocolError, Timestamp,
 };
 use wacore::store::error::StoreError;
-use wacore::store::traits::{KyberPreKeyRow, KyberSetPlan};
+use wacore::store::traits::{KyberKeyKind, KyberPreKeyRow, KyberSetPlan, PreKeyUploadState};
 use wacore::types::jid::JidExt as _;
 use wacore_binary::JidExt as _;
 
@@ -133,8 +133,8 @@ fn kyber_row(record: &KyberPreKeyRecord) -> KyberPreKeyRow {
     KyberPreKeyRow {
         id: record.id().into(),
         record: record.serialize().into(),
-        last_resort: record.is_last_resort(),
-        uploaded: false,
+        kind: KyberKeyKind::from_last_resort(record.is_last_resort()),
+        upload_state: PreKeyUploadState::Pending,
         created_at_ms: i64::try_from(record.timestamp().epoch_millis()).unwrap_or(i64::MAX),
     }
 }
@@ -350,7 +350,10 @@ impl Client {
                 return None;
             }
         }
-        let row = match backend.load_latest_kyber_last_resort(true).await {
+        let row = match backend
+            .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
+            .await
+        {
             Ok(row) => row?,
             Err(error) => {
                 log::warn!("Failed to load the Kyber last-resort key for a retry receipt: {error}");
@@ -391,7 +394,7 @@ impl Client {
         let Some(row) = backend.load_kyber_prekey(last_id).await? else {
             return Ok(None);
         };
-        if row.uploaded || !row.last_resort {
+        if row.upload_state.is_uploaded() || row.kind != KyberKeyKind::LastResort {
             return Ok(None);
         }
         let Ok(last_resort) = KyberPreKeyRecord::deserialize(&row.record) else {
@@ -406,7 +409,10 @@ impl Client {
             let Some(key) = backend.load_kyber_prekey(id).await? else {
                 return Ok(None);
             };
-            if key.uploaded || key.last_resort || key.created_at_ms != row.created_at_ms {
+            if key.upload_state.is_uploaded()
+                || key.kind != KyberKeyKind::OneTime
+                || key.created_at_ms != row.created_at_ms
+            {
                 return Ok(None);
             }
             let Ok(record) = KyberPreKeyRecord::deserialize(&key.record) else {
@@ -426,8 +432,8 @@ impl Client {
         let backend = self.persistence_manager.backend();
         let start = backend.reserve_kyber_prekey_ids(gates.max_keys + 1).await?;
         let first_count = gates.batch.min(gates.max_keys);
-        let ids = std::iter::once((kyber_id_at(start, gates.max_keys), true))
-            .chain((0..first_count).map(|i| (kyber_id_at(start, i), false)))
+        let ids = std::iter::once((kyber_id_at(start, gates.max_keys), KyberKeyKind::LastResort))
+            .chain((0..first_count).map(|i| (kyber_id_at(start, i), KyberKeyKind::OneTime)))
             .collect();
         let mut keys = self.generate_and_store_kyber_pre_keys(ids).await?;
         let plan = KyberSetPlan {
@@ -452,7 +458,7 @@ impl Client {
         count: u32,
     ) -> Result<u32, PqPreKeyError> {
         let ids = (offset..offset + count)
-            .map(|i| (kyber_id_at(start, i), false))
+            .map(|i| (kyber_id_at(start, i), KyberKeyKind::OneTime))
             .collect();
         let keys = self.generate_and_store_kyber_pre_keys(ids).await?;
         let backend = self.persistence_manager.backend();
@@ -470,13 +476,13 @@ impl Client {
         Ok(count)
     }
 
-    /// Generate `(id, last_resort)` keys with one timestamp. ML-KEM key
+    /// Generate `(id, kind)` keys with one timestamp. ML-KEM key
     /// generation and the XEdDSA signatures are CPU work, so the batch runs
     /// on the blocking pool like the classic prekey batch.
     #[inline(never)]
     async fn generate_and_store_kyber_pre_keys(
         &self,
-        ids: Vec<(u32, bool)>,
+        ids: Vec<(u32, KyberKeyKind)>,
     ) -> Result<Vec<KyberPreKeyNode>, PqPreKeyError> {
         let identity: IdentityKeyPair = self
             .persistence_manager
@@ -491,12 +497,12 @@ impl Client {
             let mut rng = rand::make_rng::<rand::rngs::StdRng>();
             let mut rows = Vec::with_capacity(ids.len());
             let mut keys = Vec::with_capacity(ids.len());
-            for (id, last_resort) in ids {
+            for (id, kind) in ids {
                 let (record, public) = KyberPreKeyRecord::generate_with_public_key(
                     id.into(),
                     &identity,
                     now,
-                    last_resort,
+                    kind.is_last_resort(),
                     &mut rng,
                 )?;
                 rows.push(kyber_row(&record));
@@ -966,7 +972,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (abprops::PQ_KEYS_UPLOAD.code, "1".into()),
                     (abprops::PQ_1ON1_MESSAGE_ENABLED.code, "1".into()),
@@ -1078,8 +1084,8 @@ mod tests {
         for key in first.iter().chain(&added).chain([&last_resort]) {
             let id = key.id;
             let row = backend.load_kyber_prekey(id).await.unwrap().unwrap();
-            assert!(row.uploaded, "key {id} is marked uploaded");
-            assert_eq!(row.last_resort, id == 5);
+            assert_eq!(row.upload_state, PreKeyUploadState::Uploaded, "key {id}");
+            assert_eq!(row.kind.is_last_resort(), id == 5);
             let stored = KyberPreKeyRecord::deserialize(&row.record).unwrap();
             assert_eq!(key, &KyberPreKeyNode::from_record(&stored));
         }
@@ -1129,7 +1135,7 @@ mod tests {
         // The server may have stored the keys, so their private halves stay.
         for key in std::iter::once(&first_attempt.0).chain(&first_attempt.1) {
             let row = backend.load_kyber_prekey(key.id).await.unwrap().unwrap();
-            assert!(!row.uploaded);
+            assert_eq!(row.upload_state, PreKeyUploadState::Pending);
         }
         assert!(!backend.load_pq_migrated().await.unwrap());
         let mut gates = client.pq_gates().await;

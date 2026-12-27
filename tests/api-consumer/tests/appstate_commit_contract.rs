@@ -121,7 +121,7 @@ fn downstream_consumer_commits_and_reads_chat_labels() {
                 HashState {
                     version: 1,
                     hash: [1; 128],
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],
@@ -139,7 +139,7 @@ fn downstream_consumer_commits_and_reads_chat_labels() {
         let replacement = HashState {
             version: 1,
             hash: [2; 128],
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         store

@@ -460,20 +460,66 @@ pub fn media_type_from_message(msg: &wa::Message) -> Option<&'static str> {
     None
 }
 
+/// Whether an outgoing `<enc>` node carries `decrypt-fail="hide"`, which
+/// suppresses the recipient's "waiting for this message" placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecryptFailVisibility {
+    Visible,
+    Hidden,
+}
+
+impl DecryptFailVisibility {
+    pub fn is_hidden(self) -> bool {
+        self == Self::Hidden
+    }
+}
+
+/// Whether a 1:1 fan-out may encrypt in a device's existing PQ session.
+/// Classic sessions are always the fallback; PQ sessions are built by the
+/// host before the fan-out, never by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum PqFanout {
+    #[default]
+    ClassicOnly,
+    AllowPq,
+}
+
+impl PqFanout {
+    pub fn allows_pq(self) -> bool {
+        self == Self::AllowPq
+    }
+
+    /// Boundary for gate predicates that still compute a plain bool.
+    pub fn from_allowed(allowed: bool) -> Self {
+        if allowed {
+            Self::AllowPq
+        } else {
+            Self::ClassicOnly
+        }
+    }
+}
+
 /// Canonical rule for `decrypt-fail="hide"` on outgoing `<enc>` nodes.
 /// Shared by DM fanout, group SKDM and group SKMSG so the three paths can't drift.
 /// Both revoke kinds are excluded: WA Web never hides REVOKE, and the server
 /// drops revoke stanzas carrying the hide attribute.
-pub fn should_hide_decrypt_fail_for_send(
+pub fn decrypt_fail_visibility_for_send(
     edit: Option<&crate::types::message::EditAttribute>,
     msg: &wa::Message,
-) -> bool {
+) -> DecryptFailVisibility {
     use crate::types::message::EditAttribute;
-    edit.is_some_and(|e| {
+    let hide = edit.is_some_and(|e| {
         *e != EditAttribute::Empty
             && *e != EditAttribute::AdminRevoke
             && *e != EditAttribute::SenderRevoke
-    }) || should_hide_decrypt_fail(msg)
+    }) || decrypt_fail_visibility(msg).is_hidden();
+    if hide {
+        DecryptFailVisibility::Hidden
+    } else {
+        DecryptFailVisibility::Visible
+    }
 }
 
 /// Whether `msg` is a `RequestWelcomeMessage` (either directly or wrapped in
@@ -494,7 +540,15 @@ pub fn is_bot_request_welcome_message(msg: &wa::Message) -> bool {
 
 /// Infrastructure messages get decrypt-fail="hide" so recipients don't see
 /// "waiting for this message" placeholders for things like reactions or pin changes.
-pub fn should_hide_decrypt_fail(msg: &wa::Message) -> bool {
+pub fn decrypt_fail_visibility(msg: &wa::Message) -> DecryptFailVisibility {
+    if hides_decrypt_fail(msg) {
+        DecryptFailVisibility::Hidden
+    } else {
+        DecryptFailVisibility::Visible
+    }
+}
+
+fn hides_decrypt_fail(msg: &wa::Message) -> bool {
     let msg = unwrap_message(msg);
 
     use wa::message::protocol_message::Type as ProtocolType;

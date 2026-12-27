@@ -160,7 +160,7 @@ fn bench_process_patch_50_validated(bencher: divan::Bencher) {
                     &mut state,
                     |_| Ok(Arc::clone(&keys)),
                     |idx| Ok(fixture.prev_macs.get(idx).cloned()),
-                    true,
+                    wacore_appstate::MacValidation::Enabled,
                     "regular",
                 )
                 .unwrap(),
@@ -244,7 +244,7 @@ fn bench_decode_record(bencher: divan::Bencher, shape: &str) {
                     black_box(record),
                     black_box(keys),
                     black_box(key_id),
-                    true,
+                    wacore_appstate::MacValidation::Enabled,
                 )
                 .unwrap(),
             )
@@ -321,7 +321,7 @@ fn bench_verified_snapshot(bencher: divan::Bencher, n: usize) {
                 snapshot,
                 &mut state,
                 |_| Ok(Arc::clone(keys)),
-                true,
+                wacore_appstate::MacValidation::Enabled,
                 "regular",
             )
             .expect("verify and decrypt snapshot");

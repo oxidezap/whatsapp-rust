@@ -372,10 +372,11 @@ pub(crate) async fn answer_group_invite(
         ));
     }
     let id = host.generate_request_id();
+    let media = wacore::types::call::CallMedia::from_is_video(*is_video);
     let node = if accept {
-        build_active_group_accept(call_id, call_creator, &id, *is_video)
+        build_active_group_accept(call_id, call_creator, &id, media)
     } else {
-        build_active_group_preaccept(call_id, call_creator, &id, *is_video)
+        build_active_group_preaccept(call_id, call_creator, &id, media)
     }
     .map_err(|error| CallError::Response(error.to_string()))?;
     host.send_node(node).await?;

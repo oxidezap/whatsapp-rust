@@ -123,6 +123,57 @@ impl MediaConnHost {
     }
 }
 
+/// Which transfers a media host serves, from its `<upload>`/`<download>`
+/// children.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MediaHostCapabilities {
+    #[default]
+    Neither,
+    UploadOnly,
+    DownloadOnly,
+    UploadAndDownload,
+}
+
+impl MediaHostCapabilities {
+    pub fn allows_upload(self) -> bool {
+        matches!(self, Self::UploadOnly | Self::UploadAndDownload)
+    }
+
+    pub fn allows_download(self) -> bool {
+        matches!(self, Self::DownloadOnly | Self::UploadAndDownload)
+    }
+
+    fn from_children(upload: bool, download: bool) -> Self {
+        match (upload, download) {
+            (true, true) => Self::UploadAndDownload,
+            (true, false) => Self::UploadOnly,
+            (false, true) => Self::DownloadOnly,
+            (false, false) => Self::Neither,
+        }
+    }
+}
+
+impl crate::protocol::derive_support::PresencePair for MediaHostCapabilities {
+    fn from_presence(upload: bool, download: bool) -> Self {
+        Self::from_children(upload, download)
+    }
+
+    fn allows_first(&self) -> bool {
+        self.allows_upload()
+    }
+
+    fn allows_second(&self) -> bool {
+        self.allows_download()
+    }
+}
+
+impl crate::protocol::derive_support::ChildGate for MediaHostCapabilities {
+    fn is_open(&self) -> bool {
+        self.allows_download()
+    }
+}
+
 /// Extended media connection host with all attributes (for server-side responses).
 #[derive(Debug, Clone, crate::ProtocolNode)]
 #[protocol(tag = "host", error = "MediaConnParseError")]
@@ -141,13 +192,11 @@ pub struct MediaConnHostExtended {
     pub fallback_ip4: Option<String>,
     #[attr(name = "fallback_ip6", optional)]
     pub fallback_ip6: Option<String>,
-    #[child(name = "upload", presence)]
-    pub upload: bool,
-    #[child(name = "download", presence)]
-    pub download: bool,
+    #[child(name = "download", presence_pair = "upload")]
+    pub capabilities: MediaHostCapabilities,
     #[child(name = "download", dynamic_tags)]
     pub download_categories: Vec<String>,
-    #[child(name = "download_buckets", dynamic_tags, requires = "download")]
+    #[child(name = "download_buckets", dynamic_tags, requires = "capabilities")]
     pub download_buckets: Vec<String>,
 }
 
@@ -162,8 +211,7 @@ impl MediaConnHostExtended {
             ip6: None,
             fallback_ip4: None,
             fallback_ip6: None,
-            upload: false,
-            download: false,
+            capabilities: MediaHostCapabilities::Neither,
             download_categories: Vec::new(),
             download_buckets: Vec::new(),
         }
@@ -186,8 +234,7 @@ impl MediaConnHostExtended {
             fallback_ip6: Some(ip6.clone()),
             ip4: Some(ip4),
             ip6: Some(ip6),
-            upload: true,
-            download: true,
+            capabilities: MediaHostCapabilities::UploadAndDownload,
             download_categories,
             download_buckets,
         }
@@ -449,10 +496,37 @@ mod tests {
         let parsed = MediaConnHostExtended::try_from_node(&node).unwrap();
         assert_eq!(parsed.hostname, host.hostname);
         assert_eq!(parsed.host_type, HostType::Primary);
-        assert!(parsed.upload);
-        assert!(parsed.download);
+        assert_eq!(
+            parsed.capabilities,
+            MediaHostCapabilities::UploadAndDownload
+        );
         assert_eq!(parsed.download_categories.len(), 2);
         assert_eq!(parsed.download_buckets.len(), 1);
+    }
+
+    #[test]
+    fn test_media_conn_host_capabilities_round_trip() {
+        for capabilities in [
+            MediaHostCapabilities::Neither,
+            MediaHostCapabilities::UploadOnly,
+            MediaHostCapabilities::DownloadOnly,
+            MediaHostCapabilities::UploadAndDownload,
+        ] {
+            let mut host =
+                MediaConnHostExtended::simple("mmg.whatsapp.net".to_string(), HostType::Primary);
+            host.capabilities = capabilities;
+            host.download_categories = vec!["image".to_string()];
+            host.download_buckets = vec!["0".to_string()];
+
+            let node = host.into_node();
+            let parsed = MediaConnHostExtended::try_from_node(&node).unwrap();
+            assert_eq!(parsed.capabilities, capabilities);
+            // Categories and buckets ride the download child: without
+            // it they are not emitted, exactly as the explicit impl did.
+            let expected = usize::from(capabilities.allows_download());
+            assert_eq!(parsed.download_categories.len(), expected);
+            assert_eq!(parsed.download_buckets.len(), expected);
+        }
     }
 
     #[test]

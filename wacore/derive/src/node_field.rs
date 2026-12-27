@@ -502,6 +502,12 @@ pub(crate) fn child_parser(
         ChildKind::Presence => quote! {
             node.get_optional_child(#child_name).is_some()
         },
+        ChildKind::PresencePair { pair } => quote! {
+            ::wacore::protocol::derive_support::PresencePair::from_presence(
+                node.get_optional_child(#pair).is_some(),
+                node.get_optional_child(#child_name).is_some(),
+            )
+        },
         ChildKind::Attr(attr_info) => {
             if let Some(equals) = &attr_info.equals {
                 let attr_name = &attr_info.attr_name;

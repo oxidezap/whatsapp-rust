@@ -19,7 +19,13 @@ async fn configure_props(client: &Arc<Client>, legacy: Option<bool>, nct: bool) 
             if enabled { "1" } else { "0" }.into(),
         ));
     }
-    client.ab_props.apply_props(false, props.into_iter()).await;
+    client
+        .ab_props
+        .apply_props(
+            wacore::store::ab_props::PropsUpdate::Full,
+            props.into_iter(),
+        )
+        .await;
     client
         .persistence_manager
         .process_command(DeviceCommand::SetNctSalt(Some(SALT.to_vec())))
@@ -210,7 +216,7 @@ async fn attachment_validity_props_and_identity_matrix() {
                         client
                             .ab_props
                             .apply_props(
-                                true,
+                                wacore::store::ab_props::PropsUpdate::Delta,
                                 [
                                     (web::TCTOKEN_DURATION.code, "3600".into()),
                                     (web::TCTOKEN_NUM_BUCKETS.code, "2".into()),

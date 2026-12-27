@@ -10,6 +10,29 @@
 use super::{ParseStringEnum, ProtocolNode, ProtocolNodeError, parse_string_enum};
 use wacore_binary::{Jid, NodeContentRef, NodeRef};
 
+/// An enum over two presence children (`presence_pair`): the first
+/// tag named in the attribute, the second the field's own child name.
+/// `Default` is the neither-present variant.
+#[doc(hidden)]
+pub trait PresencePair: Default {
+    fn from_presence(first: bool, second: bool) -> Self;
+    fn allows_first(&self) -> bool;
+    fn allows_second(&self) -> bool;
+}
+
+/// A sibling field that can gate a child's emission (`requires`):
+/// a `bool` flag, or a presence-pair enum gating on its second child.
+#[doc(hidden)]
+pub trait ChildGate {
+    fn is_open(&self) -> bool;
+}
+
+impl ChildGate for bool {
+    fn is_open(&self) -> bool {
+        *self
+    }
+}
+
 /// Optional strict integer attribute: absent is `None`, present but
 /// unparseable is `InvalidInteger` carrying the offending value.
 #[doc(hidden)]

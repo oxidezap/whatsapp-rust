@@ -361,6 +361,10 @@ pub(crate) enum ChildKind {
     TextEnum(syn::Type),
     /// `bool`: whether the child is present.
     Presence,
+    /// An enum over two presence children: `pair` is the first
+    /// child tag, the field's own `name` the second. The field type
+    /// implements `derive_support::PresencePair`.
+    PresencePair { pair: String },
     /// One attribute of the child, converted like an `#[attr]` field.
     /// The field is `Option<_>` (child absent reads as `None`) or
     /// `bool` with `equals`.
@@ -429,6 +433,7 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
         let mut text = false;
         let mut text_enum = false;
         let mut presence = false;
+        let mut presence_pair = None;
         let mut dynamic_tags = false;
         let mut bytes = false;
         let mut be_width = None;
@@ -465,6 +470,8 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 text_enum = true;
             } else if meta.path.is_ident("presence") {
                 presence = true;
+            } else if meta.path.is_ident("presence_pair") {
+                presence_pair = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             } else if meta.path.is_ident("dynamic_tags") {
                 dynamic_tags = true;
             } else if meta.path.is_ident("bytes") {
@@ -603,6 +610,8 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 ));
             }
             ChildKind::Presence
+        } else if let Some(pair) = presence_pair {
+            ChildKind::PresencePair { pair }
         } else if dynamic_tags {
             ChildKind::DynamicTags
         } else if bytes {

@@ -137,7 +137,11 @@ mod wire_unit;
 /// - `text` - `Option<String>` text content. `text_enum` - the text
 ///   as a string enum, unknown values reading as absent.
 ///   `text_child = "body"` - text of a grandchild.
-/// - `presence` - `bool` flag child.
+/// - `presence` - `bool` flag child. `presence_pair = "first"` - an
+///   enum over two presence children (the pair tag and this field's
+///   name) implementing `derive_support::PresencePair`; merged with
+///   sibling fields on the second tag, it gates that child, and a
+///   `requires` naming it gates on the second child.
 /// - `attr = "name"` plus the `#[attr]` conversion options - one
 ///   attribute of the child. An `Option<T>` field reads an absent
 ///   child as `None`; without `optional`, a present child missing

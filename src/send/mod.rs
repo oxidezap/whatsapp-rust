@@ -4290,10 +4290,12 @@ impl Client {
         let encryption = self.resolve_encryption_jids(devices.devices()).await;
         // The repair reaches devices the original fan-out missed, so it
         // decides PQ the same way a fresh 1:1 send does.
-        let pq_fanout = !chat.is_status_broadcast()
-            && crate::pq_signal::pq_destination_allows(chat, &to)
-            && self.pq_gates().await.one_to_one;
-        if pq_fanout {
+        let pq_fanout = wacore::send::PqFanout::from_allowed(
+            !chat.is_status_broadcast()
+                && crate::pq_signal::pq_destination_allows(chat, &to)
+                && self.pq_gates().await.one_to_one,
+        );
+        if pq_fanout.allows_pq() {
             let classic = Box::pin(self.ensure_pq_sessions(&encryption)).await;
             self.ensure_e2e_sessions_resolved(&classic).await?;
         } else {
@@ -4319,7 +4321,7 @@ impl Client {
         };
         let mut prepared = {
             let (mut guards, anchor_guard) = self.dm_session_guards(addressing).await;
-            if pq_fanout {
+            if pq_fanout.allows_pq() {
                 // After every classic lock, as in the 1:1 send.
                 guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
             }
@@ -6487,10 +6489,12 @@ impl Client {
                 }
             }
             // Only 1:1 fan-outs use PQ sessions; status stays classic.
-            let pq_fanout = !is_status_addon
-                && crate::pq_signal::pq_destination_allows(to, &stanza_to)
-                && self.pq_gates().await.one_to_one;
-            if pq_fanout {
+            let pq_fanout = wacore::send::PqFanout::from_allowed(
+                !is_status_addon
+                    && crate::pq_signal::pq_destination_allows(to, &stanza_to)
+                    && self.pq_gates().await.one_to_one,
+            );
+            if pq_fanout.allows_pq() {
                 // Boxed: its fetch and install state would otherwise sit in
                 // every send future, PQ or not.
                 let classic = Box::pin(self.ensure_pq_sessions(addressing.encryption())).await;
@@ -6528,7 +6532,7 @@ impl Client {
                 };
 
             let (mut session_guards, anchor_guard) = self.dm_session_guards(addressing).await;
-            if pq_fanout {
+            if pq_fanout.allows_pq() {
                 // PQ sessions are locked after every classic one; no path
                 // holds a PQ lock while it waits for a classic lock.
                 session_guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
@@ -6740,7 +6744,7 @@ impl Client {
                 extra_nodes: &[],
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
-                pq_fanout: false,
+                pq_fanout: wacore::send::PqFanout::ClassicOnly,
                 session_guard: anchor_guard,
             },
         )
@@ -8857,7 +8861,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -8961,7 +8965,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -9067,7 +9071,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -9210,7 +9214,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -9454,7 +9458,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -9508,7 +9512,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -9571,7 +9575,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
                     (
@@ -9679,7 +9683,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
                     (
@@ -10334,7 +10338,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
                     (
@@ -12412,7 +12416,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
                     (
@@ -12489,7 +12493,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
                     (
@@ -12586,7 +12590,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [
                     (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
                     (
@@ -17449,7 +17453,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(
                     wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED.code,
                     "true".into(),
@@ -17501,7 +17505,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -17833,7 +17837,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -18401,7 +18405,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -18475,7 +18479,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -18565,7 +18569,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -18623,7 +18627,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -18708,7 +18712,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -18838,7 +18842,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -19001,7 +19005,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -19148,7 +19152,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -19301,7 +19305,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -19556,7 +19560,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -19810,7 +19814,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -19925,7 +19929,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20018,7 +20022,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20153,7 +20157,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20239,7 +20243,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20341,7 +20345,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20526,7 +20530,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20595,7 +20599,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20679,7 +20683,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -20884,7 +20888,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -21428,7 +21432,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -21537,7 +21541,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
@@ -21613,7 +21617,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;

@@ -15,7 +15,9 @@ use crate::client::Client;
 use crate::features::chat_actions::AppStateError;
 use log::debug;
 use wacore::appstate::schemas;
-use wacore::types::events::{DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate};
+use wacore::types::events::{
+    AppStateSyncOrigin, DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate,
+};
 use waproto::whatsapp as wa;
 
 /// Dispatch inbound syncd setting mutations synced from a linked device,
@@ -32,14 +34,14 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome(
     current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     dispatch_app_state_setting_mutation_outcome_with_clock(
         current_disabled,
         wacore::time::now_utc,
         event_bus,
         m,
-        event_full_sync,
+        sync_origin,
     )
 }
 
@@ -48,7 +50,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set {
         return AppStateDispatchOutcome::Unclaimed;
@@ -83,7 +85,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
                     .unarchive_chats(unarchive_chats)
                     .timestamp(time)
                     .action(Box::new(act))
-                    .from_full_sync(event_full_sync)
+                    .sync_origin(sync_origin)
                     .build(),
             ));
             AppStateDispatchOutcome::Event("UnarchiveChatsSettingUpdate")
@@ -117,7 +119,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
                 .previews_disabled(disabled)
                 .timestamp(time)
                 .action(Box::new(act))
-                .from_full_sync(event_full_sync)
+                .sync_origin(sync_origin)
                 .build(),
         ));
         AppStateDispatchOutcome::Event("DisableLinkPreviewsUpdate")
@@ -286,8 +288,12 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome =
-            dispatch_app_state_setting_mutation_outcome(current_disabled, &bus, &m.clone(), false);
+        let outcome = dispatch_app_state_setting_mutation_outcome(
+            current_disabled,
+            &bus,
+            &m.clone(),
+            AppStateSyncOrigin::Incremental,
+        );
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

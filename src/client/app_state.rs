@@ -10,11 +10,11 @@ mod key_wait;
 
 use super::*;
 pub(crate) use wacore::sync_engine::app_state::{
-    BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
+    BatchedSyncMode, BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
     CollectionRetryState, CriticalSyncPlan, MAX_SYNC_PAGES, Pagination, RETRY_BACKOFF_MAX,
     RecoveryCollection, RecoveryRequest, ReservationSkip, ReservationWait, RetryBudget,
-    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncOutcome, SyncScope, SyncSettles,
-    Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
+    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncHolderWait, SyncOutcome, SyncScope,
+    SyncSettles, Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
 };
 
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
@@ -22,6 +22,7 @@ use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
+use wacore::types::events::{AppStateDispatchProvenance, AppStateSyncOrigin};
 
 /// A batched sync plus the one decision only the link-preview
 /// backfill takes: with `rebuild`, recheck the bootstrap state after
@@ -30,17 +31,26 @@ use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchL
 /// left only its incremental tail owed. An explicit snapshot resync
 /// leaves this off and always rebuilds. Kept crate-internal so the
 /// public request shape does not grow a field for one caller.
+/// Whether a rebuild may be skipped once the link-preview bootstrap has
+/// already settled the collection; only the link-preview backfill opts in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebuildSkipPolicy {
+    #[default]
+    Never,
+    IfLinkPreviewSettled,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct BatchedSyncPlan {
     pub(crate) request: BatchedSyncRequest,
-    pub(crate) skip_rebuild_if_link_preview_settled: bool,
+    pub(crate) rebuild_skip: RebuildSkipPolicy,
 }
 
 impl From<BatchedSyncRequest> for BatchedSyncPlan {
     fn from(request: BatchedSyncRequest) -> Self {
         Self {
             request,
-            skip_rebuild_if_link_preview_settled: false,
+            rebuild_skip: RebuildSkipPolicy::Never,
         }
     }
 }
@@ -2536,7 +2546,7 @@ async fn has_complete_conflict_baseline(
 ) -> Result<bool, AppStateSyncFailure> {
     let state = backend.get_version(name.as_str()).await?;
     if replaying_snapshot {
-        return Ok(state.is_some_and(|s| s.bootstrapped));
+        return Ok(state.is_some_and(|s| s.bootstrap.is_complete()));
     }
     if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
@@ -2552,7 +2562,7 @@ async fn has_complete_task_conflict_baseline(
     new_state: &wacore::appstate::hash::HashState,
 ) -> Result<bool, AppStateSyncFailure> {
     if full_sync {
-        return Ok(baseline_established && new_state.bootstrapped);
+        return Ok(baseline_established && new_state.bootstrap.is_complete());
     }
     if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
@@ -4926,8 +4936,8 @@ impl Client {
                             &mut pending,
                             scope,
                             BatchedSyncRequest {
-                                rebuild: false,
-                                wait_for_holder: true,
+                                mode: BatchedSyncMode::Incremental,
+                                holder_wait: SyncHolderWait::WaitForHolder,
                             }
                             .into(),
                             Some(shared.as_ref()),
@@ -5628,7 +5638,7 @@ impl Client {
                         vec![name],
                         scope,
                         BatchedSyncRequest {
-                            rebuild: true,
+                            mode: BatchedSyncMode::Rebuild,
                             ..Default::default()
                         }
                         .into(),
@@ -5661,7 +5671,7 @@ impl Client {
     /// act on the outcome of a failed run use
     /// [`Self::sync_collections_batched_with_outcome`] instead, which keeps
     /// the per-collection buckets the run accumulated before it failed.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.sync_batched", level = "debug", skip_all, fields(count = collections.len(), rebuild = request.rebuild), err(Debug)))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.sync_batched", level = "debug", skip_all, fields(count = collections.len(), rebuild = request.mode.is_rebuild()), err(Debug)))]
     pub(crate) async fn sync_collections_batched_with(
         &self,
         collections: Vec<WAPatchName>,
@@ -5697,7 +5707,7 @@ impl Client {
             Ok(authoritative) => authoritative,
             Err(error) => return (outcome, Some(error)),
         };
-        if authoritative && plan.request.rebuild {
+        if authoritative && plan.request.mode.is_rebuild() {
             return (
                 outcome,
                 Some(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into()),
@@ -5732,7 +5742,7 @@ impl Client {
         // finding the collection already synced afterwards is the fast case.
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
-        let wait = if plan.request.wait_for_holder {
+        let wait = if plan.request.holder_wait == SyncHolderWait::WaitForHolder {
             // Holders were waited out guard-free below, so reserving does
             // not wait again holding earlier guards. A collection taken
             // back in the gap is reported rather than waited on.
@@ -5750,7 +5760,7 @@ impl Client {
         // join names that arrived during the wait; those wait on their
         // own, guard-free, and re-admit. Each join adds a name from a
         // six-name universe, so the loop is bounded.
-        if plan.request.wait_for_holder {
+        if plan.request.holder_wait == SyncHolderWait::WaitForHolder {
             self.wait_for_contended(collections.as_slice(), scope, guard)
                 .await;
         }
@@ -5995,7 +6005,7 @@ impl Client {
     ) -> Result<(), AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
         let authoritative = self.authoritative_app_state()?;
-        let mut rebuild = plan.request.rebuild;
+        let mut rebuild = plan.request.mode.is_rebuild();
         // WA Web's own bound. Its loop reads `(l < y || (i.length > 0 && l < C))`
         // with `y = 5` and `C = 500`, and since the body only runs while there
         // is something left to refetch, that collapses to `l < 500` — the `y`
@@ -6060,7 +6070,7 @@ impl Client {
                 // only its tail owed, and standing the collection down
                 // would replay it again instead of resuming.
                 let rebuild = rebuild
-                    && !(plan.skip_rebuild_if_link_preview_settled
+                    && !(plan.rebuild_skip == RebuildSkipPolicy::IfLinkPreviewSettled
                         && name == WAPatchName::Regular
                         && (self.link_preview_settings_bootstrapped()
                             || self.link_preview_snapshot_pending()));
@@ -6439,7 +6449,10 @@ impl Client {
                     let name = pl.list().name;
                     (
                         name,
-                        Box::pin(proc.process_one_prepared_patch_list(pl, true)),
+                        Box::pin(proc.process_one_prepared_patch_list(
+                            pl,
+                            wacore::appstate::MacValidation::Enabled,
+                        )),
                     )
                 };
                 match processing.await {
@@ -6506,8 +6519,9 @@ impl Client {
                             mutations: mutations.into(),
                             collection: list.name,
                             version: new_state.version,
-                            event_full_sync: full_sync,
-                            log_full_sync: full_sync,
+                            provenance: AppStateDispatchProvenance::uniform(
+                                AppStateSyncOrigin::from_full_sync(full_sync),
+                            ),
                             dispatched: 0,
                             total,
                             head_replayed: false,
@@ -6692,8 +6706,9 @@ impl Client {
                         error,
                         name,
                         _operation.is_some(),
-                        full_sync,
-                        full_sync,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
+                            full_sync,
+                        )),
                     )
                     .await;
                 outcome.fatal.push(name);
@@ -6713,8 +6728,9 @@ impl Client {
                         error,
                         name,
                         _operation.is_some(),
-                        full_sync,
-                        full_sync,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(
+                            full_sync,
+                        )),
                     )
                     .await;
                 if _operation.is_some() {
@@ -7039,7 +7055,7 @@ impl Client {
             let (mutations, new_state, list) = match proc
                 .process_prepared_patch_list_tracking_baseline(
                     prepared,
-                    true,
+                    wacore::appstate::MacValidation::Enabled,
                     Some(&mut baseline_established),
                 )
                 .await
@@ -7055,8 +7071,9 @@ impl Client {
                             error,
                             name,
                             page_operation.is_some(),
-                            full_sync,
-                            full_sync,
+                            AppStateDispatchProvenance::uniform(
+                                AppStateSyncOrigin::from_full_sync(full_sync),
+                            ),
                         )
                         .await;
                     if page_operation.is_some() {
@@ -7093,8 +7110,7 @@ impl Client {
                 mutations,
                 name,
                 new_state.version,
-                full_sync,
-                full_sync,
+                AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(full_sync)),
             ))
             .await;
             if !dispatched {
@@ -7199,7 +7215,7 @@ impl Client {
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
         }
 
-        if full_sync && (!baseline_established || !state.bootstrapped) {
+        if full_sync && (!baseline_established || !state.bootstrap.is_complete()) {
             outcome = SyncOutcome::Deferred;
         }
 
@@ -7576,7 +7592,7 @@ impl Client {
             if !backend
                 .get_version(collection_name)
                 .await?
-                .is_some_and(|s| s.bootstrapped)
+                .is_some_and(|s| s.bootstrap.is_complete())
             {
                 debug!(
                     target: "Client/AppState",
@@ -7591,7 +7607,7 @@ impl Client {
                     || !backend
                         .get_version(collection_name)
                         .await?
-                        .is_some_and(|s| s.bootstrapped)
+                        .is_some_and(|s| s.bootstrap.is_complete())
                 {
                     return Err(AppStateSyncFailureKind::BootstrapIncomplete(
                         collection_name.to_owned(),
@@ -7821,7 +7837,10 @@ impl Client {
             if _operation.is_some() && guard.is_some_and(|guard| guard.ensure_current().is_err()) {
                 return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
             }
-            match proc.process_prepared_patch_list(prepared, true).await {
+            match proc
+                .process_prepared_patch_list(prepared, wacore::appstate::MacValidation::Enabled)
+                .await
+            {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
                 // non-genesis first patch is refused here, with `Retry` set and
@@ -7838,8 +7857,8 @@ impl Client {
                     // processing): like any full replay, per-mutation lines
                     // stay at TRACE (the processor aggregate keeps DEBUG).
                     // That is logging volume only: events keep
-                    // `event_full_sync=false` (the base passed `false`
-                    // here unconditionally), so the split args below must
+                    // `provenance.event` incremental (the base passed `false`
+                    // here unconditionally), so the split provenance below must
                     // not be reunited into one `full_sync`.
                     let snapshot_attempt = if list.name == WAPatchName::Regular {
                         self.chat_assignments().snapshot_attempt().await
@@ -7854,8 +7873,10 @@ impl Client {
                         mutations,
                         list.name,
                         new_state.version,
-                        false,
-                        replaying_snapshot,
+                        AppStateDispatchProvenance {
+                            event: AppStateSyncOrigin::Incremental,
+                            log: AppStateSyncOrigin::from_full_sync(replaying_snapshot),
+                        },
                     ))
                     .await;
                     let mut finish_ok = dispatched;
@@ -7888,8 +7909,10 @@ impl Client {
                             error,
                             collection_name.parse().unwrap_or(WAPatchName::Unknown),
                             _operation.is_some(),
-                            false,
-                            replaying_snapshot,
+                            AppStateDispatchProvenance {
+                                event: AppStateSyncOrigin::Incremental,
+                                log: AppStateSyncOrigin::from_full_sync(replaying_snapshot),
+                            },
                         )
                         .await;
                     if collection_name == WAPatchName::Regular.as_str() {
@@ -8198,8 +8221,7 @@ impl Client {
                     mutations,
                     patch_name,
                     recovery_version,
-                    true,
-                    true,
+                    AppStateDispatchProvenance::uniform(AppStateSyncOrigin::FullSync),
                 ))
                 .await;
                 if patch_name == WAPatchName::Regular {
@@ -8860,7 +8882,7 @@ struct MutationLine {
 #[inline(never)]
 fn log_mutation_dispatched(
     cursor: MutationLine,
-    log_full_sync: bool,
+    log_origin: AppStateSyncOrigin,
     handler: &'static str,
     m: &crate::appstate_sync::Mutation,
     outcome: AppStateDispatchOutcome,
@@ -8873,10 +8895,10 @@ fn log_mutation_dispatched(
     // replays whole collections, so the aggregate stays DEBUG and each
     // mutation drops to TRACE. Every path — including empty-index — routes
     // through here, so the policy holds everywhere by construction.
-    // `log_full_sync` is the *logging* mode only: event provenance travels
+    // `log_origin` is the *logging* mode only: event provenance travels
     // separately (see `dispatch_app_state_mutation_inner`), so a snapshot
     // replayed for log-volume reasons never rewrites what the event claims.
-    if log_full_sync {
+    if log_origin.is_full_sync() {
         if !log_enabled!(target: "Client/AppState", Level::Trace) {
             return;
         }
@@ -8925,17 +8947,18 @@ fn log_mutation_dispatched(
     // the index — never `m.index` verbatim, whose tail can hold chat JIDs,
     // message ids and participant JIDs — and the DEBUG record carries no index
     // at all, so enabling TRACE never duplicates a mutation's line at two
-    // levels and never bypasses the redaction. `log_full_sync` reports the
+    // levels and never bypasses the redaction. `log_origin` reports the
     // logging mode, not event provenance: a snapshot replayed at TRACE is
-    // still `event_full_sync=false` on the event itself.
-    if log_full_sync {
+    // still incremental on the event itself.
+    if log_origin.is_full_sync() {
         // Timestamps route ordering questions.
         let ts = m.action_value.as_ref().and_then(|v| v.timestamp);
         trace!(
             target: "Client/AppState",
             "{line} (ordinal={position}/{total} index={:?} timestamp={ts:?} \
-             log_full_sync={log_full_sync} handler={handler})",
-            redacted_index(m, outcome)
+             log_full_sync={} handler={handler})",
+            redacted_index(m, outcome),
+            log_origin.is_full_sync()
         );
     } else {
         debug!(target: "Client/AppState", "{line}");
@@ -9135,8 +9158,7 @@ pub(crate) struct PendingAppStateDispatch {
     pub(crate) mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
     collection: WAPatchName,
     version: u64,
-    event_full_sync: bool,
-    log_full_sync: bool,
+    provenance: AppStateDispatchProvenance,
     dispatched: usize,
     total: usize,
     /// The head mutation already dispatched once and its drain failed, so
@@ -9225,8 +9247,7 @@ impl Client {
         mutations: Vec<crate::appstate_sync::Mutation>,
         collection: WAPatchName,
         version: u64,
-        event_full_sync: bool,
-        log_full_sync: bool,
+        provenance: AppStateDispatchProvenance,
     ) -> bool {
         let total = mutations.len();
         Box::pin(self.dispatch_pending_collection(PendingAppStateDispatch {
@@ -9234,8 +9255,7 @@ impl Client {
             mutations: mutations.into(),
             collection,
             version,
-            event_full_sync,
-            log_full_sync,
+            provenance,
             dispatched: 0,
             total,
             head_replayed: false,
@@ -9383,16 +9403,7 @@ impl Client {
             batch: Some(batch),
         };
         loop {
-            let (
-                mutation,
-                collection,
-                version,
-                event_full_sync,
-                log_full_sync,
-                position,
-                total,
-                replay,
-            ) = {
+            let (mutation, collection, version, provenance, position, total, replay) = {
                 let batch = guard.batch.as_mut().expect("batch present until complete");
                 let Some(mutation) = batch.mutations.pop_front() else {
                     break;
@@ -9402,8 +9413,7 @@ impl Client {
                     mutation,
                     batch.collection,
                     batch.version,
-                    batch.event_full_sync,
-                    batch.log_full_sync,
+                    batch.provenance,
                     batch.dispatched,
                     batch.total,
                     std::mem::take(&mut batch.head_replayed),
@@ -9420,8 +9430,7 @@ impl Client {
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mutation,
-                event_full_sync,
-                log_full_sync,
+                provenance,
                 Some((collection, version, position, total)),
                 replay,
             )
@@ -9482,8 +9491,7 @@ impl Client {
         error: wacore::appstate_sync::AppStateProcessingError,
         failed_collection: WAPatchName,
         holds_operation: bool,
-        event_full_sync: bool,
-        log_full_sync: bool,
+        provenance: AppStateDispatchProvenance,
     ) -> AppStateSyncFailure {
         if !matches!(
             error.kind(),
@@ -9515,8 +9523,7 @@ impl Client {
             mutations,
             collection,
             state.version,
-            event_full_sync,
-            log_full_sync,
+            provenance,
         ))
         .await;
         // Reconcile only after the owed dispatch completes: reloading
@@ -9549,27 +9556,30 @@ impl Client {
     ///
     /// The normal path: event provenance and logging mode agree. The 409
     /// conflict absorb is the exception — it replays a snapshot at TRACE
-    /// while keeping `event_full_sync=false` — and calls
+    /// while keeping event provenance incremental — and calls
     /// `dispatch_app_state_mutation_inner` directly for that.
     #[cfg(test)]
     pub(crate) async fn dispatch_app_state_mutation(
         &self,
         m: &crate::appstate_sync::Mutation,
-        full_sync: bool,
+        sync_origin: AppStateSyncOrigin,
         ctx: (WAPatchName, u64, usize, usize),
     ) -> AppStateDispatchOutcome {
-        self.dispatch_app_state_mutation_inner(m, full_sync, full_sync, Some(ctx), false)
-            .await
+        self.dispatch_app_state_mutation_inner(
+            m,
+            AppStateDispatchProvenance::uniform(sync_origin),
+            Some(ctx),
+            false,
+        )
+        .await
     }
 
-    /// Split dispatch: `event_full_sync` is public event provenance (lands
-    /// on `*.from_full_sync` in every emitted event) while `log_full_sync`
+    /// Split dispatch: `provenance.event` is public event provenance (lands
+    /// on `*.sync_origin` in every emitted event) while `provenance.log`
     /// only selects the per-mutation log level (DEBUG vs TRACE). They agree
     /// on every path except the 409 conflict absorb, which replays a
     /// snapshot's worth of mutations at TRACE volume without claiming the
-    /// events came from a full sync — the base passed `false` there, and
-    /// this PR is observability-only, so the events must keep saying
-    /// `false` too. Separate names so the two can never be confused again.
+    /// events came from a full sync.
     #[expect(
         clippy::manual_async_fn,
         reason = "the explicit async block keeps the dispatch state machine out of line"
@@ -9578,8 +9588,7 @@ impl Client {
     fn dispatch_app_state_mutation_inner<'a>(
         &'a self,
         m: &'a crate::appstate_sync::Mutation,
-        event_full_sync: bool,
-        log_full_sync: bool,
+        provenance: AppStateDispatchProvenance,
         ctx: Option<(WAPatchName, u64, usize, usize)>,
         replay: bool,
     ) -> impl Future<Output = AppStateDispatchOutcome> + 'a {
@@ -9594,9 +9603,9 @@ impl Client {
             // and the `format!`s inside the logger cost nothing when observability
             // is off — a full-sync snapshot can carry thousands of mutations.
             // Gated on the *logging* mode: a snapshot replayed at TRACE volume
-            // still carries `event_full_sync=false` on the event.
+            // still carries incremental provenance on the event.
             let wants_semantic_log = ctx.is_some()
-                && if log_full_sync {
+                && if provenance.log.is_full_sync() {
                     log::log_enabled!(target: "Client/AppState", log::Level::Trace)
                 } else {
                     log::log_enabled!(target: "Client/AppState", log::Level::Debug)
@@ -9630,7 +9639,7 @@ impl Client {
                     // TRACE" means. Logging mode, not event provenance.
                     log_mutation_dispatched(
                         cursor,
-                        log_full_sync,
+                        provenance.log,
                         handler,
                         m,
                         outcome,
@@ -9662,7 +9671,7 @@ impl Client {
                             position,
                             total,
                         },
-                        log_full_sync,
+                        provenance.log,
                         "none",
                         m,
                         AppStateDispatchOutcome::EmptyIndex,
@@ -9718,7 +9727,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if chat_outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("chat_actions", m, chat_outcome, effect_detail);
@@ -9730,7 +9739,7 @@ impl Client {
             {
                 let outcome = Box::pin(self.chat_assignments().dispatch(
                     m,
-                    event_full_sync,
+                    provenance.event,
                     ctx.map(|(_, version, position, total)| {
                         (
                             version,
@@ -9748,7 +9757,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("labels", m, outcome, effect_detail);
@@ -9805,7 +9814,7 @@ impl Client {
                             }))
                             .maybe_action_timestamp(action_timestamp)
                             .action(Box::new(action))
-                            .from_full_sync(event_full_sync)
+                            .sync_origin(provenance.event)
                             .build(),
                     ));
                     AppStateDispatchOutcome::Event("StatusPrivacyUpdate")
@@ -9822,7 +9831,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
                 |jid| self.is_own_jid(jid),
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
@@ -9836,7 +9845,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("quick_replies", m, outcome, effect_detail);
@@ -9845,7 +9854,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("notes", m, outcome, effect_detail);
@@ -9854,7 +9863,7 @@ impl Client {
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
-                event_full_sync,
+                provenance.event,
             );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("stickers", m, outcome, effect_detail);
@@ -9864,7 +9873,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("favorites", m, outcome, effect_detail);
@@ -9883,7 +9892,7 @@ impl Client {
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
-                    event_full_sync,
+                    provenance.event,
                 );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("app_state_settings", m, outcome, effect_detail);
@@ -10072,7 +10081,7 @@ mod tests {
                 "regular_low",
                 wacore::appstate::hash::HashState {
                     version: 7,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -10710,9 +10719,9 @@ mod tests {
     /// dispatch), not the proto. Missing elements keep the dispatch
     /// defaults (`deleteChat` media defaults true, `clearChat` both false).
     ///
-    /// The split-dispatch contract behind this: `event_full_sync=false` +
-    /// `log_full_sync=true` (the 409 snapshot-absorb combination) must keep
-    /// `ArchiveUpdate.from_full_sync == false` — logging volume never
+    /// The split-dispatch contract behind this: incremental event provenance +
+    /// full-sync logging (the 409 snapshot-absorb combination) must keep
+    /// `ArchiveUpdate.sync_origin` incremental — logging volume never
     /// rewrites event provenance. Covered by
     /// `snapshot_conflict_logging_does_not_change_event_full_sync_provenance`
     /// at the bottom of this module, which drives
@@ -11257,7 +11266,7 @@ mod send_patch_response_tests {
                 collection,
                 wacore::appstate::hash::HashState {
                     version: 7,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
             )
@@ -11520,7 +11529,7 @@ mod send_patch_response_tests {
         let (result, first_iq_carried_a_patch, patch_attempts) =
             send_after_an_empty_sync(Some(wacore::appstate::hash::HashState {
                 version: 1399,
-                bootstrapped: false,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
                 ..Default::default()
             }))
             .await;
@@ -11767,7 +11776,7 @@ mod send_patch_response_tests {
             .await;
         let before = wacore::appstate::hash::HashState {
             version: 9,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         client
@@ -11783,7 +11792,7 @@ mod send_patch_response_tests {
                 .is_err()
         );
         let request = BatchedSyncRequest {
-            rebuild: true,
+            mode: BatchedSyncMode::Rebuild,
             ..Default::default()
         };
         assert!(
@@ -13231,7 +13240,7 @@ mod duplicate_collection_tests {
                 .get_version("regular")
                 .await
                 .unwrap()
-                .is_none_or(|state| !state.bootstrapped)
+                .is_none_or(|state| !state.bootstrap.is_complete())
         );
     }
 }
@@ -24559,7 +24568,7 @@ mod sync_outcome_tests {
         );
         let state1 = wacore::appstate::hash::HashState {
             version: 1,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let prepared = api
@@ -24579,8 +24588,10 @@ mod sync_outcome_tests {
             )
             .await;
         drop(lease);
-        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
-        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        api.dispatch(&agent_a, AppStateSyncOrigin::Incremental, Some((1, 1, 2)))
+            .await;
+        api.dispatch(&chat_a, AppStateSyncOrigin::Incremental, Some((1, 2, 2)))
+            .await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
                 .await
@@ -24661,7 +24672,7 @@ mod sync_outcome_tests {
         // a durable baseline to reload and drift-check against.
         let seed_state = wacore::appstate::hash::HashState {
             version: 0,
-            bootstrapped: false,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
             ..Default::default()
         };
         let seed_mutations = vec![
@@ -24692,7 +24703,8 @@ mod sync_outcome_tests {
                 .unwrap();
         }
         for seed_mutation in &seed_mutations {
-            api.dispatch(seed_mutation, false, None).await;
+            api.dispatch(seed_mutation, AppStateSyncOrigin::Incremental, None)
+                .await;
         }
         let recorder = Arc::new(AssignmentRecorder::default());
         client
@@ -24792,7 +24804,7 @@ mod sync_outcome_tests {
         let state1 = HashState {
             version: 1,
             hash: [7; 128],
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         let agent_a = assignment_mutation(
@@ -24818,11 +24830,13 @@ mod sync_outcome_tests {
             )
             .await
             .unwrap();
-        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
-        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        api.dispatch(&agent_a, AppStateSyncOrigin::Incremental, Some((1, 1, 2)))
+            .await;
+        api.dispatch(&chat_a, AppStateSyncOrigin::Incremental, Some((1, 2, 2)))
+            .await;
         let state2 = HashState {
             version: 2,
-            bootstrapped: true,
+            bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
         backend
@@ -24857,7 +24871,8 @@ mod sync_outcome_tests {
             .await
             .unwrap();
         api.publish_replacement(prepared.attempt).await;
-        api.dispatch(&agent_b, true, Some((2, 1, 1))).await;
+        api.dispatch(&agent_b, AppStateSyncOrigin::FullSync, Some((2, 1, 1)))
+            .await;
     }
 
     #[tokio::test]
@@ -25011,7 +25026,7 @@ mod sync_outcome_tests {
             Some(HashState {
                 version: 42,
                 hash: [7; 128],
-                bootstrapped: true,
+                bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             }),
         ] {
@@ -25046,7 +25061,7 @@ mod sync_outcome_tests {
             } else {
                 let state = backend.get_version(name.as_str()).await.unwrap().unwrap();
                 assert_eq!(state.version, 0);
-                assert!(state.bootstrapped);
+                assert!(state.bootstrap.is_complete());
                 SyncOutcome::Completed
             };
             assert_eq!(result.unwrap(), expected);
@@ -25983,7 +25998,11 @@ mod critical_bootstrap_tests {
             let mutation = pn_for_lid_mutation(lid, pn);
             assert_eq!(
                 client
-                    .dispatch_app_state_mutation(&mutation, false, (WAPatchName::Regular, 8, 1, 1))
+                    .dispatch_app_state_mutation(
+                        &mutation,
+                        AppStateSyncOrigin::Incremental,
+                        (WAPatchName::Regular, 8, 1, 1)
+                    )
                     .await,
                 AppStateDispatchOutcome::Malformed("LidPnMappingStored")
             );
@@ -25994,7 +26013,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &missing_action,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::Regular, 8, 1, 1)
                 )
                 .await,
@@ -26005,7 +26024,11 @@ mod critical_bootstrap_tests {
         mutation.operation = wa::syncd_mutation::SyncdOperation::Remove;
         assert_eq!(
             client
-                .dispatch_app_state_mutation(&mutation, false, (WAPatchName::Regular, 8, 1, 1))
+                .dispatch_app_state_mutation(
+                    &mutation,
+                    AppStateSyncOrigin::Incremental,
+                    (WAPatchName::Regular, 8, 1, 1)
+                )
                 .await,
             AppStateDispatchOutcome::Unclaimed
         );
@@ -26101,7 +26124,7 @@ mod critical_bootstrap_tests {
                 client
                     .dispatch_app_state_mutation(
                         &mutation,
-                        full_sync,
+                        AppStateSyncOrigin::from_full_sync(full_sync),
                         (WAPatchName::Regular, 8, 1, 1)
                     )
                     .await,
@@ -26365,7 +26388,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &active_mut,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 1, 1, 1)
                 )
                 .await,
@@ -26602,9 +26625,17 @@ mod critical_bootstrap_tests {
                 action_value: Some(value),
             };
             // Recovery may log a snapshot at TRACE without claiming full-sync
-            // event provenance. The label handler must use event_full_sync.
+            // event provenance. The label handler must use provenance.event.
             let outcome = client
-                .dispatch_app_state_mutation_inner(&mutation, false, true, None, false)
+                .dispatch_app_state_mutation_inner(
+                    &mutation,
+                    AppStateDispatchProvenance {
+                        event: AppStateSyncOrigin::Incremental,
+                        log: AppStateSyncOrigin::FullSync,
+                    },
+                    None,
+                    false,
+                )
                 .await;
             assert_eq!(
                 outcome,
@@ -26667,7 +26698,12 @@ mod critical_bootstrap_tests {
             .collect();
         assert!(
             client
-                .dispatch_collection_mutations(mutations, WAPatchName::RegularLow, 7, false, false)
+                .dispatch_collection_mutations(
+                    mutations,
+                    WAPatchName::RegularLow,
+                    7,
+                    AppStateDispatchProvenance::default(),
+                )
                 .await,
             "every mutation event accepted"
         );
@@ -26710,8 +26746,7 @@ mod critical_bootstrap_tests {
                         (0..3).map(mutation).collect(),
                         WAPatchName::RegularLow,
                         7,
-                        false,
-                        false,
+                        AppStateDispatchProvenance::uniform(AppStateSyncOrigin::Incremental),
                     )
                     .await
             })
@@ -26748,7 +26783,12 @@ mod critical_bootstrap_tests {
         });
         assert!(
             client
-                .dispatch_collection_mutations(Vec::new(), WAPatchName::RegularLow, 8, false, false)
+                .dispatch_collection_mutations(
+                    Vec::new(),
+                    WAPatchName::RegularLow,
+                    8,
+                    AppStateDispatchProvenance::default(),
+                )
                 .await,
             "replay completes the retained tail"
         );
@@ -26812,8 +26852,7 @@ mod critical_bootstrap_tests {
                     mutations: vec![mutation(2)].into(),
                     collection: WAPatchName::RegularLow,
                     version: 7,
-                    event_full_sync: false,
-                    log_full_sync: false,
+                    provenance: AppStateDispatchProvenance::default(),
                     dispatched: 0,
                     total: 1,
                     head_replayed: false,
@@ -26837,8 +26876,7 @@ mod critical_bootstrap_tests {
                     vec![mutation(1)],
                     WAPatchName::Regular,
                     7,
-                    false,
-                    false,
+                    AppStateDispatchProvenance::default(),
                 )
                 .await,
             "the accepted Regular page is not failed by the retained RegularLow batch"
@@ -26895,7 +26933,11 @@ mod critical_bootstrap_tests {
             }),
         };
         let outcome = client
-            .dispatch_app_state_mutation(&mutation, true, (WAPatchName::RegularLow, 7, 1, 1))
+            .dispatch_app_state_mutation(
+                &mutation,
+                AppStateSyncOrigin::FullSync,
+                (WAPatchName::RegularLow, 7, 1, 1),
+            )
             .await;
         assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
         let events = recorder.0.lock().expect("recorder mutex");
@@ -26903,7 +26945,7 @@ mod critical_bootstrap_tests {
         match &*events[0] {
             Event::NoteEditUpdate(update) => {
                 assert_eq!(update.id, "1700000000000");
-                assert!(update.from_full_sync);
+                assert!(update.sync_origin.is_full_sync());
                 assert_eq!(
                     update.action.unstructured_content.as_deref(),
                     Some("note body")
@@ -26974,7 +27016,11 @@ mod critical_bootstrap_tests {
             .await
             .unwrap();
         let outcome = client
-            .dispatch_app_state_mutation(&mutation, true, (WAPatchName::RegularHigh, 7, 1, 1))
+            .dispatch_app_state_mutation(
+                &mutation,
+                AppStateSyncOrigin::FullSync,
+                (WAPatchName::RegularHigh, 7, 1, 1),
+            )
             .await;
         assert_eq!(
             outcome,
@@ -26997,7 +27043,7 @@ mod critical_bootstrap_tests {
             match &*events[0] {
                 Event::StatusPrivacyUpdate(update) => {
                     assert_eq!(update.action.as_ref(), &action);
-                    assert!(update.from_full_sync);
+                    assert!(update.sync_origin.is_full_sync());
                 }
                 other => panic!("expected StatusPrivacyUpdate, got {other:?}"),
             }
@@ -27015,7 +27061,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &unknown_mode,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 8, 1, 1)
                 )
                 .await,
@@ -27049,7 +27095,7 @@ mod critical_bootstrap_tests {
             client
                 .dispatch_app_state_mutation(
                     &missing_mode,
-                    false,
+                    AppStateSyncOrigin::Incremental,
                     (WAPatchName::RegularHigh, 9, 1, 1)
                 )
                 .await,
@@ -27061,10 +27107,10 @@ mod critical_bootstrap_tests {
 
     /// A 409 conflict absorb replays a snapshot's worth of mutations at TRACE
     /// volume — but the events it emits are conflict resolutions, not a full
-    /// sync. The base passed `event_full_sync=false` here unconditionally,
+    /// sync. The base passed incremental event provenance here unconditionally,
     /// and this PR is observability-only, so the split dispatch must keep
-    /// `ArchiveUpdate.from_full_sync == false` while `log_full_sync=true`.
-    /// Guards the `event_full_sync`/`log_full_sync` split in
+    /// `ArchiveUpdate.sync_origin` incremental while logging is full-sync.
+    /// Guards the event/log provenance split in
     /// `dispatch_app_state_mutation_inner` against reunification.
     #[tokio::test]
     async fn snapshot_conflict_logging_does_not_change_event_full_sync_provenance() {
@@ -27108,8 +27154,12 @@ mod critical_bootstrap_tests {
         let outcome = client
             .dispatch_app_state_mutation_inner(
                 &m,
-                false, // event provenance: a conflict absorb is not a full sync
-                true,  // logging mode: snapshot replays stay at TRACE
+                // Event provenance: a conflict absorb is not a full sync;
+                // logging mode: snapshot replays stay at TRACE.
+                AppStateDispatchProvenance {
+                    event: AppStateSyncOrigin::Incremental,
+                    log: AppStateSyncOrigin::FullSync,
+                },
                 Some((WAPatchName::RegularLow, 42, 1, 1)),
                 false,
             )
@@ -27119,8 +27169,8 @@ mod critical_bootstrap_tests {
         assert_eq!(events.len(), 1, "one archive mutation emits one event");
         match &*events[0] {
             Event::ArchiveUpdate(update) => assert!(
-                !update.from_full_sync,
-                "conflict-absorb replay must not claim from_full_sync"
+                !update.sync_origin.is_full_sync(),
+                "conflict-absorb replay must not claim full-sync provenance"
             ),
             other => panic!("expected ArchiveUpdate, got {other:?}"),
         }

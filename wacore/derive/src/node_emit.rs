@@ -73,7 +73,7 @@ fn child_group_setter(child_name: &str, group: &[&ChildFieldInfo]) -> proc_macro
         let setter = standalone_child_setter(info);
         return match &info.requires {
             Some(requires) => quote! {
-                if self.#requires {
+                if ::wacore::protocol::derive_support::ChildGate::is_open(&self.#requires) {
                     #setter
                 }
             },
@@ -86,13 +86,42 @@ fn child_group_setter(child_name: &str, group: &[&ChildFieldInfo]) -> proc_macro
     // child exists exactly when some contribution is present.
     let child_builder = format_ident!("child_builder");
     let mut contributions = Vec::new();
+    let mut pre_statements = Vec::new();
     let mut present_checks = Vec::new();
     let mut gate = None;
     let mut always_children = false;
     for info in group {
         let field_ident = &info.field_ident;
         match &info.kind {
-            ChildKind::Presence => gate = Some(quote! { self.#field_ident }),
+            ChildKind::Presence => {
+                if gate.is_some() {
+                    return quote! {
+                        compile_error!("only one presence field may gate a child group");
+                    };
+                }
+                gate = Some(quote! { self.#field_ident })
+            }
+            ChildKind::PresencePair { pair } => {
+                if gate.is_some() {
+                    return quote! {
+                        compile_error!("only one presence field may gate a child group");
+                    };
+                }
+                gate = Some(quote! {
+                    ::wacore::protocol::derive_support::PresencePair::allows_second(
+                        &self.#field_ident,
+                    )
+                });
+                pre_statements.push(quote! {
+                    if ::wacore::protocol::derive_support::PresencePair::allows_first(
+                        &self.#field_ident,
+                    ) {
+                        children.push(
+                            ::wacore_binary::builder::NodeBuilder::new(#pair).build(),
+                        );
+                    }
+                });
+            }
             ChildKind::Attr(attr_info) => {
                 if let Some(equals) = &attr_info.equals {
                     let attr_name = &attr_info.attr_name;
@@ -157,6 +186,7 @@ fn child_group_setter(child_name: &str, group: &[&ChildFieldInfo]) -> proc_macro
         }
     };
     quote! {
+        #(#pre_statements)*
         if #gate {
             let mut child_builder = ::wacore_binary::builder::NodeBuilder::new(#child_name);
             let mut nested_children: ::std::vec::Vec<::wacore_binary::node::Node> =
@@ -209,6 +239,18 @@ fn standalone_child_setter(info: &ChildFieldInfo) -> proc_macro2::TokenStream {
         },
         ChildKind::Presence => quote! {
             if self.#field_ident {
+                children.push(::wacore_binary::builder::NodeBuilder::new(#child_name).build());
+            }
+        },
+        ChildKind::PresencePair { pair } => quote! {
+            if ::wacore::protocol::derive_support::PresencePair::allows_first(
+                &self.#field_ident,
+            ) {
+                children.push(::wacore_binary::builder::NodeBuilder::new(#pair).build());
+            }
+            if ::wacore::protocol::derive_support::PresencePair::allows_second(
+                &self.#field_ident,
+            ) {
                 children.push(::wacore_binary::builder::NodeBuilder::new(#child_name).build());
             }
         },
@@ -335,7 +377,9 @@ pub(crate) fn default_impl(
                         return quote! {};
                     }
                 }
-                ChildKind::With { .. } => quote! { ::core::default::Default::default() },
+                ChildKind::With { .. } | ChildKind::PresencePair { .. } => {
+                    quote! { ::core::default::Default::default() }
+                }
                 ChildKind::RequiredSingle(_) => return quote! {},
             },
             FieldInfo::Content(_) => quote! { None },
