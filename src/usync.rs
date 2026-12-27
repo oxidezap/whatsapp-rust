@@ -14434,7 +14434,9 @@ mod tests {
                                 .load_identity(user.to_protocol_address().as_str())
                                 .await
                                 .unwrap(),
-                            Some(*account.public_key.public_key_bytes())
+                            Some(IdentityKeyBytes::from_bytes(
+                                *account.public_key.public_key_bytes()
+                            ))
                         );
                     } else {
                         assert!(changes.is_empty());
@@ -14516,11 +14518,7 @@ mod tests {
                 .into_owned();
             let wire = adv_wire_response_with_hosting(
                 &user,
-                response.device_lists[0]
-                    .key_index_bytes
-                    .clone()
-                    .unwrap()
-                    .into_vec(),
+                response.device_lists[0].key_index_bytes.clone().unwrap(),
                 99,
                 true,
             );
@@ -14551,11 +14549,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 stored,
-                Some(
+                Some(IdentityKeyBytes::from_bytes(
                     *crate::test_utils::adv_test_account()
                         .public_key
                         .public_key_bytes()
-                )
+                ))
             );
             client.signal_shutdown_sync();
         }
@@ -14831,8 +14829,8 @@ mod tests {
                         UsyncDevice::new(99, Some(1)).with_hosting(true),
                     ],
                     phash: None,
-                    key_index_bytes: Some(waproto::codec::adv_signed_key_index_list_to_vec(
-                        &signed,
+                    key_index_bytes: Some(crate::SignedKeyIndexBytes::from_vec(
+                        waproto::codec::adv_signed_key_index_list_to_vec(&signed),
                     )),
                 },
                 UserDeviceList {
@@ -15041,7 +15039,7 @@ mod tests {
                             &users[0]
                         },
                         if frame == 0 {
-                            vec![0xff]
+                            crate::SignedKeyIndexBytes::from_vec(vec![0xff])
                         } else {
                             signed_key_index_bytes(vec![1], 1)
                         },
@@ -16689,7 +16687,7 @@ mod tests {
                 user: user.clone(),
                 devices: vec![UsyncDevice::new(7, Some(3))],
                 phash: Some("2:incomplete".into()),
-                key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10).into_vec()),
+                key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10)),
             }],
             lid_mappings: Vec::new(),
         };
@@ -16740,7 +16738,7 @@ mod tests {
                     // first user schedules a valid identity replacement.
                     devices: vec![UsyncDevice::new(0, None)],
                     phash: Some("1:changed".into()),
-                    key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10).into_vec()),
+                    key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10)),
                 },
                 UserDeviceList {
                     user: invalid,
@@ -16748,7 +16746,7 @@ mod tests {
                     // only after key-index projection.
                     devices: vec![UsyncDevice::new(7, Some(3))],
                     phash: Some("1:invalid".into()),
-                    key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10).into_vec()),
+                    key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10)),
                 },
             ],
             lid_mappings: Vec::new(),
@@ -16795,7 +16793,7 @@ mod tests {
                 user: user.clone(),
                 devices: vec![UsyncDevice::new(7, Some(3))],
                 phash: Some("1:changed".into()),
-                key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10).into_vec()),
+                key_index_bytes: Some(signed_key_index_bytes(Vec::new(), 10)),
             }],
             lid_mappings: Vec::new(),
         };

@@ -119,12 +119,12 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
         let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         answer(&client, &id, &primary, &account, true).await;
         assert_eq!(
-            leader.await.unwrap().unwrap(),
-            *account.public_key.public_key_bytes()
+            leader.await.unwrap().unwrap().as_bytes(),
+            account.public_key.public_key_bytes()
         );
         assert_eq!(
-            joined.await.unwrap().unwrap(),
-            *account.public_key.public_key_bytes()
+            joined.await.unwrap().unwrap().as_bytes(),
+            account.public_key.public_key_bytes()
         );
         assert_eq!(transport.sent_count(), 1);
         let backend = client.persistence_manager.backend();
@@ -133,7 +133,9 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
         assert!(
             backend
@@ -255,7 +257,9 @@ async fn cold_hosted_prekey_fetch_authenticates_and_persists_only_the_ordinary_a
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
         assert!(
             backend
@@ -1039,7 +1043,12 @@ async fn adv_bootstrap_rechecks_current_trust_and_connection_before_publication(
                 result.unwrap(),
                 IdentityKeyBytes::from_bytes(*current.public_key.public_key_bytes())
             );
-            assert_eq!(persisted, Some(*current.public_key.public_key_bytes()));
+            assert_eq!(
+                persisted,
+                Some(IdentityKeyBytes::from_bytes(
+                    *current.public_key.public_key_bytes()
+                ))
+            );
         }
         assert!(client.adv_bootstrap().flights.lock().unwrap().is_empty());
         client.signal_shutdown_sync();
@@ -1093,7 +1102,9 @@ async fn adv_bootstrap_owned_writer_keeps_primary_fence_after_caller_cancellatio
                 .load_identity(address.as_str())
                 .await
                 .unwrap(),
-            Some(*account.public_key.public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *account.public_key.public_key_bytes()
+            ))
         );
         client.signal_shutdown_sync();
     }
@@ -2433,8 +2444,8 @@ async fn batched_identity_misses_fall_through_to_the_single_lookup() {
         )
         .await;
         assert_eq!(
-            leader.await.unwrap().unwrap(),
-            *account.public_key.public_key_bytes()
+            leader.await.unwrap().unwrap().as_bytes(),
+            account.public_key.public_key_bytes()
         );
     }
     client.signal_shutdown_sync();
@@ -2671,7 +2682,10 @@ async fn scope_binding_loss_does_not_consume_parked_identity_key() {
         parked_epoch,
         generation,
         client.runtime.monotonic_time(),
-        [(lid.clone(), [4u8; 32]), (lid_direct.clone(), [5u8; 32])],
+        [
+            (lid.clone(), IdentityKeyBytes::from_bytes([4; 32])),
+            (lid_direct.clone(), IdentityKeyBytes::from_bytes([5; 32])),
+        ],
     );
     assert!(scope.is_live(&client), "scope starts live");
 
@@ -2777,8 +2791,8 @@ async fn parked_key_is_discarded_when_the_account_identity_changed() {
     )
     .await;
     assert_eq!(
-        leader.await.unwrap().unwrap(),
-        *accounts[0].public_key.public_key_bytes()
+        leader.await.unwrap().unwrap().as_bytes(),
+        accounts[0].public_key.public_key_bytes()
     );
 
     // The untouched member still consumes its parked key with no IQ.
@@ -2786,7 +2800,7 @@ async fn parked_key_is_discarded_when_the_account_identity_changed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(key, *accounts[1].public_key.public_key_bytes());
+    assert_eq!(key.as_bytes(), accounts[1].public_key.public_key_bytes());
     assert_eq!(transport.sent_count(), 3);
     client.signal_shutdown_sync();
 }
@@ -2962,8 +2976,8 @@ async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
     )
     .await;
     assert_eq!(
-        leader.await.unwrap().unwrap(),
-        *accounts[0].public_key.public_key_bytes()
+        leader.await.unwrap().unwrap().as_bytes(),
+        accounts[0].public_key.public_key_bytes()
     );
     client.signal_shutdown_sync();
 }

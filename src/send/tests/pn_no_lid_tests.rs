@@ -3050,9 +3050,7 @@ async fn scoped_first_learn_token_survives_same_account_reconnect() {
     );
     assert_eq!(
         message_tctoken_content(&transport, "LID_TOK_FRESH").await,
-        Some(wacore::types::byte_roles::TcToken::from_vec(
-            b"old-token".to_vec()
-        )),
+        Some(b"old-token".to_vec()),
         "fresh send attaches the repaired LID tc token"
     );
     // The copied sender timestamp is in the current bucket, so the fresh

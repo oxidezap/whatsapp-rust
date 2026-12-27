@@ -2426,7 +2426,7 @@ fn secret_history_message(chat: &str, msg_id: &str, secret: &[u8; 32]) -> wa::Hi
             proto_value.conversation = Some("historical".to_string());
             proto_value
         });
-        proto_value.message_secret = Some(secret);
+        proto_value.message_secret = Some(secret.to_vec());
         proto_value.message_timestamp = Some(wacore::time::now_secs() as u64 - 60);
         proto_value
     });
@@ -2450,8 +2450,11 @@ async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
     let backend = client.persistence_manager.backend();
     let chat = "15550000002@s.whatsapp.net";
     let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
-    let notification =
-        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let notification = on_demand_payload_notification(vec![secret_conversation(
+        chat,
+        "SECRET_MSG",
+        secret.as_bytes(),
+    )]);
     let dup_info = info("ONDEMAND_SECRET_FAIL");
 
     assert!(receive(&client, &dup_info, notification.clone()).await);
@@ -2519,7 +2522,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
     let chat_a = "15550000011@s.whatsapp.net";
     let chat_b = "15550000012@s.whatsapp.net";
     let secret = crate::MessageSecret::from_bytes([0x55u8; 32]);
-    let mut conversation_a = secret_conversation(chat_a, "SECRET_A", &secret);
+    let mut conversation_a = secret_conversation(chat_a, "SECRET_A", secret.as_bytes());
     conversation_a.tc_token = Some(vec![0xa1, 0xa2]);
     conversation_a.tc_token_timestamp = Some(1000);
     let mut conversation_b = secret_conversation(chat_b, "HIST_B", &[0x66u8; 32]);
@@ -2616,8 +2619,11 @@ async fn on_demand_replay_keeps_best_effort_secret_write_result() {
     let backend = client.persistence_manager.backend();
     let chat = "15550000002@s.whatsapp.net";
     let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
-    let notification =
-        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let notification = on_demand_payload_notification(vec![secret_conversation(
+        chat,
+        "SECRET_MSG",
+        secret.as_bytes(),
+    )]);
     let dup_info = info("ONDEMAND_REPLAY_BEST_EFFORT");
     assert!(receive(&client, &dup_info, notification.clone()).await);
     history_idle(&client).await;

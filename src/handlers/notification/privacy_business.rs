@@ -237,7 +237,8 @@ mod tests {
         let token =
             wacore::types::byte_roles::TcToken::from_vec(b"synthetic-legacy-token".to_vec());
         let timestamp = client.runtime.wall_time_secs();
-        let notification = privacy_token_notification(&phone.to_string(), timestamp, token.clone());
+        let notification =
+            privacy_token_notification(&phone.to_string(), timestamp, token.clone().into_vec());
         let handler = {
             let client = client.clone();
             tokio::spawn(async move {
@@ -473,7 +474,7 @@ mod tests {
                     .children([NodeBuilder::new("token")
                         .attr("type", "trusted_contact")
                         .attr("t", client.runtime.wall_time_secs().to_string())
-                        .bytes(token.clone())
+                        .bytes(token.clone().into_vec())
                         .build()])
                     .build()])
                 .build();

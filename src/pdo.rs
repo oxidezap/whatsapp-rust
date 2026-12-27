@@ -5957,7 +5957,9 @@ mod tests {
             assert!(!state.mac_trust.is_mismatch_fatal());
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
-                Some(vec![0x5A; 32]),
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x5A; 32]
+                )),
                 "the record's MAC is stored"
             );
             assert_eq!(
@@ -6023,7 +6025,9 @@ mod tests {
             assert_eq!(state.hash, [0x11; 128], "and so does its ltHash");
             assert_eq!(
                 regular_low_mac(&client, OLD_INDEX_MAC).await,
-                Some(vec![0x22; 32]),
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x22; 32]
+                )),
                 "and its MACs"
             );
             assert_eq!(
@@ -6058,7 +6062,9 @@ mod tests {
             );
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
-                Some(vec![0x5A; 32])
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x5A; 32]
+                ))
             );
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("2@s.whatsapp.net")).await,
@@ -6087,7 +6093,9 @@ mod tests {
             assert_eq!(state.hash, [0x7C; 128]);
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("3@s.whatsapp.net")).await,
-                Some(vec![0x7C; 32])
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x7C; 32]
+                ))
             );
             assert_eq!(queued_unrequested_recoveries(&client), (Vec::new(), 0));
 
@@ -8321,9 +8329,7 @@ mod inflate_gzip_tests {
     fn gzip_limit_accepts_the_boundary_and_rejects_one_byte_more() {
         assert_eq!(
             super::inflate_gzip_bounded(&gzip(b"12345678"), 8),
-            Some(wacore::types::byte_roles::TcToken::from_vec(
-                b"12345678".to_vec()
-            ))
+            Some(b"12345678".to_vec())
         );
         assert_eq!(super::inflate_gzip_bounded(&gzip(b"123456789"), 8), None);
     }

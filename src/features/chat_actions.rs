@@ -1446,7 +1446,7 @@ where
                 operation,
                 mutation.record.as_option().expect("mutation has a record"),
                 &keys,
-                &key_id,
+                key_id.as_slice(),
                 wacore::appstate::MacValidation::Enabled,
             )
             .expect("the record we just wrote should decode and verify");

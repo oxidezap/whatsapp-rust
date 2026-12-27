@@ -1954,7 +1954,7 @@ mod tests {
             Result<crate::client::BatchedSyncOutcome, crate::client::AppStateSyncFailure>,
         >,
         holder_id: String,
-        key_id: Vec<u8>,
+        key_id: crate::AppStateKeyId,
         keys: wacore::appstate::keys::ExpandedAppStateKeys,
     }
 
@@ -2106,7 +2106,7 @@ mod tests {
         use crate::client::batch_result;
 
         let response = if answer_at_announced {
-            patch_answer_at_v2(&held.holder_id, &held.key_id, &held.keys)
+            patch_answer_at_v2(&held.holder_id, held.key_id.as_slice(), &held.keys)
         } else {
             batch_result(&held.holder_id, &[("regular", None)])
         };

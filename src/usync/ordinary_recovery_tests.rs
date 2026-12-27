@@ -2788,7 +2788,7 @@ fn hosted_epoch_response(user: &Jid) -> DeviceListResponse {
     let bytes = crate::SignedKeyIndexBytes::from_vec(
         waproto::codec::adv_signed_key_index_list_to_vec(&signed),
     );
-    assert!(wacore::adv::verify_hosted_key_index_list(&bytes).is_some());
+    assert!(wacore::adv::verify_hosted_key_index_list(bytes.as_slice()).is_some());
     list.key_index_bytes = Some(bytes);
     response
 }
@@ -4245,7 +4245,7 @@ async fn adv_review_round7_hosted_publication_cannot_deadlock_an_async_device_mo
             waproto::codec::adv_signed_key_index_list_to_vec(&signed),
         );
         assert_eq!(
-            wacore::adv::verify_hosted_key_index_list(&signed).map(|(_, key)| key),
+            wacore::adv::verify_hosted_key_index_list(signed.as_slice()).map(|(_, key)| key),
             Some(next)
         );
         let response = tests::adv_wire_response_with_hosting(&user, signed, 2, true);
@@ -5084,11 +5084,11 @@ async fn ordinary_recovery_rejects_an_alias_restored_after_its_lock_snapshot() {
     assert!(has_session(&client, &lid.to_protocol_address()).await);
     assert_eq!(
         client.cached_adv_account_identity(&lid).await.unwrap(),
-        Some(
+        Some(IdentityKeyBytes::from_bytes(
             *crate::test_utils::adv_test_account()
                 .public_key
                 .public_key_bytes()
-        )
+        ))
     );
     assert_eq!(
         client.device_list_identity_alias(&phone).await,
@@ -5451,11 +5451,11 @@ async fn group_recovery_budget_counts_requests_across_repeated_batches() {
     for user in &users {
         assert_eq!(
             client.cached_adv_account_identity(user).await.unwrap(),
-            Some(
+            Some(IdentityKeyBytes::from_bytes(
                 *crate::test_utils::adv_test_account()
                     .public_key
                     .public_key_bytes()
-            )
+            ))
         );
     }
     client.signal_shutdown_sync();
@@ -9424,7 +9424,7 @@ async fn adv_review_wire_hosted_subjects_cannot_bypass_the_account_epoch_graph()
                                 .children([
                                     NodeBuilder::new("key-index-list")
                                         .attr("ts", "1000")
-                                        .bytes(signed_list(hosted_account, true))
+                                        .bytes(signed_list(hosted_account, true).into_vec())
                                         .build(),
                                     NodeBuilder::new("device-list")
                                         .children([

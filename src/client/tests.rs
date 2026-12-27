@@ -7821,7 +7821,9 @@ mod ensure_sessions_concurrency {
             raw.load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*keys.identity.public_key().public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *keys.identity.public_key().public_key_bytes()
+            ))
         );
         assert_eq!(transport.sent().len(), 1);
         client.signal_shutdown_sync();
@@ -8012,7 +8014,9 @@ mod ensure_sessions_concurrency {
                 .load_identity(primary.to_protocol_address().as_str())
                 .await
                 .unwrap(),
-            Some(*keys.identity.public_key().public_key_bytes())
+            Some(crate::IdentityKeyBytes::from_bytes(
+                *keys.identity.public_key().public_key_bytes()
+            ))
         );
         let next = primary.with_device(3);
         let running = client.clone();

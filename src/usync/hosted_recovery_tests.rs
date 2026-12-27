@@ -98,7 +98,10 @@ async fn group_refresh_preserves_members_when_orphan_recovery_fails() {
         if corrupt_row {
             fixture
                 .raw
-                .put_identity("12025550182:65536@c.us.0", [4; 32])
+                .put_identity(
+                    "12025550182:65536@c.us.0",
+                    IdentityKeyBytes::from_bytes([4; 32]),
+                )
                 .await
                 .unwrap();
         } else {
@@ -176,14 +179,23 @@ async fn orphan_discovery_covers_all_sources_without_crossing_users() {
             let tracked = format!("{user}:9@s.whatsapp.net");
             backend.put_session(&session_only, &[1]).await.unwrap();
             backend.put_session(&session, &[1]).await.unwrap();
-            backend.put_identity(&session, [2; 32]).await.unwrap();
-            backend.put_identity(&identity, [3; 32]).await.unwrap();
+            backend
+                .put_identity(&session, IdentityKeyBytes::from_bytes([2; 32]))
+                .await
+                .unwrap();
+            backend
+                .put_identity(&identity, IdentityKeyBytes::from_bytes([3; 32]))
+                .await
+                .unwrap();
             backend
                 .set_sender_key_status(GROUP, &[(tracked.as_str(), true)])
                 .await
                 .unwrap();
             backend
-                .put_identity(&format!("{user}0:8@lid.0"), [4; 32])
+                .put_identity(
+                    &format!("{user}0:8@lid.0"),
+                    IdentityKeyBytes::from_bytes([4; 32]),
+                )
                 .await
                 .unwrap();
             let mut actual = backend.get_signal_addresses_for_user(user).await.unwrap();
@@ -511,7 +523,7 @@ async fn primary_hosting_change_preserves_signal_state_and_clears_only_its_warm_
     fixture
         .client
         .signal_cache
-        .put_identity(&fixture.user.to_protocol_address(), &Rotation::new_key())
+        .put_identity(&fixture.user.to_protocol_address(), Rotation::new_key())
         .await;
     fixture
         .client

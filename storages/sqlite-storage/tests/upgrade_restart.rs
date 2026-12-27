@@ -260,7 +260,11 @@ async fn verify(db: &SqliteDatabase, seeds: &[Seed]) {
                 .public_key_bytes()
         );
         assert_eq!(state.get_sender_chain_key().unwrap().index(), 4);
-        let key = store.get_sync_key(&[1]).await.unwrap().unwrap();
+        let key = store
+            .get_sync_key(&wacore::types::byte_roles::AppStateKeyId::from_vec(vec![1]))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             key.key_data,
             wacore::types::byte_roles::AppStateKeyData::from_vec(vec![0x11; 32])

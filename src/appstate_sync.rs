@@ -472,7 +472,7 @@ pub(crate) mod tests {
         index_mac: &[u8],
         plaintext: &[u8],
         keys: &ExpandedAppStateKeys,
-        key_id_bytes: &[u8],
+        key_id_bytes: &crate::AppStateKeyId,
     ) -> wa::SyncdMutation {
         let iv = vec![0u8; 16];
 
@@ -486,8 +486,12 @@ pub(crate) mod tests {
         .expect("AES-CBC encryption should succeed with valid inputs");
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac =
-            generate_content_mac(op, &value_with_iv, key_id_bytes, keys.value_mac.as_bytes());
+        let value_mac = generate_content_mac(
+            op,
+            &value_with_iv,
+            key_id_bytes.as_slice(),
+            keys.value_mac.as_bytes(),
+        );
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -508,7 +512,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes.to_vec());
+                    proto.id = Some(key_id_bytes.as_slice().to_vec());
                     proto
                 });
                 proto
@@ -608,7 +612,7 @@ pub(crate) mod tests {
                         proto.records = vec![mutation.record.expect("status record")];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id);
+                            proto.id = Some(key_id.into_vec());
                             proto
                         });
                         proto
@@ -632,7 +636,7 @@ pub(crate) mod tests {
                     });
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
+                        proto.id = Some(key_id.into_vec());
                         proto
                     });
                     proto
@@ -719,7 +723,7 @@ pub(crate) mod tests {
                         proto.records = vec![mutation.record.expect("status record")];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id);
+                            proto.id = Some(key_id.into_vec());
                             proto
                         });
                         proto
@@ -743,7 +747,7 @@ pub(crate) mod tests {
                     });
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
+                        proto.id = Some(key_id.into_vec());
                         proto
                     });
                     proto
@@ -932,7 +936,7 @@ pub(crate) mod tests {
             });
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto
@@ -953,7 +957,7 @@ pub(crate) mod tests {
                         proto.records = vec![nct.record.expect("nct snapshot record")];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id);
+                            proto.id = Some(key_id.into_vec());
                             proto
                         });
                         proto
@@ -978,7 +982,7 @@ pub(crate) mod tests {
                         });
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id.clone());
+                            proto.id = Some(key_id.as_slice().to_vec());
                             proto
                         });
                         proto
@@ -1336,8 +1340,8 @@ pub(crate) mod tests {
         let mut recovery = recovery_of(
             WAPatchName::RegularLow.as_str(),
             253,
-            [0x5A; 128],
-            &key_id,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            key_id.as_slice(),
             &[(r#"["status_privacy"]"#, [0x11; 32])],
         );
         let value = recovery.mutation_records[0]
@@ -1440,7 +1444,7 @@ pub(crate) mod tests {
             "regular_low",
             253,
             lthash,
-            &key_id,
+            key_id.as_slice(),
             &[(r#"["mute","1@s.whatsapp.net"]"#, [0x11; 32])],
         );
 
@@ -1530,7 +1534,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let recovery = recovery_of("regular_low", 253, [0x5A; 128], b"k", &[]);
+        let recovery = recovery_of(
+            "regular_low",
+            253,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            b"k",
+            &[],
+        );
         let outcome = processor
             .apply_snapshot_recovery(recovery, "regular_low", &|| true)
             .await
@@ -1563,7 +1573,13 @@ pub(crate) mod tests {
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
 
-        let recovery = recovery_of("regular", 5, [0u8; 128], b"k", &[]);
+        let recovery = recovery_of(
+            "regular",
+            5,
+            wacore::appstate::hash::AppStateLtHash::default(),
+            b"k",
+            &[],
+        );
         let err = processor
             .apply_snapshot_recovery(recovery, "regular_low", &|| true)
             .await
@@ -1619,8 +1635,8 @@ pub(crate) mod tests {
         let mut recovery = recovery_of(
             "regular_low",
             253,
-            [0x5A; 128],
-            &key_id,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            key_id.as_slice(),
             // The same index twice, a second index that must survive, and the
             // first index again under another key.
             &[
@@ -1643,7 +1659,7 @@ pub(crate) mod tests {
             .muted = Some(false);
         // Same index, different key -- so a different index MAC and a different
         // row in the store. It is not the pair's duplicate and must survive.
-        recovery.mutation_records[3].key_id = Some(other_key_id.clone());
+        recovery.mutation_records[3].key_id = Some(other_key_id.clone().into_vec());
 
         let outcome = processor
             .apply_snapshot_recovery(recovery, "regular_low", &|| true)
@@ -1745,8 +1761,8 @@ pub(crate) mod tests {
         let recovery = recovery_of(
             "regular_low",
             253,
-            [0x5A; 128],
-            &key_id,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x5A; 128]),
+            key_id.as_slice(),
             &[(r#"["mute","1@s.whatsapp.net"]"#, [0x11; 32])],
         );
 
@@ -2116,7 +2132,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes);
+                    proto.id = Some(key_id_bytes.into_vec());
                     proto
                 });
                 proto
@@ -2150,7 +2166,7 @@ pub(crate) mod tests {
         let new_value_mac = new_value_blob[new_value_blob.len() - 32..].to_vec();
 
         WAPATCH_INTEGRITY.subtract_then_add_in_place(
-            &mut expected_state.hash,
+            expected_state.hash.as_mut_slice(),
             &[original_value_mac],
             &[new_value_mac],
         );
@@ -2219,7 +2235,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id);
+                    proto.id = Some(key_id.into_vec());
                     proto
                 });
                 proto
@@ -2331,7 +2347,7 @@ pub(crate) mod tests {
                     proto.records = vec![record];
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id_bytes);
+                        proto.id = Some(key_id_bytes.into_vec());
                         proto
                     });
                     proto
@@ -2384,7 +2400,7 @@ pub(crate) mod tests {
                 });
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes.clone());
+                    proto.id = Some(key_id_bytes.as_slice().to_vec());
                     proto
                 });
                 proto
@@ -2972,7 +2988,7 @@ pub(crate) mod tests {
             });
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto.snapshot_mac = Some(Vec::new());
@@ -2993,7 +3009,7 @@ pub(crate) mod tests {
                         proto.records = vec![record];
                         proto.key_id = waproto::protobuf::MessageField::some({
                             let mut proto = wa::KeyId::default();
-                            proto.id = Some(key_id.clone());
+                            proto.id = Some(key_id.as_slice().to_vec());
                             proto
                         });
                         proto
@@ -3142,7 +3158,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             missing,
-            vec![snapshot_key_id],
+            vec![crate::AppStateKeyId::from_vec(snapshot_key_id)],
             "the snapshot's key must be requestable after inlining the blob"
         );
     }
@@ -3287,11 +3303,11 @@ pub(crate) mod tests {
                     &index_mac,
                     version as i64 * 1000,
                     &keys,
-                    &key_id,
+                    key_id.as_slice(),
                 )];
                 proto.key_id = waproto::protobuf::MessageField::some({
                     let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id.clone());
+                    proto.id = Some(key_id.as_slice().to_vec());
                     proto
                 });
                 proto
@@ -3365,7 +3381,7 @@ pub(crate) mod tests {
             .expect("test backend should accept sync key");
 
         // A legitimately signed snapshot at v10 (the reset-and-refetch result).
-        let record = validating_mutation(&[0x31; 32], 10_000, &keys, &key_id)
+        let record = validating_mutation(&[0x31; 32], 10_000, &keys, key_id.as_slice())
             .record
             .into_option()
             .expect("mutation carries a record");
@@ -3384,7 +3400,7 @@ pub(crate) mod tests {
             proto.records = vec![record];
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto.mac = Some(
@@ -3401,15 +3417,26 @@ pub(crate) mod tests {
                 proto.version = Some(11);
                 proto
             });
-            proto.mutations = vec![validating_mutation(&[0x32; 32], 11_000, &keys, &key_id)];
+            proto.mutations = vec![validating_mutation(
+                &[0x32; 32],
+                11_000,
+                &keys,
+                key_id.as_slice(),
+            )];
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
-                proto.id = Some(key_id.clone());
+                proto.id = Some(key_id.as_slice().to_vec());
                 proto
             });
             proto
         };
-        sign_patch_over_foreign_base(&mut trailing, &keys, name.as_str(), 11, [0x77; 128]);
+        sign_patch_over_foreign_base(
+            &mut trailing,
+            &keys,
+            name.as_str(),
+            11,
+            wacore::appstate::hash::AppStateLtHash::from_bytes([0x77; 128]),
+        );
 
         let patch_list = PatchList {
             name,
@@ -3527,7 +3554,7 @@ pub(crate) mod tests {
         hash[0] = 0x5A;
         let state = HashState {
             version: 1399,
-            hash,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
             ..Default::default()
         };

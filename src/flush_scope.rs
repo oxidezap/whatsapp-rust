@@ -7,6 +7,8 @@
 use portable_atomic::{AtomicU64, Ordering};
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use futures::FutureExt;

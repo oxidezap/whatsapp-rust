@@ -516,7 +516,7 @@ fn hosted_wire_response(user: &Jid) -> wacore_binary::Node {
     let bytes = crate::SignedKeyIndexBytes::from_vec(
         waproto::codec::adv_signed_key_index_list_to_vec(&signed),
     );
-    assert!(wacore::adv::verify_hosted_key_index_list(&bytes).is_some());
+    assert!(wacore::adv::verify_hosted_key_index_list(bytes.as_slice()).is_some());
     adv_wire_response_with_hosting(user, bytes, 2, true)
 }
 

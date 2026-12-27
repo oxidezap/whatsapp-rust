@@ -34,7 +34,9 @@ async fn snapshot_batch_transfers_rows_and_replaces_the_previous_collection() {
                 )
                 .await
                 .unwrap(),
-            Some(vec![n; 17])
+            Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                vec![n; 17]
+            ))
         );
     }
 

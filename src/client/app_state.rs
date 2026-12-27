@@ -11260,7 +11260,10 @@ mod send_patch_response_tests {
     /// syncs a collection that never completed one instead of building on it,
     /// and these tests are about what the send does with the server's answer to
     /// a patch, not about reaching that state.
-    pub(super) async fn seed_collection(client: &Arc<Client>, collection: &str) -> Vec<u8> {
+    pub(super) async fn seed_collection(
+        client: &Arc<Client>,
+        collection: &str,
+    ) -> crate::AppStateKeyId {
         let backend = client.persistence_manager.backend();
         let key_id = crate::AppStateKeyId::from_vec(b"send-patch-key".to_vec());
         backend
@@ -11643,7 +11646,7 @@ mod send_patch_response_tests {
                     b"[\"setting_pushName\"]",
                     &value,
                     &keys,
-                    key_id,
+                    key_id.as_slice(),
                     &[7; 16],
                     1,
                 );

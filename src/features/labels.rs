@@ -1471,7 +1471,10 @@ mod tests {
 
     async fn setup_app_state_keys(
         client: &Client,
-    ) -> (Vec<u8>, wacore::appstate::keys::ExpandedAppStateKeys) {
+    ) -> (
+        crate::AppStateKeyId,
+        wacore::appstate::keys::ExpandedAppStateKeys,
+    ) {
         let key_id = crate::AppStateKeyId::from_vec(b"label-test-key".to_vec());
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
@@ -1613,7 +1616,7 @@ mod tests {
                 r#"["label_edit","5"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let label_unread = {
@@ -1630,7 +1633,7 @@ mod tests {
                 r#"["label_edit","1"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let add_chat = {
@@ -1646,7 +1649,7 @@ mod tests {
                 r#"["label_jid","5","12025550111@s.whatsapp.net"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let add_unread_assoc = {
@@ -1661,7 +1664,7 @@ mod tests {
                 r#"["label_jid","1","12025550111@s.whatsapp.net"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
 
@@ -1704,7 +1707,7 @@ mod tests {
                 Some(sim_state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut kid = wa::KeyId::default();
-                kid.id = Some(key_id.clone());
+                kid.id = Some(key_id.as_slice().to_vec());
                 kid
             });
             proto
@@ -1750,7 +1753,7 @@ mod tests {
                 r#"["label_edit","5"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let remove_chat = {
@@ -1765,7 +1768,7 @@ mod tests {
                 r#"["label_jid","5","12025550111@s.whatsapp.net"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let patch_v2 = build_patch(
@@ -1774,7 +1777,7 @@ mod tests {
             &mut sim_state,
             &mut snap_macs,
             &keys,
-            &key_id,
+            key_id.as_slice(),
         );
         proc.process_patch_list(
             wacore::appstate::patch_decode::PatchList {
@@ -1937,12 +1940,19 @@ mod tests {
                 r#"["label_edit","5"]"#,
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
         let mut sim_state = wacore::appstate::hash::HashState::default();
         let mut macs = std::collections::HashMap::new();
-        let patch1 = build_patch(vec![label_v1], 1, &mut sim_state, &mut macs, &keys, &key_id);
+        let patch1 = build_patch(
+            vec![label_v1],
+            1,
+            &mut sim_state,
+            &mut macs,
+            &keys,
+            key_id.as_slice(),
+        );
         let patch1_bytes = waproto::codec::syncd_patch_to_vec(&patch1);
         let page_counter = Arc::new(AtomicUsize::new(0));
         let partial_res = drive_rebuild(
@@ -2113,7 +2123,7 @@ mod tests {
                     &format!(r#"["label_edit","{id}"]"#),
                     val,
                     &keys,
-                    &key_id,
+                    key_id.as_slice(),
                 )
             };
         let make_assoc = |label_id: &str, chat: &str, labeled: bool| {
@@ -2128,7 +2138,7 @@ mod tests {
                 &format!(r#"["label_jid","{label_id}","{chat}"]"#),
                 val,
                 &keys,
-                &key_id,
+                key_id.as_slice(),
             )
         };
 
@@ -2180,7 +2190,7 @@ mod tests {
                 Some(sim_state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut kid = wa::KeyId::default();
-                kid.id = Some(key_id.clone());
+                kid.id = Some(key_id.as_slice().to_vec());
                 kid
             });
             proto

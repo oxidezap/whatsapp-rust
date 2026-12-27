@@ -7352,6 +7352,7 @@ mod retry_tests {
 mod tests {
     use super::*;
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+    use wacore::types::byte_roles::IdentityKeyBytes;
 
     const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
@@ -7564,7 +7565,10 @@ mod tests {
         let anchor = ProtocolAddress::new("100000000000007@lid", 1.into());
         let old = [7u8; 32];
         let new = [8u8; 32];
-        store.put_identity(anchor.as_str(), old).await.unwrap();
+        store
+            .put_identity(anchor.as_str(), IdentityKeyBytes::from_bytes(old))
+            .await
+            .unwrap();
         {
             let mut conn = store.pool.get().unwrap();
             diesel::sql_query(
@@ -7613,7 +7617,7 @@ mod tests {
         );
         assert_eq!(
             store.load_identity(anchor.as_str()).await.unwrap(),
-            Some(new)
+            Some(IdentityKeyBytes::from_bytes(new))
         );
     }
 
@@ -7905,7 +7909,7 @@ mod tests {
             .await
             .unwrap();
         sibling
-            .put_identity("12025550181:8@lid.0", [2; 32])
+            .put_identity("12025550181:8@lid.0", IdentityKeyBytes::from_bytes([2; 32]))
             .await
             .unwrap();
         sibling
@@ -9630,10 +9634,10 @@ mod tests {
             .await
             .unwrap();
         let got = store
-            .get_app_state_mutation_mac_for_device("c", &mac.index_mac, 1)
+            .get_app_state_mutation_mac_for_device("c", mac.index_mac.as_slice(), 1)
             .await
             .unwrap();
-        assert_eq!(got, Some(mac.value_mac));
+        assert_eq!(got.as_deref(), Some(mac.value_mac.as_slice()));
 
         // The custom PRAGMAs actually reached SQLite, so the config wiring can't silently
         // regress.
@@ -9775,10 +9779,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .get_app_state_mutation_mac_for_device("ci", &mac.index_mac, 1)
+                .get_app_state_mutation_mac_for_device("ci", mac.index_mac.as_slice(), 1)
                 .await
-                .unwrap(),
-            Some(mac.value_mac)
+                .unwrap()
+                .as_deref(),
+            Some(mac.value_mac.as_slice())
         );
     }
 
@@ -9825,7 +9830,7 @@ mod tests {
                 let mut index_mac = vec![0u8; 32];
                 index_mac[0] = i;
                 AppStateMutationMAC {
-                    index_mac,
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(index_mac),
                     value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![i; 32]),
                 }
             })
@@ -9853,10 +9858,13 @@ mod tests {
             let key: [u8; 32] = m.index_mac.as_slice().try_into().unwrap();
             // parity with the per-item path it replaces
             let per_item = store
-                .get_app_state_mutation_mac_for_device(name, &m.index_mac, device_id)
+                .get_app_state_mutation_mac_for_device(name, m.index_mac.as_slice(), device_id)
                 .await
                 .unwrap();
-            assert_eq!(per_item.as_ref(), batch.get(&key));
+            assert_eq!(
+                per_item.as_deref(),
+                batch.get(&key).map(|mac| mac.as_slice())
+            );
             assert_eq!(batch.get(&key), Some(&m.value_mac));
         }
 
@@ -9929,11 +9937,11 @@ mod tests {
             );
         }
 
-        let identities: Vec<(Arc<str>, [u8; 32])> = (0..5u8)
+        let identities: Vec<(Arc<str>, IdentityKeyBytes)> = (0..5u8)
             .map(|i| {
                 (
                     Arc::from(format!("user{i}@s.whatsapp.net").as_str()),
-                    [i; 32],
+                    IdentityKeyBytes::from_bytes([i; 32]),
                 )
             })
             .collect();
@@ -9999,16 +10007,25 @@ mod tests {
         let hits: Arc<str> = Arc::from("15550001000.1");
         let missing: Arc<str> = Arc::from("15550001001.1");
         let invalid: Arc<str> = Arc::from("15550001002.1");
-        store.put_identity(&hits, [1; 32]).await.unwrap();
-        sibling.put_identity(&hits, [2; 32]).await.unwrap();
-        sibling.put_identity(&missing, [3; 32]).await.unwrap();
+        store
+            .put_identity(&hits, IdentityKeyBytes::from_bytes([1; 32]))
+            .await
+            .unwrap();
+        sibling
+            .put_identity(&hits, IdentityKeyBytes::from_bytes([2; 32]))
+            .await
+            .unwrap();
+        sibling
+            .put_identity(&missing, IdentityKeyBytes::from_bytes([3; 32]))
+            .await
+            .unwrap();
         assert_eq!(
             store
                 .load_identities_batch(&[missing, hits.clone()])
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![(hits.clone(), [1; 32])],
+            vec![(hits.clone(), IdentityKeyBytes::from_bytes([1; 32]))],
         );
         let key = invalid.clone();
         let device_id = store.device_id;
@@ -11774,7 +11791,7 @@ mod tests {
             device.mobile_identity_hash(),
             StoredMobilePlatform::Android,
             wacore::types::byte_roles::MobileRegistrationContext::from_vec(vec![8, 9]),
-            Some(vec![3]),
+            Some(wacore::types::byte_roles::MobileRegistrationCheckpoint::from_vec(vec![3])),
         )
         .unwrap();
         apply_command_to_device(
@@ -12419,7 +12436,7 @@ mod tests {
             .await
             .expect("get")
             .expect("must exist");
-        assert_eq!(got, secret.as_bytes().to_vec());
+        assert_eq!(got, secret);
     }
 
     #[tokio::test]
@@ -12446,7 +12463,11 @@ mod tests {
             .await
             .expect("put 2");
         let got = store.get_msg_secret("c", "s", "M").await.unwrap().unwrap();
-        assert_eq!(got, vec![9u8; 32], "ON CONFLICT must overwrite");
+        assert_eq!(
+            got,
+            MessageSecret::from_bytes([9u8; 32]),
+            "ON CONFLICT must overwrite"
+        );
     }
 
     #[tokio::test]
@@ -12480,7 +12501,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("missing ({chat},{sender},{msg_id})"));
-            assert_eq!(got, vec![expected; 32]);
+            assert_eq!(got, MessageSecret::from_bytes([expected; 32]));
         }
     }
 
@@ -12520,7 +12541,9 @@ mod tests {
         assert_eq!(stored, expected_stored);
         assert_eq!(
             store.get_msg_secret("c", "s", "M0").await.unwrap().unwrap(),
-            vec![UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            MessageSecret::from_bytes(
+                [UPDATED_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            )
         );
         assert_eq!(
             store
@@ -12528,7 +12551,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            MessageSecret::from_bytes(
+                [ORIGINAL_SECRET_BYTE; wacore::reporting_token::MESSAGE_SECRET_SIZE]
+            )
         );
     }
 
@@ -13038,7 +13063,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![7u8; 32],
+            MessageSecret::from_bytes([7u8; 32]),
             "device_a still sees its own write"
         );
     }
@@ -13056,7 +13081,7 @@ mod tests {
                 let mut index_mac = vec![0u8; 32];
                 index_mac[..4].copy_from_slice(&i.to_le_bytes());
                 AppStateMutationMAC {
-                    index_mac,
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(index_mac),
                     value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
                         vec![(i % 251) as u8; 32],
                     ),
@@ -13150,7 +13175,10 @@ mod tests {
             .expect("mmap store builds")
             .store(1);
         store
-            .put_identity("559980000001@s.whatsapp.net", [9u8; 32])
+            .put_identity(
+                "559980000001@s.whatsapp.net",
+                IdentityKeyBytes::from_bytes([9u8; 32]),
+            )
             .await
             .expect("store operates with mmap set");
         // The read-back is the configured limit where the VFS supports mmap, or
@@ -13177,6 +13205,7 @@ mod reader_lifecycle_tests;
 #[cfg(test)]
 mod read_routing_tests {
     use super::*;
+    use wacore::types::byte_roles::IdentityKeyBytes;
 
     /// A file-backed store: reader connections need real WAL, which an
     /// in-memory database has none of. Removed on drop.
@@ -13337,8 +13366,14 @@ mod read_routing_tests {
         );
 
         // Write, then read back through the (possibly separate) connection.
-        store.put_identity(ADDR, [4u8; 32]).await.unwrap();
-        assert_eq!(store.load_identity(ADDR).await.unwrap(), Some([4u8; 32]));
+        store
+            .put_identity(ADDR, IdentityKeyBytes::from_bytes([4u8; 32]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_identity(ADDR).await.unwrap(),
+            Some(IdentityKeyBytes::from_bytes([4u8; 32]))
+        );
 
         store.put_session(ADDR, b"session-blob").await.unwrap();
         assert_eq!(
@@ -13538,7 +13573,7 @@ mod read_routing_tests {
             .unwrap();
         assert_eq!(
             store.get_msg_secret(GROUP, ADDR, "m1").await.unwrap(),
-            Some(vec![5u8; 32])
+            Some(MessageSecret::from_bytes([5u8; 32]))
         );
         assert_eq!(
             store

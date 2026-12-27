@@ -136,8 +136,6 @@ pub(crate) enum RetryKeyBundleError {
     Parse(#[from] wacore::iq::prekeys::PreKeyParseError),
     #[error("Missing signed prekey in retry receipt")]
     MissingSignedPreKey,
-    #[error("Invalid signature length")]
-    InvalidSignatureLength,
     #[error("signed prekey signature does not verify against the identity key")]
     InvalidSignedPreKeySignature,
 }
@@ -2236,12 +2234,8 @@ fn validate_retry_key_bundle_shape(
     let signed_prekey = SignedPreKeyNode::try_from_node_ref(skey_ref)?;
     let skey_public = PublicKey::from_djb_public_key_bytes(signed_prekey.public_bytes.as_bytes())
         .map_err(wacore::libsignal::protocol::SignalProtocolError::from)?;
-    let signature: &[u8; 64] = signed_prekey
-        .signature
-        .as_bytes()
-        .try_into()
-        .map_err(|_| RetryKeyBundleError::InvalidSignatureLength)?;
-    if !identity_key.verify_signature(&skey_public.serialize(), signature) {
+    if !identity_key.verify_signature(&skey_public.serialize(), signed_prekey.signature.as_bytes())
+    {
         return Err(RetryKeyBundleError::InvalidSignedPreKeySignature);
     }
     Ok(())

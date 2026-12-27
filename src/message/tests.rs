@@ -13623,7 +13623,7 @@ async fn app_state_sync_key_share_honored_only_from_self() {
                     let mut proto = wa::message::AppStateSyncKey::default();
                     proto.key_id = waproto::protobuf::MessageField::some({
                         let mut proto = wa::message::AppStateSyncKeyId::default();
-                        proto.key_id = Some(key_id.clone());
+                        proto.key_id = Some(key_id.as_slice().to_vec());
                         proto
                     });
                     proto.key_data = waproto::protobuf::MessageField::some({
@@ -13891,7 +13891,7 @@ async fn app_state_sync_key_request_preserves_known_and_orphan_ids() {
         proto.key_ids = vec![
             {
                 let mut proto = wa::message::AppStateSyncKeyId::default();
-                proto.key_id = Some(known_id.clone());
+                proto.key_id = Some(known_id.as_slice().to_vec());
                 proto
             },
             {
@@ -13901,7 +13901,7 @@ async fn app_state_sync_key_request_preserves_known_and_orphan_ids() {
             },
             {
                 let mut proto = wa::message::AppStateSyncKeyId::default();
-                proto.key_id = Some(corrupt_id.clone());
+                proto.key_id = Some(corrupt_id.as_slice().to_vec());
                 proto
             },
             {
@@ -13920,8 +13920,8 @@ async fn app_state_sync_key_request_preserves_known_and_orphan_ids() {
     assert_eq!(share.keys.len(), 3, "keyless requests must be ignored");
     let known = &share.keys[0];
     assert_eq!(
-        known.key_id.as_option().and_then(|id| id.key_id.as_ref()),
-        Some(&known_id)
+        known.key_id.as_option().and_then(|id| id.key_id.as_deref()),
+        Some(known_id.as_slice())
     );
     let known_data = known.key_data.as_option().expect("known key data");
     assert_eq!(known_data.key_data.as_deref(), Some(&[9; 32][..]));
@@ -13940,8 +13940,11 @@ async fn app_state_sync_key_request_preserves_known_and_orphan_ids() {
 
     let corrupt = &share.keys[2];
     assert_eq!(
-        corrupt.key_id.as_option().and_then(|id| id.key_id.as_ref()),
-        Some(&corrupt_id)
+        corrupt
+            .key_id
+            .as_option()
+            .and_then(|id| id.key_id.as_deref()),
+        Some(corrupt_id.as_slice())
     );
     assert!(
         corrupt.key_data.is_unset(),
@@ -13985,7 +13988,7 @@ async fn app_state_key_share_waits_outside_the_offline_message_lane() {
                 let mut proto = wa::message::AppStateSyncKeyRequest::default();
                 proto.key_ids = vec![{
                     let mut proto = wa::message::AppStateSyncKeyId::default();
-                    proto.key_id = Some(requested_key_id.clone());
+                    proto.key_id = Some(requested_key_id.as_slice().to_vec());
                     proto
                 }];
                 proto
@@ -14616,7 +14619,7 @@ fn encrypted_message_edit(
     original_sender: &str,
     editor: &str,
     parent_id: &str,
-    secret: &[u8],
+    secret: &crate::MessageSecret,
     text: &str,
     next_secret: Option<Vec<u8>>,
 ) -> wa::Message {
@@ -14640,7 +14643,7 @@ fn encrypted_message_edit_with_inner_key(
     original_sender: &str,
     editor: &str,
     parent_id: &str,
-    secret: &[u8],
+    secret: &crate::MessageSecret,
     text: &str,
     next_secret: Option<Vec<u8>>,
 ) -> wa::Message {
@@ -14660,7 +14663,7 @@ fn encrypted_edit_envelope(
     original_sender: &str,
     editor: &str,
     parent_id: &str,
-    secret: &[u8],
+    secret: &crate::MessageSecret,
 ) -> wa::Message {
     let ctx = wacore::message_edit::MessageEditContext {
         original_msg_id: parent_id,
@@ -14694,12 +14697,7 @@ async fn secret_edit_without_replacement_is_rejected_before_rotation_or_dispatch
     let secret = crate::MessageSecret::from_bytes([0x42; 32]);
     let backend = client.persistence_manager.backend();
     backend
-        .put_msg_secret(
-            chat,
-            chat,
-            "PARENT",
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, chat, "PARENT", &secret)
         .await
         .unwrap();
     let mut key = wa::MessageKey::default();
@@ -14749,12 +14747,7 @@ async fn secret_encrypted_message_edit_dispatches_legacy_edit() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            chat,
-            parent_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, chat, parent_id, &secret)
         .await
         .unwrap();
 
@@ -14815,12 +14808,7 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            chat,
-            parent_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, chat, parent_id, &secret)
         .await
         .unwrap();
     let info = Arc::new(MessageInfo {
@@ -14901,12 +14889,7 @@ async fn wrapped_secret_edit_is_dropped_and_bare_edit_rotates() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            chat,
-            parent_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, chat, parent_id, &secret)
         .await
         .unwrap();
     let info = |id: &str| {
@@ -15044,12 +15027,7 @@ async fn secret_encrypted_peer_edit_resolves_sender_from_envelope() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            group,
-            peer,
-            parent_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(group, peer, parent_id, &secret)
         .await
         .unwrap();
 
@@ -15165,7 +15143,11 @@ async fn run_secret_edit_with_window(test_id: &str, parent_ts: i64, edit_offset:
     assert_eq!(stored.message_ts, (parent_ts > 0).then_some(parent_ts));
     assert_eq!(
         stored.secret.as_bytes(),
-        if applied { &replacement } else { &secret }
+        if applied {
+            &replacement
+        } else {
+            secret.as_bytes()
+        }
     );
     if !applied {
         client.mark_message_dispatched(&info, &msg).await;
@@ -16277,7 +16259,7 @@ async fn run_secret_edit_via_resolver(
     struct TimestampResolver {
         chat: String,
         parent_id: String,
-        secret: [u8; 32],
+        secret: crate::MessageSecret,
         message_ts: Option<i64>,
     }
     #[async_trait::async_trait]
@@ -16289,7 +16271,7 @@ async fn run_secret_edit_via_resolver(
             msg_id: &str,
         ) -> Option<crate::MessageSecret> {
             (chat == self.chat && sender == self.chat && msg_id == self.parent_id)
-                .then_some(crate::MessageSecret::from_bytes(self.secret))
+                .then_some(self.secret)
         }
         async fn resolve_msg_secret_with_metadata(
             &self,
@@ -16449,12 +16431,7 @@ async fn store_hit_does_not_consult_the_resolver() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            chat,
-            parent_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, chat, parent_id, &secret)
         .await
         .unwrap();
 
@@ -16507,7 +16484,7 @@ async fn secret_encrypted_edit_decrypts_via_resolver_when_store_empty() {
         chat: String,
         sender: String,
         msg_id: String,
-        secret: [u8; 32],
+        secret: crate::MessageSecret,
     }
     #[async_trait::async_trait]
     impl wacore::msg_secret::OriginalMessageResolver for StaticResolver {
@@ -16518,7 +16495,7 @@ async fn secret_encrypted_edit_decrypts_via_resolver_when_store_empty() {
             msg_id: &str,
         ) -> Option<crate::MessageSecret> {
             (chat == self.chat && sender == self.sender && msg_id == self.msg_id)
-                .then_some(crate::MessageSecret::from_bytes(self.secret))
+                .then_some(self.secret)
         }
     }
 
@@ -16620,7 +16597,7 @@ async fn secret_encrypted_resend_resolves_parent_secret_once() {
         chat: String,
         sender: String,
         msg_id: String,
-        secret: [u8; 32],
+        secret: crate::MessageSecret,
         calls: AtomicUsize,
     }
     #[async_trait::async_trait]
@@ -16633,7 +16610,7 @@ async fn secret_encrypted_resend_resolves_parent_secret_once() {
         ) -> Option<crate::MessageSecret> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             (chat == self.chat && sender == self.sender && msg_id == self.msg_id)
-                .then_some(crate::MessageSecret::from_bytes(self.secret))
+                .then_some(self.secret)
         }
     }
 
@@ -16872,12 +16849,7 @@ async fn claimed_secret_resend_retains_resolved_projection_after_cleanup_failure
     let chat = "5511777776666@s.whatsapp.net";
     let secret = crate::MessageSecret::from_bytes([0x42; 32]);
     backend
-        .put_msg_secret(
-            chat,
-            chat,
-            "SECRET_PARENT",
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, chat, "SECRET_PARENT", &secret)
         .await
         .unwrap();
     let info = Arc::new(create_test_message_info(chat, "SECRET_RETRY", chat));
@@ -16940,17 +16912,12 @@ async fn decrypted_message_edit_recaptures_secret_for_next_edit() {
 
     let chat = "5511777776666@s.whatsapp.net";
     let parent_id = "PARENT_EDIT";
-    let first_secret = [0x11u8; 32];
-    let second_secret = [0x22u8; 32];
+    let first_secret = crate::MessageSecret::from_bytes([0x11u8; 32]);
+    let second_secret = crate::MessageSecret::from_bytes([0x22u8; 32]);
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            chat,
-            parent_id,
-            &crate::MessageSecret::from_bytes(first_secret),
-        )
+        .put_msg_secret(chat, chat, parent_id, &first_secret)
         .await
         .unwrap();
 
@@ -16979,7 +16946,7 @@ async fn decrypted_message_edit_recaptures_secret_for_next_edit() {
         parent_id,
         &first_secret,
         "first",
-        Some(second_secret.to_vec()),
+        Some(second_secret.as_slice().to_vec()),
     );
     client
         .dispatch_parsed_message(first_msg, &first_info, false)
@@ -16993,7 +16960,7 @@ async fn decrypted_message_edit_recaptures_secret_for_next_edit() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.secret.as_bytes(), &second_secret);
+    assert_eq!(stored.secret, second_secret);
     assert_eq!(
         stored.message_ts, None,
         "rotation cannot date an unknown parent"
@@ -17065,12 +17032,7 @@ async fn secret_encrypted_message_edit_uses_lid_pn_fallback_in_group() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            sender_pn,
-            parent_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, sender_pn, parent_id, &secret)
         .await
         .unwrap();
 
@@ -17148,8 +17110,8 @@ async fn decrypted_message_edit_refreshes_alternate_secret_alias() {
     let parent_id = "GROUP_PARENT_EDIT";
     let sender_lid = "236395184570386@lid";
     let sender_pn = "5511777776666@s.whatsapp.net";
-    let first_secret = [0x31u8; 32];
-    let second_secret = [0x32u8; 32];
+    let first_secret = crate::MessageSecret::from_bytes([0x31u8; 32]);
+    let second_secret = crate::MessageSecret::from_bytes([0x32u8; 32]);
 
     client
         .persistence_manager
@@ -17167,12 +17129,7 @@ async fn decrypted_message_edit_refreshes_alternate_secret_alias() {
         client
             .persistence_manager
             .backend()
-            .put_msg_secret(
-                chat,
-                sender,
-                parent_id,
-                &crate::MessageSecret::from_bytes(first_secret),
-            )
+            .put_msg_secret(chat, sender, parent_id, &first_secret)
             .await
             .unwrap();
     }
@@ -17203,7 +17160,7 @@ async fn decrypted_message_edit_refreshes_alternate_secret_alias() {
         parent_id,
         &first_secret,
         "first",
-        Some(second_secret.to_vec()),
+        Some(second_secret.as_slice().to_vec()),
     );
     client
         .dispatch_parsed_message(first_msg, &first_info, false)
@@ -17294,12 +17251,7 @@ async fn msmsg_decrypts_when_secret_is_stored() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -17593,12 +17545,7 @@ async fn msmsg_with_bad_tag_nacks_495() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -17673,12 +17620,7 @@ async fn msmsg_bot_edit_uses_edit_target_id_for_hkdf() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -17762,12 +17704,7 @@ async fn msmsg_without_bot_edit_does_not_swap_msg_id() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -17832,12 +17769,7 @@ async fn msmsg_bot_edit_first_keeps_info_id() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -17911,12 +17843,7 @@ async fn msmsg_falls_back_to_info_id_when_primary_uses_edit_target() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -18003,12 +17930,7 @@ async fn msmsg_falls_back_to_edit_target_when_primary_uses_info_id() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -18092,12 +18014,7 @@ async fn msmsg_no_fallback_when_no_edit_target_present() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -18502,7 +18419,7 @@ async fn bot_only_captures_group_bot_prompt_skips_plain() {
         });
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(crate::MessageSecret::from_bytes([0x02; 32]));
+            proto.message_secret = Some(vec![0x02; 32]);
             proto.bot_metadata = waproto::protobuf::MessageField::some({
                 let mut proto = wa::BotMetadata::default();
                 proto.persona_id = Some("867051314767696".into());
@@ -18523,7 +18440,7 @@ async fn bot_only_captures_group_bot_prompt_skips_plain() {
             .get_msg_secret(group, sender, "BOTP")
             .await
             .unwrap(),
-        Some(crate::MessageSecret::from_bytes([0x02; 32])),
+        Some(vec![0x02; 32]),
         "BotOnly must capture a group bot invocation"
     );
 }
@@ -18719,12 +18636,7 @@ async fn mixed_msmsg_and_unknown_enc_still_decrypts_msmsg() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_lid,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_lid, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -18829,12 +18741,7 @@ async fn msmsg_alternate_lookup_resolves_lid_to_stored_pn() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -18937,7 +18844,7 @@ async fn fanout_capture_lets_subsequent_msmsg_decrypt() {
         proto.conversation = Some("hi bot".into());
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(secret.to_vec());
+            proto.message_secret = Some(secret.as_slice().to_vec());
             proto
         });
         proto
@@ -19244,12 +19151,7 @@ async fn msmsg_with_bot_device_suffix_round_trips() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_pn,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_pn, outbound_id, &secret)
         .await
         .unwrap();
 
@@ -19619,7 +19521,7 @@ async fn addon_decrypts_right_after_capture_without_flush() {
         proto.conversation = Some("hello".to_string());
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(secret.to_vec());
+            proto.message_secret = Some(secret.as_slice().to_vec());
             proto
         });
         proto
@@ -26175,12 +26077,7 @@ async fn raw_pending_cancelled_bot_replay_preserves_live_and_drain_receipts() {
             client
                 .persistence_manager
                 .backend()
-                .put_msg_secret(
-                    chat,
-                    target,
-                    outbound_id,
-                    &crate::MessageSecret::from_bytes(secret),
-                )
+                .put_msg_secret(chat, target, outbound_id, &secret)
                 .await
                 .unwrap();
             let mut message = wa::Message::default();
@@ -27515,12 +27412,7 @@ async fn malformed_msmsg_does_not_poison_a_valid_retry() {
     client
         .persistence_manager
         .backend()
-        .put_msg_secret(
-            chat,
-            our_lid,
-            outbound_id,
-            &crate::MessageSecret::from_bytes(secret),
-        )
+        .put_msg_secret(chat, our_lid, outbound_id, &secret)
         .await
         .unwrap();
     let ctx = BotMessageContext {

@@ -2848,7 +2848,7 @@ mod tests {
         hash[0] = version as u8;
         let state = wacore::appstate::hash::HashState {
             version,
-            hash,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };

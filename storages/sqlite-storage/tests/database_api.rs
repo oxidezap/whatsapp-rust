@@ -122,7 +122,12 @@ async fn shared_accounts_and_selected_administration() {
     for (store, bytes) in [(&a, b"first".as_slice()), (&b, b"second".as_slice())] {
         store.put_session("15550000001.1", bytes).await.unwrap();
         store
-            .put_identity("15550000001.1", [store.device_id() as u8; 32])
+            .put_identity(
+                "15550000001.1",
+                wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                    [store.device_id() as u8; 32],
+                ),
+            )
             .await
             .unwrap();
         store

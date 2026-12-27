@@ -37,6 +37,7 @@ use waproto::protobuf::Message;
 
 use wacore::handshake::NoiseHandshake;
 use wacore::libsignal::protocol::KeyPair;
+use wacore::types::byte_roles::NoiseCertKey;
 use wacore_binary::consts::{NOISE_PATTERN_IK, NOISE_PATTERN_XX, WA_CONN_HEADER};
 use wacore_noise::test_util::build_cert_chain_bytes;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -399,12 +400,12 @@ async fn cold_start_xx_then_cached_ik_reconnect() {
     use wacore::store::{CachedNoiseCert, CachedServerCertChain, DeviceCommand};
     pm.process_command(DeviceCommand::SetServerCertChain(CachedServerCertChain {
         intermediate: CachedNoiseCert {
-            key: [0xCC; 32],
+            key: NoiseCertKey::from_bytes([0xCC; 32]),
             not_before: 1_700_000_000,
             not_after: 1_900_000_000,
         },
         leaf: CachedNoiseCert {
-            key: server_static_pub_expected,
+            key: NoiseCertKey::from_bytes(server_static_pub_expected),
             not_before: 1_700_000_500,
             not_after: 1_899_999_500,
         },
@@ -446,7 +447,7 @@ async fn cold_start_xx_then_cached_ik_reconnect() {
     let device = pm.get_device_snapshot();
     assert_eq!(
         device.server_cert_chain.as_ref().unwrap().leaf.key,
-        server_static_pub_expected
+        NoiseCertKey::from_bytes(server_static_pub_expected)
     );
     assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 0);
 
@@ -521,12 +522,12 @@ async fn legacy_unmarked_cache_forces_xx() {
     use wacore::store::{CachedNoiseCert, CachedServerCertChain, DeviceCommand};
     pm.process_command(DeviceCommand::SetServerCertChain(CachedServerCertChain {
         intermediate: CachedNoiseCert {
-            key: [0xCC; 32],
+            key: NoiseCertKey::from_bytes([0xCC; 32]),
             not_before: 1_700_000_000,
             not_after: 1_900_000_000,
         },
         leaf: CachedNoiseCert {
-            key: server.server_static_pub(),
+            key: NoiseCertKey::from_bytes(server.server_static_pub()),
             not_before: 1_700_000_500,
             not_after: 1_899_999_500,
         },
@@ -581,7 +582,7 @@ async fn legacy_unmarked_cache_forces_xx() {
         .clone()
         .expect("seeded record survives a failed XX");
     assert!(!chain.signature_verified);
-    assert_eq!(chain.leaf.key, server.server_static_pub());
+    assert_eq!(chain.leaf.key.as_bytes(), &server.server_static_pub());
 }
 
 #[tokio::test]
@@ -702,12 +703,12 @@ async fn post_xxfallback_failure_does_not_invalidate_ik_cache() {
     use wacore::store::{CachedNoiseCert, CachedServerCertChain, DeviceCommand};
     pm.process_command(DeviceCommand::SetServerCertChain(CachedServerCertChain {
         intermediate: CachedNoiseCert {
-            key: [0xCC; 32],
+            key: NoiseCertKey::from_bytes([0xCC; 32]),
             not_before: 1_700_000_000,
             not_after: SENTINEL_NOT_AFTER,
         },
         leaf: CachedNoiseCert {
-            key: [0xAA; 32],
+            key: NoiseCertKey::from_bytes([0xAA; 32]),
             not_before: 1_700_000_500,
             not_after: SENTINEL_NOT_AFTER,
         },
@@ -773,12 +774,12 @@ async fn ik_continue_does_not_overwrite_cached_chain() {
     use wacore::store::{CachedNoiseCert, CachedServerCertChain, DeviceCommand};
     pm.process_command(DeviceCommand::SetServerCertChain(CachedServerCertChain {
         intermediate: CachedNoiseCert {
-            key: [0xCC; 32],
+            key: NoiseCertKey::from_bytes([0xCC; 32]),
             not_before: 1_700_000_000,
             not_after: SENTINEL_NOT_AFTER,
         },
         leaf: CachedNoiseCert {
-            key: server.server_static_pub(),
+            key: NoiseCertKey::from_bytes(server.server_static_pub()),
             not_before: 1_700_000_500,
             not_after: SENTINEL_NOT_AFTER,
         },
@@ -1022,12 +1023,12 @@ async fn ik_rejected_fallback_still_verifies_fresh_chain() {
     use wacore::store::{CachedNoiseCert, CachedServerCertChain, DeviceCommand};
     pm.process_command(DeviceCommand::SetServerCertChain(CachedServerCertChain {
         intermediate: CachedNoiseCert {
-            key: [0xCC; 32],
+            key: NoiseCertKey::from_bytes([0xCC; 32]),
             not_before: 1_700_000_000,
             not_after: 1_900_000_000,
         },
         leaf: CachedNoiseCert {
-            key: server_static_pub_expected,
+            key: NoiseCertKey::from_bytes(server_static_pub_expected),
             not_before: 1_700_000_500,
             not_after: 1_899_999_500,
         },
@@ -1077,7 +1078,7 @@ async fn ik_rejected_fallback_still_verifies_fresh_chain() {
         .server_cert_chain
         .as_ref()
         .expect("post-pivot failure must NOT clear the cached chain");
-    assert_eq!(chain.leaf.key, server_static_pub_expected);
+    assert_eq!(chain.leaf.key.as_bytes(), &server_static_pub_expected);
 }
 
 #[tokio::test]
@@ -1100,12 +1101,12 @@ async fn ik_with_stale_cache_invalidates_and_increments_counter() {
     let stale_pub = [0xDE; 32];
     pm.process_command(DeviceCommand::SetServerCertChain(CachedServerCertChain {
         intermediate: CachedNoiseCert {
-            key: [0xCC; 32],
+            key: NoiseCertKey::from_bytes([0xCC; 32]),
             not_before: 1_700_000_000,
             not_after: 1_900_000_000,
         },
         leaf: CachedNoiseCert {
-            key: stale_pub,
+            key: NoiseCertKey::from_bytes(stale_pub),
             not_before: 1_700_000_500,
             not_after: 1_899_999_500,
         },

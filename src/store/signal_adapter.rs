@@ -793,6 +793,7 @@ impl wacore::libsignal::protocol::SenderKeyStore for SenderKeyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IdentityKeyBytes;
     use wacore::store::in_memory::InMemoryBackend;
     use wacore::store::traits::PreKeyUploadState;
 
@@ -1122,7 +1123,7 @@ mod tests {
             wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
         );
         backend
-            .put_identity(ordinary.as_str(), previous)
+            .put_identity(ordinary.as_str(), IdentityKeyBytes::from_bytes(previous))
             .await
             .unwrap();
         let pm = test_persistence_manager(Arc::new(probe)).await;
@@ -1143,7 +1144,7 @@ mod tests {
         );
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(previous)
+            Some(IdentityKeyBytes::from_bytes(previous))
         );
 
         fail.store(false, Ordering::Relaxed);
@@ -1156,7 +1157,9 @@ mod tests {
         assert_eq!(new, current);
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(*current.public_key().public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *current.public_key().public_key_bytes()
+            ))
         );
     }
 
@@ -1178,7 +1181,7 @@ mod tests {
             wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
         );
         backend
-            .put_identity(ordinary.as_str(), previous)
+            .put_identity(ordinary.as_str(), IdentityKeyBytes::from_bytes(previous))
             .await
             .unwrap();
         let pm = test_persistence_manager(Arc::new(probe)).await;
@@ -1199,7 +1202,7 @@ mod tests {
         );
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(previous)
+            Some(IdentityKeyBytes::from_bytes(previous))
         );
         assert_eq!(
             cache
@@ -1221,7 +1224,9 @@ mod tests {
         assert_eq!(new, current);
         assert_eq!(
             backend.load_identity(ordinary.as_str()).await.unwrap(),
-            Some(*current.public_key().public_key_bytes())
+            Some(IdentityKeyBytes::from_bytes(
+                *current.public_key().public_key_bytes()
+            ))
         );
     }
 
@@ -1274,7 +1279,7 @@ mod tests {
         let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
         backend
             .backend
-            .put_identity("15550009999.0", [11; 32])
+            .put_identity("15550009999.0", IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         let (entered_tx, entered_rx) = async_channel::unbounded();
@@ -1629,7 +1634,7 @@ mod tests {
             .0
             .device()
             .backend
-            .put_identity(addr.as_str(), [11; 32])
+            .put_identity(addr.as_str(), IdentityKeyBytes::from_bytes([11; 32]))
             .await
             .unwrap();
         assert!(

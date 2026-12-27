@@ -1215,7 +1215,7 @@ mod secret_message_edit_tests {
             wacore::message_edit::decrypt_message_edit(
                 sem.enc_payload.as_deref().unwrap(),
                 sem.enc_iv.as_deref().unwrap(),
-                &[0x00u8; 32],
+                &crate::MessageSecret::from_bytes([0x00; 32]),
                 &ctx,
             )
             .is_err()

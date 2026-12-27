@@ -166,7 +166,7 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
             .unwrap();
         backend
             .set_sync_key(
-                &key_id,
+                &crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
@@ -656,7 +656,7 @@ fn signed_snapshot_fixture(
     };
     let mut snapshot = wa::SyncdSnapshot::default();
     snapshot.version.get_or_insert_default().version = Some(version);
-    snapshot.key_id.get_or_insert_default().id = Some(key_id.as_slice().to_vec());
+    snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
     snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
     let (mut reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
     reference.direct_path = Some(format!("/blob-{}", name.as_str()));
@@ -707,7 +707,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
     ] {
         backend
             .set_sync_key(
-                &key_id,
+                &crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
@@ -913,7 +913,7 @@ async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
     ] {
         backend
             .set_sync_key(
-                &key_id,
+                &crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 AppStateSyncKey {
                     key_data: crate::AppStateKeyData::from_vec(key_data.to_vec()),
                     ..Default::default()
