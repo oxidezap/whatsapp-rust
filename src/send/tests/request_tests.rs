@@ -39,7 +39,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
             (
                 created.send_result().clone(),
                 created.creator().clone(),
-                created.secret().clone(),
+                *created.secret(),
             )
         } else {
             let created = fixture
@@ -51,7 +51,7 @@ async fn assert_secret_creation_edit_wire(is_event: bool) {
             (
                 created.send_result().clone(),
                 created.creator().clone(),
-                created.secret().clone(),
+                *created.secret(),
             )
         };
         let mut update = (*original.message).clone();

@@ -356,7 +356,7 @@ mod tests {
         let NewsletterPollVote {
             option_hash, count, ..
         } = &votes[0];
-        assert_eq!((*option_hash, *count), ([7; 32], 1));
+        assert_eq!((option_hash.as_bytes(), *count), (&[7; 32], 1));
         let mine = NewsletterMyAddOns::builder()
             .server_id(0)
             .reaction(
