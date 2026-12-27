@@ -678,7 +678,7 @@ fn insert_app_state_mutation_macs(
 fn delete_app_state_mutation_macs(
     conn: &mut SqliteConnection,
     name: &str,
-    index_macs: &[Vec<u8>],
+    index_macs: &[wacore::appstate::processor::AppStateIndexMac],
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
     const CHUNK_SIZE: usize = 500;
@@ -687,7 +687,10 @@ fn delete_app_state_mutation_macs(
             app_state_mutation_macs::table.filter(
                 app_state_mutation_macs::name
                     .eq(name)
-                    .and(app_state_mutation_macs::index_mac.eq_any(chunk))
+                    .and(
+                        app_state_mutation_macs::index_mac
+                            .eq_any(chunk.iter().map(|mac| mac.as_slice())),
+                    )
                     .and(app_state_mutation_macs::device_id.eq(device_id)),
             ),
         )
@@ -728,7 +731,7 @@ fn delete_sqlite_label_projection(
 
 enum MacWrite {
     Put(u64, Vec<AppStateMutationMAC>),
-    Delete(Vec<Vec<u8>>),
+    Delete(Vec<wacore::appstate::processor::AppStateIndexMac>),
 }
 
 struct AppStateWrite {
@@ -742,7 +745,7 @@ struct AppStateWrite {
 enum OwnedAppStateMacBatch {
     None,
     Patch {
-        removed: Vec<Vec<u8>>,
+        removed: Vec<wacore::appstate::processor::AppStateIndexMac>,
         added: Vec<AppStateMutationMAC>,
     },
     Snapshot(Vec<AppStateMutationMAC>),
@@ -3573,7 +3576,7 @@ impl SqliteStore {
         &self,
         name: &str,
         state: &HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[wacore::appstate::processor::AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
         directory: Option<DirectoryWrite>,
@@ -4837,21 +4840,41 @@ impl AppSyncStore for SqliteStore {
             .await
     }
 
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.get_app_state_mutation_mac_for_device(name, index_mac, self.device_id)
-            .await
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &wacore::appstate::processor::AppStateIndexMac,
+    ) -> Result<Option<wacore::appstate::processor::AppStateValueMac>> {
+        Ok(self
+            .get_app_state_mutation_mac_for_device(name, index_mac.as_slice(), self.device_id)
+            .await?
+            .map(wacore::appstate::processor::AppStateValueMac::from_vec))
     }
 
     async fn get_mutation_macs(
         &self,
         name: &str,
         index_macs: &[[u8; 32]],
-    ) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>> {
-        self.get_app_state_mutation_macs_batch_for_device(name, index_macs, self.device_id)
-            .await
+    ) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>
+    {
+        Ok(self
+            .get_app_state_mutation_macs_batch_for_device(name, index_macs, self.device_id)
+            .await?
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    wacore::appstate::processor::AppStateValueMac::from_vec(value),
+                )
+            })
+            .collect())
     }
 
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
+    async fn delete_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[wacore::appstate::processor::AppStateIndexMac],
+    ) -> Result<()> {
         if index_macs.is_empty() {
             return Ok(());
         }
@@ -4863,7 +4886,7 @@ impl AppSyncStore for SqliteStore {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[wacore::appstate::processor::AppStateIndexMac],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
         self.commit_app_state_patch_with_labels_for_device(
@@ -4909,7 +4932,7 @@ impl AppSyncStore for SqliteStore {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[wacore::appstate::processor::AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
@@ -9604,8 +9627,8 @@ mod tests {
             .store(1);
 
         let mac = AppStateMutationMAC {
-            index_mac: vec![1u8; 32],
-            value_mac: vec![2u8; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1u8; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![2u8; 32]),
         };
         store
             .put_app_state_mutation_macs_for_device("c", 1, std::slice::from_ref(&mac), 1)
@@ -9748,8 +9771,8 @@ mod tests {
 
         // The store still works normally after the hook.
         let mac = AppStateMutationMAC {
-            index_mac: vec![3u8; 32],
-            value_mac: vec![4u8; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![3u8; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![4u8; 32]),
         };
         store
             .put_app_state_mutation_macs_for_device("ci", 1, std::slice::from_ref(&mac), 1)
@@ -9808,7 +9831,7 @@ mod tests {
                 index_mac[0] = i;
                 AppStateMutationMAC {
                     index_mac,
-                    value_mac: vec![i; 32],
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![i; 32]),
                 }
             })
             .collect();
@@ -9854,8 +9877,8 @@ mod tests {
     async fn clear_mutation_macs_wipes_only_named_collection() {
         let store = create_test_store().await;
         let mac = |i: u8| AppStateMutationMAC {
-            index_mac: vec![i; 32],
-            value_mac: vec![i; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![i; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![i; 32]),
         };
         store
             .put_mutation_macs("regular", 1, &[mac(1)])
@@ -9870,14 +9893,20 @@ mod tests {
 
         assert!(
             store
-                .get_mutation_mac("regular", &[1; 32])
+                .get_mutation_mac(
+                    "regular",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+                )
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             store
-                .get_mutation_mac("critical", &[2; 32])
+                .get_mutation_mac(
+                    "critical",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+                )
                 .await
                 .unwrap()
                 .is_some()
@@ -13033,7 +13062,9 @@ mod tests {
                 index_mac[..4].copy_from_slice(&i.to_le_bytes());
                 AppStateMutationMAC {
                     index_mac,
-                    value_mac: vec![(i % 251) as u8; 32],
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
+                        vec![(i % 251) as u8; 32],
+                    ),
                 }
             })
             .collect();
@@ -13245,7 +13276,10 @@ mod read_routing_tests {
         assert!(store.get_version("critical").await.unwrap().is_none());
         assert_eq!(
             store
-                .get_mutation_mac("critical", &[1u8; 32])
+                .get_mutation_mac(
+                    "critical",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1u8; 32]),
+                )
                 .await
                 .unwrap(),
             None
@@ -13377,8 +13411,8 @@ mod read_routing_tests {
         );
 
         let mac = AppStateMutationMAC {
-            index_mac: vec![1u8; 32],
-            value_mac: vec![9u8; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1u8; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![9u8; 32]),
         };
         store
             .put_mutation_macs("critical", 1, std::slice::from_ref(&mac))
@@ -13579,8 +13613,8 @@ mod read_routing_tests {
         let db = TempDb::new("held_burst");
         let mut store = store_with(1, &db).await;
         let rows = vec![AppStateMutationMAC {
-            index_mac: vec![0xA1; 32],
-            value_mac: vec![0xC5; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![0xA1; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![0xC5; 32]),
         }];
 
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -15358,8 +15392,12 @@ mod retention_sweep_tests {
                             index[..8].copy_from_slice(&i.to_be_bytes());
                             index[8] = seed;
                             AppStateMutationMAC {
-                                index_mac: index.to_vec(),
-                                value_mac: vec![0xC5; 32],
+                                index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(
+                                    index.to_vec(),
+                                ),
+                                value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
+                                    vec![0xC5; 32],
+                                ),
                             }
                         })
                         .collect();

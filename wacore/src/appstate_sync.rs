@@ -1909,8 +1909,10 @@ impl AppStateProcessor {
                     .expect("every key id was fetched above");
 
                 macs.push(AppStateMutationMAC {
-                    index_mac: generate_index_mac(&index, &keys.index),
-                    value_mac,
+                    index_mac: crate::appstate::processor::AppStateIndexMac::from_vec(
+                        generate_index_mac(&index, &keys.index),
+                    ),
+                    value_mac: crate::appstate::processor::AppStateValueMac::from_vec(value_mac),
                 });
                 // Not `unwrap_or_default()`. An index that does not parse would
                 // become an empty vec, `dispatch_app_state_mutation` returns
@@ -2578,7 +2580,7 @@ impl AppStateProcessor {
         // the inbound patch path: one batched query instead of a
         // spawn_blocking + single-row SELECT per mutation.
         let need_db_lookup = collect_unique_index_macs(&mutations);
-        let db_prev: HashMap<IndexMac, Vec<u8>> = self
+        let db_prev: HashMap<IndexMac, crate::appstate::processor::AppStateValueMac> = self
             .backend
             .get_mutation_macs(collection_name, &need_db_lookup)
             .await?;
@@ -2588,7 +2590,7 @@ impl AppStateProcessor {
             Ok(<&IndexMac>::try_from(index_mac)
                 .ok()
                 .and_then(|k| db_prev.get(k))
-                .cloned())
+                .map(|mac| mac.as_slice().to_vec()))
         });
         hash_result?;
 
@@ -2731,7 +2733,7 @@ impl AppStateProcessor {
 
         // Fetch previous value MACs in one backend round-trip instead of a
         // spawn_blocking + query per mutation (N+1).
-        let db_prev: HashMap<IndexMac, Vec<u8>> = match self
+        let db_prev: HashMap<IndexMac, crate::appstate::processor::AppStateValueMac> = match self
             .backend
             .get_mutation_macs(collection_name, &need_db_lookup)
             .await

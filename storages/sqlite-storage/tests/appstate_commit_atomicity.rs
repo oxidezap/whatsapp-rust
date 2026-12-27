@@ -16,8 +16,8 @@ async fn snapshot_batch_transfers_rows_and_replaces_the_previous_collection() {
     let store = db.provision_device(1).await.unwrap();
     let mut rows: Vec<_> = (0..=100)
         .map(|n| AppStateMutationMAC {
-            index_mac: vec![n; 32],
-            value_mac: vec![n; 17],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![n; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![n; 17]),
         })
         .collect();
     store
@@ -27,7 +27,13 @@ async fn snapshot_batch_transfers_rows_and_replaces_the_previous_collection() {
     assert!(rows.is_empty());
     for n in [0, 99, 100] {
         assert_eq!(
-            store.get_mutation_mac("regular", &[n; 32]).await.unwrap(),
+            store
+                .get_mutation_mac(
+                    "regular",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![n; 32]),
+                )
+                .await
+                .unwrap(),
             Some(vec![n; 17])
         );
     }
@@ -38,7 +44,10 @@ async fn snapshot_batch_transfers_rows_and_replaces_the_previous_collection() {
         .unwrap();
     assert!(
         store
-            .get_mutation_mac("regular", &[100; 32])
+            .get_mutation_mac(
+                "regular",
+                &wacore::appstate::processor::AppStateIndexMac::from_vec(vec![100; 32]),
+            )
             .await
             .unwrap()
             .is_none()
@@ -69,12 +78,12 @@ async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
             ..Default::default()
         };
         let old = AppStateMutationMAC {
-            index_mac: vec![1; 32],
-            value_mac: vec![11; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![11; 32]),
         };
         let new = AppStateMutationMAC {
-            index_mac: vec![2; 32],
-            value_mac: vec![22; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![22; 32]),
         };
         for scope in [&store, &other] {
             scope
@@ -94,8 +103,8 @@ async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
             .unwrap();
         let mut additions = vec![new.clone(); 100];
         additions.push(AppStateMutationMAC {
-            index_mac: vec![0; 32],
-            value_mac: vec![33; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![0; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![33; 32]),
         });
         let err = store
             .commit_patch(
@@ -206,12 +215,12 @@ async fn post_commit_barrier_failure_is_atomic_but_does_not_mean_rollback() {
     .unwrap();
     let store = db.provision_device(1).await.unwrap();
     let old = AppStateMutationMAC {
-        index_mac: vec![1; 32],
-        value_mac: vec![11; 32],
+        index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+        value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![11; 32]),
     };
     let new = AppStateMutationMAC {
-        index_mac: vec![2; 32],
-        value_mac: vec![22; 32],
+        index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+        value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![22; 32]),
     };
     store
         .commit_patch(

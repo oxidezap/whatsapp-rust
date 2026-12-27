@@ -158,8 +158,8 @@ fn macs(n: usize, seed: u8) -> Vec<AppStateMutationMAC> {
             index[..8].copy_from_slice(&(i as u64).to_be_bytes());
             index[8] = seed;
             AppStateMutationMAC {
-                index_mac: index.to_vec(),
-                value_mac: vec![0xC5; 32],
+                index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(index.to_vec()),
+                value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![0xC5; 32]),
             }
         })
         .collect()
@@ -347,7 +347,10 @@ fn appstate_macs_read_each(bencher: divan::Bencher, n: usize) {
             for key in &keys {
                 black_box(
                     d.store
-                        .get_mutation_mac("regular", key)
+                        .get_mutation_mac(
+                            "regular",
+                            &wacore::appstate::processor::AppStateIndexMac::from_vec(key.to_vec()),
+                        )
                         .await
                         .expect("read one"),
                 );

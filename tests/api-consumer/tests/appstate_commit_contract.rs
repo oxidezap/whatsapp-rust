@@ -7,16 +7,16 @@ fn downstream_consumer_commits_patch_as_one_operation() {
     futures::executor::block_on(async {
         let store = &wacore::store::InMemoryBackend::new();
         let old = AppStateMutationMAC {
-            index_mac: vec![1; 32],
-            value_mac: vec![11; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![11; 32]),
         };
         let replacement = AppStateMutationMAC {
             index_mac: old.index_mac.clone(),
-            value_mac: vec![22; 32],
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![22; 32]),
         };
         let removed = AppStateMutationMAC {
-            index_mac: vec![2; 32],
-            value_mac: vec![33; 32],
+            index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+            value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![33; 32]),
         };
         for name in ["regular", "regular_low"] {
             store

@@ -164,10 +164,10 @@ macro_rules! forward_domains {
                 fn delete_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
                 fn set_version<'s, 'a>(this: &'s Self, name: &'a str, state: HashState) -> Result<()>;
                 fn put_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, version: u64, mutations: &'b [AppStateMutationMAC]) -> Result<()>;
-                fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b [u8]) -> Result<Option<Vec<u8>>>;
-                fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>>;
-                fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [Vec<u8>]) -> Result<()>;
-                fn commit_patch<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC]) -> Result<()>;
+                fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b wacore::appstate::processor::AppStateIndexMac) -> Result<Option<wacore::appstate::processor::AppStateValueMac>>;
+                fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], wacore::appstate::processor::AppStateValueMac>>;
+                fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [wacore::appstate::processor::AppStateIndexMac]) -> Result<()>;
+                fn commit_patch<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC]) -> Result<()>;
                 fn clear_mutation_macs<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
                 fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<crate::AppStateKeyId>>;
                 fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'d>>) -> Result<()>;

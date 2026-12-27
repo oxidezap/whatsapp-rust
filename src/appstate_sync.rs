@@ -15,7 +15,7 @@ pub(crate) mod tests {
     use wacore::appstate::hash::{generate_content_mac, generate_patch_mac};
     use wacore::appstate::keys::{ExpandedAppStateKeys, expand_app_state_keys};
     use wacore::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
-    use wacore::appstate::processor::AppStateMutationMAC;
+    use wacore::appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
     use wacore::appstate_sync::RecoveryOutcome;
     use wacore::appstate_sync::{AppStateMutationPersistence, PreparedBusinessAssignments};
     use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
@@ -27,7 +27,7 @@ pub(crate) mod tests {
     use waproto::protobuf::Message;
     use waproto::whatsapp as wa;
 
-    type MockMacMap = Arc<Mutex<HashMap<(String, Vec<u8>), Vec<u8>>>>;
+    type MockMacMap = Arc<Mutex<HashMap<(String, AppStateIndexMac), AppStateValueMac>>>;
 
     #[derive(Default, Clone)]
     pub(crate) struct MockBackend {
@@ -176,15 +176,15 @@ pub(crate) mod tests {
         async fn get_mutation_mac(
             &self,
             name: &str,
-            index_mac: &[u8],
-        ) -> StoreResult<Option<Vec<u8>>> {
+            index_mac: &AppStateIndexMac,
+        ) -> StoreResult<Option<AppStateValueMac>> {
             self.singular_mac_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self
                 .macs
                 .lock()
                 .await
-                .get(&(name.to_string(), index_mac.to_vec()))
+                .get(&(name.to_string(), index_mac.clone()))
                 .cloned())
         }
         // Real batch override (not the default singular-loop fallback) so the
@@ -193,26 +193,29 @@ pub(crate) mod tests {
             &self,
             name: &str,
             index_macs: &[[u8; 32]],
-        ) -> StoreResult<HashMap<[u8; 32], Vec<u8>>> {
+        ) -> StoreResult<HashMap<[u8; 32], AppStateValueMac>> {
             self.batch_mac_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let macs = self.macs.lock().await;
             Ok(index_macs
                 .iter()
                 .filter_map(|index_mac| {
-                    macs.get(&(name.to_string(), index_mac.to_vec()))
-                        .map(|mac| (*index_mac, mac.clone()))
+                    macs.get(&(
+                        name.to_string(),
+                        AppStateIndexMac::from_vec(index_mac.to_vec()),
+                    ))
+                    .map(|mac| (*index_mac, mac.clone()))
                 })
                 .collect())
         }
-        async fn delete_mutation_macs(&self, _: &str, _: &[Vec<u8>]) -> StoreResult<()> {
+        async fn delete_mutation_macs(&self, _: &str, _: &[AppStateIndexMac]) -> StoreResult<()> {
             Ok(())
         }
         async fn commit_patch(
             &self,
             name: &str,
             state: HashState,
-            removed_index_macs: &[Vec<u8>],
+            removed_index_macs: &[AppStateIndexMac],
             added: &[AppStateMutationMAC],
         ) -> StoreResult<()> {
             let gate = self.commit_gate.lock().unwrap().clone();
@@ -1492,11 +1495,14 @@ pub(crate) mod tests {
             &keys.index,
         );
         let got = backend
-            .get_mutation_mac("regular_low", &expected_index_mac)
+            .get_mutation_mac(
+                "regular_low",
+                &AppStateIndexMac::from_vec(expected_index_mac),
+            )
             .await
             .unwrap();
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|mac| mac.as_slice()),
             Some(&[0x11u8; 32][..]),
             "the record's own MAC is the value MAC; nothing is re-encrypted to get one"
         );
@@ -1669,11 +1675,11 @@ pub(crate) mod tests {
         // patch overwriting this index has to subtract.
         let index_mac = wacore::appstate::hash::generate_index_mac(index.as_bytes(), &keys.index);
         let got = backend
-            .get_mutation_mac("regular_low", &index_mac)
+            .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(index_mac))
             .await
             .unwrap();
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|mac| mac.as_slice()),
             Some(&[0x22u8; 32][..]),
             "the last record for the index is the one that stands"
         );
@@ -1689,10 +1695,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             backend
-                .get_mutation_mac("regular_low", &other_index_mac)
+                .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(other_index_mac),)
                 .await
                 .unwrap()
-                .as_deref(),
+                .as_ref()
+                .map(|mac| mac.as_slice()),
             Some(&[0x44u8; 32][..]),
             "the same index under another key keeps its own row"
         );
@@ -1770,7 +1777,7 @@ pub(crate) mod tests {
         );
         assert!(
             backend
-                .get_mutation_mac("regular_low", &index_mac)
+                .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(index_mac))
                 .await
                 .unwrap()
                 .is_none(),
@@ -2062,8 +2069,8 @@ pub(crate) mod tests {
                 collection_name.as_str(),
                 1,
                 &[AppStateMutationMAC {
-                    index_mac: index_mac.clone(),
-                    value_mac: original_value_mac.clone(),
+                    index_mac: AppStateIndexMac::from_vec(index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(original_value_mac.clone()),
                 }],
             )
             .await
@@ -2273,8 +2280,8 @@ pub(crate) mod tests {
                 collection_name.as_str(),
                 1,
                 &[AppStateMutationMAC {
-                    index_mac: stale_index_mac.clone(),
-                    value_mac: vec![0xCD; 32],
+                    index_mac: AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(vec![0xCD; 32]),
                 }],
             )
             .await
@@ -2488,8 +2495,8 @@ pub(crate) mod tests {
                 &old_value_macs
                     .iter()
                     .map(|(index_mac, value_mac)| AppStateMutationMAC {
-                        index_mac: index_mac.clone(),
-                        value_mac: value_mac.clone(),
+                        index_mac: AppStateIndexMac::from_vec(index_mac.clone()),
+                        value_mac: AppStateValueMac::from_vec(value_mac.clone()),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -2599,7 +2606,10 @@ pub(crate) mod tests {
 
         assert!(
             backend
-                .get_mutation_mac(WAPatchName::Regular.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    WAPatchName::Regular.as_str(),
+                    &AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                )
                 .await
                 .unwrap()
                 .is_some(),
@@ -2618,7 +2628,10 @@ pub(crate) mod tests {
 
         assert_eq!(
             backend
-                .get_mutation_mac(WAPatchName::Regular.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    WAPatchName::Regular.as_str(),
+                    &AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                )
                 .await
                 .unwrap(),
             None,
@@ -2724,8 +2737,8 @@ pub(crate) mod tests {
                 name.as_str(),
                 7,
                 &[AppStateMutationMAC {
-                    index_mac: stale_index_mac.clone(),
-                    value_mac: vec![0xCD; 32],
+                    index_mac: AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(vec![0xCD; 32]),
                 }],
             )
             .await
@@ -2756,7 +2769,10 @@ pub(crate) mod tests {
 
         assert_eq!(
             backend
-                .get_mutation_mac(name.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    name.as_str(),
+                    &AppStateIndexMac::from_vec(stale_index_mac.clone()),
+                )
                 .await
                 .unwrap(),
             None,

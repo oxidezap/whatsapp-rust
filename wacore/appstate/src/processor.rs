@@ -223,10 +223,63 @@ fn known_op(
     }
 }
 
+macro_rules! mac_role {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        #[repr(transparent)]
+        pub struct $name(Vec<u8>);
+
+        impl $name {
+            pub fn from_vec(bytes: Vec<u8>) -> Self {
+                Self(bytes)
+            }
+
+            pub fn as_slice(&self) -> &[u8] {
+                &self.0
+            }
+
+            pub fn into_vec(self) -> Vec<u8> {
+                self.0
+            }
+
+            pub fn len(&self) -> usize {
+                self.0.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+
+        impl From<Vec<u8>> for $name {
+            fn from(bytes: Vec<u8>) -> Self {
+                Self(bytes)
+            }
+        }
+
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+    };
+}
+
+mac_role!(
+    AppStateIndexMac,
+    "Index MAC identifying an app-state mutation record. Distinct from the value MAC stored under it."
+);
+mac_role!(
+    AppStateValueMac,
+    "Value MAC stored for an app-state mutation record, keyed by its index MAC."
+);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStateMutationMAC {
-    pub index_mac: Vec<u8>,
-    pub value_mac: Vec<u8>,
+    pub index_mac: AppStateIndexMac,
+    pub value_mac: AppStateValueMac,
 }
 
 /// Result of processing a snapshot.
@@ -250,7 +303,7 @@ pub struct PatchProcessingResult {
     /// The mutation MACs that were added.
     pub added_macs: Vec<AppStateMutationMAC>,
     /// The index MACs that were removed.
-    pub removed_index_macs: Vec<Vec<u8>>,
+    pub removed_index_macs: Vec<AppStateIndexMac>,
 }
 
 /// Process a snapshot and decode all its records.
@@ -624,8 +677,8 @@ fn process_folded_snapshot(
         )?;
 
         mutation_macs.push(AppStateMutationMAC {
-            index_mac: macs.index_mac,
-            value_mac: macs.value_mac.to_vec(),
+            index_mac: AppStateIndexMac::from_vec(macs.index_mac),
+            value_mac: AppStateValueMac::from_vec(macs.value_mac.to_vec()),
         });
 
         mutations.push(mutation);
@@ -843,12 +896,12 @@ where
             match op {
                 wa::syncd_mutation::SyncdOperation::SET => {
                     added_macs.push(AppStateMutationMAC {
-                        index_mac: macs.index_mac,
-                        value_mac: macs.value_mac.to_vec(),
+                        index_mac: AppStateIndexMac::from_vec(macs.index_mac),
+                        value_mac: AppStateValueMac::from_vec(macs.value_mac.to_vec()),
                     });
                 }
                 wa::syncd_mutation::SyncdOperation::REMOVE => {
-                    removed_index_macs.push(macs.index_mac);
+                    removed_index_macs.push(AppStateIndexMac::from_vec(macs.index_mac));
                 }
                 _ => return Err(AppStateError::UnsupportedSyncdOperation(op as i32)),
             }

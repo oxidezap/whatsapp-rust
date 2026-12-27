@@ -19,7 +19,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use wacore_appstate::processor::AppStateMutationMAC;
+use wacore_appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
 use wacore_binary::Jid;
 use waproto::whatsapp::ADVEncryptionType;
 
@@ -1173,7 +1173,7 @@ pub struct DirectoryWrite {
 /// discard the vector even on error or cancellation.
 pub enum AppStateCommit<'a> {
     Patch {
-        removed_index_macs: &'a [Vec<u8>],
+        removed_index_macs: &'a [AppStateIndexMac],
         added: &'a [AppStateMutationMAC],
     },
     Snapshot {
@@ -1306,7 +1306,11 @@ pub trait AppSyncStore: Send + Sync {
     ) -> Result<()>;
 
     /// Get a mutation MAC by index.
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>>;
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &AppStateIndexMac,
+    ) -> Result<Option<AppStateValueMac>>;
 
     /// Batch variant of [`get_mutation_mac`](Self::get_mutation_mac): fetch many previous-MAC values in a
     /// single backend round-trip. The default delegates to per-item lookups;
@@ -1320,10 +1324,13 @@ pub trait AppSyncStore: Send + Sync {
         &self,
         name: &str,
         index_macs: &[[u8; 32]],
-    ) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<std::collections::HashMap<[u8; 32], AppStateValueMac>> {
         let mut out = std::collections::HashMap::with_capacity(index_macs.len());
         for index_mac in index_macs {
-            if let Some(mac) = self.get_mutation_mac(name, index_mac.as_slice()).await? {
+            if let Some(mac) = self
+                .get_mutation_mac(name, &AppStateIndexMac::from_vec(index_mac.to_vec()))
+                .await?
+            {
                 out.insert(*index_mac, mac);
             }
         }
@@ -1331,7 +1338,8 @@ pub trait AppSyncStore: Send + Sync {
     }
 
     /// Delete mutation MACs by their index MACs.
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()>;
+    async fn delete_mutation_macs(&self, name: &str, index_macs: &[AppStateIndexMac])
+    -> Result<()>;
 
     /// Persist one applied patch as a unit: the collection's new version, the
     /// index MACs the patch removed and the MACs it added.
@@ -1352,7 +1360,7 @@ pub trait AppSyncStore: Send + Sync {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
     ) -> Result<()>;
 
@@ -1371,7 +1379,7 @@ pub trait AppSyncStore: Send + Sync {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
         _label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {

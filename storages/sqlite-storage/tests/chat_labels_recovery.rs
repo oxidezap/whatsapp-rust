@@ -277,8 +277,11 @@ async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_rest
                     ..Default::default()
                 },
                 &[AppStateMutationMAC {
-                    index_mac: vec![1; 32],
-                    value_mac: vec![11; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![
+                        11;
+                        32
+                    ]),
                 }],
                 Some(LabelCommit {
                     replace: true,
@@ -308,8 +311,11 @@ async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_rest
                 },
                 &[],
                 &[AppStateMutationMAC {
-                    index_mac: vec![2; 32],
-                    value_mac: vec![22; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![
+                        22;
+                        32
+                    ]),
                 }],
                 Some(LabelCommit {
                     replace: false,

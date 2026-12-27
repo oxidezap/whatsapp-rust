@@ -26,7 +26,7 @@ use crate::types::labels::{
 use async_lock::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
-use wacore_appstate::processor::AppStateMutationMAC;
+use wacore_appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
 use waproto::whatsapp::ADVEncryptionType;
 
 /// Key for the sent-message store: `(chat_jid, message_id)`.
@@ -631,13 +631,13 @@ impl InMemoryState {
         }
     }
 
-    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<Vec<u8>> {
+    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<AppStateValueMac> {
         self.mutation_macs
             .get(&MutationMacKeyRef {
                 collection: name,
                 index_mac,
             })
-            .map(|mac| mac.to_vec())
+            .map(|mac| AppStateValueMac::from_vec(mac.to_vec()))
     }
 
     fn commit_snapshot_locked(
@@ -665,7 +665,7 @@ impl InMemoryState {
         name: &str,
         state: HashState,
         prev: Option<&HashState>,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) {
@@ -686,11 +686,11 @@ impl InMemoryState {
         self.versions.insert(name.to_string(), state);
     }
 
-    fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
+    fn delete_macs(&mut self, name: &str, keys: &[AppStateIndexMac]) {
         for index_mac in keys {
             self.mutation_macs.remove(&MutationMacKeyRef {
                 collection: name,
-                index_mac,
+                index_mac: index_mac.as_slice(),
             });
         }
     }
@@ -1827,15 +1827,23 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.state.lock().await.mutation_mac(name, index_mac))
+    async fn get_mutation_mac(
+        &self,
+        name: &str,
+        index_mac: &AppStateIndexMac,
+    ) -> Result<Option<AppStateValueMac>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .mutation_mac(name, index_mac.as_slice()))
     }
 
     async fn get_mutation_macs(
         &self,
         name: &str,
         index_macs: &[[u8; 32]],
-    ) -> Result<HashMap<[u8; 32], Vec<u8>>> {
+    ) -> Result<HashMap<[u8; 32], AppStateValueMac>> {
         if index_macs.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1849,7 +1857,11 @@ impl AppSyncStore for InMemoryBackend {
         Ok(found)
     }
 
-    async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
+    async fn delete_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[AppStateIndexMac],
+    ) -> Result<()> {
         self.state.lock().await.delete_macs(name, index_macs);
         Ok(())
     }
@@ -1858,7 +1870,7 @@ impl AppSyncStore for InMemoryBackend {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
         self.commit_patch_with_labels(name, state, removed_index_macs, added, None)
@@ -1882,7 +1894,7 @@ impl AppSyncStore for InMemoryBackend {
         &self,
         name: &str,
         state: HashState,
-        removed_index_macs: &[Vec<u8>],
+        removed_index_macs: &[AppStateIndexMac],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
@@ -4517,8 +4529,8 @@ mod tests {
         let backend = InMemoryBackend::new();
         for (name, value) in [("regular", 3), ("critical", 4)] {
             let rows = [1, 2].map(|key| AppStateMutationMAC {
-                index_mac: vec![key; 32],
-                value_mac: vec![value; key as usize],
+                index_mac: AppStateIndexMac::from_vec(vec![key; 32]),
+                value_mac: AppStateValueMac::from_vec(vec![value; key as usize]),
             });
             backend.put_mutation_macs(name, 1, &rows).await.unwrap();
         }
@@ -4526,7 +4538,11 @@ mod tests {
         for name in ["regular", "critical", "missing"] {
             let mut expected = HashMap::new();
             for key in keys {
-                if let Some(value) = backend.get_mutation_mac(name, &key).await.unwrap() {
+                if let Some(value) = backend
+                    .get_mutation_mac(name, &AppStateIndexMac::from_vec(key.to_vec()))
+                    .await
+                    .unwrap()
+                {
                     expected.insert(key, value);
                 }
             }
@@ -4549,8 +4565,8 @@ mod tests {
         use crate::store::traits::AppSyncStore;
         let backend = InMemoryBackend::new();
         let mac = |i: u8, v: u8| AppStateMutationMAC {
-            index_mac: vec![i],
-            value_mac: vec![v],
+            index_mac: AppStateIndexMac::from_vec(vec![i]),
+            value_mac: AppStateValueMac::from_vec(vec![v]),
         };
         backend
             .put_mutation_macs("regular", 1, &[mac(1, 10)])
@@ -4565,14 +4581,17 @@ mod tests {
 
         assert!(
             backend
-                .get_mutation_mac("regular", &[1])
+                .get_mutation_mac("regular", &AppStateIndexMac::from_vec(vec![1]))
                 .await
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            backend.get_mutation_mac("critical", &[2]).await.unwrap(),
-            Some(vec![20])
+            backend
+                .get_mutation_mac("critical", &AppStateIndexMac::from_vec(vec![2]))
+                .await
+                .unwrap(),
+            Some(AppStateValueMac::from_vec(vec![20]))
         );
     }
 
@@ -4584,48 +4603,59 @@ mod tests {
             let value = vec![9; len + 3];
             for name in ["", "regular", "regular\0", "同步"] {
                 let mutation = AppStateMutationMAC {
-                    index_mac: index.clone(),
-                    value_mac: value.clone(),
+                    index_mac: AppStateIndexMac::from_vec(index.clone()),
+                    value_mac: AppStateValueMac::from_vec(value.clone()),
                 };
                 backend
                     .put_mutation_macs(name, 1, &[mutation])
                     .await
                     .unwrap();
-                let mut returned: Vec<u8> = backend
-                    .get_mutation_mac(name, &index)
+                let mut returned = backend
+                    .get_mutation_mac(name, &AppStateIndexMac::from_vec(index.clone()))
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(returned, value);
-                returned.clear();
+                assert_eq!(returned.as_slice(), value.as_slice());
                 assert_eq!(
-                    backend.get_mutation_mac(name, &index).await.unwrap(),
-                    Some(value.clone())
+                    backend
+                        .get_mutation_mac(name, &AppStateIndexMac::from_vec(index.clone()))
+                        .await
+                        .unwrap(),
+                    Some(AppStateValueMac::from_vec(value.clone()))
                 );
             }
             backend
-                .delete_mutation_macs("regular", std::slice::from_ref(&index))
+                .delete_mutation_macs("regular", &[AppStateIndexMac::from_vec(index.clone())])
                 .await
                 .unwrap();
             assert_eq!(
-                backend.get_mutation_mac("regular", &index).await.unwrap(),
+                backend
+                    .get_mutation_mac("regular", &AppStateIndexMac::from_vec(index.clone()),)
+                    .await
+                    .unwrap(),
                 None
             );
             assert_eq!(
-                backend.get_mutation_mac("regular\0", &index).await.unwrap(),
-                Some(value)
+                backend
+                    .get_mutation_mac("regular\0", &AppStateIndexMac::from_vec(index.clone()),)
+                    .await
+                    .unwrap(),
+                Some(AppStateValueMac::from_vec(value))
             );
             let replacement = AppStateMutationMAC {
-                index_mac: index.clone(),
-                value_mac: vec![],
+                index_mac: AppStateIndexMac::from_vec(index.clone()),
+                value_mac: AppStateValueMac::from_vec(vec![]),
             };
             backend
                 .put_mutation_macs("同步", 2, &[replacement])
                 .await
                 .unwrap();
             assert_eq!(
-                backend.get_mutation_mac("同步", &index).await.unwrap(),
-                Some(vec![])
+                backend
+                    .get_mutation_mac("同步", &AppStateIndexMac::from_vec(index.clone()))
+                    .await
+                    .unwrap(),
+                Some(AppStateValueMac::from_vec(vec![]))
             );
         }
         assert_eq!(backend.resource_report().await.pages, Some(18));
@@ -4660,8 +4690,8 @@ mod tests {
                 name,
                 1,
                 &[AppStateMutationMAC {
-                    index_mac: index_mac.clone(),
-                    value_mac: value_mac.clone(),
+                    index_mac: AppStateIndexMac::from_vec(index_mac.clone()),
+                    value_mac: AppStateValueMac::from_vec(value_mac.clone()),
                 }],
             )
             .await

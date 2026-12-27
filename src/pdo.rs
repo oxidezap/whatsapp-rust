@@ -5720,8 +5720,12 @@ mod tests {
                     collection,
                     version,
                     &[wacore::appstate::processor::AppStateMutationMAC {
-                        index_mac: OLD_INDEX_MAC.to_vec(),
-                        value_mac: vec![0x22; 32],
+                        index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(
+                            OLD_INDEX_MAC.to_vec(),
+                        ),
+                        value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
+                            vec![0x22; 32],
+                        ),
                     }],
                 )
                 .await
@@ -5840,11 +5844,17 @@ mod tests {
                 .unwrap()
         }
 
-        async fn regular_low_mac(client: &Arc<Client>, index_mac: &[u8]) -> Option<Vec<u8>> {
+        async fn regular_low_mac(
+            client: &Arc<Client>,
+            index_mac: &[u8],
+        ) -> Option<wacore::appstate::processor::AppStateValueMac> {
             client
                 .persistence_manager
                 .backend()
-                .get_mutation_mac("regular_low", index_mac)
+                .get_mutation_mac(
+                    "regular_low",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(index_mac.to_vec()),
+                )
                 .await
                 .unwrap()
         }

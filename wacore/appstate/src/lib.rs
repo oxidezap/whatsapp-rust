@@ -18,8 +18,9 @@ pub use errors::*;
 pub use keys::{ExpandedAppStateKeys, expand_app_state_keys};
 pub use lthash::{LTHash, WAPATCH_INTEGRITY};
 pub use processor::{
-    PatchMacVerdict, PatchProcessingResult, ProcessedSnapshot, process_patch, process_snapshot,
-    validate_patch_macs, validate_snapshot_mac,
+    AppStateIndexMac, AppStateMutationMAC, AppStateValueMac, PatchMacVerdict,
+    PatchProcessingResult, ProcessedSnapshot, process_patch, process_snapshot, validate_patch_macs,
+    validate_snapshot_mac,
 };
 
 pub mod validation;

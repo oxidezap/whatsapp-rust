@@ -44,7 +44,7 @@ pub fn prepare_patch(
     patch: wa::SyncdPatch,
     mut state: HashState,
     keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
-    previous_macs: &HashMap<IndexMac, Vec<u8>>,
+    previous_macs: &HashMap<IndexMac, crate::appstate::processor::AppStateValueMac>,
     mac_validation: crate::appstate::MacValidation,
     collection: &str,
 ) -> Result<PreparedPatch, AppStateError> {
@@ -56,7 +56,7 @@ pub fn prepare_patch(
             Ok(<&IndexMac>::try_from(index)
                 .ok()
                 .and_then(|k| previous_macs.get(k))
-                .cloned())
+                .map(|mac| mac.as_slice().to_vec()))
         },
         mac_validation,
         collection,
