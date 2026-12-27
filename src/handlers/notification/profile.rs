@@ -462,12 +462,24 @@ mod tests {
     #[tokio::test]
     async fn picture_hash_resolves_durable_aliases_without_a_resident_index() {
         use crate::cache_config::{CacheConfig, CacheEntryConfig};
+        use crate::store::release::tests::ProbeBackend;
+        use crate::test_utils::create_iq_test_client_with_runtime_and_config;
         use base64::Engine as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use wacore::store::traits::LidPnMappingEntry;
 
-        let client = crate::test_utils::create_test_client_with_config(
-            "picture_hash_cold",
-            Arc::new(crate::test_utils::MockHttpClient),
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered, reading) = async_channel::bounded(1);
+        let (resume, gate) = async_channel::bounded(1);
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "get_all_lid_mappings";
+        probe.gate_once = true;
+        probe.gate_enabled = Some(Arc::clone(&gate_enabled));
+        probe.entered = Some(entered);
+        probe.gate = Some(gate);
+        let (client, _transport) = create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
             CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 0)),
         )
         .await;
@@ -491,7 +503,7 @@ mod tests {
         let events = Arc::new(TestEventCollector::default());
         client.subscribe_handler(events.clone()).detach();
 
-        for user in [lid, phone, lid, phone] {
+        for (attempt, user) in [lid, phone, lid, phone].into_iter().enumerate() {
             let hash = wacore::crypto::contact_notification_hash(user);
             assert!(
                 client
@@ -512,7 +524,29 @@ mod tests {
                     )
                     .build()])
                 .build();
-            assert!(dispatch_picture(&client, &node).await);
+            if attempt == 0 {
+                gate_enabled.store(true, Ordering::Release);
+                let notification = dispatch_picture(&client, &node);
+                let concurrent_write = async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), reading.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    client
+                        .lid_pn_cache
+                        .add(&crate::lid_pn_cache::LidPnEntry::new(
+                            "222222222222220",
+                            "12025550112",
+                            LearningSource::Usync,
+                        ))
+                        .await;
+                    resume.send(()).await.unwrap();
+                };
+                let (ack, ()) = tokio::join!(notification, concurrent_write);
+                assert!(ack);
+            } else {
+                assert!(dispatch_picture(&client, &node).await);
+            }
         }
 
         let updates = picture_updates(&events.events());

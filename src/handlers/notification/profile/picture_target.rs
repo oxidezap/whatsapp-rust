@@ -33,39 +33,50 @@ async fn resolve_durable_picture_target(
     scope: NotificationScope<'_>,
     hash: [u8; 3],
 ) -> Result<Option<Jid>, ()> {
-    let generation = client.lid_pn_cache.mutation_generation();
     // The bounded index can miss before warm-up or after eviction. A failed
     // storage read cannot establish absence and must not acknowledge delivery.
     let lookup = wacore::runtime::timeout(
         &*client.runtime,
         Duration::from_secs(5),
-        read_durable_picture_target(client, hash),
+        read_stable_picture_target(client, hash),
     );
-    let result = match scope.run(client, lookup).await {
-        Some(Ok(Ok(target))) => target,
+    match scope.run(client, lookup).await {
+        Some(Ok(Ok(ColdTarget::Stable(target)))) if scope.is_current(client) => Ok(target),
         Some(Ok(Err(_))) => {
             log::warn!(target: "Client/Picture", "Contact hash lookup failed in storage");
-            return Err(());
+            Err(())
         }
         Some(Err(_)) => {
             log::warn!(target: "Client/Picture", "Contact hash lookup timed out");
-            return Err(());
+            Err(())
         }
-        None => return Err(()),
-    };
-    if !scope.is_current(client) {
-        return Err(());
+        _ => Err(()),
     }
-    if generation & 1 == 0 && generation == client.lid_pn_cache.mutation_generation() {
-        return Ok(result);
+}
+
+enum ColdTarget {
+    Stable(Option<Jid>),
+    MappingChanged,
+}
+
+async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResult<ColdTarget> {
+    let cache = &client.lid_pn_cache;
+    for _ in 0..2 {
+        // Sample before the second cache read so a publish between the fast
+        // miss and storage cannot turn a known, memory-only contact into absence.
+        let generation = cache.mutation_generation();
+        if let Some(lid) = cache.lid_for_contact_hash(hash).await {
+            return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
+        }
+        let result = read_durable_picture_target(client, hash).await;
+        if let Some(lid) = cache.lid_for_contact_hash(hash).await {
+            return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
+        }
+        if generation & 1 == 0 && cache.mutation_generation() == generation {
+            return result.map(ColdTarget::Stable);
+        }
     }
-    // A newer live observation may have landed while storage was reading.
-    scope
-        .run(client, client.lid_pn_cache.lid_for_contact_hash(hash))
-        .await
-        .flatten()
-        .map(|lid| Some(Jid::lid(lid.as_ref())))
-        .ok_or(())
+    Ok(ColdTarget::MappingChanged)
 }
 
 async fn read_durable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResult<Option<Jid>> {
@@ -96,4 +107,53 @@ async fn read_durable_picture_target(client: &Client, hash: [u8; 3]) -> StoreRes
         (Some(lid), Some(other)) if lid != other => None,
         (lid, phone_lid) => lid.or(phone_lid).map(Jid::lid),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn picture_hash_cold_lookup_rechecks_a_late_memory_only_mapping() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use std::sync::atomic::Ordering;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let lid = "111111111111111";
+        let phone = "12025550111";
+        let hash = contact_notification_hash(phone);
+        assert!(
+            client
+                .lid_pn_cache
+                .lid_for_contact_hash(hash)
+                .await
+                .is_none()
+        );
+
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(lid, phone, LearningSource::Usync))
+            .await;
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_pn_mapping(phone)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let shutdown = client.connection_shutdown_signal();
+        let scope = NotificationScope::new(
+            client.connection_generation.load(Ordering::Acquire),
+            &shutdown,
+        );
+        assert_eq!(
+            resolve_durable_picture_target(&client, scope, hash).await,
+            Ok(Some(Jid::lid(lid)))
+        );
+    }
 }
