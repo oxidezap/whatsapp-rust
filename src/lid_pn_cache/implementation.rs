@@ -19,7 +19,9 @@ use wacore::types::{LearningSource, LidPnEntry};
 
 mod contact_hash;
 pub(crate) use contact_hash::PictureHashMatch;
-use contact_hash::{ContactHashEntry, DurableMappingFence, contact_hash_key, pack_contact_hash};
+use contact_hash::{
+    ContactHashEntry, DurableMappingFence, PhoneWitnesses, contact_hash_key, pack_contact_hash,
+};
 
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
@@ -282,7 +284,7 @@ pub struct LidPnCache {
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
-    hash_continuity: Option<wacore::store::signal_cache::IdentityContinuity>,
+    contact_phone_witnesses: PhoneWitnesses,
     durable_mapping_fence: DurableMappingFence,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
@@ -403,8 +405,6 @@ impl LidPnCache {
             } else {
                 wacore::store::signal_cache::IdentityContinuity::unavailable()
             };
-        let hash_continuity = (identity_continuity.write_generation() == u64::MAX)
-            .then(wacore::store::signal_cache::IdentityContinuity::default);
         match store {
             Some(s) => Self {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
@@ -419,7 +419,7 @@ impl LidPnCache {
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
-                hash_continuity,
+                contact_phone_witnesses: PhoneWitnesses::default(),
                 durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
@@ -435,7 +435,7 @@ impl LidPnCache {
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
-                hash_continuity,
+                contact_phone_witnesses: PhoneWitnesses::default(),
                 durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
@@ -972,7 +972,6 @@ impl LidPnCache {
                 .await;
         }
         if reverse_changed && let Some(previous) = &previous_lid {
-            self.retire_contact_phone_hash(previous).await;
             if self.is_persisted(&previous.phone_number, &entry.lid).await {
                 let phone = &previous.phone_number;
                 let owner = self.pn_to_entry.get(&**phone).await;
@@ -987,10 +986,17 @@ impl LidPnCache {
                 .as_ref()
                 .map(|previous| &*previous.phone_number),
         ];
-        let _identity_changes =
-            mapping_changed.then(|| self.contact_mapping_changes(aliases.into_iter().flatten()));
+        let _identity_change = mapping_changed.then(|| {
+            self.identity_continuity
+                .changing(aliases.into_iter().flatten())
+        });
 
         let track_startup = record_topology && !self.startup_finished();
+        let protected_lid = if write_lid {
+            None
+        } else {
+            previous_lid.as_deref()
+        };
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
         if write_lid || should_update_pn {
@@ -1020,6 +1026,8 @@ impl LidPnCache {
                 )),
             };
             if write_lid {
+                self.retire_contact_phone_hash(&shared.lid, &shared.phone_number)
+                    .await;
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1034,13 +1042,7 @@ impl LidPnCache {
                     .await;
             }
             if should_update_pn {
-                if write_lid
-                    || previous_lid
-                        .as_ref()
-                        .is_none_or(|row| row.phone_number == shared.phone_number)
-                {
-                    self.remember_phone_hash(&shared).await;
-                }
+                self.remember_phone_hash(&shared, protected_lid).await;
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1073,13 +1075,7 @@ impl LidPnCache {
             if !should_update_pn && let Some(existing) = &previous_pn {
                 self.remember_contact_hash(existing.lid_hash_key(), &existing.lid, None)
                     .await;
-                if write_lid
-                    || previous_lid.as_ref().is_none_or(|row| {
-                        row.lid != existing.lid || row.phone_number == existing.phone_number
-                    })
-                {
-                    self.remember_phone_hash(existing).await;
-                }
+                self.remember_phone_hash(existing, protected_lid).await;
             }
         }
 
@@ -1313,13 +1309,14 @@ impl LidPnCache {
     pub async fn clear(&self) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _identity_changes = self.contact_mapping_changes(std::iter::empty());
+        let _identity_change = self.identity_continuity.changing([]);
         self.lid_to_entry.clear().await;
         self.pn_to_entry.clear().await;
         if let Some(cache) = &self.persisted {
             cache.clear().await;
         }
         self.contact_hash_to_lid.clear().await;
+        self.contact_phone_witnesses.clear();
         if let Some(topology) = self.topology.get() {
             topology.record_global();
         }

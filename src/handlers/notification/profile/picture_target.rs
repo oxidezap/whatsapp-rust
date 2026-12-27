@@ -91,7 +91,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
         if matches!(result, Ok(DurableHashMatch::Missing))
             && let Some(hint) = &candidate
             && !hint.has_lid
-            && let Some(phone) = &hint.phone
+            && let Some(phone) = hint.phone()
         {
             match cache.revalidate_picture_phone_hint(hint, phone).await {
                 Ok(true) => {}
@@ -116,7 +116,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
                         hint.lid.as_ref() == lid
                             || (!hint.has_lid
                                 && phone.is_some()
-                                && hint.phone.as_deref() == phone.as_deref())
+                                && hint.phone() == phone.as_deref())
                     }) =>
                 {
                     Some(Jid::lid(lid))

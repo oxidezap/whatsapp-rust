@@ -3,7 +3,9 @@ use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::store::cache::CacheResult;
-use wacore::store::signal_cache::{IdentityContinuity, IdentityContinuityChange};
+mod phone_witness;
+use phone_witness::PhoneWitness;
+pub(super) use phone_witness::PhoneWitnesses;
 
 // Keep a bound per cache key as well as the configured bound on cache keys.
 const MAX_BINDINGS_PER_HASH: usize = 4;
@@ -18,20 +20,32 @@ pub(super) fn contact_hash_key(user: &str) -> u32 {
     pack_contact_hash(wacore::crypto::contact_notification_hash(user))
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ContactHashBinding {
-    pub(crate) lid: Arc<str>,
-    pub(crate) phone: Option<Arc<str>>,
-    observed_at: u64,
+#[derive(Clone)]
+struct ContactHashBinding {
+    lid: Arc<str>,
+    phone: Option<Arc<PhoneWitness>>,
 }
 
 impl ContactHashBinding {
+    fn phone(&self) -> Option<&str> {
+        self.phone.as_ref().map(|witness| witness.phone.as_ref())
+    }
+
     fn same_alias(&self, other: &Self) -> bool {
-        self.phone == other.phone && (self.phone.is_some() || self.lid == other.lid)
+        self.phone() == other.phone() && (self.phone.is_some() || self.lid == other.lid)
+    }
+
+    fn same_observation(&self, other: &Self) -> bool {
+        self.lid == other.lid
+            && match (&self.phone, &other.phone) {
+                (Some(this), Some(other)) => Arc::ptr_eq(this, other),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     fn identifier_bytes(&self) -> usize {
-        self.lid.len() + self.phone.as_ref().map_or(0, |phone| phone.len())
+        self.lid.len() + self.phone().map_or(0, str::len)
     }
 }
 
@@ -51,7 +65,7 @@ impl ContactHashEntry {
         self.device_lid = Some(Arc::clone(&binding.lid));
         if let Some(first) = &mut self.first {
             if first.same_alias(&binding) {
-                if *first != binding {
+                if !first.same_observation(&binding) {
                     *first = binding;
                     self.checked_generation = None;
                 }
@@ -64,7 +78,7 @@ impl ContactHashEntry {
         }
         let others = Arc::make_mut(self.others.get_or_insert_with(Arc::default));
         if let Some(existing) = others.iter_mut().find(|entry| entry.same_alias(&binding)) {
-            if *existing != binding {
+            if !existing.same_observation(&binding) {
                 *existing = binding;
                 self.checked_generation = None;
             }
@@ -80,21 +94,9 @@ impl ContactHashEntry {
 
     fn remove_phone(&mut self, lid: &str, phone: &str) {
         let retired = |binding: &ContactHashBinding| {
-            binding.lid.as_ref() == lid && binding.phone.as_deref() == Some(phone)
+            binding.lid.as_ref() == lid && binding.phone() == Some(phone)
         };
-        if let Some(others) = &mut self.others {
-            Arc::make_mut(others).retain(|binding| !retired(binding));
-        }
-        if self.first.as_ref().is_some_and(retired) {
-            self.first = self
-                .others
-                .as_mut()
-                .and_then(|others| Arc::make_mut(others).pop());
-        }
-        if self.others.as_ref().is_some_and(|others| others.is_empty()) {
-            self.others = None;
-        }
-        self.checked_generation = None;
+        self.remove_bindings(retired);
         if self.device_lid.as_deref() == Some(lid) {
             self.device_lid = self
                 .unique_binding()
@@ -104,22 +106,50 @@ impl ContactHashEntry {
         }
     }
 
+    fn remove_picture_phone(&mut self, phone: &str) {
+        self.remove_bindings(|binding| binding.phone() == Some(phone));
+    }
+
+    fn remove_bindings(&mut self, retired: impl Fn(&ContactHashBinding) -> bool) {
+        if let Some(others) = &mut self.others {
+            Arc::make_mut(others).retain(|binding| !retired(binding));
+        }
+        if self.first.as_ref().is_some_and(&retired) {
+            self.first = self
+                .others
+                .as_mut()
+                .and_then(|others| Arc::make_mut(others).pop());
+        }
+        if self.others.as_ref().is_some_and(|others| others.is_empty()) {
+            self.others = None;
+        }
+        self.checked_generation = None;
+    }
+
     fn unique_binding(&self) -> Result<Option<&ContactHashBinding>, ()> {
         if self.overflow {
             return Err(());
         }
-        let Some(first) = &self.first else {
+        let mut live = self
+            .first
+            .iter()
+            .chain(self.others.iter().flat_map(|others| others.iter()))
+            .filter(|binding| {
+                binding
+                    .phone
+                    .as_ref()
+                    .is_none_or(|witness| witness.is_current())
+            });
+        let Some(first) = live.next() else {
             return Ok(None);
         };
         let mut candidate = first;
-        if let Some(others) = &self.others {
-            for binding in others.iter() {
-                if binding.lid != first.lid {
-                    return Err(());
-                }
-                if binding.phone.is_some() {
-                    candidate = binding;
-                }
+        for binding in live {
+            if binding.lid != first.lid {
+                return Err(());
+            }
+            if binding.phone.is_some() {
+                candidate = binding;
             }
         }
         Ok(Some(candidate))
@@ -133,7 +163,6 @@ impl ContactHashEntry {
             Ok(Some(binding)) => PictureHashMatch::Candidate(PictureHashCandidate {
                 lid: Arc::clone(&binding.lid),
                 phone: binding.phone.clone(),
-                observed_at: binding.observed_at,
                 has_lid: self
                     .first
                     .iter()
@@ -175,9 +204,14 @@ pub(crate) enum PictureHashMatch {
 
 pub(crate) struct PictureHashCandidate {
     pub(crate) lid: Arc<str>,
-    pub(crate) phone: Option<Arc<str>>,
+    phone: Option<Arc<PhoneWitness>>,
     pub(crate) has_lid: bool,
-    observed_at: u64,
+}
+
+impl PictureHashCandidate {
+    pub(crate) fn phone(&self) -> Option<&str> {
+        self.phone.as_ref().map(|witness| witness.phone.as_ref())
+    }
 }
 
 #[derive(Default)]
@@ -196,29 +230,8 @@ impl Drop for DurableMappingWrite<'_> {
 }
 
 impl LidPnCache {
-    fn contact_hash_continuity(&self) -> &IdentityContinuity {
-        self.hash_continuity
-            .as_ref()
-            .unwrap_or(&self.identity_continuity)
-    }
-
-    pub(super) fn contact_mapping_changes<'a>(
-        &self,
-        users: impl IntoIterator<Item = &'a str> + Clone,
-    ) -> (
-        IdentityContinuityChange<'_>,
-        Option<IdentityContinuityChange<'_>>,
-    ) {
-        (
-            self.identity_continuity.changing(users.clone()),
-            self.hash_continuity
-                .as_ref()
-                .map(|history| history.changing(users)),
-        )
-    }
-
-    /// A phone hint can outlive both direction rows. Retain its observation
-    /// when the alias history still proves it has not been superseded.
+    /// Keep a phone observation alive with its hash entry, independently of
+    /// eviction of either mapping direction.
     pub(crate) async fn revalidate_picture_phone_hint(
         &self,
         hint: &PictureHashCandidate,
@@ -233,9 +246,10 @@ impl LidPnCache {
             (Some(_), Some(_)) => true,
             _ => {
                 !self.has_custom_store()
-                    && self
-                        .contact_hash_continuity()
-                        .unchanged_for(Some(hint.observed_at), [lid, phone])
+                    && hint
+                        .phone
+                        .as_ref()
+                        .is_some_and(|witness| witness.is_current())
             }
         })
     }
@@ -290,14 +304,21 @@ impl LidPnCache {
             .contact_hash_to_lid
             .memory_stats(|_, entry| entry.heap_bytes(include_identifiers))
             .await;
-        stats.bytes += self
-            .hash_continuity
-            .as_ref()
-            .map_or(0, IdentityContinuity::estimated_heap_bytes) as u64;
+        stats.bytes += self.contact_phone_witnesses.heap_bytes() as u64;
         stats
     }
 
-    pub(super) async fn remember_phone_hash(&self, entry: &CachedMapping) {
+    pub(super) async fn remember_phone_hash(
+        &self,
+        entry: &CachedMapping,
+        protected_lid: Option<&CachedMapping>,
+    ) {
+        if protected_lid
+            .is_some_and(|row| row.lid == entry.lid && row.phone_number != entry.phone_number)
+        {
+            self.remember_device_phone_hash(entry).await;
+            return;
+        }
         self.remember_contact_hash(
             entry.phone_hash_key(),
             &entry.lid,
@@ -312,32 +333,57 @@ impl LidPnCache {
         lid: &Arc<str>,
         phone: Option<&Arc<str>>,
     ) {
-        let binding = ContactHashBinding {
-            lid: Arc::clone(lid),
-            phone: phone.cloned(),
-            observed_at: self.contact_hash_continuity().write_generation(),
-        };
-        let entry = match self.contact_hash_to_lid.get(&key).await {
-            Some(mut entry) => {
-                entry.add(binding);
-                entry
-            }
-            None => ContactHashEntry {
-                device_lid: Some(Arc::clone(lid)),
-                first: Some(binding),
-                others: None,
-                overflow: false,
-                checked_generation: None,
+        let mut entry = self.contact_hash_entry(key).await;
+        let witness = match phone {
+            Some(phone) => match self.contact_phone_witnesses.observe(lid, phone) {
+                Some(witness) => Some(witness),
+                None => {
+                    entry.remove_picture_phone(phone);
+                    entry.device_lid = Some(Arc::clone(lid));
+                    self.contact_hash_to_lid.insert(key, entry).await;
+                    return;
+                }
             },
+            None => None,
         };
+        entry.add(ContactHashBinding {
+            lid: Arc::clone(lid),
+            phone: witness,
+        });
         self.contact_hash_to_lid.insert(key, entry).await;
     }
 
-    pub(super) async fn retire_contact_phone_hash(&self, previous: &CachedMapping) {
-        let key = previous.phone_hash_key();
-        if let Some(mut entry) = self.contact_hash_to_lid.get(&key).await {
-            entry.remove_phone(&previous.lid, &previous.phone_number);
-            self.contact_hash_to_lid.insert(key, entry).await;
+    async fn contact_hash_entry(&self, key: u32) -> ContactHashEntry {
+        self.contact_hash_to_lid
+            .get(&key)
+            .await
+            .unwrap_or(ContactHashEntry {
+                device_lid: None,
+                first: None,
+                others: None,
+                overflow: false,
+                checked_generation: None,
+            })
+    }
+
+    async fn remember_device_phone_hash(&self, entry: &CachedMapping) {
+        let key = entry.phone_hash_key();
+        let mut hash_entry = self.contact_hash_entry(key).await;
+        hash_entry.remove_picture_phone(&entry.phone_number);
+        hash_entry.device_lid = Some(Arc::clone(&entry.lid));
+        self.contact_hash_to_lid.insert(key, hash_entry).await;
+    }
+
+    pub(super) async fn retire_contact_phone_hash(&self, lid: &str, current_phone: &str) {
+        if let Some(previous) = self
+            .contact_phone_witnesses
+            .retire_different(lid, current_phone)
+        {
+            let key = contact_hash_key(&previous);
+            if let Some(mut entry) = self.contact_hash_to_lid.get(&key).await {
+                entry.remove_phone(lid, &previous);
+                self.contact_hash_to_lid.insert(key, entry).await;
+            }
         }
     }
 
@@ -390,6 +436,43 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn warm_up_preserves_device_hash_without_claiming_the_retired_picture_alias() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+        let cache = LidPnCache::new();
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                "lid1",
+                "pn_new",
+                10,
+                LearningSource::Other,
+            ))
+            .await;
+        cache
+            .warm_up([LidPnEntry::with_timestamp(
+                "lid1",
+                "pn_old",
+                1,
+                LearningSource::Usync,
+            )])
+            .await;
+
+        let old_hash = wacore::crypto::contact_notification_hash("pn_old");
+        assert_eq!(
+            cache.get_phone_number("lid1").await.as_deref(),
+            Some("pn_new")
+        );
+        assert_eq!(
+            cache.lid_for_contact_hash(old_hash).await.as_deref(),
+            Some("lid1")
+        );
+        assert!(matches!(
+            cache.picture_hash_match(old_hash).await,
+            PictureHashMatch::Missing
+        ));
+    }
+
+    #[tokio::test]
     async fn phone_hash_keeps_an_offline_observation_until_the_alias_changes() {
         use crate::cache_config::CacheEntryConfig;
         use crate::lid_pn_cache::{LearningSource, LidPnEntry};
@@ -418,11 +501,18 @@ mod tests {
                 .await
                 .unwrap()
         );
-        for _ in 0..1025 {
-            drop(cache.contact_mapping_changes(["unrelated"].into_iter()));
+        for at in 0..1025 {
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    "unrelated-lid",
+                    format!("unrelated-pn-{at}"),
+                    at + 2,
+                    LearningSource::Other,
+                ))
+                .await;
         }
         assert!(
-            !cache
+            cache
                 .revalidate_picture_phone_hint(&hint, phone)
                 .await
                 .unwrap()
@@ -443,18 +533,12 @@ mod tests {
                 .unwrap()
         );
         cache
-            .remember_contact_hash(pack_contact_hash(hash), &hint.lid, hint.phone.as_ref())
+            .remember_contact_hash(pack_contact_hash(hash), &hint.lid, Some(&Arc::from(phone)))
             .await;
-        let PictureHashMatch::Candidate(stale_snapshot) = cache.picture_hash_match(hash).await
-        else {
-            panic!("the snapshot phone still has a hash candidate");
-        };
-        assert!(
-            !cache
-                .revalidate_picture_phone_hint(&stale_snapshot, phone)
-                .await
-                .unwrap()
-        );
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Missing
+        ));
     }
 
     #[tokio::test]
