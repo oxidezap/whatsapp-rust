@@ -525,6 +525,76 @@ async fn cold_status_sender_roster_rereads_saved_devices_after_omitted_retry() {
     assert_status_sender_phone_query(StatusSenderChange::OmittedRetry).await;
 }
 
+#[tokio::test]
+async fn cold_status_sender_roster_releases_read_when_paired_device_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::unbounded();
+    let (entered, parked) = async_channel::unbounded();
+    backend.gate_method = "get_devices_batch";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn(OWN_PN).with_device(1);
+    let lid = Jid::lid(OWN_LID).with_device(1);
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        let phone = phone.to_non_ad();
+        let lid = lid.clone();
+        async move { client.resolve_status_sender_devices(&lid, &phone).await }
+    });
+    let id = request_id_of(&transport, 0).await;
+    enabled.store(true, Ordering::Release);
+    crate::test_utils::answer_iq(&client, &id, &omitted_status_roster_answer()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), parked.recv())
+        .await
+        .expect("omitted sender lookup reads the saved roster")
+        .unwrap();
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(lid.with_device(4))))
+        .await;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+        .await
+        .expect("device correction cancels a stalled roster read")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        crate::usync::DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    drop(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.device_topology.lock_registry(),
+        )
+        .await
+        .expect("cancelled roster read releases registry admission"),
+    );
+}
+
+fn omitted_status_roster_answer() -> Node {
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build()
+}
+
 #[derive(Clone, Copy)]
 enum StatusSenderChange {
     None,
@@ -631,13 +701,7 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
         }
         StatusSenderChange::OmittedRetry => {
             let retry = request_id_of(&transport, 1).await;
-            let missing_roster = NodeBuilder::new("iq")
-                .attr("type", "result")
-                .children([NodeBuilder::new("usync")
-                    .children([NodeBuilder::new("list").build()])
-                    .build()])
-                .build();
-            crate::test_utils::answer_iq(&client, &retry, &missing_roster).await;
+            crate::test_utils::answer_iq(&client, &retry, &omitted_status_roster_answer()).await;
         }
         _ => {}
     }

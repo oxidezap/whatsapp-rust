@@ -2966,22 +2966,63 @@ impl Client {
             .iter()
             .any(|device| device.is_same_chat_as(lid) || device.is_same_chat_as(paired_phone))
         {
-            let captured = ColdFetchScope {
-                generation: scope.generation,
-                shutdown: scope.shutdown.clone(),
-            };
-            let (saved, _) = race_scope_shutdown(&captured, async {
-                let guard = self.device_topology.lock_registry().await;
-                self.get_saved_paired_roster(lid, paired_phone, &guard)
-                    .await
-            })
-            .await??;
-            if !scope.is_live(self) {
-                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-            }
+            let (saved, _) = self.saved_sender_roster_in_scope(&scope, None).await?;
             devices.extend(saved.into_iter().flatten());
         }
         Ok(devices)
+    }
+
+    #[inline(never)]
+    fn saved_sender_roster_in_scope<'a>(
+        &'a self,
+        scope: &'a DeviceRefreshScope,
+        publication: Option<&'a DeviceRegistryMutationGuard<'_>>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(Option<Vec<Jid>>, bool), DeviceSyncError>> {
+        Box::pin(async move {
+            use futures::FutureExt as _;
+
+            let sender = scope
+                .group_sender
+                .as_deref()
+                .ok_or(DeviceSyncErrorKind::StaleDeviceResponse)?;
+            let read = async {
+                let guard;
+                let publication = match publication {
+                    Some(guard) => guard,
+                    None => {
+                        guard = self.device_topology.lock_registry().await;
+                        &guard
+                    }
+                };
+                self.get_saved_paired_roster(&sender.lid, &sender.phone, publication)
+                    .await
+            }
+            .fuse();
+            let sender_retired = async {
+                loop {
+                    let changed = self.persistence_manager.save_notification().listen();
+                    if !scope.is_live(self) {
+                        return;
+                    }
+                    changed.await;
+                }
+            }
+            .fuse();
+            futures::pin_mut!(read, sender_retired);
+            let roster = futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => {
+                    return Err(not_connected_error());
+                }
+                _ = sender_retired => {
+                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
+                result = read => result?,
+            };
+            if !scope.is_live(self) {
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
+            Ok(roster)
+        })
     }
 
     fn capture_paired_sender_scope(
@@ -4727,22 +4768,9 @@ impl Client {
                     (Some(refresh), Some(sender), true) => {
                         // The durable publication has settled. The omitted sender's
                         // native roster is a read and can stop when this scope retires.
-                        let scope = ColdFetchScope {
-                            generation: refresh.generation,
-                            shutdown: refresh.shutdown.clone(),
-                        };
-                        let (saved, observed) = race_scope_shutdown(
-                            &scope,
-                            self.get_saved_paired_roster(
-                                &sender.lid,
-                                &sender.phone,
-                                &registry_guard,
-                            ),
-                        )
-                        .await??;
-                        if !refresh.is_live(self) {
-                            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-                        }
+                        let (saved, observed) = self
+                            .saved_sender_roster_in_scope(refresh, Some(&registry_guard))
+                            .await?;
                         certain &= observed;
                         match saved {
                             Some(saved) => roster.extend(saved),
