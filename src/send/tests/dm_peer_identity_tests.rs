@@ -395,7 +395,7 @@ async fn dm_identity_gate_rejects_conflicting_lids_after_cold_lookup() {
         ColdLidOutcome::AnsweredNoLid,
     ] {
         client
-            .ensure_dm_identity_consistent(&pn, &lid, &outcome, &scope)
+            .ensure_dm_identity_consistent(&pn, &lid, Some(&outcome), &scope)
             .await
             .unwrap();
     }
@@ -405,7 +405,7 @@ async fn dm_identity_gate_rejects_conflicting_lids_after_cold_lookup() {
         .ensure_dm_identity_consistent(
             &pn,
             &lid,
-            &ColdLidOutcome::Resolved("100000000000141".into()),
+            Some(&ColdLidOutcome::Resolved("100000000000141".into())),
             &scope,
         )
         .await
@@ -427,9 +427,33 @@ async fn dm_identity_gate_rejects_conflicting_lids_after_cold_lookup() {
         .unwrap();
     for outcome in [ColdLidOutcome::Failed, ColdLidOutcome::AnsweredNoLid] {
         let err = client
-            .ensure_dm_identity_consistent(&pn, &lid, &outcome, &scope)
+            .ensure_dm_identity_consistent(&pn, &lid, Some(&outcome), &scope)
             .await
             .unwrap_err();
         assert!(matches!(err, SendError::Preparation(_)), "{err:?}");
     }
+    // The same Conflict is a retired phone alias when the wire
+    // already names the LID and the forward edge still routes the
+    // old phone to it: the stanza advertises the current phone.
+    // Warm sends (no cold outcome) take the same gate.
+    client
+        .ensure_dm_identity_consistent(&pn, &lid, None, &scope)
+        .await
+        .unwrap();
+    // Roster resolution replaced the pair under the wire address:
+    // a warm send must not encrypt to the new LID under the old
+    // stanza address.
+    client
+        .add_lid_pn_mapping(
+            "100000000000141",
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let err = client
+        .ensure_dm_identity_consistent(&pn, &lid, None, &scope)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SendError::Preparation(_)), "{err:?}");
 }

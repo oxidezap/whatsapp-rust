@@ -4571,11 +4571,15 @@ impl Client {
         // and its own anchor/reciprocal checks decide it. Without a
         // proposal, an alias that moved on makes this list stale.
         // Only a positive pointer elsewhere contradicts: a reverse
-        // cache miss (`alias_for(alias)` is `None`) is absence of
-        // evidence, not evidence the alias moved on.
+        // cache miss is absence of evidence, not evidence the
+        // alias moved on. A proposed edge does not count here
+        // either: acceptance filtering may still drop it, and a
+        // dropped proposal must not reject a valid roster. The
+        // accepted-mapping recheck after filtering decides the
+        // case where the proposal survives.
         let historical_edge_elsewhere = |user: &Jid| {
             staged_mapping(&one_way, user).is_some_and(|alias| {
-                alias_for(alias).is_some_and(|back| back != user)
+                staged_mapping(&current, alias).is_some_and(|back| back != user)
                     || staged_mapping(&one_way, alias).is_some_and(|back| back != user)
             })
         };
