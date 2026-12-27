@@ -1332,12 +1332,11 @@ fn handle_groups_dirty(client: &Arc<Client>, dirty: DirtyGroups) {
     // query that begins after this point captures a sequence at or above
     // `notice_seq` and its full answer proves the snapshot against the
     // notice. The detached drain below only spares that one case.
-    let notice_seq = client.note_groups_dirty();
-    let (groups, restriction) = match dirty {
-        DirtyGroups::Roster(groups) => (groups, None),
+    let (groups, notice_seq, restriction) = match dirty {
+        DirtyGroups::Roster(groups) => (groups, client.note_groups_dirty(), None),
         DirtyGroups::RestrictedChat(group) => {
-            let pending = client.begin_restriction_update(&group, notice_seq);
-            (vec![group], Some(pending))
+            let (seq, pending) = client.begin_restriction_update(&group);
+            (vec![group], seq, Some(pending))
         }
     };
     let drain_guard = GroupsDirtyDrainGuard {

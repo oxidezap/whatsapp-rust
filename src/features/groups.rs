@@ -1758,11 +1758,10 @@ impl Client {
     pub(crate) fn begin_restriction_update(
         &self,
         jid: &Jid,
-        seq: u64,
-    ) -> impl Drop + Send + 'static + use<> {
-        let pending = publication::RestrictionUpdate::begin(self, jid, seq);
+    ) -> (u64, impl Drop + Send + 'static + use<>) {
+        let update = publication::RestrictionUpdate::begin(self, jid, || self.note_groups_dirty());
         self.suppress_group_metadata(jid);
-        pending
+        update
     }
 
     fn suppress_group_metadata(&self, jid: &Jid) {
@@ -2261,6 +2260,7 @@ mod publication {
     struct Registration {
         key: Key,
         revision: AtomicUsize,
+        registering: AtomicUsize,
         restriction_notice: portable_atomic::AtomicU64,
         published: Mutex<Option<Arc<GroupRoutingInfo>>>,
         lock: Arc<Lane<()>>,
@@ -2333,6 +2333,7 @@ mod publication {
         let lane = Arc::new(Registration {
             key: key.clone(),
             revision: AtomicUsize::new(0),
+            registering: AtomicUsize::new(0),
             restriction_notice: portable_atomic::AtomicU64::new(0),
             published: Mutex::new(None),
             lock: Arc::new(Lane::new(())),
@@ -2392,12 +2393,23 @@ mod publication {
     pub(super) struct RestrictionUpdate(Shared, u64);
 
     impl RestrictionUpdate {
-        pub(super) fn begin(client: &Client, jid: &Jid, seq: u64) -> Self {
+        pub(super) fn begin(
+            client: &Client,
+            jid: &Jid,
+            register: impl FnOnce() -> u64,
+        ) -> (u64, Self) {
             let stores = Shared::new(client, jid);
+            // Sequence assignment waits on the registry. Keep the veto visible
+            // through that wait, even if an older notice finishes meanwhile.
+            for store in stores.registrations() {
+                store.registering.fetch_add(1, Ordering::AcqRel);
+            }
+            let seq = register();
             for store in stores.registrations() {
                 store.restriction_notice.fetch_max(seq, Ordering::AcqRel);
+                store.registering.fetch_sub(1, Ordering::Release);
             }
-            Self(stores, seq)
+            (seq, Self(stores, seq))
         }
     }
 
@@ -2438,16 +2450,17 @@ mod publication {
             self.before == self.stores.revisions()
         }
 
-        pub(super) fn settled(&self) -> bool {
-            if self
-                .stores
-                .registrations()
-                .any(|store| store.restriction_notice.load(Ordering::Acquire) != 0)
-            {
-                return false;
-            }
-            let (backend, cache) = self.stores.revisions();
-            (backend | cache) & 1 == 0
+        pub(super) fn stable_during(&self, check: impl FnOnce() -> bool) -> bool {
+            // A slow comparison can race a notice or see the previous
+            // publication between the odd revision and the writer clearing it.
+            let before = self.stores.revisions();
+            (before.0 | before.1) & 1 == 0
+                && check()
+                && self.stores.registrations().all(|store| {
+                    store.registering.load(Ordering::Acquire) == 0
+                        && store.restriction_notice.load(Ordering::Acquire) == 0
+                })
+                && self.stores.revisions() == before
         }
 
         pub(super) fn same_roster(&self, info: &GroupRoutingInfo) -> bool {
@@ -2569,7 +2582,8 @@ impl SendRouting {
     }
 
     pub(crate) fn roster_is_current(&self) -> bool {
-        self.checkpoint.settled() && self.checkpoint.same_roster(&self.info)
+        self.checkpoint
+            .stable_during(|| self.checkpoint.same_roster(&self.info))
     }
 
     // A queued send must not distribute to a member removed while it
@@ -2577,9 +2591,10 @@ impl SendRouting {
     // roster this routing was read from, shared cache included.
     #[inline(never)]
     pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
-        self.checkpoint.settled()
-            && self.checkpoint.matches(&self.info)
-            && (self.verified || client.groups().can_distribute(jid, &self.info))
+        self.checkpoint.stable_during(|| {
+            self.checkpoint.matches(&self.info)
+                && (self.verified || client.groups().can_distribute(jid, &self.info))
+        })
     }
 }
 

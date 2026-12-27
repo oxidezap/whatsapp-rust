@@ -692,6 +692,7 @@ fn restricted_for_role(role: wacore::send::SenderIdentityRole) -> bool {
 }
 
 struct GroupBranchRequest<'a> {
+    observer: &'a mut Option<Box<crate::send_observer::InternalSendObserver>>,
     to: &'a Jid,
     message: &'a wa::Message,
     request_id: &'a str,
@@ -4914,6 +4915,7 @@ impl Client {
             .await?
         } else if to.is_group() {
             box_send_branch(self.send_group_branch(GroupBranchRequest {
+                observer: &mut send_observer,
                 to: &to,
                 message,
                 request_id,
@@ -5373,6 +5375,7 @@ impl Client {
         request: GroupBranchRequest<'_>,
     ) -> Result<SendBranchOutput, SendError> {
         let GroupBranchRequest {
+            observer,
             to,
             message,
             request_id,
@@ -5854,6 +5857,14 @@ impl Client {
             if !routing.roster_is_current() {
                 return Err(SendInternalError::GroupMembershipChanged.into());
             }
+            // A settings notice can arrive while the frame waits for a
+            // durable commit or a socket slot. The writer checks before sealing.
+            *observer = Some(Box::new(
+                crate::send_observer::InternalSendObserver::Group {
+                    routing,
+                    inner: observer.take(),
+                },
+            ));
             node
         };
         Ok(SendBranchOutput {

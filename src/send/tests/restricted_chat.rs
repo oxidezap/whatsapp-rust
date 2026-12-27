@@ -24,6 +24,33 @@ async fn restrict(fixture: &GroupSendFixture) {
 }
 
 #[tokio::test]
+async fn restricted_chat_update_discards_a_queued_warm_frame() {
+    let fixture = GroupSendFixture::new().await;
+    let client = &fixture.client;
+    fixture.send_text("warm up").await;
+    let gate = fixture.transport.hold_sends().await;
+    let previous = tokio::spawn({
+        let client = client.clone();
+        let group = fixture.group.clone();
+        async move { client.send_text(group, "already writing").await }
+    });
+    crate::test_utils::poll_until("previous write", || fixture.transport.sends_started() == 2)
+        .await;
+    let mut capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("message"));
+    let mut send = Box::pin(client.send_text(fixture.group.clone(), "queued"));
+    tokio::select! {
+        biased;
+        done = &mut send => panic!("send completed before gate release: {done:?}"),
+        _ = crate::test_utils::poll_until("queued frame", || matches!(capture.try_recv(), Ok(Some(_)))) => {}
+    }
+    restrict(&fixture).await;
+    drop(gate);
+    previous.await.unwrap().unwrap();
+    assert!(send.await.is_err());
+    assert_eq!(fixture.transport.sent_count(), 2);
+}
+
+#[tokio::test]
 async fn restricted_chat_update_during_cold_query_rejects_the_old_reply() {
     use crate::test_utils::{answer_iq, pending_group_query, routing_full_result};
     let fixture = GroupSendFixture::new().await;
@@ -160,8 +187,7 @@ async fn restricted_chat_blocks_group_send_before_distribution() {
             .is_none()
     );
 
-    let notice = client.note_groups_dirty();
-    let pending = client.begin_restriction_update(group, notice);
+    let (notice, pending) = client.begin_restriction_update(group);
     tokio::join!(
         fixture.send_text("allowed"),
         answer(1, "limit_sharing_enabled")

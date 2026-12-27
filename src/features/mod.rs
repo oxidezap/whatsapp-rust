@@ -20,7 +20,7 @@ pub(crate) use groups::GroupHistorySendContext;
 pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
     GroupMetadataGuard, GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
-    RetrySnapshot, group_history_audience_is_current, notice_receivers_are_current,
+    RetrySnapshot, SendRouting, group_history_audience_is_current, notice_receivers_are_current,
     publish_failure_reason, sender_key_failure_reason,
 };
 pub(crate) mod assignments;
