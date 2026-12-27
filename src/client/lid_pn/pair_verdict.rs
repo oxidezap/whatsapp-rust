@@ -31,8 +31,13 @@ impl Client {
             _ => return PairVerdict::Unknown,
         };
         let generation = self.lid_pn_cache.mutation_generation();
-        let cache_unchanged = || {
-            generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation
+        let epoch = self.signal_cache.identity_continuity.snapshot();
+        let cache_unchanged = |users: &[&str]| {
+            (generation.is_multiple_of(2) && self.lid_pn_cache.mutation_generation() == generation)
+                || self
+                    .signal_cache
+                    .identity_continuity
+                    .unchanged_for(epoch, users.iter().copied())
         };
         let (cached, reverse) = futures::join!(
             self.lid_pn_cache.get_entry_by_phone(pn),
@@ -60,7 +65,7 @@ impl Client {
         } else {
             None
         };
-        if !cache_unchanged() {
+        if !cache_unchanged(&[pn, lid, cached.as_ref().map_or(lid, |entry| &entry.lid)]) {
             return PairVerdict::Unknown;
         }
         if let Some(row) = &by_pn
@@ -108,7 +113,7 @@ impl Client {
             {
                 return PairVerdict::Conflict;
             }
-            if !cache_unchanged() {
+            if !cache_unchanged(&[pn, lid, row.lid.as_str()]) {
                 return PairVerdict::Unknown;
             }
             return PairVerdict::Superseded {
@@ -123,24 +128,27 @@ impl Client {
                 .is_some_and(|entry| entry.lid.as_ref() == lid)
                 || by_pn.as_ref().is_some_and(|entry| entry.lid == lid))
             && reverse.as_deref() == Some(owner.phone_number.as_str())
-            && self
-                .lid_pn_cache
-                .reciprocal_lid(&owner.phone_number)
-                .await
-                .as_deref()
-                == Some(lid)
         {
-            match backend.get_pn_mapping(&owner.phone_number).await {
-                Err(_) => return PairVerdict::Unknown,
-                Ok(Some(forward))
-                    if forward.lid != lid && forward.updated_at > owner.updated_at =>
-                {
-                    return PairVerdict::Conflict;
-                }
-                _ => {}
-            }
-            if !cache_unchanged() {
+            let Ok(owner_forward) = backend.get_pn_mapping(&owner.phone_number).await else {
                 return PairVerdict::Unknown;
+            };
+            let (current, reverse) = futures::join!(
+                self.lid_pn_cache.get_entry_by_phone(&owner.phone_number),
+                self.lid_pn_cache.get_phone_number(lid),
+            );
+            if !cache_unchanged(&[pn, lid, owner.phone_number.as_str()]) {
+                return PairVerdict::Unknown;
+            }
+            let Some(current) = current.filter(|entry| entry.lid.as_ref() == lid) else {
+                return PairVerdict::Conflict;
+            };
+            if reverse.as_deref() != Some(owner.phone_number.as_str())
+                || owner_forward.as_ref().is_some_and(|forward| {
+                    forward.lid != lid
+                        && forward.updated_at > owner.updated_at.max(current.created_at)
+                })
+            {
+                return PairVerdict::Conflict;
             }
             return PairVerdict::RetiredPhone {
                 current: owner.phone_number.clone(),
@@ -311,6 +319,21 @@ mod tests {
                 current: current.into()
             }
         );
+        backend
+            .put_lid_mapping(&durable_row(lid, current, 200))
+            .await
+            .unwrap();
+        backend
+            .put_lid_mapping(&durable_row("100000000000152", current, 250))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::RetiredPhone {
+                current: current.into()
+            }
+        );
+
         backend
             .put_lid_mapping(&durable_row("100000000000152", current, i64::MAX))
             .await

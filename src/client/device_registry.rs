@@ -573,12 +573,15 @@ impl Client {
 
         let (mut devices, mut complete) = match freshness {
             crate::cache::Freshness::CachePreferred => {
-                self.get_group_user_devices_owned(jids_to_resolve).await?
+                self.get_group_user_devices_with_routing(jids_to_resolve, group_info)
+                    .await?
             }
-            crate::cache::Freshness::Refresh => (
-                self.refresh_group_user_devices(jids_to_resolve).await?,
-                true,
-            ),
+            crate::cache::Freshness::Refresh => {
+                let result = self
+                    .refresh_group_user_devices_checked(jids_to_resolve)
+                    .await?;
+                (result.devices, result.certain)
+            }
         };
         if is_lid_mode {
             let (converted, certain, _) = self
@@ -3923,20 +3926,12 @@ impl Client {
     /// resolved subjects are not cloned, so a caller that must preserve
     /// its normalized input list across the probe pays nothing for it on
     /// the warm path.
+    #[cfg(test)]
     pub(crate) async fn get_devices_from_registry_batch_ref(
         &self,
         jids: &[Jid],
     ) -> (Vec<Jid>, Vec<Jid>) {
         self.get_devices_from_registry_batch_inner(jids, None).await
-    }
-
-    pub(crate) async fn get_devices_from_registry_batch_guarded(
-        &self,
-        jids: Vec<Jid>,
-        publication: &DeviceRegistryMutationGuard<'_>,
-    ) -> (Vec<Jid>, Vec<Jid>) {
-        self.get_devices_from_registry_batch_inner(&jids, Some(publication))
-            .await
     }
 
     /// Resolve cached device sets first and batch the remaining durable lookups under publication ordering.
@@ -3956,17 +3951,25 @@ impl Client {
         jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
-        let probe = self.probe_device_registry_cache(jids).await;
+        let probe = self.probe_device_registry_cache(jids, None).await;
         self.complete_device_registry_probe(probe, publication)
             .await
     }
 
-    pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {
-        let plan = self.plan_device_registry_probe(jids).await;
+    pub(crate) async fn probe_device_registry_cache(
+        &self,
+        jids: &[Jid],
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
+    ) -> DeviceRegistryProbe {
+        let plan = self.plan_device_registry_probe(jids, routing).await;
         self.resolve_device_registry_probe(jids, plan).await
     }
 
-    pub(crate) async fn plan_device_registry_probe(&self, jids: &[Jid]) -> DeviceRegistryProbePlan {
+    pub(crate) async fn plan_device_registry_probe(
+        &self,
+        jids: &[Jid],
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
+    ) -> DeviceRegistryProbePlan {
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
         let can_skip_alias_lookup = self.lid_pn_cache.is_unbounded_local();
         let mut candidates: Vec<RosterCandidate> = Vec::with_capacity(jids.len());
@@ -3986,7 +3989,17 @@ impl Client {
                 continue;
             }
 
-            let lookup = self.resolve_lookup_keys_for_jid(jid).await;
+            let mut lookup = self.resolve_lookup_keys_for_jid(jid).await;
+            if matches!(lookup, UserLookupKeys::Unknown { .. })
+                && jid.server.is_lid_family()
+                && let Some(phone) =
+                    routing.and_then(|group| group.phone_jid_for_lid_user(&jid.user))
+            {
+                lookup = UserLookupKeys::LidWithPn {
+                    lid: jid.user.clone(),
+                    pn: phone.user.clone(),
+                };
+            }
             let mut classifier = RosterClassifier::default();
             let mut candidate = None;
             if lid_first {

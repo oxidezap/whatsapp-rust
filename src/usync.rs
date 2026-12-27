@@ -522,6 +522,12 @@ async fn wait_device_list_flights(
     true
 }
 
+#[derive(Debug)]
+pub(crate) struct DeviceListPublication {
+    pub(crate) devices: Vec<Jid>,
+    pub(crate) certain: bool,
+}
+
 /// One consistent connection scope for a whole cold operation: the
 /// generation and the shutdown signal of the same connection. Captured
 /// once at entry and rechecked against the live client after every wait
@@ -1841,7 +1847,7 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        self.get_user_devices_cached_first(jids, false)
+        self.get_user_devices_cached_first(jids, false, None)
             .await
             .map(|(devices, _)| devices)
     }
@@ -1965,7 +1971,16 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        self.get_user_devices_cached_first(jids, true).await
+        self.get_user_devices_cached_first(jids, true, None).await
+    }
+
+    pub(crate) async fn get_group_user_devices_with_routing(
+        &self,
+        jids: Vec<Jid>,
+        routing: &wacore::client::context::GroupRoutingInfo,
+    ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
+        self.get_user_devices_cached_first(jids, true, Some(routing))
+            .await
     }
 
     /// Primary wids for group participants the sync left without devices.
@@ -2048,6 +2063,7 @@ impl Client {
         &self,
         jids: Vec<Jid>,
         group: bool,
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
         // One batched registry pass: the cache answers per user, and every
         // user it cannot answer goes to the backend in ONE read. The
@@ -2070,7 +2086,7 @@ impl Client {
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
         let (probe, external_scope) = if self.device_memos_enabled {
-            let plan = self.plan_device_registry_probe(&jids).await;
+            let plan = self.plan_device_registry_probe(&jids, routing).await;
             let scope = plan
                 .needs_verdict
                 .then(|| self.cold_scope_for_miss(generation_at_entry))
@@ -2085,7 +2101,8 @@ impl Client {
         } else {
             let scope = self.cold_scope_for_miss(generation_at_entry)?;
             let probe =
-                race_scope_shutdown(&scope, self.probe_device_registry_cache(&jids)).await?;
+                race_scope_shutdown(&scope, self.probe_device_registry_cache(&jids, routing))
+                    .await?;
             (probe, Some(scope))
         };
         if let Some(scope) = &external_scope {
@@ -2320,7 +2337,10 @@ impl Client {
             std::borrow::Cow::Borrowed(uncovered)
         };
         let fetched = if stale_gap && led.is_empty() {
-            Ok(Vec::new())
+            Ok(DeviceListPublication {
+                devices: Vec::new(),
+                certain: true,
+            })
         } else {
             let fetch_fut = async {
                 if group {
@@ -2340,6 +2360,10 @@ impl Client {
                     };
                     self.fetch_user_devices_with_lease(subjects, lease_share)
                         .await
+                        .map(|devices| DeviceListPublication {
+                            devices,
+                            certain: true,
+                        })
                 }
             };
             futures::pin_mut!(fetch_fut);
@@ -2374,7 +2398,7 @@ impl Client {
         // reaches this caller as its outcome.
         scope.ensure_current(self)?;
         let fetched = fetched?;
-        Ok((led, fetched, certain))
+        Ok((led, fetched.devices, certain && fetched.certain))
     }
 
     /// Wait for joined flights, absorb, then return a refusal only when
@@ -2586,19 +2610,30 @@ impl Client {
 
     /// Publish successful group sync results, then read the complete local fanout.
     /// An omitted or invalid user keeps its previous registry record.
+    #[cfg(test)]
     pub(crate) async fn refresh_group_user_devices(
         &self,
         jids: Vec<Jid>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
+        self.refresh_group_user_devices_checked(jids)
+            .await
+            .map(|result| result.devices)
+    }
+
+    pub(crate) async fn refresh_group_user_devices_checked(
+        &self,
+        jids: Vec<Jid>,
+    ) -> Result<DeviceListPublication, DeviceSyncError> {
         let mut users: Vec<_> = jids.iter().map(Jid::to_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
-        let mut devices = self
+        let mut result = self
             .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None)
             .await?;
-        let candidates = Self::group_primary_fallback_candidates(&jids, &devices);
+        let candidates = Self::group_primary_fallback_candidates(&jids, &result.devices);
         let fallbacks = self.group_primary_fallback_devices(candidates).await;
-        devices.extend(fallbacks);
-        Ok(devices)
+        result.certain &= fallbacks.is_empty();
+        result.devices.extend(fallbacks);
+        Ok(result)
     }
 
     async fn fetch_group_user_devices(
@@ -2606,9 +2641,12 @@ impl Client {
         jids: &[Jid],
         freshness: crate::cache::Freshness,
         lease: Option<FlightLeaseShare>,
-    ) -> Result<Vec<Jid>, DeviceSyncError> {
+    ) -> Result<DeviceListPublication, DeviceSyncError> {
         if jids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DeviceListPublication {
+                devices: Vec::new(),
+                certain: true,
+            });
         }
         let mut recovery_budget = GroupAdvRecoveryBudget {
             remaining: GROUP_ADV_RECOVERY_LIMIT,
@@ -2639,7 +2677,7 @@ impl Client {
                 freshness,
             )
             .await;
-            if let Some(devices) = self
+            if let Some(result) = self
                 .try_process_group_device_list_response_in_epoch(
                     &response,
                     jids,
@@ -2650,14 +2688,16 @@ impl Client {
                 )
                 .await?
             {
-                return Ok(devices);
+                return Ok(result);
             }
             if freshness == crate::cache::Freshness::CachePreferred {
                 // A concurrent publication can satisfy the original cache miss.
                 // Keep its current records and query only the unresolved accounts.
-                let (devices, missing) = self.get_devices_from_registry_batch_ref(jids).await;
+                let (devices, missing, certain) = self
+                    .get_devices_from_registry_batch_with_certainty(jids, None)
+                    .await;
                 if missing.is_empty() {
-                    return Ok(devices);
+                    return Ok(DeviceListPublication { devices, certain });
                 }
                 pending = Some(missing);
             }
@@ -2752,6 +2792,7 @@ impl Client {
             None,
         )
         .await
+        .map(|result| result.map(|result| result.devices))
     }
 
     async fn try_process_group_device_list_response_in_epoch(
@@ -2762,7 +2803,7 @@ impl Client {
         authentication_epoch: Option<u64>,
         freshness: crate::cache::Freshness,
         lease: Option<FlightLeaseShare>,
-    ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
+    ) -> Result<Option<DeviceListPublication>, DeviceSyncError> {
         let mode = match freshness {
             crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
             crate::cache::Freshness::Refresh => DeviceListApplyMode::StrictGroupRefresh,
@@ -3012,6 +3053,7 @@ impl Client {
                     Some(recovered),
                 )
                 .await?
+                .map(|result| result.devices)
                 .ok_or_else(|| DeviceSyncErrorKind::DeviceTopologyChangedDuringRecovery.into())
         })
     }
@@ -3531,7 +3573,11 @@ impl Client {
             scope,
         )
         .await
-        .and_then(|devices| devices.ok_or_else(|| DeviceSyncErrorKind::StaleDeviceResponse.into()))
+        .and_then(|result| {
+            result
+                .map(|result| result.devices)
+                .ok_or_else(|| DeviceSyncErrorKind::StaleDeviceResponse.into())
+        })
     }
 
     /// Apply an authoritative result only if its queried topology is still current.
@@ -3572,6 +3618,7 @@ impl Client {
             scope,
         )
         .await
+        .map(|result| result.map(|result| result.devices))
     }
 
     /// Finish hosted trust changes even if the requesting send is cancelled.
@@ -3586,15 +3633,19 @@ impl Client {
         topology_generation: Option<u64>,
         group_users: Option<&'a [Jid]>,
     ) -> wacore::runtime::BoxFuture<'a, Result<Option<Vec<Jid>>, DeviceSyncError>> {
-        self.apply_device_list_response_in_epoch(
-            response,
-            mode,
-            topology_generation,
-            group_users,
-            self.signal_cache.identity_continuity.primary_snapshot(),
-            None,
-            None,
-        )
+        Box::pin(async move {
+            self.apply_device_list_response_in_epoch(
+                response,
+                mode,
+                topology_generation,
+                group_users,
+                self.signal_cache.identity_continuity.primary_snapshot(),
+                None,
+                None,
+            )
+            .await
+            .map(|result| result.map(|result| result.devices))
+        })
     }
 
     /// The token belongs to the request, including when continuity was unavailable.
@@ -3609,7 +3660,8 @@ impl Client {
         authentication_epoch: Option<u64>,
         lease: Option<FlightLeaseShare>,
         scope: Option<&'a DeviceRefreshScope>,
-    ) -> wacore::runtime::BoxFuture<'a, Result<Option<Vec<Jid>>, DeviceSyncError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<DeviceListPublication>, DeviceSyncError>>
+    {
         // Share admission and hosted-worker dispatch across strict, cached and
         // group response callers, just as the guarded publication body is shared.
         Box::pin(async move {
@@ -3669,7 +3721,8 @@ impl Client {
         group_users: Option<&'a [Jid]>,
         identities: DeviceListIdentityContext<'a>,
         admission: Result<(), crate::client::SignalMaintenanceError>,
-    ) -> wacore::runtime::BoxFuture<'a, Result<Option<Vec<Jid>>, DeviceSyncError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<DeviceListPublication>, DeviceSyncError>>
+    {
         Box::pin(async move {
             let mapping_has_history = self
                 .device_mapping_has_registry_history(&response.lid_mappings)
@@ -3714,7 +3767,8 @@ impl Client {
         group_users: Option<Vec<Jid>>,
         prepared: DeviceListAuthentication,
         admission: Result<(), crate::client::SignalMaintenanceError>,
-    ) -> wacore::runtime::BoxFuture<'static, Result<Option<Vec<Jid>>, DeviceSyncError>> {
+    ) -> wacore::runtime::BoxFuture<'static, Result<Option<DeviceListPublication>, DeviceSyncError>>
+    {
         Box::pin(async move {
             let (mut send, receive) = futures::channel::oneshot::channel();
             let runtime = self.runtime.clone();
@@ -3780,7 +3834,8 @@ impl Client {
         group_users: Option<Vec<Jid>>,
         prepared: DeviceListAuthentication,
         recovered: Option<RecoveredAccountIdentity>,
-    ) -> wacore::runtime::BoxFuture<'static, Result<Option<Vec<Jid>>, DeviceSyncError>> {
+    ) -> wacore::runtime::BoxFuture<'static, Result<Option<DeviceListPublication>, DeviceSyncError>>
+    {
         Box::pin(async move {
             self.ensure_signal_maintenance_context()?;
             let (send, receive) = futures::channel::oneshot::channel();
@@ -3864,7 +3919,8 @@ impl Client {
         group_users: Option<&'a [Jid]>,
         identities: DeviceListIdentityContext<'a>,
         borrowed_maintenance: Option<&'a SignalMaintenance<'a>>,
-    ) -> wacore::runtime::BoxFuture<'a, Result<Option<Vec<Jid>>, DeviceSyncError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<DeviceListPublication>, DeviceSyncError>>
+    {
         Box::pin(async move {
             // A scoped refresh that retired before publication must not
             // start writes. The under-guard recheck below is the last
@@ -4341,8 +4397,8 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
-                let (devices, missing) = self
-                    .get_devices_from_registry_batch_guarded(users.to_vec(), &registry_guard)
+                let (devices, missing, certain) = self
+                    .get_devices_from_registry_batch_with_certainty(users, Some(&registry_guard))
                     .await;
                 // For cache-preferred calls, retry only accounts whose
                 // response we dropped and whose cache cannot answer.
@@ -4356,9 +4412,12 @@ impl Client {
                     );
                     return Ok(None);
                 }
-                Ok(Some(devices))
+                Ok(Some(DeviceListPublication { devices, certain }))
             } else {
-                Ok(Some(devices))
+                Ok(Some(DeviceListPublication {
+                    devices,
+                    certain: true,
+                }))
             }
         })
     }

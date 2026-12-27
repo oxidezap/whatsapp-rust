@@ -203,17 +203,27 @@ async fn group_roster_relabel_requires_current_pair() {
     let old_lid = "100000000000183";
     let new_lid = "100000000000184";
     let own_lid = Jid::lid("100000000000185");
-    client
-        .lid_pn_cache
-        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
-            old_lid,
-            pn,
-            100,
-            LearningSource::Usync,
-        ))
-        .await;
     setup_device_record(&client, pn, &[0, 7]).await;
     setup_device_record(&client, &own_lid.user, &[0]).await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: old_lid.into(),
+            phone_number: pn.into(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .lid_pn_cache
+            .get_phone_number(old_lid)
+            .await
+            .is_none()
+    );
     let info = GroupRoutingInfo::with_lid_to_pn_map(
         vec![own_lid.clone(), Jid::lid(old_lid)],
         AddressingMode::Lid,

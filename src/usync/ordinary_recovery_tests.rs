@@ -2858,7 +2858,8 @@ async fn adv_review_round7_retired_hosted_epoch_does_not_reject_a_valid_group_pe
             )
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .devices;
         assert!(devices.contains(&valid));
         assert!(
             devices.iter().any(|device| device.user == valid.user
@@ -6139,7 +6140,7 @@ async fn prepared_primary_survives_known_namespace_migration() {
             )
             .await;
         let devices = result.unwrap().unwrap();
-        assert_migration_publication(&client, &pn, &devices).await;
+        assert_migration_publication(&client, &pn, &devices.devices).await;
         client.signal_shutdown_sync();
     }
 }
@@ -6749,6 +6750,7 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
                         Some(&maintenance),
                     )
                     .await
+                    .map(|result| result.map(|result| result.devices))
             } else if group {
                 client
                     .try_process_group_device_list_response(
@@ -8603,8 +8605,12 @@ async fn adv_review_round4_retirement_during_preflight_cannot_publish_mapping() 
         reactions.dispatch(&client);
         assert_eq!(result.is_err(), retire);
         if !retire {
-            assert_round4_publication(&client, &lid, result.as_ref().unwrap().as_ref().unwrap())
-                .await;
+            assert_round4_publication(
+                &client,
+                &lid,
+                &result.as_ref().unwrap().as_ref().unwrap().devices,
+            )
+            .await;
         }
         // Check before polling reset cleanup: it cannot mask publication's
         // mapping effects by invalidating topology first.

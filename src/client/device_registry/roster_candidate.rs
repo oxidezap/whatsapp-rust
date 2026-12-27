@@ -392,7 +392,7 @@ impl Client {
 
     /// Roster under the query's own key only, cache then durable:
     /// the fallback a rejected alias roster must not shadow.
-    async fn get_native_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
+    pub(crate) async fn get_native_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
         if let Some(record) = self.device_registry_cache.get(&jid.user).await
             && !record.devices.is_empty()
         {

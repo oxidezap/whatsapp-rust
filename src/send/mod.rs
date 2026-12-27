@@ -2916,9 +2916,15 @@ impl Client {
         };
 
         let is_lid_mode = group_info.addressing_mode == AddressingMode::Lid;
+        let own_phone = if is_lid_mode {
+            group_info.phone_jid_for_lid_user(&own_sending_jid.user)
+        } else {
+            None
+        };
         let jids_to_resolve: Vec<Jid> = group_info
             .participants
             .iter()
+            .filter(|jid| own_phone.is_none() || !jid.is_same_chat_as(own_sending_jid))
             .map(|jid| {
                 if is_lid_mode
                     && jid.is_lid()
@@ -2939,12 +2945,34 @@ impl Client {
         match resolved {
             Ok(mut devices) => {
                 if is_lid_mode {
-                    if let Some(phone) = group_info.phone_jid_for_lid_user(&own_sending_jid.user) {
-                        for device in &mut devices {
-                            if device.is_pn() && device.user == phone.user {
-                                *device = own_sending_jid.with_device(device.device);
+                    if let Some(phone) = own_phone {
+                        let scope = crate::usync::ColdFetchScope::capture(self);
+                        let own_devices = crate::usync::race_scope_shutdown(&scope, async {
+                            if let Some(native) =
+                                self.get_native_devices_from_registry(own_sending_jid).await
+                            {
+                                return Ok(native);
                             }
-                        }
+                            if let Some(native) = self.get_native_devices_from_registry(phone).await
+                            {
+                                if !matches!(
+                                    self.pair_verdict(&phone.user, &own_sending_jid.user).await,
+                                    crate::client::PairVerdict::Current | crate::client::PairVerdict::Absent
+                                ) {
+                                    return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
+                                }
+                                return Ok(native
+                                    .into_iter()
+                                    .filter(|device| !device.is_hosted())
+                                    .map(|device| own_sending_jid.with_device(device.device))
+                                    .collect());
+                            }
+                            self.get_user_devices_owned(vec![own_sending_jid.to_non_ad()])
+                                .await
+                        })
+                        .await??;
+                        scope.ensure_current(self)?;
+                        devices.extend(own_devices);
                     }
                     let (converted, _, unknown) = self
                         .phone_devices_into_current_group_lids(group_info, devices)

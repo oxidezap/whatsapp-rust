@@ -918,9 +918,6 @@ impl Client {
             };
             return match existing {
                 Some(entry) => {
-                    // Adoption installs the durable row, not a fresh
-                    // observation: never let a rolled-back clock
-                    // stamp it below the row it came from.
                     let entry = match adopted_at {
                         Some(at) if at > entry.created_at => {
                             LidPnEntry::with_timestamp(lid, phone_number, at, source)
@@ -1176,8 +1173,6 @@ impl Client {
             if !still_selected {
                 return Ok(PersistedMappingBatch::default());
             }
-            // Install the revalidated durable row itself, timestamp
-            // included, instead of a fresh wall-clock observation.
             match self
                 .persistence_manager
                 .backend()
@@ -1421,8 +1416,6 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                // Historical/adopted rows keep their timestamp exactly,
-                // not wall-inflated; fresher reaffirms keep freshness.
                 updated_at: match adopted_at {
                     Some(at) if at == entry.created_at => at,
                     _ if entry.created_at == 0 || is_stale_source(entry.learning_source) => {
