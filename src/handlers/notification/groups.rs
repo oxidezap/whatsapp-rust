@@ -1320,14 +1320,6 @@ enum DirtyGroups {
 fn handle_groups_dirty(client: &Arc<Client>, dirty: DirtyGroups) {
     use futures::StreamExt;
 
-    let (groups, restriction) = match dirty {
-        DirtyGroups::Roster(groups) => (groups, None),
-        DirtyGroups::RestrictedChat(group) => {
-            let pending = client.begin_restriction_update(&group);
-            (vec![group], Some(pending))
-        }
-    };
-
     // Each group's work sits behind its own per-JID lane, so entries never
     // contend with one another; this bounds how many storage round trips — and,
     // for a custom cache store, remote ones — are in flight at once. Draining
@@ -1341,6 +1333,13 @@ fn handle_groups_dirty(client: &Arc<Client>, dirty: DirtyGroups) {
     // `notice_seq` and its full answer proves the snapshot against the
     // notice. The detached drain below only spares that one case.
     let notice_seq = client.note_groups_dirty();
+    let (groups, restriction) = match dirty {
+        DirtyGroups::Roster(groups) => (groups, None),
+        DirtyGroups::RestrictedChat(group) => {
+            let pending = client.begin_restriction_update(&group, notice_seq);
+            (vec![group], Some(pending))
+        }
+    };
     let drain_guard = GroupsDirtyDrainGuard {
         registry: Arc::clone(&client.group_metadata_inflight),
         seq: notice_seq,

@@ -5424,7 +5424,7 @@ impl Client {
             {
                 return Err(SendInternalError::RestrictedChat.into());
             }
-            if !routing.is_current() {
+            if !routing.roster_is_current() {
                 return Err(SendInternalError::GroupMembershipChanged.into());
             }
             let group_info = std::sync::Arc::clone(&routing.info);
@@ -5660,7 +5660,7 @@ impl Client {
                 }
             };
             let can_prepare = if skdm_target_devices.is_empty() {
-                routing.is_current()
+                routing.roster_is_current()
             } else {
                 routing.can_distribute(self, to)
             };
@@ -5851,7 +5851,7 @@ impl Client {
                     }
                 }
             };
-            if !routing.is_current() {
+            if !routing.roster_is_current() {
                 return Err(SendInternalError::GroupMembershipChanged.into());
             }
             node

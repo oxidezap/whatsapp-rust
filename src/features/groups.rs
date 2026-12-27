@@ -1755,8 +1755,12 @@ impl GroupMetadataRegistry {
 }
 
 impl Client {
-    pub(crate) fn begin_restriction_update(&self, jid: &Jid) -> impl Drop + Send + 'static + use<> {
-        let pending = publication::RestrictionUpdate::begin(self, jid);
+    pub(crate) fn begin_restriction_update(
+        &self,
+        jid: &Jid,
+        seq: u64,
+    ) -> impl Drop + Send + 'static + use<> {
+        let pending = publication::RestrictionUpdate::begin(self, jid, seq);
         self.suppress_group_metadata(jid);
         pending
     }
@@ -2257,7 +2261,7 @@ mod publication {
     struct Registration {
         key: Key,
         revision: AtomicUsize,
-        restriction_updates: AtomicUsize,
+        restriction_notice: portable_atomic::AtomicU64,
         published: Mutex<Option<Arc<GroupRoutingInfo>>>,
         lock: Arc<Lane<()>>,
     }
@@ -2329,7 +2333,7 @@ mod publication {
         let lane = Arc::new(Registration {
             key: key.clone(),
             revision: AtomicUsize::new(0),
-            restriction_updates: AtomicUsize::new(0),
+            restriction_notice: portable_atomic::AtomicU64::new(0),
             published: Mutex::new(None),
             lock: Arc::new(Lane::new(())),
         });
@@ -2346,6 +2350,20 @@ mod publication {
     impl Shared {
         fn registrations(&self) -> impl Iterator<Item = &Arc<Registration>> {
             std::iter::once(&self.backend).chain(&self.cache)
+        }
+
+        fn clear_restrictions_through(&self, capture: u64) {
+            for store in self.registrations() {
+                let seq = store.restriction_notice.load(Ordering::Acquire);
+                if seq != 0 && seq <= capture {
+                    let _ = store.restriction_notice.compare_exchange(
+                        seq,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
         }
 
         fn new(client: &Client, jid: &Jid) -> Self {
@@ -2369,25 +2387,23 @@ mod publication {
     type Revisions = (usize, usize);
 
     // A cold IQ holds the lane until it publishes. Its reply can clear the
-    // cache marks before the queued invalidation runs. Count overlapping
-    // notices independently until the last drain releases the lane.
-    pub(super) struct RestrictionUpdate(Shared);
+    // cache marks before the queued invalidation runs. Only the latest
+    // notice's drain or a full reply covering it can clear the veto.
+    pub(super) struct RestrictionUpdate(Shared, u64);
 
     impl RestrictionUpdate {
-        pub(super) fn begin(client: &Client, jid: &Jid) -> Self {
+        pub(super) fn begin(client: &Client, jid: &Jid, seq: u64) -> Self {
             let stores = Shared::new(client, jid);
             for store in stores.registrations() {
-                store.restriction_updates.fetch_add(1, Ordering::AcqRel);
+                store.restriction_notice.fetch_max(seq, Ordering::AcqRel);
             }
-            Self(stores)
+            Self(stores, seq)
         }
     }
 
     impl Drop for RestrictionUpdate {
         fn drop(&mut self) {
-            for store in self.0.registrations() {
-                store.restriction_updates.fetch_sub(1, Ordering::AcqRel);
-            }
+            self.0.clear_restrictions_through(self.1);
         }
     }
 
@@ -2426,12 +2442,27 @@ mod publication {
             if self
                 .stores
                 .registrations()
-                .any(|store| store.restriction_updates.load(Ordering::Acquire) != 0)
+                .any(|store| store.restriction_notice.load(Ordering::Acquire) != 0)
             {
                 return false;
             }
             let (backend, cache) = self.stores.revisions();
             (backend | cache) & 1 == 0
+        }
+
+        pub(super) fn same_roster(&self, info: &GroupRoutingInfo) -> bool {
+            self.stores
+                .registrations()
+                .zip([self.before.0, self.before.1])
+                .all(|(store, before)| {
+                    store.revision.load(Ordering::Relaxed) == before
+                        || store
+                            .published
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .is_some_and(|current| current.same_roster(info))
+                })
         }
 
         pub(super) fn matches(&self, info: &Arc<GroupRoutingInfo>) -> bool {
@@ -2454,6 +2485,10 @@ mod publication {
     }
 
     impl Guards {
+        pub(super) fn confirm_restriction(&self, capture: u64) {
+            self.stores.clear_restrictions_through(capture);
+        }
+
         fn finish_changes(&self) {
             self.stores.backend.finish_change();
             if let Some(cache) = &self.stores.cache {
@@ -2533,8 +2568,8 @@ impl SendRouting {
         }
     }
 
-    pub(crate) fn is_current(&self) -> bool {
-        self.checkpoint.settled() && self.checkpoint.matches(&self.info)
+    pub(crate) fn roster_is_current(&self) -> bool {
+        self.checkpoint.settled() && self.checkpoint.same_roster(&self.info)
     }
 
     // A queued send must not distribute to a member removed while it
@@ -2542,7 +2577,9 @@ impl SendRouting {
     // roster this routing was read from, shared cache included.
     #[inline(never)]
     pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
-        self.is_current() && (self.verified || client.groups().can_distribute(jid, &self.info))
+        self.checkpoint.settled()
+            && self.checkpoint.matches(&self.info)
+            && (self.verified || client.groups().can_distribute(jid, &self.info))
     }
 }
 
@@ -5846,6 +5883,7 @@ impl<'a> Groups<'a> {
                         query_notice_seq,
                         Arc::downgrade(&info),
                     );
+                    metadata._guard.confirm_restriction(query_notice_seq);
                 }
                 return Ok(SendRouting::verified(info, metadata._guard.checkpoint()));
             }
@@ -6357,6 +6395,7 @@ impl<'a> Groups<'a> {
             self.client
                 .group_metadata_inflight
                 .record_group_server_refresh(&jid, seq, snapshot);
+            metadata._guard.confirm_restriction(seq);
         }
         Ok(())
     }

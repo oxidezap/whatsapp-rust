@@ -44,6 +44,15 @@ async fn restricted_chat_update_during_cold_query_rejects_the_old_reply() {
 
 #[tokio::test]
 async fn restricted_chat_update_during_warm_send_stops_publication() {
+    warm_send_during_update(true).await;
+}
+
+#[tokio::test]
+async fn restricted_chat_unchanged_refresh_keeps_warm_send() {
+    warm_send_during_update(false).await;
+}
+
+async fn warm_send_during_update(restrict_chat: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
     let (release, gate) = async_channel::bounded(1);
@@ -68,12 +77,24 @@ async fn restricted_chat_update_during_warm_send_stops_publication() {
             .await
             .unwrap()
             .unwrap();
-        restrict(&fixture).await;
-        wait_for_group_cache_invalidation(&fixture).await;
+        if restrict_chat {
+            restrict(&fixture).await;
+            wait_for_group_cache_invalidation(&fixture).await;
+        } else {
+            let guard = client.lock_group_metadata(&fixture.group).await;
+            let mut same = (*guard.current().await.unwrap()).clone();
+            same.refresh_publication_token();
+            assert!(guard.publish(Arc::new(same)).await);
+        }
         release.send(()).await.unwrap();
     });
-    assert!(matches!(result, Err(SendError::Preparation(_))));
-    assert_eq!(fixture.transport.sent_count(), 1);
+    if restrict_chat {
+        assert!(matches!(result, Err(SendError::Preparation(_))));
+        assert_eq!(fixture.transport.sent_count(), 1);
+    } else {
+        result.unwrap();
+        assert_eq!(fixture.transport.sent_count(), 2);
+    }
 }
 
 #[test]
@@ -139,11 +160,20 @@ async fn restricted_chat_blocks_group_send_before_distribution() {
             .is_none()
     );
 
-    assert!(client.lock_group_metadata(group).await.invalidate().await);
+    let notice = client.note_groups_dirty();
+    let pending = client.begin_restriction_update(group, notice);
     tokio::join!(
         fixture.send_text("allowed"),
         answer(1, "limit_sharing_enabled")
     );
+    client
+        .lock_group_metadata(group)
+        .await
+        .invalidate_for_groups_dirty(notice)
+        .await;
+    drop(pending);
+    client.group_metadata_inflight.finish_groups_dirty(notice);
+    assert!(client.groups().routing_snapshot(group).await.is_some());
     assert_eq!(fixture.stanza(2).await.get().tag, "message");
     assert_eq!(fixture.member_has_sender_key().await, Some(true));
 }
