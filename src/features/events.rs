@@ -156,7 +156,7 @@ impl<'a> Events<'a> {
         extra_guest_count: Option<i32>,
     ) -> Result<SendResult, SendError> {
         let chat = chat_jid.into();
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         let own = self.client.pn().ok_or(SendError::NotLoggedIn)?.to_non_ad();
         let message = crate::MessageRef::new(
             &chat,

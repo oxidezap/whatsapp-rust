@@ -16727,7 +16727,7 @@ mod tests {
             )
             .await
             .expect("get");
-        assert_eq!(got.as_deref(), Some(&secret[..]));
+        assert_eq!(got.as_ref().map(|s| s.as_slice()), Some(secret.as_slice()));
     }
 
     #[tokio::test]
@@ -16757,7 +16757,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|s| s.as_slice()),
             Some(&[2u8; 32][..]),
             "chat and sender must be stored non-AD"
         );
@@ -16840,8 +16840,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            got.as_deref(),
-            Some(&secret[..]),
+            got.as_ref().map(|s| s.as_slice()),
+            Some(secret.as_slice()),
             "LID-mode group secrets must key under our LID, not PN"
         );
         let under_pn = client

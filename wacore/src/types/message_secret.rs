@@ -38,6 +38,10 @@ impl MessageSecret {
         &self.0
     }
 
+    pub const fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
     pub fn into_bytes(self) -> [u8; MESSAGE_SECRET_SIZE] {
         self.0
     }

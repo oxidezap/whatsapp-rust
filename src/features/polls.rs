@@ -217,7 +217,7 @@ impl<'a> Polls<'a> {
         option_names: &[String],
     ) -> Result<SendResult, PollError> {
         let chat = chat_jid.into();
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         let own = self.client.pn().ok_or(PollError::NotLoggedIn)?.to_non_ad();
         let message = crate::MessageRef::new(
             &chat,
@@ -925,7 +925,13 @@ mod tests {
             assert!(
                 client
                     .polls()
-                    .decrypt_vote_raw(ciphertext, &[0xFF; 32], "P1-ONE-MAPPING", &creator, &voter,)
+                    .decrypt_vote_raw(
+                        ciphertext,
+                        &crate::MessageSecret::from_bytes([0xFF; 32]),
+                        "P1-ONE-MAPPING",
+                        &creator,
+                        &voter,
+                    )
                     .await
                     .is_err(),
                 "known aliases must not bypass authentication"

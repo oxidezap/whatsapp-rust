@@ -2426,7 +2426,7 @@ fn secret_history_message(chat: &str, msg_id: &str, secret: &[u8; 32]) -> wa::Hi
             proto_value.conversation = Some("historical".to_string());
             proto_value
         });
-        proto_value.message_secret = Some(secret.to_vec());
+        proto_value.message_secret = Some(secret);
         proto_value.message_timestamp = Some(wacore::time::now_secs() as u64 - 60);
         proto_value
     });
@@ -2481,7 +2481,7 @@ async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
             .get_msg_secret(chat, chat, "SECRET_MSG")
             .await
             .unwrap(),
-        Some(secret.to_vec()),
+        Some(secret),
         "the identical redelivery must retry the failed write"
     );
     assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
@@ -2563,7 +2563,7 @@ async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
             .get_msg_secret(chat_a, chat_a, "SECRET_A")
             .await
             .unwrap(),
-        Some(secret.to_vec()),
+        Some(secret),
         "secret seeding still runs after tc failures in the same delivery"
     );
     assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
@@ -2655,6 +2655,6 @@ async fn on_demand_replay_keeps_best_effort_secret_write_result() {
             .get_msg_secret(chat, chat, "SECRET_MSG")
             .await
             .unwrap(),
-        Some(secret.to_vec())
+        Some(secret)
     );
 }

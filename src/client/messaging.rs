@@ -390,7 +390,7 @@ impl Client {
             return Box::pin(self.edit_message_encrypted_inner(
                 to.clone(),
                 id,
-                secret.as_bytes(),
+                secret,
                 *request.content,
                 Some(creator),
                 stanza_id,
@@ -507,11 +507,11 @@ impl Client {
         new_content: wa::Message,
     ) -> Result<crate::send::SendResult, crate::send::SendError> {
         let id = crate::MessageId::try_from(original_id.into())?;
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         self.edit_message_encrypted_inner(
             to.into(),
             id.into_string(),
-            secret.as_bytes(),
+            &secret,
             new_content,
             None,
             None,
@@ -542,16 +542,6 @@ impl Client {
                 },
             ));
         }
-        if message_secret.len() != 32 {
-            return Err(SendError::InvalidRequest(
-                crate::error::InvalidSendRequest::InvalidArgument(
-                    crate::error::InvalidArgument::MessageSecretLength {
-                        got: message_secret.len(),
-                    },
-                ),
-            ));
-        }
-
         let self_jid = if to.is_group() {
             self.get_own_jid_for_group(&to).await?.to_non_ad()
         } else {
@@ -1014,28 +1004,6 @@ fn build_secret_message_edit(
 mod secret_message_edit_tests {
     use super::*;
 
-    #[test]
-    fn secret_message_edit_preserves_invalid_secret_error() {
-        let to: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
-        let error = build_secret_message_edit(
-            &to,
-            "ORIGINAL",
-            None,
-            "15550000002@s.whatsapp.net",
-            "15550000002@s.whatsapp.net",
-            &[0; 3],
-            wa::Message::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            wacore::secret_enc_addon::AddonError::InvalidSecretSize {
-                expected: 32,
-                got: 3
-            }
-        ));
-    }
-
     #[tokio::test]
     async fn ordinary_edit_inner_frame_is_bounded_and_preserves_login_validation() {
         let client = crate::test_utils::create_test_client().await;
@@ -1194,7 +1162,7 @@ mod secret_message_edit_tests {
                 .message_context_info
                 .as_option()
                 .and_then(|c| c.message_secret.as_deref()),
-            Some(&secret[..])
+            Some(secret.as_slice())
         );
 
         // The recipient decrypts with the original message's secret + same ctx.

@@ -14730,8 +14730,9 @@ async fn secret_edit_without_replacement_is_rejected_before_rotation_or_dispatch
             .get_msg_secret(chat, chat, "PARENT")
             .await
             .unwrap()
-            .as_deref(),
-        Some(&secret[..])
+            .as_ref()
+            .map(|s| s.as_slice()),
+        Some(secret.as_slice())
     );
 }
 
@@ -14878,8 +14879,8 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
         .await
         .unwrap();
     assert_eq!(
-        stored.as_deref(),
-        Some(&secret[..]),
+        stored.as_ref().map(|s| s.as_slice()),
+        Some(secret.as_slice()),
         "divergent edit must not rotate the parent secret"
     );
 }
@@ -14976,8 +14977,8 @@ async fn wrapped_secret_edit_is_dropped_and_bare_edit_rotates() {
         .await
         .unwrap();
     assert_eq!(
-        stored.as_deref(),
-        Some(&secret[..]),
+        stored.as_ref().map(|s| s.as_slice()),
+        Some(secret.as_slice()),
         "wrapped edit must not rotate the parent secret"
     );
 
@@ -15016,8 +15017,8 @@ async fn wrapped_secret_edit_is_dropped_and_bare_edit_rotates() {
         .await
         .unwrap();
     assert_eq!(
-        stored.as_deref(),
-        Some(&replacement[..]),
+        stored.as_ref().map(|s| s.as_slice()),
+        Some(replacement.as_slice()),
         "bare edit must rotate the parent secret"
     );
 }
@@ -17216,7 +17217,10 @@ async fn decrypted_message_edit_refreshes_alternate_secret_alias() {
             .get_msg_secret(chat, sender, parent_id)
             .await
             .unwrap();
-        assert_eq!(stored.as_deref(), Some(&second_secret[..]));
+        assert_eq!(
+            stored.as_ref().map(|s| s.as_slice()),
+            Some(second_secret.as_slice())
+        );
     }
 
     let second_info = Arc::new(MessageInfo {
@@ -18191,7 +18195,7 @@ async fn maybe_capture_inbound_msg_secret_persists_for_bot_chats() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert_eq!(got.as_deref(), Some(&[0xABu8; 32][..]));
+    assert_eq!(got.as_ref().map(|s| s.as_slice()), Some(&[0xABu8; 32][..]));
 }
 
 #[tokio::test]
@@ -18230,7 +18234,7 @@ async fn maybe_capture_inbound_msg_secret_persists_for_non_bot_chats() {
         )
         .await
         .unwrap();
-    assert_eq!(got.as_deref(), Some(&[0xCDu8; 32][..]));
+    assert_eq!(got.as_ref().map(|s| s.as_slice()), Some(&[0xCDu8; 32][..]));
 }
 
 /// Group invocation: user mentions @MetaAI in a group → chat is the
@@ -18299,7 +18303,7 @@ async fn maybe_capture_inbound_msg_secret_persists_for_group_with_bot_mention() 
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(
-        got.as_deref(),
+        got.as_ref().map(|s| s.as_slice()),
         Some(&[0xEEu8; 32][..]),
         "group invocation via @bot mention must still cache the secret"
     );
@@ -18418,7 +18422,7 @@ async fn maybe_capture_inbound_msg_secret_via_bot_metadata_without_mention() {
         .await
         .unwrap();
     assert_eq!(
-        got.as_deref(),
+        got.as_ref().map(|s| s.as_slice()),
         Some(&[0x7Bu8; 32][..]),
         "bot_metadata presence must let our own group prompt cache without a mention"
     );
@@ -18498,7 +18502,7 @@ async fn bot_only_captures_group_bot_prompt_skips_plain() {
         });
         proto.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
-            proto.message_secret = Some(vec![0x02; 32]);
+            proto.message_secret = Some(crate::MessageSecret::from_bytes([0x02; 32]));
             proto.bot_metadata = waproto::protobuf::MessageField::some({
                 let mut proto = wa::BotMetadata::default();
                 proto.persona_id = Some("867051314767696".into());
@@ -18519,7 +18523,7 @@ async fn bot_only_captures_group_bot_prompt_skips_plain() {
             .get_msg_secret(group, sender, "BOTP")
             .await
             .unwrap(),
-        Some(vec![0x02; 32]),
+        Some(crate::MessageSecret::from_bytes([0x02; 32])),
         "BotOnly must capture a group bot invocation"
     );
 }
@@ -18576,7 +18580,7 @@ async fn maybe_capture_inbound_msg_secret_keys_under_other_participant() {
         .await
         .unwrap();
     assert_eq!(
-        under_participant.as_deref(),
+        under_participant.as_ref().map(|s| s.as_slice()),
         Some(&[0x5Au8; 32][..]),
         "another participant's prompt must key under their sender JID"
     );
@@ -19576,7 +19580,10 @@ async fn enc_comment_inbound_dispatches_body_with_parent_link() {
         )
         .await
         .expect("lookup");
-    assert_eq!(stored.as_deref(), Some(comment_secret.as_slice()));
+    assert_eq!(
+        stored.as_ref().map(|s| s.as_slice()),
+        Some(comment_secret.as_slice())
+    );
     let mis_keyed = client
         .persistence_manager
         .backend()
@@ -19588,7 +19595,7 @@ async fn enc_comment_inbound_dispatches_body_with_parent_link() {
         .await
         .expect("lookup");
     assert_eq!(
-        mis_keyed.as_deref(),
+        mis_keyed.as_ref().map(|s| s.as_slice()),
         Some(secret.as_slice()),
         "the parent's own secret must stay untouched"
     );
