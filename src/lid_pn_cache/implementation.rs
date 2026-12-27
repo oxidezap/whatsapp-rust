@@ -318,16 +318,19 @@ pub struct LidPnMemory {
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
     generation: &'a portable_atomic::AtomicU32,
+    visible: &'a event_listener::Event,
     dirty: AtomicBool,
 }
 impl<'a> LidPnMutationGuard<'a> {
     fn new(
         guard: async_lock::MutexGuard<'a, ()>,
         generation: &'a portable_atomic::AtomicU32,
+        visible: &'a event_listener::Event,
     ) -> Self {
         Self {
             _guard: guard,
             generation,
+            visible,
             dirty: AtomicBool::new(false),
         }
     }
@@ -341,6 +344,7 @@ impl<'a> LidPnMutationGuard<'a> {
     pub(crate) fn mark_visible(&self) {
         if self.dirty.swap(false, Ordering::AcqRel) {
             self.generation.fetch_add(2, Ordering::AcqRel);
+            self.visible.notify(usize::MAX);
         }
     }
 }
@@ -348,6 +352,7 @@ impl Drop for LidPnMutationGuard<'_> {
     fn drop(&mut self) {
         if self.dirty.load(Ordering::Acquire) {
             self.generation.fetch_add(2, Ordering::AcqRel);
+            self.visible.notify(usize::MAX);
         }
     }
 }
@@ -507,7 +512,7 @@ impl LidPnCache {
             Waiter(&self.mutation_waiters)
         };
         let guard = self.mutation.lock().await;
-        LidPnMutationGuard::new(guard, &self.startup_and_generation)
+        self.mutation_guard(guard)
     }
 
     #[cfg(test)]
@@ -532,7 +537,7 @@ impl LidPnCache {
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()
-            .map(|guard| LidPnMutationGuard::new(guard, &self.startup_and_generation))
+            .map(|guard| self.mutation_guard(guard))
     }
 
     #[cfg(test)]
@@ -1810,13 +1815,20 @@ mod tests {
             let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store));
             assert!(cache.startup_writes.lock().unwrap().is_none());
             let entry = LidPnEntry::with_timestamp("lid1", "pn1", 10, LearningSource::Usync);
-            // The custom store keeps bytes, and the local hash index keeps LIDs.
-            // Only transient startup provenance can retain this phone allocation.
-            let phone = Arc::downgrade(&entry.phone_number);
             cache.add(&entry).await;
-            assert!(cache.startup_writes.lock().unwrap().is_some());
+            // The custom store keeps bytes and the hash index shares the
+            // identifiers. Only startup provenance owns this mapping object.
+            let observed = Arc::downgrade(
+                &cache
+                    .startup_writes
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .phones["pn1"],
+            );
             drop(entry);
-            assert!(phone.upgrade().is_some());
+            assert!(observed.upgrade().is_some());
             if complete {
                 cache
                     .warm_up([LidPnEntry::with_timestamp(
@@ -1830,7 +1842,7 @@ mod tests {
                 let scope = cache.warm_up_guard();
                 drop(scope);
             }
-            assert!(phone.upgrade().is_none());
+            assert!(observed.upgrade().is_none());
 
             // Model a writer that passed the outer fast-path check before the
             // warm-up completed, then acquired the provenance lock afterwards.
@@ -1838,10 +1850,8 @@ mod tests {
             assert!(cache.startup_writes.lock().unwrap().is_none());
 
             let later = LidPnEntry::with_timestamp("lid2", "pn2", 20, LearningSource::Usync);
-            let phone = Arc::downgrade(&later.phone_number);
             cache.add(&later).await;
-            drop(later);
-            assert!(phone.upgrade().is_none());
+            assert!(cache.startup_writes.lock().unwrap().is_none());
         }
     }
 

@@ -70,8 +70,7 @@ enum ColdTarget {
 async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResult<ColdTarget> {
     let cache = &client.lid_pn_cache;
     for _ in 0..2 {
-        let durable_generation = cache.await_durable_mapping_generation().await;
-        let generation = cache.mutation_generation();
+        let (generation, durable_generation) = cache.await_picture_mapping_snapshot().await;
         let mut candidate = match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
@@ -89,8 +88,15 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => candidate = Some(lid),
             PictureHashMatch::Missing => {}
         }
-        if generation & 1 == 0
-            && cache.mutation_generation() == generation
+        if matches!(result, Ok(DurableHashMatch::Missing))
+            && let Some(hint) = &candidate
+            && !hint.has_lid
+            && let Some(phone) = &hint.phone
+            && cache.reciprocal_lid(phone).await.as_deref() != Some(hint.lid.as_ref())
+        {
+            candidate = None;
+        }
+        if cache.mutation_generation() == generation
             && cache.durable_mapping_generation() == durable_generation
         {
             let target = match result? {
@@ -101,7 +107,9 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
                 DurableHashMatch::Unique { lid, phone }
                     if candidate.as_ref().is_none_or(|hint| {
                         hint.lid.as_ref() == lid
-                            || (phone.is_some() && hint.phone.as_deref() == phone.as_deref())
+                            || (!hint.has_lid
+                                && phone.is_some()
+                                && hint.phone.as_deref() == phone.as_deref())
                     }) =>
                 {
                     Some(Jid::lid(lid))
@@ -163,6 +171,64 @@ async fn read_durable_picture_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_picture_lookup_rejects_an_old_phone_hash_after_reverse_eviction() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use std::sync::atomic::Ordering;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let lid = "111111111111111";
+        let old = "12025550111";
+        let new = "12025550112";
+        let cache = &client.lid_pn_cache;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                old,
+                1,
+                LearningSource::Usync,
+            ))
+            .await;
+        cache.evict_reverse_for_tests(lid).await;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                new,
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: new.into(),
+                created_at: 2,
+                updated_at: 2,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        let shutdown = client.connection_shutdown_signal();
+        let scope = NotificationScope::new(
+            client.connection_generation.load(Ordering::Acquire),
+            &shutdown,
+        );
+        let hash = contact_notification_hash(old);
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Candidate(_)
+        ));
+        assert_eq!(
+            resolve_durable_picture_target(&client, scope, hash).await,
+            Ok(None)
+        );
+    }
 
     #[tokio::test]
     async fn picture_hash_uses_durable_owner_when_the_same_phone_has_a_cached_owner() {
@@ -260,6 +326,16 @@ mod tests {
             .await
             .unwrap();
         drop(publication);
+        assert_eq!(target.await, Ok(Some(Jid::lid(lid))));
+
+        guard.mark_write();
+        let mut target = std::pin::pin!(resolve_durable_picture_target(
+            &client,
+            scope,
+            contact_notification_hash(phone),
+        ));
+        assert!(futures::poll!(&mut target).is_pending());
+        guard.mark_visible();
         assert_eq!(target.await, Ok(Some(Jid::lid(lid))));
         drop(guard);
     }
