@@ -38,18 +38,21 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     let image = ImageOptions::default()
         .with_caption("image")
         .with_mimetype("image/png")
-        .with_jpeg_thumbnail(vec![1, 2])
+        .with_jpeg_thumbnail(whatsapp_rust::JpegThumbnail::from_vec(vec![1, 2]))
         .with_context_info(Box::new(wa::ContextInfo::default()));
     let ImageOptions { caption, .. } = &image;
     assert_eq!(caption.as_deref(), Some("image"));
     assert_eq!(image.mimetype.as_deref(), Some("image/png"));
-    assert_eq!(image.jpeg_thumbnail.as_deref(), Some(&[1, 2][..]));
+    assert_eq!(
+        image.jpeg_thumbnail.as_ref().map(|t| t.as_slice()),
+        Some(&[1, 2][..])
+    );
     assert!(image.context_info.is_some());
 
     let video = VideoOptions::default()
         .with_caption("video")
         .with_mimetype("video/mp4")
-        .with_jpeg_thumbnail(vec![3])
+        .with_jpeg_thumbnail(whatsapp_rust::JpegThumbnail::from_vec(vec![3]))
         .with_duration_seconds(12)
         .with_gif_playback(false)
         .with_context_info(Box::new(wa::ContextInfo::default()));
@@ -59,7 +62,10 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     assert_eq!(duration_seconds, Some(12));
     assert_eq!(video.caption.as_deref(), Some("video"));
     assert_eq!(video.mimetype.as_deref(), Some("video/mp4"));
-    assert_eq!(video.jpeg_thumbnail.as_deref(), Some(&[3][..]));
+    assert_eq!(
+        video.jpeg_thumbnail.as_ref().map(|t| t.as_slice()),
+        Some(&[3][..])
+    );
     assert_eq!(video.gif_playback, Some(false));
     assert!(video.context_info.is_some());
 
@@ -69,7 +75,7 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
         .with_title("Manual")
         .with_caption("document")
         .with_page_count(3)
-        .with_jpeg_thumbnail(vec![4])
+        .with_jpeg_thumbnail(whatsapp_rust::JpegThumbnail::from_vec(vec![4]))
         .with_context_info(Box::new(wa::ContextInfo::default()));
     let DocumentOptions { page_count, .. } = document;
     assert_eq!(page_count, Some(3));
@@ -77,20 +83,26 @@ pub fn construct_inputs_and_mock() -> CacheConfig {
     assert_eq!(document.file_name.as_deref(), Some("manual.pdf"));
     assert_eq!(document.title.as_deref(), Some("Manual"));
     assert_eq!(document.caption.as_deref(), Some("document"));
-    assert_eq!(document.jpeg_thumbnail.as_deref(), Some(&[4][..]));
+    assert_eq!(
+        document.jpeg_thumbnail.as_ref().map(|t| t.as_slice()),
+        Some(&[4][..])
+    );
     assert!(document.context_info.is_some());
 
     let mut audio = AudioOptions::default()
         .with_mimetype("audio/ogg; codecs=opus")
         .with_duration_seconds(5)
         .with_ptt(true)
-        .with_waveform(vec![5])
+        .with_waveform(whatsapp_rust::AudioWaveform::from_vec(vec![5]))
         .with_context_info(Box::new(wa::ContextInfo::default()));
     let AudioOptions { ptt, .. } = audio;
     assert_eq!(ptt, Some(true));
     assert_eq!(audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
     assert_eq!(audio.duration_seconds, Some(5));
-    assert_eq!(audio.waveform.as_deref(), Some(&[5][..]));
+    assert_eq!(
+        audio.waveform.as_ref().map(|t| t.as_slice()),
+        Some(&[5][..])
+    );
     assert!(audio.context_info.is_some());
     audio.ptt = None; // Public optional fields remain writable, including clearing.
     assert_eq!(audio.ptt, None);

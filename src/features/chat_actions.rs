@@ -1237,8 +1237,15 @@ impl Client {
         for (index, value, version, operation) in actions {
             let mut iv = [0u8; 16];
             rng.fill_bytes(&mut iv);
-            let (mutation, _) =
-                encode_record(operation, index, value, &keys, &key_id, &iv, version);
+            let (mutation, _) = encode_record(
+                operation,
+                index,
+                value,
+                &keys,
+                key_id.as_slice(),
+                &iv,
+                version,
+            );
             mutations.push(mutation);
         }
         Ok(mutations)
@@ -1381,13 +1388,13 @@ where
     use wacore::appstate::{decode_record, expand_app_state_keys};
 
     let (client, transport) = crate::test_utils::create_iq_test_client().await;
-    let key_id = b"capture-key".to_vec();
+    let key_id = crate::AppStateKeyId::from_vec(b"capture-key".to_vec());
     let backend = client.persistence_manager.backend();
     backend
         .set_sync_key(
             &key_id,
             crate::store::traits::AppStateSyncKey {
-                key_data: vec![5u8; 32],
+                key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                 ..Default::default()
             },
         )
@@ -1439,7 +1446,7 @@ where
                 operation,
                 mutation.record.as_option().expect("mutation has a record"),
                 &keys,
-                &key_id,
+                key_id.as_slice(),
                 wacore::appstate::MacValidation::Enabled,
             )
             .expect("the record we just wrote should decode and verify");

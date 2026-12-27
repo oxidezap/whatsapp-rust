@@ -1405,14 +1405,14 @@ impl Drop for ScheduledWireGuard {
 pub(crate) struct ScheduledWire {
     retry: ScheduledRetry,
     reporting_content: Option<Vec<u8>>,
-    message_secret: [u8; 32],
+    message_secret: wacore::types::message_secret::MessageSecret,
 }
 
 impl ScheduledWire {
     pub(crate) fn new(
         retry: ScheduledRetry,
         reporting_content: Option<Vec<u8>>,
-        message_secret: [u8; 32],
+        message_secret: wacore::types::message_secret::MessageSecret,
     ) -> Self {
         Self {
             retry,
@@ -1449,7 +1449,7 @@ impl ScheduledWire {
         id: &str,
         group: Option<&Jid>,
         own: Option<&Jid>,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<wacore::types::message_secret::MessageSecret> {
         let remote = match group {
             Some(group) => Some(group.clone()),
             None => stanza.attrs().optional_jid("to"),
@@ -1793,7 +1793,7 @@ mod tests {
                 scheduled_at: 1,
             },
             None,
-            [7u8; 32],
+            crate::MessageSecret::from_bytes([7u8; 32]),
         ))));
         let wire = cell
             .lock()
@@ -2338,7 +2338,7 @@ mod tests {
                 scheduled_at: 1,
             },
             None,
-            [7u8; 32],
+            crate::MessageSecret::from_bytes([7u8; 32]),
         ))));
         let wire = cell
             .lock()

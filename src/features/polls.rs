@@ -136,7 +136,7 @@ impl<'a> Polls<'a> {
         let chat_jid = target.message().chat();
         let poll_msg_id = target.message().id().as_str();
         let poll_creator_jid = target.creator();
-        let message_secret = target.secret().as_bytes();
+        let message_secret = target.secret();
         let my_jid = self.client.pn().ok_or(PollError::NotLoggedIn)?;
         let my_base = my_jid.to_non_ad();
 
@@ -148,7 +148,7 @@ impl<'a> Polls<'a> {
 
         let selected_hashes: Vec<Vec<u8>> = option_names
             .iter()
-            .map(|name| poll::compute_option_hash(name).to_vec())
+            .map(|name| poll::compute_option_hash(name).as_bytes().to_vec())
             .collect();
 
         let (enc_payload, iv) = poll::encrypt_poll_vote_with_secret(
@@ -213,11 +213,11 @@ impl<'a> Polls<'a> {
         chat_jid: impl Into<Jid>,
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         option_names: &[String],
     ) -> Result<SendResult, PollError> {
         let chat = chat_jid.into();
-        let secret = crate::MessageSecret::try_from(message_secret)?;
+        let secret = *message_secret;
         let own = self.client.pn().ok_or(PollError::NotLoggedIn)?.to_non_ad();
         let message = crate::MessageRef::new(
             &chat,
@@ -254,7 +254,7 @@ impl<'a> Polls<'a> {
     ) -> Result<Vec<Vec<u8>>, PollError> {
         self.decrypt_vote_raw(
             ciphertext,
-            target.secret().as_bytes(),
+            target.secret(),
             target.message().id().as_str(),
             target.creator(),
             voter_jid,
@@ -295,7 +295,7 @@ impl<'a> Polls<'a> {
     pub async fn decrypt_vote_raw(
         &self,
         ciphertext: PollVoteCiphertext<'_>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
         voter_jid: &Jid,
@@ -335,7 +335,7 @@ impl<'a> Polls<'a> {
     /// then try each distinct combination of aliases already known locally.
     fn decrypt_with_known_aliases(
         ciphertext: PollVoteCiphertext<'_>,
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         poll_msg_id: &str,
         primary: poll::PollVoteAddressing<'_>,
         creator_alt: Option<&str>,
@@ -390,11 +390,11 @@ impl<'a> Polls<'a> {
         &self,
         poll_options: &[String],
         votes: &[(&Jid, PollVoteCiphertext<'_>)],
-        message_secret: &[u8],
+        message_secret: &crate::MessageSecret,
         poll_msg_id: &str,
         poll_creator_jid: &Jid,
     ) -> Result<Vec<PollOptionResult>, PollError> {
-        let option_hashes: Vec<([u8; 32], &str)> = poll_options
+        let option_hashes: Vec<(wacore::types::byte_roles::PollOptionHash, &str)> = poll_options
             .iter()
             .map(|name| (poll::compute_option_hash(name), name.as_str()))
             .collect();
@@ -443,7 +443,9 @@ impl<'a> Polls<'a> {
                     let mut selected_indices = Vec::new();
                     for hash in &hashes {
                         if let Ok(arr) = <[u8; 32]>::try_from(hash.as_slice())
-                            && let Some(idx) = option_hashes.iter().position(|(oh, _)| *oh == arr)
+                            && let Some(idx) = option_hashes
+                                .iter()
+                                .position(|(oh, _)| oh.as_bytes() == &arr)
                             && seen_option_gen[idx] != vote_gen
                         {
                             seen_option_gen[idx] = vote_gen;
@@ -728,7 +730,7 @@ mod tests {
     #[tokio::test]
     async fn decrypt_vote_recovers_when_fed_lid_but_encrypted_under_pn() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x21u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x21u8; 32]);
         let stanza_id = "3EB0POLLVOTE";
 
         let creator_pn = "5511777777777";
@@ -745,7 +747,7 @@ mod tests {
             .await
             .unwrap();
 
-        let hashes = vec![poll::compute_option_hash("Yes").to_vec()];
+        let hashes = vec![poll::compute_option_hash("Yes").as_bytes().to_vec()];
         let (enc, iv) = poll::encrypt_poll_vote_with_secret(
             &hashes,
             &secret,
@@ -778,11 +780,11 @@ mod tests {
     #[tokio::test]
     async fn decrypt_vote_fails_without_mapping() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x21u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x21u8; 32]);
         let stanza_id = "3EB0POLLVOTE";
 
         let (enc, iv) = poll::encrypt_poll_vote_with_secret(
-            &[poll::compute_option_hash("Yes").to_vec()],
+            &[poll::compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             stanza_id,
             &Jid::pn("5511777777777").to_string(),
@@ -819,9 +821,9 @@ mod tests {
             .unwrap();
         let creators = [Jid::pn("1001"), Jid::lid("10001")];
         let voters = [Jid::pn("2002"), Jid::lid("20002")];
-        let secret = [0x62; 32];
+        let secret = crate::MessageSecret::from_bytes([0x62; 32]);
         let options = vec!["Yes".to_owned(), "No".to_owned()];
-        let hashes = vec![poll::compute_option_hash("Yes").to_vec()];
+        let hashes = vec![poll::compute_option_hash("Yes").as_bytes().to_vec()];
 
         // The two identities migrate independently. Include mixed historical
         // ciphertexts as well as WA Web's preferred homogeneous pairs.
@@ -890,8 +892,8 @@ mod tests {
                 .add_lid_pn_mapping(lid, pn, LearningSource::Usync)
                 .await
                 .unwrap();
-            let secret = [0x63; 32];
-            let hashes = vec![poll::compute_option_hash("Yes").to_vec()];
+            let secret = crate::MessageSecret::from_bytes([0x63; 32]);
+            let hashes = vec![poll::compute_option_hash("Yes").as_bytes().to_vec()];
             let (enc, iv) = poll::encrypt_poll_vote_with_secret(
                 &hashes,
                 &secret,
@@ -923,7 +925,13 @@ mod tests {
             assert!(
                 client
                     .polls()
-                    .decrypt_vote_raw(ciphertext, &[0xFF; 32], "P1-ONE-MAPPING", &creator, &voter,)
+                    .decrypt_vote_raw(
+                        ciphertext,
+                        &crate::MessageSecret::from_bytes([0xFF; 32]),
+                        "P1-ONE-MAPPING",
+                        &creator,
+                        &voter,
+                    )
                     .await
                     .is_err(),
                 "known aliases must not bypass authentication"
@@ -934,7 +942,7 @@ mod tests {
     #[tokio::test]
     async fn aggregate_votes_recovers_across_addressing() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x31u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x31u8; 32]);
         let stanza_id = "3EB0AGG";
         let options = vec!["Yes".to_string(), "No".to_string()];
 
@@ -953,7 +961,7 @@ mod tests {
             .unwrap();
 
         let (enc, iv) = poll::encrypt_poll_vote_with_secret(
-            &[poll::compute_option_hash("Yes").to_vec()],
+            &[poll::compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             stanza_id,
             &Jid::pn(creator_pn).to_string(),
@@ -988,7 +996,7 @@ mod tests {
     #[tokio::test]
     async fn aggregate_dedupes_revote_across_namespace() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x41u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x41u8; 32]);
         let stanza_id = "3EB0REVOTE";
         let options = vec!["Yes".to_string(), "No".to_string()];
 
@@ -1007,7 +1015,7 @@ mod tests {
 
         // Oldest-first: PN "Yes", then LID "No".
         let (enc_pn, iv_pn) = poll::encrypt_poll_vote_with_secret(
-            &[poll::compute_option_hash("Yes").to_vec()],
+            &[poll::compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             stanza_id,
             &Jid::pn(creator_pn).to_string(),
@@ -1015,7 +1023,7 @@ mod tests {
         )
         .unwrap();
         let (enc_lid, iv_lid) = poll::encrypt_poll_vote_with_secret(
-            &[poll::compute_option_hash("No").to_vec()],
+            &[poll::compute_option_hash("No").as_bytes().to_vec()],
             &secret,
             stanza_id,
             &Jid::lid(creator_lid).to_string(),
@@ -1077,7 +1085,7 @@ mod tests {
     #[tokio::test]
     async fn aggregate_clears_vote_across_namespace() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x51u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x51u8; 32]);
         let stanza_id = "3EB0CLEAR";
         let options = vec!["Yes".to_string(), "No".to_string()];
 
@@ -1095,7 +1103,7 @@ mod tests {
             .unwrap();
 
         let (enc_pn, iv_pn) = poll::encrypt_poll_vote_with_secret(
-            &[poll::compute_option_hash("Yes").to_vec()],
+            &[poll::compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             stanza_id,
             &Jid::pn(creator_pn).to_string(),
@@ -1164,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn aggregate_deduplicates_repeated_option_hashes_in_single_ballot() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x61u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x61u8; 32]);
         let stanza_id = "3EB0DUPHASH";
         let options = vec!["Yes".to_string(), "No".to_string(), "Maybe".to_string()];
 
@@ -1172,8 +1180,8 @@ mod tests {
         let voter1 = Jid::pn("5511888888888");
         let voter2 = Jid::pn("5511999999999");
 
-        let yes_hash = poll::compute_option_hash("Yes").to_vec();
-        let no_hash = poll::compute_option_hash("No").to_vec();
+        let yes_hash = poll::compute_option_hash("Yes").as_bytes().to_vec();
+        let no_hash = poll::compute_option_hash("No").as_bytes().to_vec();
 
         // Ballot repeats "Yes" three times and "No" twice.
         let (enc1, iv1) = poll::encrypt_poll_vote_with_secret(
@@ -1246,7 +1254,7 @@ mod tests {
     #[tokio::test]
     async fn aggregate_unknown_only_ballot_clears_previous_vote() {
         let client: Arc<Client> = create_test_client().await;
-        let secret = [0x62u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x62u8; 32]);
         let stanza_id = "3EB0UNKNOWN";
         let options = vec!["Yes".to_string(), "No".to_string()];
 
@@ -1254,7 +1262,7 @@ mod tests {
         let voter = Jid::pn("5511888888888");
 
         let (enc1, iv1) = poll::encrypt_poll_vote_with_secret(
-            &[poll::compute_option_hash("Yes").to_vec()],
+            &[poll::compute_option_hash("Yes").as_bytes().to_vec()],
             &secret,
             stanza_id,
             &creator.to_string(),

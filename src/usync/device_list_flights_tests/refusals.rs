@@ -315,7 +315,7 @@ async fn narrower_retry_refusal_is_scoped_to_its_own_subject() {
         .optional_string("id")
         .unwrap()
         .into_owned();
-    let bad_a = adv_wire_response(&a, vec![0xff; 16])
+    let bad_a = adv_wire_response(&a, crate::SignedKeyIndexBytes::from_vec(vec![0xff; 16]))
         .get_optional_child("usync")
         .unwrap()
         .get_optional_child("list")
@@ -419,7 +419,7 @@ async fn group_waiter_skips_leader_targeted_recovery_refusal() {
         .optional_string("id")
         .unwrap()
         .into_owned();
-    let bad_a = adv_wire_response(&a, vec![0xff; 16])
+    let bad_a = adv_wire_response(&a, crate::SignedKeyIndexBytes::from_vec(vec![0xff; 16]))
         .get_optional_child("usync")
         .unwrap()
         .get_optional_child("list")
@@ -658,7 +658,11 @@ fn bare_server_refusal_without_subjects_is_never_shared() {
     assert_eq!(rejection.backoff, Some(30));
 }
 
-fn lid_row_with_pn(lid: &Jid, pn: &Jid, signature: Vec<u8>) -> wacore_binary::Node {
+fn lid_row_with_pn(
+    lid: &Jid,
+    pn: &Jid,
+    signature: crate::SignedKeyIndexBytes,
+) -> wacore_binary::Node {
     NodeBuilder::new("user")
         .attr("jid", lid.to_string())
         .attr("pn_jid", pn.to_string())
@@ -675,7 +679,7 @@ fn lid_row_with_pn(lid: &Jid, pn: &Jid, signature: Vec<u8>) -> wacore_binary::No
                     .build(),
                 NodeBuilder::new("key-index-list")
                     .attr("ts", "1700000000")
-                    .bytes(signature)
+                    .bytes(signature.into_vec())
                     .build(),
             ])
             .build()])
@@ -741,7 +745,11 @@ async fn narrower_lid_retry_setup(
         .optional_string("id")
         .unwrap()
         .into_owned();
-    let bad_a = lid_row_with_pn(&a_lid, &a_pn, vec![0xff; 16]);
+    let bad_a = lid_row_with_pn(
+        &a_lid,
+        &a_pn,
+        crate::SignedKeyIndexBytes::from_vec(vec![0xff; 16]),
+    );
     let good_b = adv_wire_response(&b_pn, signed_key_index_bytes(vec![1], 1))
         .get_optional_child("usync")
         .unwrap()
@@ -756,7 +764,11 @@ async fn narrower_lid_retry_setup(
         // response-local association is ambiguous.
         rows.insert(
             1,
-            lid_row_with_pn(&a_lid, &Jid::pn("12025550699"), vec![0xff; 16]),
+            lid_row_with_pn(
+                &a_lid,
+                &Jid::pn("12025550699"),
+                crate::SignedKeyIndexBytes::from_vec(vec![0xff; 16]),
+            ),
         );
     }
     if matches!(case, RetryCase::DigitCollision) {

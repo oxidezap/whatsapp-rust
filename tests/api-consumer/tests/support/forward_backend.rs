@@ -7,6 +7,7 @@ use wacore::appstate::processor::AppStateMutationMAC;
 use wacore::runtime::BoxFuture;
 use wacore::store::error::Result;
 use wacore::store::traits::*;
+use wacore::types::byte_roles::TcToken;
 use whatsapp_rust::bytes::Bytes;
 
 macro_rules! forward_methods {
@@ -22,9 +23,9 @@ macro_rules! forward_methods {
 
 impl SignalStore for PendingBackend {
     forward_methods! {
-        fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: [u8; 32]) -> Result<()>;
-        fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, [u8; 32])]) -> Result<()>;
-        fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<[u8; 32]>>;
+        fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: whatsapp_rust::IdentityKeyBytes) -> Result<()>;
+        fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, whatsapp_rust::IdentityKeyBytes)]) -> Result<()>;
+        fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<whatsapp_rust::IdentityKeyBytes>>;
         fn delete_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
         fn delete_identities_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
         fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;
@@ -56,19 +57,19 @@ impl SignalStore for PendingBackend {
 }
 impl AppSyncStore for PendingBackend {
     forward_methods! {
-        fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8]) -> Result<Option<AppStateSyncKey>>;
-        fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8], key: AppStateSyncKey) -> Result<()>;
+        fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a whatsapp_rust::AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
+        fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a whatsapp_rust::AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
         fn get_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<Option<HashState>>;
         fn delete_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
         fn set_version<'s, 'a>(this: &'s Self, name: &'a str, state: HashState) -> Result<()>;
         fn put_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, version: u64, mutations: &'b [AppStateMutationMAC]) -> Result<()>;
-        fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b [u8]) -> Result<Option<Vec<u8>>>;
-        fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], Vec<u8>>>;
-        fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [Vec<u8>]) -> Result<()>;
-        fn commit_patch<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC]) -> Result<()>;
+        fn get_mutation_mac<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_mac: &'b whatsapp_rust::wacore::appstate::processor::AppStateIndexMac) -> Result<Option<whatsapp_rust::wacore::appstate::processor::AppStateValueMac>>;
+        fn get_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], whatsapp_rust::wacore::appstate::processor::AppStateValueMac>>;
+        fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [whatsapp_rust::wacore::appstate::processor::AppStateIndexMac]) -> Result<()>;
+        fn commit_patch<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [whatsapp_rust::wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC]) -> Result<()>;
         fn clear_mutation_macs<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
-        fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<Vec<u8>>>;
-        fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'d>>) -> Result<()>;
+        fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<whatsapp_rust::AppStateKeyId>>;
+        fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [whatsapp_rust::wacore::appstate::processor::AppStateIndexMac], added: &'c [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'d>>) -> Result<()>;
         fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
         fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
         fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
@@ -106,7 +107,7 @@ impl ProtocolStore for PendingBackend {
         fn get_all_tc_token_jids<'s>(this: &'s Self) -> Result<Vec<String>>;
         fn delete_expired_tc_tokens<'s>(this: &'s Self, token_cutoff: i64, sender_cutoff: i64) -> Result<u32>;
         fn touch_tc_token_sender_timestamp<'s, 'a>(this: &'s Self, jid: &'a str, sender_timestamp: i64) -> Result<()>;
-        fn store_received_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, token: &'b [u8], token_timestamp: i64) -> Result<()>;
+        fn store_received_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, token: &'b TcToken, token_timestamp: i64) -> Result<()>;
         fn store_sent_message<'s, 'a, 'b, 'c>(this: &'s Self, chat_jid: &'a str, message_id: &'b str, payload: &'c [u8]) -> Result<()>;
         fn get_sent_message<'s, 'a, 'b>(this: &'s Self, chat_jid: &'a str, message_id: &'b str) -> Result<Option<Vec<u8>>>;
         fn take_sent_message<'s, 'a, 'b>(this: &'s Self, chat_jid: &'a str, message_id: &'b str) -> Result<Option<Vec<u8>>>;
@@ -128,9 +129,9 @@ impl MsgSecretStore for PendingBackend {
         self.inner.supports_wasa_active_root()
     }
     forward_methods! {
-        fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecretBytes) -> Result<()>;
+        fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d whatsapp_rust::MessageSecret) -> Result<()>;
         fn put_msg_secrets<'s>(this: &'s Self, entries: Vec<MsgSecretEntry>) -> Result<usize>;
-        fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
+        fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<whatsapp_rust::MessageSecret>>;
         fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;
         fn delete_expired_msg_secrets<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
         fn get_wasa_active_root_with_secret<'s, 'a>(this: &'s Self, bot_jid: &'a str) -> Result<Option<WasaHydratedRoot>>;

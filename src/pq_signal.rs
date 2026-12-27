@@ -508,8 +508,10 @@ impl Client {
                 rows.push(kyber_row(&record));
                 keys.push(KyberPreKeyNode {
                     id,
-                    public,
-                    signature: *record.signature(),
+                    public: wacore::types::byte_roles::KyberPublicKey::from_vec(public),
+                    signature: wacore::types::byte_roles::KyberPreKeySignature::from_bytes(
+                        *record.signature(),
+                    ),
                 });
             }
             Ok::<_, SignalProtocolError>((rows, keys))
@@ -603,8 +605,8 @@ impl Client {
         };
         let bundle = match classic.clone().with_kyber_pre_key(
             kyber.id.into(),
-            kyber.public,
-            &kyber.signature,
+            kyber.public.into_vec(),
+            kyber.signature.as_bytes(),
         ) {
             Ok(bundle) => bundle,
             Err(error) => {
@@ -1641,8 +1643,10 @@ mod tests {
         let classic = test_pq_bundle(&mut rng).without_kyber_pre_key();
         let kyber = KyberPreKeyNode {
             id: 9,
-            public: vec![7; wacore::libsignal::engine::kem::PUBLIC_KEY_SIZE],
-            signature: [0; 64],
+            public: crate::KyberPublicKey::from_vec(
+                vec![7; wacore::libsignal::engine::kem::PUBLIC_KEY_SIZE],
+            ),
+            signature: crate::KyberPreKeySignature::from_bytes([0; 64]),
         };
         let refresh = client.refresh_pq_session_from_retry(
             &peer,

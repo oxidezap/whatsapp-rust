@@ -360,7 +360,10 @@ impl Client {
         &self,
         jid: &Jid,
         bundle: &PreKeyBundle,
-        anchor: Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError>,
+        anchor: Result<
+            Option<wacore::types::byte_roles::IdentityKeyBytes>,
+            crate::prekeys::CachedAdvIdentityError,
+        >,
     ) -> Result<(), SignalProtocolError> {
         if jid.device == 0
             && let Some(previous) = bundle.identity_snapshot()
@@ -369,8 +372,10 @@ impl Client {
                 .cached_adv_account_identity(jid)
                 .await
                 .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?;
-            let incoming = Some(*bundle.identity_key()?.public_key().public_key_bytes());
-            if current != previous && current != incoming {
+            let incoming = Some(wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                *bundle.identity_key()?.public_key().public_key_bytes(),
+            ));
+            if current.map(|key| key.into_bytes()) != previous && current != incoming {
                 return Err(SignalProtocolError::InvalidArgument(
                     "primary prekey bundle fetched before a newer identity was published".into(),
                 ));
@@ -379,7 +384,9 @@ impl Client {
         if jid.device != 0
             && let Some(expected) = bundle.account_identity()
             && anchor.map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
-                != Some(*expected.public_key().public_key_bytes())
+                != Some(wacore::types::byte_roles::IdentityKeyBytes::from_bytes(
+                    *expected.public_key().public_key_bytes(),
+                ))
         {
             return Err(SignalProtocolError::InvalidArgument(
                 "companion prekey bundle authenticated by a retired primary".into(),

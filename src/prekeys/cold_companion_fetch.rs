@@ -42,7 +42,7 @@ impl Client {
             })
             .cloned()
             .collect();
-        let mut recovered_identities: std::collections::HashMap<Jid, [u8; 32]> =
+        let mut recovered_identities: std::collections::HashMap<Jid, IdentityKeyBytes> =
             std::collections::HashMap::new();
         if !missing_primaries.is_empty() {
             use futures::StreamExt as _;
@@ -110,7 +110,7 @@ impl Client {
             let persisted = self
                 .persist_adv_bootstrap_identity_in_epoch(
                     jid,
-                    identity.public_key().public_key_bytes(),
+                    &IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes()),
                     bootstrap_epoch,
                 )
                 .await;

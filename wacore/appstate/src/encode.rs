@@ -36,17 +36,22 @@ pub fn encode_record(
     let cipher_len = plaintext.len() - plaintext.len() % 16 + 16;
     let mut value_blob = Vec::with_capacity(16 + cipher_len + 32);
     value_blob.extend_from_slice(iv);
-    aes_256_cbc_encrypt_into(&plaintext, &keys.value_encryption, iv, &mut value_blob)
-        .expect("AES encryption should not fail with valid 32-byte key and 16-byte IV");
+    aes_256_cbc_encrypt_into(
+        &plaintext,
+        keys.value_encryption.as_bytes(),
+        iv,
+        &mut value_blob,
+    )
+    .expect("AES encryption should not fail with valid 32-byte key and 16-byte IV");
 
     // 3. Generate the content MAC over IV || ciphertext, before the MAC is
     //    appended to the same buffer.
-    let value_mac = generate_content_mac(operation, &value_blob, key_id, &keys.value_mac);
+    let value_mac = generate_content_mac(operation, &value_blob, key_id, keys.value_mac.as_bytes());
     value_blob.extend_from_slice(&value_mac);
 
     // 4. Generate index MAC
     let index_mac = {
-        let mut mac = CryptographicMac::new("HmacSha256", &keys.index)
+        let mut mac = CryptographicMac::new("HmacSha256", keys.index.as_bytes())
             .expect("HmacSha256 is a valid algorithm");
         mac.update(index);
         mac.finalize()

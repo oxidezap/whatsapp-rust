@@ -61,6 +61,26 @@ mod presence_contracts {
     }
 
     #[test]
+    fn incoming_group_call_relay_builder_accepts_raw_credentials() {
+        use whatsapp_rust::wacore::types::group_call::GroupCallRelay;
+
+        let relay = GroupCallRelay::builder()
+            .uuid("fixture-relay".into())
+            .participant_uuid("fixture-participant".into())
+            .attribute_padding(false)
+            .key(vec![1, 2, 3])
+            .hbh_key(vec![4, 5, 6])
+            .tokens(vec![vec![7, 8, 9]])
+            .auth_tokens(vec![vec![10, 11, 12]])
+            .endpoints(Vec::new())
+            .build();
+        let event_relay = serde_json::to_value(&relay).unwrap();
+        for field in ["key", "hbh_key", "tokens", "auth_tokens"] {
+            assert!(event_relay.get(field).is_none());
+        }
+    }
+
+    #[test]
     fn persisted_receipts_keep_existing_json_and_roundtrip() {
         for (variant, name) in [
             (ReceiptType::Delivered, "Delivered"),

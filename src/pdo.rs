@@ -5698,9 +5698,9 @@ mod tests {
             let backend = client.persistence_manager.backend();
             backend
                 .set_sync_key(
-                    RECOVERY_KEY_ID,
+                    &crate::AppStateKeyId::from_vec(RECOVERY_KEY_ID.to_vec()),
                     wacore::store::traits::AppStateSyncKey {
-                        key_data: RECOVERY_KEY.to_vec(),
+                        key_data: crate::AppStateKeyData::from_vec(RECOVERY_KEY.to_vec()),
                         ..Default::default()
                     },
                 )
@@ -5711,7 +5711,7 @@ mod tests {
                     collection,
                     wacore::appstate::hash::HashState {
                         version,
-                        hash: [0x11; 128],
+                        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x11; 128]),
                         bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
                         ..Default::default()
@@ -5724,8 +5724,12 @@ mod tests {
                     collection,
                     version,
                     &[wacore::appstate::processor::AppStateMutationMAC {
-                        index_mac: OLD_INDEX_MAC.to_vec(),
-                        value_mac: vec![0x22; 32],
+                        index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(
+                            OLD_INDEX_MAC.to_vec(),
+                        ),
+                        value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(
+                            vec![0x22; 32],
+                        ),
                     }],
                 )
                 .await
@@ -5844,11 +5848,17 @@ mod tests {
                 .unwrap()
         }
 
-        async fn regular_low_mac(client: &Arc<Client>, index_mac: &[u8]) -> Option<Vec<u8>> {
+        async fn regular_low_mac(
+            client: &Arc<Client>,
+            index_mac: &[u8],
+        ) -> Option<wacore::appstate::processor::AppStateValueMac> {
             client
                 .persistence_manager
                 .backend()
-                .get_mutation_mac("regular_low", index_mac)
+                .get_mutation_mac(
+                    "regular_low",
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(index_mac.to_vec()),
+                )
                 .await
                 .unwrap()
         }
@@ -5857,7 +5867,7 @@ mod tests {
             let keys = wacore::appstate::keys::expand_app_state_keys(&RECOVERY_KEY);
             wacore::appstate::hash::generate_index_mac(
                 format!(r#"["mute","{chat}"]"#).as_bytes(),
-                &keys.index,
+                keys.index.as_bytes(),
             )
         }
 
@@ -5947,7 +5957,9 @@ mod tests {
             assert!(!state.mac_trust.is_mismatch_fatal());
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
-                Some(vec![0x5A; 32]),
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x5A; 32]
+                )),
                 "the record's MAC is stored"
             );
             assert_eq!(
@@ -6013,7 +6025,9 @@ mod tests {
             assert_eq!(state.hash, [0x11; 128], "and so does its ltHash");
             assert_eq!(
                 regular_low_mac(&client, OLD_INDEX_MAC).await,
-                Some(vec![0x22; 32]),
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x22; 32]
+                )),
                 "and its MACs"
             );
             assert_eq!(
@@ -6048,7 +6062,9 @@ mod tests {
             );
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("1@s.whatsapp.net")).await,
-                Some(vec![0x5A; 32])
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x5A; 32]
+                ))
             );
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("2@s.whatsapp.net")).await,
@@ -6077,7 +6093,9 @@ mod tests {
             assert_eq!(state.hash, [0x7C; 128]);
             assert_eq!(
                 regular_low_mac(&client, &mute_index_mac("3@s.whatsapp.net")).await,
-                Some(vec![0x7C; 32])
+                Some(wacore::appstate::processor::AppStateValueMac::from_vec(
+                    vec![0x7C; 32]
+                ))
             );
             assert_eq!(queued_unrequested_recoveries(&client), (Vec::new(), 0));
 

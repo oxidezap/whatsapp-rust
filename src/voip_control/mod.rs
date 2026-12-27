@@ -17,15 +17,15 @@ pub use wacore::types::group_call::GroupCallUpdate;
 /// `whatsapp_rust::voip_control::*`: every neutral command, event, port, and channel the contract
 /// names, with no `wacore` in the path.
 pub use wacore::voip_control::{
-    AudioSink, AudioSource, CallDirection, EncodedAudioSink, EncodedAudioSource, MediaAudioCodec,
-    MediaAudioFormat, MediaAudioIo, MediaAudioPorts, MediaAudioRtpProfile, MediaAudioSpec,
-    MediaCloseReason, MediaCodecDecisionSource, MediaCommand, MediaDirectPeer, MediaEncodedFrame,
-    MediaEvent, MediaGroupControlKind, MediaGroupEpoch, MediaGroupSpec, MediaGroupTransition,
-    MediaKeyframeUrgency, MediaOpenContext, MediaRtcpFeedback, MediaRtcpReportBlock,
-    MediaSessionKey, MediaSessionSpec, MediaSetupError, MediaSilenceReason, MediaStats,
-    MediaVideoChannels, MediaVideoUpgradeToken, TimedVideoFrame, VideoControl,
-    VideoControlReceiver, VideoFrame, VideoInput, VideoSink, VideoSource, VideoTeardownHook,
-    VoipMediaBackend, VoipMediaSession,
+    AudioSink, AudioSource, CallDirection, CallKey, EncodedAudioSink, EncodedAudioSource,
+    MediaAudioCodec, MediaAudioFormat, MediaAudioIo, MediaAudioPorts, MediaAudioRtpProfile,
+    MediaAudioSpec, MediaCloseReason, MediaCodecDecisionSource, MediaCommand, MediaDirectPeer,
+    MediaEncodedFrame, MediaEvent, MediaGroupControlKind, MediaGroupEpoch, MediaGroupSpec,
+    MediaGroupTransition, MediaKeyframeUrgency, MediaOpenContext, MediaRtcpFeedback,
+    MediaRtcpReportBlock, MediaSessionKey, MediaSessionSpec, MediaSetupError, MediaSilenceReason,
+    MediaStats, MediaVideoChannels, MediaVideoUpgradeToken, RelayToken, TimedVideoFrame,
+    VideoControl, VideoControlReceiver, VideoFrame, VideoInput, VideoSink, VideoSource,
+    VideoTeardownHook, VoipAuthToken, VoipIntegrityKey, VoipMediaBackend, VoipMediaSession,
 };
 
 #[cfg(feature = "voip-engine-wacore")]

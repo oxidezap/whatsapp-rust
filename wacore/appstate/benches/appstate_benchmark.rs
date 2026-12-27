@@ -112,7 +112,7 @@ fn setup_patch(n: usize) -> PatchFixture {
     probe.version = 1;
     let (_, res) = probe.update_hash(&mutations, |idx, _| Ok(prev_macs.get(idx).cloned()));
     res.unwrap();
-    let snapshot_mac = probe.generate_snapshot_mac("regular", &keys.snapshot_mac);
+    let snapshot_mac = probe.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes());
     state.version = 0;
 
     let mut patch = {
@@ -136,7 +136,7 @@ fn setup_patch(n: usize) -> PatchFixture {
     patch.patch_mac = Some(wacore_appstate::hash::generate_patch_mac(
         &patch,
         "regular",
-        &keys.patch_mac,
+        keys.patch_mac.as_bytes(),
         1,
     ));
 
@@ -312,7 +312,8 @@ fn bench_verified_snapshot(bencher: divan::Bencher, n: usize) {
                 ..Default::default()
             };
             hash.update_hash_from_records(&snapshot.records);
-            snapshot.mac = Some(hash.generate_snapshot_mac("regular", &patch.keys.snapshot_mac));
+            snapshot.mac =
+                Some(hash.generate_snapshot_mac("regular", patch.keys.snapshot_mac.as_bytes()));
             (snapshot, patch.keys)
         })
         .bench_local_refs(|(snapshot, keys)| {

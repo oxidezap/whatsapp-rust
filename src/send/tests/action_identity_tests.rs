@@ -44,7 +44,7 @@ async fn typed_cag_reactions_and_comments_keep_parent_author_and_comment_secret(
                 &fixture.member
             };
             let id = if from_me { "OWN_POST" } else { "RECEIVED_POST" };
-            let secret = [177; 32];
+            let secret = crate::MessageSecret::from_bytes([177; 32]);
             fixture
                 .client
                 .persistence_manager

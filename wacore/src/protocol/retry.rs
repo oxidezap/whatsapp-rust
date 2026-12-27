@@ -4,6 +4,7 @@
 //! runtime dependencies (`self`, `Client`, spawn, sleep). All orchestration
 //! (session management, message resend, cache interaction) remains in
 //! `whatsapp-rust/src/retry.rs`.
+use crate::types::byte_roles::{DeviceIdentityBytes, SignedPreKeySignature};
 
 use crate::iq::prekeys::{OneTimePreKeyNode, SignedPreKeyNode};
 use crate::libsignal::protocol::PublicKey;
@@ -380,8 +381,8 @@ pub fn build_retry_keys_node(
     prekey_pub: &PublicKey,
     signed_prekey_id: u32,
     signed_prekey_pub: &PublicKey,
-    signed_prekey_signature: Vec<u8>,
-    device_identity: Vec<u8>,
+    signed_prekey_signature: SignedPreKeySignature,
+    device_identity: DeviceIdentityBytes,
 ) -> Node {
     build_retry_keys_node_with_device_identity(
         identity_pub,
@@ -402,8 +403,8 @@ pub fn build_retry_keys_node_with_device_identity(
     prekey_pub: &PublicKey,
     signed_prekey_id: u32,
     signed_prekey_pub: &PublicKey,
-    signed_prekey_signature: Vec<u8>,
-    device_identity: Option<Vec<u8>>,
+    signed_prekey_signature: SignedPreKeySignature,
+    device_identity: Option<DeviceIdentityBytes>,
 ) -> Node {
     build_retry_keys_node_with_kyber(
         identity_pub,
@@ -427,19 +428,27 @@ pub fn build_retry_keys_node_with_kyber(
     prekey_pub: &PublicKey,
     signed_prekey_id: u32,
     signed_prekey_pub: &PublicKey,
-    signed_prekey_signature: Vec<u8>,
+    signed_prekey_signature: SignedPreKeySignature,
     kyber_pre_key: Option<&crate::iq::prekeys::KyberPreKeyNode>,
-    device_identity: Option<Vec<u8>>,
+    device_identity: Option<DeviceIdentityBytes>,
 ) -> Node {
     let children = [
         NodeBuilder::new("type").bytes(vec![5u8]).build(),
         NodeBuilder::new("identity")
             .bytes(identity_pub.public_key_bytes().to_vec())
             .build(),
-        OneTimePreKeyNode::new(prekey_id, prekey_pub.public_key_bytes().to_vec()).into_node(),
+        OneTimePreKeyNode::new(
+            prekey_id,
+            crate::types::byte_roles::OneTimePreKeyPublicKey::from_bytes(
+                *prekey_pub.public_key_bytes(),
+            ),
+        )
+        .into_node(),
         SignedPreKeyNode::new(
             signed_prekey_id,
-            signed_prekey_pub.public_key_bytes().to_vec(),
+            crate::types::byte_roles::SignedPreKeyPublicKey::from_bytes(
+                *signed_prekey_pub.public_key_bytes(),
+            ),
             signed_prekey_signature,
         )
         .into_node(),
@@ -449,11 +458,11 @@ pub fn build_retry_keys_node_with_kyber(
             children
                 .into_iter()
                 .chain(kyber_pre_key.map(|kyber| kyber.to_node("pqkey")))
-                .chain(
-                    device_identity.map(|identity| {
-                        NodeBuilder::new("device-identity").bytes(identity).build()
-                    }),
-                ),
+                .chain(device_identity.map(|identity| {
+                    NodeBuilder::new("device-identity")
+                        .bytes(identity.into_vec())
+                        .build()
+                })),
         )
         .build()
 }
@@ -471,8 +480,10 @@ mod tests {
         let key = KeyPair::generate(&mut rng).public_key;
         let kyber = crate::iq::prekeys::KyberPreKeyNode {
             id: 201,
-            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
-            signature: [9; 64],
+            public: crate::types::byte_roles::KyberPublicKey::from_vec(
+                vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
+            ),
+            signature: crate::types::byte_roles::KyberPreKeySignature::from_bytes([9; 64]),
         };
         let tags = |node: Node| -> Vec<String> {
             node.children()
@@ -487,9 +498,9 @@ mod tests {
             &key,
             2,
             &key,
-            vec![0; 64],
+            SignedPreKeySignature::from_bytes([0; 64]),
             Some(&kyber),
-            Some(vec![1, 2, 3]),
+            Some(DeviceIdentityBytes::from_vec(vec![1, 2, 3])),
         );
         assert_eq!(
             tags(with.clone()),
@@ -506,8 +517,15 @@ mod tests {
             crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(&with.as_node_ref()),
             Some(kyber)
         );
-        let without =
-            build_retry_keys_node_with_device_identity(&key, 1, &key, 2, &key, vec![0; 64], None);
+        let without = build_retry_keys_node_with_device_identity(
+            &key,
+            1,
+            &key,
+            2,
+            &key,
+            SignedPreKeySignature::from_bytes([0; 64]),
+            None,
+        );
         assert_eq!(tags(without), ["type", "identity", "key", "skey"]);
     }
 
@@ -831,15 +849,15 @@ mod tests {
             &prekey.public_key,
             100,
             &signed_prekey.public_key,
-            vec![7u8; 64],
-            vec![9u8; 16],
+            SignedPreKeySignature::from_bytes([7u8; 64]),
+            DeviceIdentityBytes::from_vec(vec![9u8; 16]),
         );
 
         let key_node = keys.get_optional_child("key").expect("<key> child present");
         let parsed_prekey =
             OneTimePreKeyNode::try_from_node(key_node).expect("one-time prekey should parse");
         assert_eq!(
-            parsed_prekey.public_bytes.as_slice(),
+            parsed_prekey.public_bytes.as_bytes(),
             prekey.public_key.public_key_bytes()
         );
 
@@ -849,7 +867,7 @@ mod tests {
         let parsed_skey =
             SignedPreKeyNode::try_from_node(skey_node).expect("signed prekey should parse");
         assert_eq!(
-            parsed_skey.public_bytes.as_slice(),
+            parsed_skey.public_bytes.as_bytes(),
             signed_prekey.public_key.public_key_bytes()
         );
     }
@@ -868,7 +886,7 @@ mod tests {
             &prekey.public_key,
             100,
             &signed_prekey.public_key,
-            vec![7; 64],
+            SignedPreKeySignature::from_bytes([7; 64]),
             None,
         );
         assert!(keys.get_optional_child("device-identity").is_none());

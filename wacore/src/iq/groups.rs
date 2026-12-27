@@ -403,7 +403,7 @@ crate::define_validated_string! {
 pub struct GroupParticipantOptions {
     pub jid: Jid,
     pub phone_number: Option<Jid>,
-    pub privacy: Option<Vec<u8>>,
+    pub privacy: Option<crate::types::byte_roles::TcToken>,
 }
 
 /// `build()` finishes into anything the options convert into, not just `Self`.
@@ -433,7 +433,7 @@ impl GroupParticipantOptions {
         self
     }
 
-    pub fn with_privacy(mut self, privacy: Vec<u8>) -> Self {
+    pub fn with_privacy(mut self, privacy: crate::types::byte_roles::TcToken) -> Self {
         self.privacy = Some(privacy);
         self
     }
@@ -621,7 +621,7 @@ pub fn build_create_group_node(options: &GroupCreateOptions) -> Node {
             NodeBuilder::new("participant")
                 .attrs(attrs)
                 .children([NodeBuilder::new("privacy")
-                    .string_content(hex::encode(privacy_bytes))
+                    .string_content(hex::encode(privacy_bytes.as_slice()))
                     .build()])
                 .build()
         } else {
@@ -2033,7 +2033,7 @@ impl IqSpec for AddParticipantsIq {
                     NodeBuilder::new("participant")
                         .attrs(attrs)
                         .children([NodeBuilder::new("privacy")
-                            .string_content(hex::encode(privacy_bytes))
+                            .string_content(hex::encode(privacy_bytes.as_slice()))
                             .build()])
                         .build()
                 } else {
@@ -4926,7 +4926,9 @@ mod tests {
         let p1 = GroupParticipantOptions {
             jid: "1234567890@s.whatsapp.net".parse().unwrap(),
             phone_number: None,
-            privacy: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            privacy: Some(crate::types::byte_roles::TcToken::from_vec(vec![
+                0xDE, 0xAD, 0xBE, 0xEF,
+            ])),
         };
         let spec = AddParticipantsIq::with_options(&group, vec![p1]);
         let iq = spec.build_iq();

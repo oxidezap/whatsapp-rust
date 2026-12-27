@@ -1,6 +1,7 @@
 //! Low-level Signal protocol and raw transport APIs.
 //!
 //! Encryption, decryption, session management, and participant node creation.
+use wacore::types::byte_roles::SignalBaseKey;
 
 use thiserror::Error;
 use wacore::libsignal::protocol::{
@@ -79,7 +80,7 @@ impl From<crate::client::SessionEnsureError> for SignalError {
 #[non_exhaustive]
 pub struct SignalSessionInfo {
     /// Local base key identifying the active session state.
-    pub base_key: Vec<u8>,
+    pub base_key: SignalBaseKey,
     /// Remote registration identifier recorded by the session.
     pub registration_id: u32,
 }
@@ -214,7 +215,7 @@ impl<'a> Signal<'a> {
         let base_key = session.alice_base_key()?;
         let registration_id = session.remote_registration_id()?;
         Ok(Some(SignalSessionInfo {
-            base_key: base_key.to_vec(),
+            base_key: SignalBaseKey::from_vec(base_key.to_vec()),
             registration_id,
         }))
     }
@@ -1098,7 +1099,7 @@ mod tests {
             None,
             device.signed_pre_key_id.into(),
             device.signed_pre_key.public_key,
-            device.signed_pre_key_signature.to_vec(),
+            device.signed_pre_key_signature.as_bytes().to_vec(),
             IdentityKey::new(device.identity_key.public_key),
         )
         .unwrap();

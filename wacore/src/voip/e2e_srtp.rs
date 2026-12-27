@@ -4,6 +4,7 @@
 //! the rollover counter is advanced (see `session::unprotect_audio`).
 //!
 //! wacrg spec: srtp-e2e (CRY-05), srtp-master-key (CRY-02), call-key (CRY-01).
+use crate::types::byte_roles::{CallKey, GroupEpochKey, SrtpAuthKey, SrtpCipherKey, SrtpSalt};
 
 use aes::Aes128;
 use ctr::Ctr128BE;
@@ -22,9 +23,9 @@ type AesCtr = Ctr128BE<Aes128>;
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct E2eSrtpKeys {
-    pub cipher_key: [u8; 16],
-    pub salt: [u8; 14],
-    pub auth_key: [u8; 20],
+    pub cipher_key: SrtpCipherKey,
+    pub salt: SrtpSalt,
+    pub auth_key: SrtpAuthKey,
 }
 
 // Manual Debug so a stray `{:?}` can't leak the session keys.
@@ -50,15 +51,18 @@ fn derive_session_keys_from_master(master: &[u8]) -> E2eSrtpKeys {
     let master_key = &master[0..16];
     let master_salt = &master[16..30];
     let mut keys = E2eSrtpKeys {
-        cipher_key: [0u8; 16],
-        salt: [0u8; 14],
-        auth_key: [0u8; 20],
+        cipher_key: SrtpCipherKey::from_bytes([0u8; 16]),
+        salt: SrtpSalt::from_bytes([0u8; 14]),
+        auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
     keys.cipher_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x00, 16));
     keys.auth_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x01, 20));
     keys.salt
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x02, 14));
     keys
 }
@@ -68,7 +72,11 @@ fn derive_session_keys_from_master(master: &[u8]) -> E2eSrtpKeys {
 /// self LID and the recv keys from the peer LID (note SFrame uses the opposite convention).
 /// Returns `None` when `call_key` is shorter than 32 bytes (a malformed peer callKey).
 #[doc(hidden)]
-pub fn derive_e2e_keys(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
+pub fn derive_e2e_keys(call_key: &CallKey, participant_lid: &str) -> Option<E2eSrtpKeys> {
+    derive_e2e_keys_slice(call_key.as_slice(), participant_lid)
+}
+
+fn derive_e2e_keys_slice(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
     if call_key.len() < 32 {
         return None;
     }
@@ -81,8 +89,11 @@ pub fn derive_e2e_keys(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtp
 /// The epoch is transaction-wide: callers derive local send keys with the
 /// local participant id and one receive key set per remote participant id.
 #[doc(hidden)]
-pub fn derive_e2e_keys_from_raw(raw_epoch: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
-    derive_e2e_keys(raw_epoch, participant_lid)
+pub fn derive_e2e_keys_from_raw(
+    raw_epoch: &GroupEpochKey,
+    participant_lid: &str,
+) -> Option<E2eSrtpKeys> {
+    derive_e2e_keys_slice(raw_epoch.as_slice(), participant_lid)
 }
 
 /// E2E RTP IV: salt right-aligned into 16 bytes, then SSRC XORed at bytes 4-7 and the
@@ -122,8 +133,9 @@ pub fn crypt_payload_in_place(
     roc: u32,
     buffer: &mut [u8],
 ) {
-    let iv = build_e2e_rtp_iv(&keys.salt, ssrc, roc, seq);
-    let mut cipher = AesCtr::new_from_slices(&keys.cipher_key, &iv).expect("16-byte key/iv");
+    let iv = build_e2e_rtp_iv(keys.salt.as_bytes(), ssrc, roc, seq);
+    let mut cipher =
+        AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
     cipher.apply_keystream(buffer);
 }
 
@@ -158,7 +170,11 @@ fn hmac_sha1_20(key: &[u8], data: &[u8]) -> [u8; 20] {
 
 /// SRTCP session keys derived with the RFC 3711 labels used by the native client.
 #[doc(hidden)]
-pub fn derive_srtcp_keys(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
+pub fn derive_srtcp_keys(call_key: &CallKey, participant_lid: &str) -> Option<E2eSrtpKeys> {
+    derive_srtcp_keys_slice(call_key.as_slice(), participant_lid)
+}
+
+fn derive_srtcp_keys_slice(call_key: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
     if call_key.len() < 32 {
         return None;
     }
@@ -166,23 +182,67 @@ pub fn derive_srtcp_keys(call_key: &[u8], participant_lid: &str) -> Option<E2eSr
     let master_key = &master[0..16];
     let master_salt = &master[16..30];
     let mut keys = E2eSrtpKeys {
-        cipher_key: [0u8; 16],
-        salt: [0u8; 14],
-        auth_key: [0u8; 20],
+        cipher_key: SrtpCipherKey::from_bytes([0u8; 16]),
+        salt: SrtpSalt::from_bytes([0u8; 14]),
+        auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
     };
     keys.cipher_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x03, 16));
     keys.auth_key
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x04, 20));
     keys.salt
+        .as_mut_bytes()
         .copy_from_slice(&aes_cm_kdf(master_key, master_salt, 0x05, 14));
     Some(keys)
 }
 
 /// SRTCP sibling of [`derive_e2e_keys_from_raw`], using the native RTCP labels.
 #[doc(hidden)]
-pub fn derive_srtcp_keys_from_raw(raw_epoch: &[u8], participant_lid: &str) -> Option<E2eSrtpKeys> {
-    derive_srtcp_keys(raw_epoch, participant_lid)
+pub fn derive_srtcp_keys_from_raw(
+    raw_epoch: &GroupEpochKey,
+    participant_lid: &str,
+) -> Option<E2eSrtpKeys> {
+    derive_srtcp_keys_slice(raw_epoch.as_slice(), participant_lid)
+}
+
+/// Key material a media pipeline derives SRTP/SRTCP keys from: the 1:1 call
+/// key, or a group epoch key occupying the same derivation slot. The roles
+/// stay distinct at construction; only the derivation is shared.
+#[derive(Clone, Copy)]
+pub enum SrtpKeyMaterial<'a> {
+    Call(&'a CallKey),
+    GroupEpoch(&'a GroupEpochKey),
+}
+
+impl SrtpKeyMaterial<'_> {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Call(key) => key.as_slice(),
+            Self::GroupEpoch(key) => key.as_slice(),
+        }
+    }
+
+    pub fn derive_e2e_keys(&self, participant_lid: &str) -> Option<E2eSrtpKeys> {
+        derive_e2e_keys_slice(self.as_slice(), participant_lid)
+    }
+
+    pub fn derive_srtcp_keys(&self, participant_lid: &str) -> Option<E2eSrtpKeys> {
+        derive_srtcp_keys_slice(self.as_slice(), participant_lid)
+    }
+}
+
+impl<'a> From<&'a CallKey> for SrtpKeyMaterial<'a> {
+    fn from(key: &'a CallKey) -> Self {
+        Self::Call(key)
+    }
+}
+
+impl<'a> From<&'a GroupEpochKey> for SrtpKeyMaterial<'a> {
+    fn from(key: &'a GroupEpochKey) -> Self {
+        Self::GroupEpoch(key)
+    }
 }
 
 /// Protect one RTCP packet as SRTCP (RFC 3711 §3.4): AES-CTR the body, append the 4-byte
@@ -192,17 +252,18 @@ pub fn protect_srtcp(keys: &E2eSrtpKeys, sender_ssrc: u32, index: u32, rtcp: &[u
     let split = rtcp.len().min(RTCP_HEADER_LEN);
     let index = index & SRTCP_INDEX_MASK;
     let iv = build_e2e_rtp_iv(
-        &keys.salt,
+        keys.salt.as_bytes(),
         sender_ssrc,
         index >> 16,
         (index & 0xffff) as u16,
     );
     let mut out = Vec::with_capacity(rtcp.len() + 4 + SRTCP_AUTH_TAG_LEN);
     out.extend_from_slice(rtcp);
-    let mut cipher = AesCtr::new_from_slices(&keys.cipher_key, &iv).expect("16-byte key/iv");
+    let mut cipher =
+        AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
     cipher.apply_keystream(&mut out[split..]);
     out.extend_from_slice(&(SRTCP_E_FLAG | index).to_be_bytes());
-    let tag = hmac_sha1_20(&keys.auth_key, &out);
+    let tag = hmac_sha1_20(keys.auth_key.as_bytes(), &out);
     out.extend_from_slice(&tag[..SRTCP_AUTH_TAG_LEN]);
     out
 }
@@ -219,7 +280,7 @@ pub fn unprotect_srtcp(
         return None;
     }
     let tag_start = packet.len() - SRTCP_AUTH_TAG_LEN;
-    let expected = hmac_sha1_20(&keys.auth_key, &packet[..tag_start]);
+    let expected = hmac_sha1_20(keys.auth_key.as_bytes(), &packet[..tag_start]);
     if !bool::from(subtle::ConstantTimeEq::ct_eq(
         &packet[tag_start..],
         &expected[..SRTCP_AUTH_TAG_LEN],
@@ -233,12 +294,13 @@ pub fn unprotect_srtcp(
     let mut out = packet[..idx_start].to_vec();
     if encrypted {
         let iv = build_e2e_rtp_iv(
-            &keys.salt,
+            keys.salt.as_bytes(),
             sender_ssrc,
             index >> 16,
             (index & 0xffff) as u16,
         );
-        let mut cipher = AesCtr::new_from_slices(&keys.cipher_key, &iv).expect("16-byte key/iv");
+        let mut cipher =
+            AesCtr::new_from_slices(keys.cipher_key.as_bytes(), &iv).expect("16-byte key/iv");
         cipher.apply_keystream(&mut out[RTCP_HEADER_LEN..]);
     }
     Some((out, index))
@@ -350,15 +412,18 @@ mod tests {
 
     fn keys_from(k: &serde_json::Value, who: &str) -> E2eSrtpKeys {
         let mut keys = E2eSrtpKeys {
-            cipher_key: [0u8; 16],
-            salt: [0u8; 14],
-            auth_key: [0u8; 20],
+            cipher_key: SrtpCipherKey::from_bytes([0u8; 16]),
+            salt: SrtpSalt::from_bytes([0u8; 14]),
+            auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
         };
         keys.cipher_key
+            .as_mut_bytes()
             .copy_from_slice(&hexd(k, &["e2e_srtp", &format!("{who}_cipherKey")]));
         keys.salt
+            .as_mut_bytes()
             .copy_from_slice(&hexd(k, &["e2e_srtp", &format!("{who}_salt")]));
         keys.auth_key
+            .as_mut_bytes()
             .copy_from_slice(&hexd(k, &["e2e_srtp", &format!("{who}_authKey")]));
         keys
     }
@@ -366,7 +431,7 @@ mod tests {
     #[test]
     fn srtcp_round_trips_and_authenticates() {
         // SRTCP keys must be distinct from the SRTP keys (different KDF labels).
-        let call_key: Vec<u8> = (0u8..40).collect();
+        let call_key = CallKey::from_vec((0u8..40).collect());
         let lid = "12345:0@lid";
         let srtp = derive_e2e_keys(&call_key, lid).unwrap();
         let srtcp = derive_srtcp_keys(&call_key, lid).unwrap();
@@ -414,7 +479,7 @@ mod tests {
 
     #[test]
     fn srtcp_unprotect_honors_clear_e_flag() {
-        let call_key: Vec<u8> = (0u8..40).collect();
+        let call_key = CallKey::from_vec((0u8..40).collect());
         let srtcp = derive_srtcp_keys(&call_key, "12345:0@lid").unwrap();
 
         let ssrc: u32 = 0x0a0b_0c0d;
@@ -427,7 +492,7 @@ mod tests {
         let mut packet = Vec::with_capacity(sr.len() + 4 + SRTCP_AUTH_TAG_LEN);
         packet.extend_from_slice(&sr);
         packet.extend_from_slice(&index.to_be_bytes());
-        let tag = hmac_sha1_20(&srtcp.auth_key, &packet);
+        let tag = hmac_sha1_20(srtcp.auth_key.as_bytes(), &packet);
         packet.extend_from_slice(&tag[..SRTCP_AUTH_TAG_LEN]);
 
         let (plain, got_index) = unprotect_srtcp(&srtcp, ssrc, &packet).unwrap();
@@ -446,7 +511,7 @@ mod tests {
 
     #[test]
     fn srtcp_protect_masks_31_bit_index_for_iv() {
-        let call_key: Vec<u8> = (0u8..40).collect();
+        let call_key = CallKey::from_vec((0u8..40).collect());
         let srtcp = derive_srtcp_keys(&call_key, "12345:0@lid").unwrap();
 
         let ssrc: u32 = 0x0a0b_0c0d;
@@ -469,7 +534,7 @@ mod tests {
     #[test]
     fn derive_e2e_keys_matches_kat() {
         let k = kats();
-        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let call_key = CallKey::from_vec(hexd(&k, &["inputs", "callKey"]));
         let peer = derive_e2e_keys(&call_key, k["inputs"]["peerLid"].as_str().unwrap()).unwrap();
         let expect = keys_from(&k, "peer");
         assert_eq!(peer.cipher_key, expect.cipher_key, "peer cipher_key");
@@ -493,7 +558,7 @@ mod tests {
         let ssrc = k["inputs"]["ssrc"].as_u64().unwrap() as u32;
         let seq = k["inputs"]["seq"].as_u64().unwrap() as u16;
         let roc = k["inputs"]["roc"].as_u64().unwrap() as u32;
-        let iv = build_e2e_rtp_iv(&peer.salt, ssrc, roc, seq);
+        let iv = build_e2e_rtp_iv(peer.salt.as_bytes(), ssrc, roc, seq);
         assert_eq!(hex::encode(iv), k["e2e_srtp"]["rtpIv"].as_str().unwrap());
     }
 
@@ -627,9 +692,9 @@ mod tests {
         // each decrypt under the ROC the recv estimator guesses, even with a small post-wrap reorder.
         // This is the send/recv ROC contract MediaPipeline depends on, exercised through the cipher.
         let keys = E2eSrtpKeys {
-            cipher_key: [7u8; 16],
-            salt: [9u8; 14],
-            auth_key: [0u8; 20],
+            cipher_key: SrtpCipherKey::from_bytes([7u8; 16]),
+            salt: SrtpSalt::from_bytes([9u8; 14]),
+            auth_key: SrtpAuthKey::from_bytes([0u8; 20]),
         };
         let ssrc = 0x5741_0001u32;
         let seqs = [0xFFFEu16, 0xFFFF, 0x0000, 0x0001];

@@ -12,6 +12,7 @@ use crate::libsignal::protocol::{
     group_decrypt, group_encrypt, process_sender_key_distribution_message,
 };
 use crate::store::in_memory::InMemoryBackend;
+use crate::types::byte_roles::IdentityKeyBytes;
 
 const SMOKE_SEEDS: usize = 4;
 const SMOKE_STEPS: usize = 64;
@@ -866,10 +867,17 @@ impl SignalStore for GatedSessionRead<'_> {
         Ok(sampled)
     }
 
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> crate::store::error::Result<()> {
+    async fn put_identity(
+        &self,
+        address: &str,
+        key: IdentityKeyBytes,
+    ) -> crate::store::error::Result<()> {
         self.inner.put_identity(address, key).await
     }
-    async fn load_identity(&self, address: &str) -> crate::store::error::Result<Option<[u8; 32]>> {
+    async fn load_identity(
+        &self,
+        address: &str,
+    ) -> crate::store::error::Result<Option<IdentityKeyBytes>> {
         self.inner.load_identity(address).await
     }
     async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {

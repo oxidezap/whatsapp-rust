@@ -7,6 +7,8 @@
 //! Consuming on purpose. The split used to clone `call_key`, `relay_token`, `auth_token` and
 //! `integrity_key`; the callKey and relay credentials are the largest secret buffers on the path,
 //! and there is no reason to hold two copies of each just to cross a boundary.
+#[cfg(test)]
+use crate::types::byte_roles::CallKey;
 
 use crate::voip::audio::AudioConfig;
 use crate::voip::engine::CallConfig;
@@ -94,7 +96,7 @@ mod tests {
     use super::*;
     use crate::voip_control::CallDirection;
 
-    fn spec(generation: u64, call_key: Vec<u8>) -> MediaSessionSpec {
+    fn spec(generation: u64, call_key: CallKey) -> MediaSessionSpec {
         use crate::voip_control::{MediaAudioFormat, MediaAudioIo, MediaAudioSpec};
         MediaSessionSpec::builder()
             .key(MediaSessionKey {
@@ -112,11 +114,11 @@ mod tests {
                     .io(MediaAudioIo::Pcm)
                     .build(),
             )
-            .relay_token(vec![])
-            .auth_token(vec![])
+            .relay_token(crate::types::byte_roles::RelayToken::from_vec(vec![]))
+            .auth_token(crate::types::byte_roles::VoipAuthToken::from_vec(vec![]))
             .relay_ip("127.0.0.1".into())
             .relay_port(3478)
-            .integrity_key(vec![])
+            .integrity_key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![]))
             .warp_mi_tag_len(4)
             .enable_media(false)
             .enable_video(false)
@@ -126,7 +128,7 @@ mod tests {
 
     #[test]
     fn the_split_preserves_the_key_material_and_identity() {
-        let call_key: Vec<u8> = (0u8..32).collect();
+        let call_key = CallKey::from_vec((0u8..32).collect());
         let parts = into_engine_parts(spec(42, call_key.clone())).expect("the spec splits");
         assert_eq!(parts.key.call_id, "CID");
         assert_eq!(parts.key.generation, 42);
@@ -139,14 +141,14 @@ mod tests {
     #[test]
     fn a_short_call_key_is_refused_on_the_way_in() {
         assert_eq!(
-            into_engine_parts(spec(1, vec![0u8; 8])).err(),
+            into_engine_parts(spec(1, CallKey::from_vec(vec![0u8; 8]))).err(),
             Some(MediaSetupError::BadCallKey)
         );
     }
 
     #[test]
     fn a_zero_timing_format_is_refused_on_the_way_in() {
-        let mut spec = spec(1, (0u8..32).collect());
+        let mut spec = spec(1, CallKey::from_vec((0u8..32).collect()));
         spec.audio.format.sample_rate = 0;
         assert_eq!(
             into_engine_parts(spec).err(),

@@ -33,9 +33,6 @@ const BOT_MESSAGE_INFO: &[u8] = b"Bot Message";
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum BotMessageError {
-    /// Our stored `messageSecret` is not a 32-byte key.
-    #[error("invalid messageSecret length: expected {expected}, got {got}")]
-    InvalidSecretLength { expected: usize, got: usize },
     /// `enc_iv` is not a 12-byte GCM nonce.
     #[error("invalid enc_iv length: expected {expected}, got {got}")]
     InvalidIvLength { expected: usize, got: usize },
@@ -73,7 +70,7 @@ impl BotMessageError {
             Self::InvalidIvLength { .. } | Self::PayloadTooShort { .. } => {
                 BotMessageFailure::Envelope
             }
-            Self::InvalidSecretLength { .. } | Self::KeyDerivation(_) => BotMessageFailure::Secret,
+            Self::KeyDerivation(_) => BotMessageFailure::Secret,
             Self::AuthenticationFailed | Self::EncryptionFailed(_) => {
                 BotMessageFailure::Authentication
             }
@@ -98,15 +95,11 @@ pub struct BotMessageContext<'a> {
 }
 
 /// Pass 1: base bot key.
-fn derive_base_bot_key(message_secret: &[u8]) -> Result<[u8; KEY_SIZE], BotMessageError> {
-    if message_secret.len() != KEY_SIZE {
-        return Err(BotMessageError::InvalidSecretLength {
-            expected: KEY_SIZE,
-            got: message_secret.len(),
-        });
-    }
+fn derive_base_bot_key(
+    message_secret: &crate::types::message_secret::MessageSecret,
+) -> Result<[u8; KEY_SIZE], BotMessageError> {
     let mut out = [0u8; KEY_SIZE];
-    crate::crypto::hkdf_sha256_into(message_secret, None, BOT_MESSAGE_INFO, &mut out)
+    crate::crypto::hkdf_sha256_into(message_secret.as_bytes(), None, BOT_MESSAGE_INFO, &mut out)
         .map_err(|e| BotMessageError::KeyDerivation(e.to_string()))?;
     Ok(out)
 }
@@ -146,7 +139,7 @@ fn build_aad(ctx: &BotMessageContext<'_>) -> Vec<u8> {
 /// On success returns the plaintext bytes (a serialised `wa::Message` protobuf,
 /// **with no PKCS7 padding** — Signal-style padding is not used for msmsg).
 pub fn decrypt_bot_message(
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     enc_iv: &[u8],
     enc_payload: &[u8],
     ctx: &BotMessageContext<'_>,
@@ -176,7 +169,7 @@ pub fn decrypt_bot_message(
 
 fn encrypt_bot_message_with_aad(
     plaintext: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &BotMessageContext<'_>,
     aad: &[u8],
     iv: [u8; GCM_IV_SIZE],
@@ -194,7 +187,7 @@ fn encrypt_bot_message_with_aad(
 #[allow(dead_code)]
 pub fn encrypt_bot_message(
     plaintext: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &BotMessageContext<'_>,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), BotMessageError> {
     use rand::Rng;
@@ -213,7 +206,7 @@ pub fn encrypt_bot_message(
 /// - `AAD = msg_id || 0x00 || own_lid_user_jid`
 pub fn encrypt_wasa_message(
     plaintext: &[u8],
-    root_secret: &[u8],
+    root_secret: &crate::types::message_secret::MessageSecret,
     msg_id: &str,
     own_lid_user_jid: &str,
     bot_user_jid: &str,
@@ -234,7 +227,7 @@ pub fn encrypt_wasa_message(
 
 fn encrypt_wasa_message_with_iv(
     plaintext: &[u8],
-    root_secret: &[u8],
+    root_secret: &crate::types::message_secret::MessageSecret,
     msg_id: &str,
     own_lid_user_jid: &str,
     bot_user_jid: &str,
@@ -253,8 +246,8 @@ fn encrypt_wasa_message_with_iv(
 mod tests {
     use super::*;
 
-    fn vec_secret(byte: u8) -> [u8; 32] {
-        [byte; 32]
+    fn vec_secret(byte: u8) -> crate::types::message_secret::MessageSecret {
+        crate::types::message_secret::MessageSecret::from_bytes([byte; 32])
     }
 
     fn sample_ctx() -> BotMessageContext<'static> {
@@ -272,23 +265,15 @@ mod tests {
         let k2 = derive_base_bot_key(&secret).unwrap();
         assert_eq!(k1, k2, "HKDF must be deterministic");
         assert_ne!(
-            k1[..],
-            secret[..],
+            &k1[..],
+            secret.as_slice(),
             "base key must differ from raw messageSecret"
         );
     }
 
     #[test]
-    fn derive_base_bot_key_rejects_wrong_secret_size() {
-        let small = [0u8; 16];
-        assert!(derive_base_bot_key(&small).is_err());
-        let big = [0u8; 64];
-        assert!(derive_base_bot_key(&big).is_err());
-    }
-
-    #[test]
     fn per_message_key_is_sensitive_to_each_input() {
-        let base = vec_secret(0x22);
+        let base = [0x22u8; 32];
         let ctx = sample_ctx();
         let baseline = derive_per_message_key(&base, &ctx);
 
@@ -404,11 +389,11 @@ mod tests {
     /// the HKDF info concatenation order or the AAD layout would fail this.
     #[test]
     fn vector_round_trip_known_inputs() {
-        let secret = [
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
             0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
             0x1d, 0x1e, 0x1f, 0x20,
-        ];
+        ]);
         let ctx = BotMessageContext {
             msg_id: "3EB0FAB0BAE1234567",
             target_sender_user_jid: "5511999998888@s.whatsapp.net",
@@ -438,7 +423,7 @@ mod tests {
 
     #[test]
     fn encrypt_wasa_message_roundtrips_with_own_lid_aad() {
-        let root_secret = [0x42u8; 32];
+        let root_secret = crate::types::message_secret::MessageSecret::from_bytes([0x42u8; 32]);
         let msg_id = "3EB0WASA123456";
         let own_lid = "123456789012345@lid";
         let bot_jid = "1807055946647697@bot";
@@ -470,11 +455,11 @@ mod tests {
     /// HKDF-SHA256 + AES-256-GCM matching `whatsmeow`'s `encryptWASAMessage`.
     #[test]
     fn encrypt_wasa_message_known_answer_vector() {
-        let root_secret: [u8; 32] = [
+        let root_secret = crate::types::message_secret::MessageSecret::from_bytes([
             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
             0x1c, 0x1d, 0x1e, 0x1f,
-        ];
+        ]);
         let msg_id = "3EB0WASA00000001";
         let own_lid = "100000010@lid";
         let bot_jid = "1807055946647697@bot";

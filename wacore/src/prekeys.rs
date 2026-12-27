@@ -1,4 +1,8 @@
 use crate::libsignal::protocol::{IdentityKey, PreKeyBundle, PreKeyId, PublicKey, SignedPreKeyId};
+use crate::types::byte_roles::{
+    IdentityKeyBytes, KyberPreKeySignature, KyberPublicKey, PreKeyBundleHash,
+    SignedPreKeyPublicKey, SignedPreKeySignature,
+};
 use std::collections::HashMap;
 use wacore_binary::CompactString;
 use wacore_binary::Jid;
@@ -83,11 +87,11 @@ debug_as_display!(PreKeyBundleError);
 /// Matches WA Web's `validateLocalKeyBundle` hash computation:
 /// SHA-1(identity_pub_key || signed_prekey_pub || signed_prekey_signature || prekey_pub_1 || ...)
 pub fn compute_key_bundle_digest(
-    identity_pub_key: &[u8],
-    signed_prekey_pub: &[u8],
-    signed_prekey_signature: &[u8],
+    identity_pub_key: &IdentityKeyBytes,
+    signed_prekey_pub: &SignedPreKeyPublicKey,
+    signed_prekey_signature: &SignedPreKeySignature,
     prekey_pubkeys: &[&[u8]],
-) -> Vec<u8> {
+) -> PreKeyBundleHash {
     let digest = try_compute_key_bundle_digest(
         identity_pub_key,
         signed_prekey_pub,
@@ -98,27 +102,27 @@ pub fn compute_key_bundle_digest(
             .map(Ok::<_, std::convert::Infallible>),
     );
     match digest {
-        Ok(digest) => digest.to_vec(),
+        Ok(digest) => digest,
         Err(error) => match error {},
     }
 }
 
 /// Hash the bundle in order, stopping at the first unavailable public key.
 pub fn try_compute_key_bundle_digest<'a, E>(
-    identity_pub_key: &[u8],
-    signed_prekey_pub: &[u8],
-    signed_prekey_signature: &[u8],
+    identity_pub_key: &IdentityKeyBytes,
+    signed_prekey_pub: &SignedPreKeyPublicKey,
+    signed_prekey_signature: &SignedPreKeySignature,
     prekey_pubkeys: impl IntoIterator<Item = Result<&'a [u8], E>>,
-) -> Result<[u8; 20], E> {
+) -> Result<PreKeyBundleHash, E> {
     use sha1::Digest;
     let mut hasher = sha1::Sha1::new();
-    hasher.update(identity_pub_key);
-    hasher.update(signed_prekey_pub);
-    hasher.update(signed_prekey_signature);
+    hasher.update(identity_pub_key.as_bytes());
+    hasher.update(signed_prekey_pub.as_bytes());
+    hasher.update(signed_prekey_signature.as_bytes());
     for pk in prekey_pubkeys {
         hasher.update(pk?);
     }
-    Ok(hasher.finalize().into())
+    Ok(PreKeyBundleHash::from_vec(hasher.finalize().to_vec()))
 }
 
 /// SHA-256 digest of a key bundle that includes Kyber keys, as
@@ -127,29 +131,29 @@ pub fn try_compute_key_bundle_digest<'a, E>(
 /// server order, then the Kyber last-resort key and its signature, then the
 /// listed one-time Kyber keys sorted by ID. The caller sorts `kyber_pubkeys`.
 pub fn try_compute_pq_key_bundle_digest<'a, E>(
-    identity_pub_key: &[u8],
-    signed_prekey_pub: &[u8],
-    signed_prekey_signature: &[u8],
+    identity_pub_key: &IdentityKeyBytes,
+    signed_prekey_pub: &SignedPreKeyPublicKey,
+    signed_prekey_signature: &SignedPreKeySignature,
     prekey_pubkeys: impl IntoIterator<Item = Result<&'a [u8], E>>,
-    kyber_last_resort: Option<(&[u8], &[u8])>,
-    kyber_pubkeys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-) -> Result<[u8; 32], E> {
+    kyber_last_resort: Option<(&KyberPublicKey, &KyberPreKeySignature)>,
+    kyber_pubkeys: impl IntoIterator<Item = &'a KyberPublicKey>,
+) -> Result<PreKeyBundleHash, E> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(identity_pub_key);
-    hasher.update(signed_prekey_pub);
-    hasher.update(signed_prekey_signature);
+    hasher.update(identity_pub_key.as_bytes());
+    hasher.update(signed_prekey_pub.as_bytes());
+    hasher.update(signed_prekey_signature.as_bytes());
     for pk in prekey_pubkeys {
         hasher.update(pk?);
     }
     if let Some((public, signature)) = kyber_last_resort {
-        hasher.update(public);
-        hasher.update(signature);
+        hasher.update(public.as_slice());
+        hasher.update(signature.as_bytes());
     }
     for pk in kyber_pubkeys {
-        hasher.update(pk);
+        hasher.update(pk.as_slice());
     }
-    Ok(hasher.finalize().into())
+    Ok(PreKeyBundleHash::from_vec(hasher.finalize().to_vec()))
 }
 
 /// Schema wire type for a `PreKeyRecordStructure` field, if known: `id` is
@@ -332,7 +336,7 @@ impl PreKeyUtils {
     /// from the identity store; pass an empty map when no fallback is available.
     pub fn parse_prekeys_response(
         resp_node: &NodeRef<'_>,
-        account_identities: &HashMap<Jid, [u8; 32]>,
+        account_identities: &HashMap<Jid, IdentityKeyBytes>,
     ) -> Result<PreKeyFetchOutcome, MissingPreKeyList> {
         let list_node = resp_node
             .get_optional_child("list")
@@ -366,7 +370,10 @@ impl PreKeyUtils {
                 .public_key()
                 .verify_signature(&prekey.serialize(), signature)
             {
-                primary_identities.insert(jid, *identity.public_key().public_key_bytes());
+                primary_identities.insert(
+                    jid,
+                    IdentityKeyBytes::from_bytes(*identity.public_key().public_key_bytes()),
+                );
             }
         }
         let mut outcome = PreKeyFetchOutcome {
@@ -445,7 +452,7 @@ impl PreKeyUtils {
     fn node_to_pre_key_bundle_ref(
         jid: &Jid,
         node: &NodeRef<'_>,
-        account_identity: Option<&[u8; 32]>,
+        account_identity: Option<&IdentityKeyBytes>,
     ) -> Result<PreKeyBundle, PreKeyBundleError> {
         use crate::xml::DisplayableNodeRef;
         use wacore_binary::NodeContentRef;
@@ -520,7 +527,11 @@ impl PreKeyUtils {
         if let Some(kyber) = crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node)
             .or_else(|| crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(node))
         {
-            bundle = bundle.with_kyber_pre_key(kyber.id.into(), kyber.public, &kyber.signature)?;
+            bundle = bundle.with_kyber_pre_key(
+                kyber.id.into(),
+                kyber.public.into_vec(),
+                kyber.signature.as_bytes(),
+            )?;
         }
 
         // Companion devices (device != 0) carry a <device-identity> that ADV-binds
@@ -535,7 +546,7 @@ impl PreKeyUtils {
             match device_identity {
                 Some(di) => match crate::adv::validate_adv_with_identity_key(
                     di,
-                    &identity_key_array,
+                    &IdentityKeyBytes::from_bytes(identity_key_array),
                     account_identity,
                     jid,
                 ) {
@@ -543,7 +554,7 @@ impl PreKeyUtils {
                         let signed =
                             waproto::whatsapp::ADVSignedDeviceIdentityView::decode_view(di)?;
                         let key = account_identity
-                            .map(|key| key.as_slice())
+                            .map(|key| key.as_bytes() as &[u8])
                             .or(signed.account_signature_key.filter(|key| !key.is_empty()))
                             .ok_or(PreKeyBundleError::MissingAccountIdentity)?;
                         let parent = IdentityKey::new(PublicKey::from_djb_public_key_bytes(key)?);
@@ -885,10 +896,15 @@ mod tests {
     fn test_parse_prekeys_response_normalizes_lid_device_jid() {
         let base_jid = Jid::lid_device("100000012345678", 33);
         let bundle = create_mock_bundle(33);
-        let mut user_node =
-            PreKeyBundleUserNode::from_bundle(base_jid.clone(), &bundle, Some(mock_certificate()))
-                .expect("build bundle node")
-                .into_node();
+        let mut user_node = PreKeyBundleUserNode::from_bundle(
+            base_jid.clone(),
+            &bundle,
+            Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                mock_certificate(),
+            )),
+        )
+        .expect("build bundle node")
+        .into_node();
 
         let raw_jid = Jid {
             user: "100000012345678:33".into(),
@@ -933,7 +949,9 @@ mod tests {
         let good = PreKeyBundleUserNode::from_bundle(
             good_jid.clone(),
             &create_mock_bundle(1),
-            Some(mock_certificate()),
+            Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                mock_certificate(),
+            )),
         )
         .expect("build bundle node")
         .into_node();
@@ -1050,7 +1068,10 @@ mod tests {
         }
     }
 
-    fn parse_one(jid: Jid, device_identity: Option<Vec<u8>>) -> HashMap<Jid, PreKeyBundle> {
+    fn parse_one(
+        jid: Jid,
+        device_identity: Option<crate::types::byte_roles::DeviceIdentityBytes>,
+    ) -> HashMap<Jid, PreKeyBundle> {
         let bundle = create_mock_bundle(jid.device as u32);
         let user_node = PreKeyBundleUserNode::from_bundle(jid, &bundle, device_identity)
             .expect("build bundle node")
@@ -1102,7 +1123,9 @@ mod tests {
                 let device_node = PreKeyBundleUserNode::from_bundle(
                     companion.clone(),
                     &make_bundle(&device),
-                    Some(certificate),
+                    Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                        certificate,
+                    )),
                 )
                 .unwrap()
                 .into_node();
@@ -1188,14 +1211,19 @@ mod tests {
                         let user = PreKeyBundleUserNode::from_bundle(
                             jid.clone(),
                             &bundle,
-                            Some(signed.encode_to_vec()),
+                            Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                                signed.encode_to_vec(),
+                            )),
                         )
                         .unwrap()
                         .into_node();
                         let response = NodeBuilder::new("iq")
                             .children([NodeBuilder::new("list").children([user]).build()])
                             .build();
-                        let fallbacks = HashMap::from([(jid.clone(), *account_key)]);
+                        let fallbacks = HashMap::from([(
+                            jid.clone(),
+                            IdentityKeyBytes::from_bytes(*account_key),
+                        )]);
                         let outcome = PreKeyUtils::parse_prekeys_response(
                             &response.as_node_ref(),
                             &fallbacks,
@@ -1225,7 +1253,12 @@ mod tests {
     #[test]
     fn parse_skips_companion_bundle_with_invalid_device_identity() {
         let companion = Jid::lid_device("100000012345678", 33);
-        let bundles = parse_one(companion.clone(), Some(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let bundles = parse_one(
+            companion.clone(),
+            Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                vec![0xDE, 0xAD, 0xBE, 0xEF],
+            )),
+        );
         assert!(
             !bundles.contains_key(&companion),
             "companion bundle with an unverifiable device-identity must be dropped"
@@ -1240,7 +1273,11 @@ mod tests {
         let companion = Jid::lid_device("100000012345678", 33);
         let di = trimmed_device_identity(&account, &device, b"\x18\x01");
         assert!(
-            !parse_one(companion, Some(di)).contains_key(&Jid::lid_device("100000012345678", 33))
+            !parse_one(
+                companion,
+                Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(di))
+            )
+            .contains_key(&Jid::lid_device("100000012345678", 33))
         );
     }
 
@@ -1255,7 +1292,12 @@ mod tests {
         // device 0 is the account's primary: ADV validation does not apply, so a
         // junk device-identity must not get it dropped.
         let primary = Jid::lid_device("100000012345678", 0);
-        let bundles = parse_one(primary.clone(), Some(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let bundles = parse_one(
+            primary.clone(),
+            Some(crate::types::byte_roles::DeviceIdentityBytes::from_vec(
+                vec![0xDE, 0xAD, 0xBE, 0xEF],
+            )),
+        );
         assert!(bundles.contains_key(&primary));
     }
 

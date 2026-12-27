@@ -8,14 +8,94 @@ use subtle::ConstantTimeEq;
 use wacore_libsignal::crypto::CryptographicMac;
 use waproto::whatsapp as wa;
 
+use crate::processor::AppStateValueMac;
 use crate::{AppStateError, WAPATCH_INTEGRITY};
+
+/// A collection's 128-byte ltHash aggregate. Serializes exactly like the
+/// `[u8; 128]` it replaces, so persisted hash states decode unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct AppStateLtHash([u8; 128]);
+
+impl AppStateLtHash {
+    pub const fn from_bytes(bytes: [u8; 128]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 128] {
+        &self.0
+    }
+
+    pub const fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn as_mut_bytes(&mut self) -> &mut [u8; 128] {
+        &mut self.0
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 128] {
+        self.0
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0; 128]
+    }
+}
+
+impl Default for AppStateLtHash {
+    fn default() -> Self {
+        Self([0; 128])
+    }
+}
+
+impl AsRef<[u8]> for AppStateLtHash {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<[u8; 128]> for AppStateLtHash {
+    fn from(bytes: [u8; 128]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for AppStateLtHash {
+    type Error = core::array::TryFromSliceError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Ok(Self(bytes.try_into()?))
+    }
+}
+
+impl PartialEq<[u8; 128]> for AppStateLtHash {
+    fn eq(&self, other: &[u8; 128]) -> bool {
+        &self.0 == other
+    }
+}
+
+impl Serialize for AppStateLtHash {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BigArray::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AppStateLtHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(BigArray::deserialize(deserializer)?))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HashState {
     pub version: u64,
-    #[serde(with = "BigArray")]
-    pub hash: [u8; 128],
-    pub index_value_map: HashMap<String, Vec<u8>>,
+    pub hash: AppStateLtHash,
+    pub index_value_map: HashMap<String, AppStateValueMac>,
     /// The collection's aggregate ltHash no longer agrees with the one its peers
     /// compute, so a patch's `snapshotMac` can never match again and comparing it
     /// only freezes the collection on a base already proven unusable.
@@ -137,7 +217,7 @@ impl Default for HashState {
     fn default() -> Self {
         Self {
             version: 0,
-            hash: [0; 128],
+            hash: AppStateLtHash::from_bytes([0; 128]),
             index_value_map: HashMap::new(),
             mac_trust: MacTrust::Trusted,
             bootstrap: CollectionBootstrap::Pending,
@@ -338,7 +418,7 @@ impl HashState {
         // walks the subtract list then the add list, so splitting it in two ran
         // each list past an empty counterpart and set the 128-byte derivation
         // buffer up twice over.
-        WAPATCH_INTEGRITY.subtract_then_add_in_place(&mut self.hash, &removed, &added);
+        WAPATCH_INTEGRITY.subtract_then_add_in_place(self.hash.as_mut_slice(), &removed, &added);
         (result, Ok(()))
     }
 
@@ -441,7 +521,7 @@ impl HashState {
                         None
                     }
                 });
-            WAPATCH_INTEGRITY.add_from_iter(&mut self.hash, winners)
+            WAPATCH_INTEGRITY.add_from_iter(self.hash.as_mut_slice(), winners)
         } else {
             // Above the scan limit the sort wins despite ordering every entry.
             // `sort_by` is stable, so within one index the encounter order — and
@@ -450,7 +530,7 @@ impl HashState {
             let winners = indexed
                 .chunk_by(|a, b| a.0 == b.0)
                 .map(|run| run[run.len() - 1].1);
-            WAPATCH_INTEGRITY.add_from_iter(&mut self.hash, winners)
+            WAPATCH_INTEGRITY.add_from_iter(self.hash.as_mut_slice(), winners)
         };
 
         FoldReport {
@@ -464,7 +544,7 @@ impl HashState {
         let version_be = version_to_64_bit_network_order(self.version);
         let mut mac =
             CryptographicMac::new("HmacSha256", key).expect("HmacSha256 is a valid algorithm");
-        mac.update(&self.hash);
+        mac.update(self.hash.as_slice());
         mac.update(&version_be);
         mac.update(name.as_bytes());
         mac.finalize()
@@ -1450,7 +1530,7 @@ mod tests {
             .collect();
         let mut state = HashState::default();
         state.update_hash_from_records(&records);
-        to_hex(&state.hash)
+        to_hex(state.hash.as_slice())
     }
 
     const VALUE_AA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1693,7 +1773,7 @@ mod tests {
         ] {
             let state = HashState {
                 version,
-                hash,
+                hash: AppStateLtHash::from_bytes(hash),
                 ..Default::default()
             };
             assert_eq!(
@@ -1718,12 +1798,12 @@ mod tests {
         for version in [0u64, 1, 253] {
             let low = HashState {
                 version,
-                hash,
+                hash: AppStateLtHash::from_bytes(hash),
                 ..Default::default()
             };
             let wrapped = HashState {
                 version: version + (1u64 << 32),
-                hash,
+                hash: AppStateLtHash::from_bytes(hash),
                 ..Default::default()
             };
             assert_eq!(

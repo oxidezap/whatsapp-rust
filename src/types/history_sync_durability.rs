@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::HistorySyncMetadata;
+use wacore::types::byte_roles::OnDemandHistoryDigest;
 
 /// Identity of one self-sent history notification, scoped to the Client account.
 /// Stanza IDs alone are not unique: deduplicate on all three fields, and keep
@@ -89,21 +90,30 @@ pub trait HistorySyncDurabilityHook: wacore::sync_marker::MaybeSendSync {
 
 /// Fixed-size record of completed live `ON_DEMAND` digests for one
 /// registration. Eviction past capacity loses a coalescing chance, never data.
-#[derive(Default)]
 struct CompletedOnDemandRing {
-    digests: [[u8; 32]; 16],
+    digests: [OnDemandHistoryDigest; 16],
     next: usize,
     len: usize,
 }
 
+impl Default for CompletedOnDemandRing {
+    fn default() -> Self {
+        Self {
+            digests: [OnDemandHistoryDigest::from_bytes([0; 32]); 16],
+            next: 0,
+            len: 0,
+        }
+    }
+}
+
 impl CompletedOnDemandRing {
-    fn contains(&self, digest: &[u8; 32]) -> bool {
+    fn contains(&self, digest: &OnDemandHistoryDigest) -> bool {
         self.digests[..self.len]
             .iter()
             .any(|completed| completed == digest)
     }
 
-    fn record(&mut self, digest: [u8; 32]) {
+    fn record(&mut self, digest: OnDemandHistoryDigest) {
         if self.contains(&digest) {
             return;
         }
@@ -133,14 +143,14 @@ impl HistoryDurabilityRegistration {
         &self.hook
     }
 
-    pub(crate) fn completed_on_demand_contains(&self, digest: &[u8; 32]) -> bool {
+    pub(crate) fn completed_on_demand_contains(&self, digest: &OnDemandHistoryDigest) -> bool {
         self.completed_on_demand
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(digest)
     }
 
-    pub(crate) fn record_completed_on_demand(&self, digest: [u8; 32]) {
+    pub(crate) fn record_completed_on_demand(&self, digest: OnDemandHistoryDigest) {
         self.completed_on_demand
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -178,7 +188,7 @@ mod tests {
     #[test]
     fn completed_ring_stays_bounded_and_deduplicates() {
         let registration = HistoryDurabilityRegistration::new(Arc::new(StubHook));
-        let digest = |byte: u8| [byte; 32];
+        let digest = |byte: u8| OnDemandHistoryDigest::from_bytes([byte; 32]);
         assert!(!registration.completed_on_demand_contains(&digest(0)));
         for byte in 1..=40u8 {
             registration.record_completed_on_demand(digest(byte));

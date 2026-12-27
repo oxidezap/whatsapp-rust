@@ -10,6 +10,7 @@ use whatsapp_rust::mobile::{
     RegistrationIdentity, RegistrationOperation, RegistrationOutcome, RegistrationPolicy,
     RegistrationRunId, RegistrationStage, RegistrationWorkflow,
 };
+use whatsapp_rust::{IdentityKeyBytes, MobileStaticKey};
 
 fn exercise() -> Result<RegistrationStage, Box<dyn std::error::Error>> {
     api_consumer::mobile::exercise_login_payload()?;
@@ -18,7 +19,10 @@ fn exercise() -> Result<RegistrationStage, Box<dyn std::error::Error>> {
     let state = bind_state(&environment, black_box(7_u32));
     assert_eq!(*state.get(&environment)?, 7);
 
-    let identity = RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]);
+    let identity = RegistrationIdentity::from_public_keys(
+        &IdentityKeyBytes::from_bytes([3; 32]),
+        &MobileStaticKey::from_bytes([4; 32]),
+    );
     let mut original = workflow(
         &environment,
         identity,

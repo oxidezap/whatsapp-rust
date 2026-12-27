@@ -427,7 +427,7 @@ mod tests {
 
         let hash_state = crate::appstate::hash::HashState {
             version: 7,
-            hash: [1; 128],
+            hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
             bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
             mac_trust: crate::appstate::hash::MacTrust::MismatchFatal,
             ..Default::default()
@@ -474,7 +474,7 @@ mod tests {
 
         let hash_state = crate::appstate::hash::HashState {
             version: 9,
-            hash: [3; 128],
+            hash: crate::appstate::hash::AppStateLtHash::from_bytes([3; 128]),
             bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
             mac_trust: crate::appstate::hash::MacTrust::Trusted,
             ..Default::default()

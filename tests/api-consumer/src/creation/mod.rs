@@ -33,19 +33,13 @@ impl MsgSecretStore for ReadOnlyStore {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait CreationOperations: whatsapp_rust::wacore::sync_marker::MaybeSendSync {
-    async fn create_and_use(
-        &self,
-        chat: &Jid,
-    ) -> anyhow::Result<(CreatedPoll, CreatedEvent)>;
+    async fn create_and_use(&self, chat: &Jid) -> anyhow::Result<(CreatedPoll, CreatedEvent)>;
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CreationOperations for Client {
-    async fn create_and_use(
-        &self,
-        chat: &Jid,
-    ) -> anyhow::Result<(CreatedPoll, CreatedEvent)> {
+    async fn create_and_use(&self, chat: &Jid) -> anyhow::Result<(CreatedPoll, CreatedEvent)> {
         let poll = self
             .polls()
             .create_quiz(chat, "Quiz", &["A".into(), "B".into()], 0)
@@ -78,7 +72,7 @@ pub async fn decrypt_typed(
 pub async fn decrypt_raw(
     client: &Client,
     ciphertext: PollVoteCiphertext<'_>,
-    secret: &[u8],
+    secret: &whatsapp_rust::MessageSecret,
     message_id: &str,
     creator: &Jid,
     voter: &Jid,

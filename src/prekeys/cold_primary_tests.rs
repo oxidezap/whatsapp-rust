@@ -164,8 +164,11 @@ fn recovered_primary_anchors_only_a_companion_carrying_its_key() {
     let parent = bundle(true);
     let parent_identity = *parent.identity_key().unwrap();
     for (recovered_key, kept) in [
-        (*parent_identity.public_key().public_key_bytes(), true),
-        ([7; 32], false),
+        (
+            crate::IdentityKeyBytes::from_bytes(*parent_identity.public_key().public_key_bytes()),
+            true,
+        ),
+        (crate::IdentityKeyBytes::from_bytes([7; 32]), false),
     ] {
         let mut outcome = PreKeyFetchOutcome::default();
         outcome.bundles.insert(

@@ -861,8 +861,13 @@ mod tests {
                 WAPatchName::Regular.as_str(),
                 42,
                 &[wacore::appstate::processor::AppStateMutationMAC {
-                    index_mac: stale_index_mac.clone(),
-                    value_mac: vec![0xCD; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(
+                        stale_index_mac.clone(),
+                    ),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![
+                        0xCD;
+                        32
+                    ]),
                 }],
             )
             .await
@@ -891,7 +896,12 @@ mod tests {
         );
         assert_eq!(
             backend
-                .get_mutation_mac(WAPatchName::Regular.as_str(), &stale_index_mac)
+                .get_mutation_mac(
+                    WAPatchName::Regular.as_str(),
+                    &wacore::appstate::processor::AppStateIndexMac::from_vec(
+                        stale_index_mac.clone(),
+                    ),
+                )
                 .await
                 .expect("the MAC store should be readable"),
             None,

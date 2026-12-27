@@ -18,7 +18,10 @@ mod tests {
             .collect();
         for address in &addresses {
             backend
-                .put_identity(address.as_str(), [1; 32])
+                .put_identity(
+                    address.as_str(),
+                    crate::IdentityKeyBytes::from_bytes([1; 32]),
+                )
                 .await
                 .unwrap();
             cache.get_identity(address, &backend).await.unwrap();

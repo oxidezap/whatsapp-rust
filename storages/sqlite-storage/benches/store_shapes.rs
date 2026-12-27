@@ -158,8 +158,8 @@ fn macs(n: usize, seed: u8) -> Vec<AppStateMutationMAC> {
             index[..8].copy_from_slice(&(i as u64).to_be_bytes());
             index[8] = seed;
             AppStateMutationMAC {
-                index_mac: index.to_vec(),
-                value_mac: vec![0xC5; 32],
+                index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(index.to_vec()),
+                value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![0xC5; 32]),
             }
         })
         .collect()
@@ -168,7 +168,7 @@ fn macs(n: usize, seed: u8) -> Vec<AppStateMutationMAC> {
 fn state(version: u64) -> HashState {
     HashState {
         version,
-        hash: [0x11; 128],
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x11; 128]),
         ..Default::default()
     }
 }
@@ -178,7 +178,11 @@ fn state(version: u64) -> HashState {
 fn patch_inputs(
     counter: &portable_atomic::AtomicU64,
     n: usize,
-) -> (u64, Vec<Vec<u8>>, Vec<AppStateMutationMAC>) {
+) -> (
+    u64,
+    Vec<wacore::appstate::processor::AppStateIndexMac>,
+    Vec<AppStateMutationMAC>,
+) {
     let version = counter.fetch_add(1, portable_atomic::Ordering::Relaxed) + 1;
     let seed = (version % 250) as u8;
     let removed = macs(n, seed).into_iter().map(|m| m.index_mac).collect();
@@ -341,7 +345,10 @@ fn appstate_macs_read_batch(bencher: divan::Bencher, n: usize) {
 #[divan::bench(args = N)]
 fn appstate_macs_read_each(bencher: divan::Bencher, n: usize) {
     let d = macs_read_db();
-    let keys = mac_keys(n);
+    let keys: Vec<_> = mac_keys(n)
+        .into_iter()
+        .map(|key| wacore::appstate::processor::AppStateIndexMac::from_vec(key.to_vec()))
+        .collect();
     bencher.bench(|| {
         d.runtime.block_on(async {
             for key in &keys {
@@ -500,7 +507,9 @@ fn secret_entry(id: u64) -> MsgSecretEntry {
         chat: Arc::from(format!("1904555{:04}@s.whatsapp.net", id % 10_000).as_str()),
         sender: Arc::from("100000000000002@lid"),
         msg_id: Arc::from(format!("MSG{id:016X}").as_str()),
-        secret: [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+        secret: wacore::store::traits::MessageSecret::from_bytes(
+            [0x7A; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+        ),
         expires_at: 0,
         message_ts: 1_700_000_000,
     }

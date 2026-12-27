@@ -292,7 +292,7 @@ fn bench_dm_send_encode_work(bencher: divan::Bencher, shape: &str) {
                 "3EB0BENCHBENCHBENCH01",
                 &own_jid,
                 &to_jid,
-                extract_message_secret(message),
+                extract_message_secret(message).as_ref(),
             );
             let extra_context = reporting_result.as_ref().map(reporting_context_info);
             let plaintexts = MessageUtils::encode_dm_plaintexts(

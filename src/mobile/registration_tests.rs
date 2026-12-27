@@ -14,6 +14,10 @@ use wacore::mobile::{MobileTrust, RegistrationEndpoint, TcpEndpoint};
 use wacore::runtime::AbortHandle;
 use wacore::store::{InMemoryBackend, traits::DeviceStore};
 use wacore::time::{Instant, VirtualClock};
+use wacore::types::byte_roles::{
+    AdvSecretKey, ExperienceId, IdentityKeyBytes, MobileNoiseRoot, MobileRegistrationKey,
+    MobileStaticKey, SignedPreKeyPublicKey, SignedPreKeySignature,
+};
 
 struct TestRuntime;
 #[async_trait]
@@ -79,15 +83,16 @@ impl HttpClient for MockHttp {
                 .unwrap()
                 .registration_checkpoint
                 .as_ref()
-                .unwrap(),
+                .unwrap()
+                .as_slice(),
         )
         .unwrap();
         let restored = RegistrationWorkflow::restore(
             checkpoint,
             environment().binding(),
             RegistrationIdentity::from_public_keys(
-                durable.identity_key.public_key.public_key_bytes(),
-                durable.noise_key.public_key.public_key_bytes(),
+                &IdentityKeyBytes::from_bytes(*durable.identity_key.public_key.public_key_bytes()),
+                &MobileStaticKey::from_bytes(*durable.noise_key.public_key.public_key_bytes()),
             ),
         )
         .map_err(crate::http::HttpError::adapter)?;
@@ -140,15 +145,20 @@ fn environment() -> MobileEnvironment {
         "synthetic",
         RegistrationEndpoint::for_test_http("http://mock.invalid/mobile").unwrap(),
         TcpEndpoint::new("mock.invalid", 5222).unwrap(),
-        MobileTrust::new([9; 32], [7; 32]).unwrap(),
+        MobileTrust::new(
+            MobileRegistrationKey::from_bytes([9; 32]),
+            MobileNoiseRoot::from_bytes([7; 32]),
+        )
+        .unwrap(),
     )
     .unwrap()
 }
 struct Fixture {
     keys: MobileDeviceKeys,
-    noise: [u8; 32],
-    identity: [u8; 32],
-    prekey: [u8; 32],
+    noise: MobileStaticKey,
+    identity: IdentityKeyBytes,
+    prekey: SignedPreKeyPublicKey,
+    experience_id: ExperienceId,
     header: RegistrationHeaderProfile,
     encoding: RegistrationEncoding,
     fields: RegistrationForm,
@@ -164,17 +174,18 @@ impl Fixture {
             .calculate_signature(&prekey.public_key.serialize(), &mut rng)
             .unwrap();
         Self {
-            noise: *noise.public_key.public_key_bytes(),
-            identity: *identity.public_key.public_key_bytes(),
-            prekey: *prekey.public_key.public_key_bytes(),
+            noise: MobileStaticKey::from_bytes(*noise.public_key.public_key_bytes()),
+            identity: IdentityKeyBytes::from_bytes(*identity.public_key.public_key_bytes()),
+            prekey: SignedPreKeyPublicKey::from_bytes(*prekey.public_key.public_key_bytes()),
+            experience_id: ExperienceId::from_bytes([5; 16]),
             keys: MobileDeviceKeys {
                 registration_id: 123,
                 noise_key: noise,
                 identity_key: identity,
                 signed_pre_key: prekey,
                 signed_pre_key_id: 1,
-                signed_pre_key_signature: signature,
-                adv_secret_key: [6; 32],
+                signed_pre_key_signature: SignedPreKeySignature::from_bytes(signature),
+                adv_secret_key: AdvSecretKey::from_bytes([6; 32]),
             },
             header: RegistrationHeaderProfile::new(
                 RegistrationPlatform::Android,
@@ -223,7 +234,7 @@ impl Fixture {
                     signed_prekey_id: 1,
                     signed_prekey_public: &self.prekey,
                     signed_prekey_signature: &self.keys.signed_pre_key_signature,
-                    experience_id: &[5; 16],
+                    experience_id: &self.experience_id,
                     identity_id: b"synthetic-id",
                 },
             },
@@ -276,12 +287,12 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
     let ephemeral = |seed| EphemeralRegistrationKey::from_bytes([seed; 32]);
     let requirement = RegistrationConsentRequirement::AppStoreAge;
     let assert_input_not_persisted = |binding: &MobileSessionBinding| {
-        let checkpoint = binding.registration_checkpoint.as_deref().unwrap();
+        let checkpoint = binding.registration_checkpoint.as_ref().unwrap().as_slice();
         let material = decode_material(&DriverContext::decode(binding).unwrap()).unwrap();
         let material = material.encode().unwrap();
         for bytes in [
             checkpoint,
-            &binding.registration_context,
+            binding.registration_context.as_slice(),
             material.as_slice(),
         ] {
             let text = std::str::from_utf8(bytes).unwrap();
@@ -673,7 +684,13 @@ async fn challenge_and_pin_are_explicit_paths_and_profile_drift_is_rejected() {
                 .unwrap();
             assert_eq!(result.stage, RegistrationStage::AwaitingChallenge);
             assert_eq!(
-                result.response.challenge().unwrap().image.as_deref(),
+                result
+                    .response
+                    .challenge()
+                    .unwrap()
+                    .image
+                    .as_ref()
+                    .map(|image| image.as_slice()),
                 Some([1, 2].as_slice())
             );
             let result = client
@@ -1095,7 +1112,8 @@ async fn flash_delivery_metadata_survives_restart_without_storing_entered_codes(
             .as_ref()
             .unwrap()
             .registration_context
-            .clone(),
+            .clone()
+            .into_vec(),
     )
     .unwrap();
     assert!(!context.contains("9799312"));

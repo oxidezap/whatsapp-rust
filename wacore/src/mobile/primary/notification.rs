@@ -2,6 +2,7 @@ use wacore_binary::NodeRef;
 
 use super::{PrimaryLinkError, bounded_text};
 use crate::companion_reg::CompanionQrPlatform;
+use crate::types::byte_roles::{IdentityKeyBytes, MobileStaticKey, WrappedEphemeralKey};
 
 #[derive(Clone, Copy, crate::WireEnum)]
 enum CodeStage {
@@ -13,8 +14,8 @@ enum CodeStage {
 
 pub struct CompanionCodeHello {
     reference: String,
-    wrapped_ephemeral: [u8; 80],
-    noise_public: [u8; 32],
+    wrapped_ephemeral: WrappedEphemeralKey,
+    noise_public: MobileStaticKey,
     platform: Option<CompanionQrPlatform>,
     display: Option<String>,
 }
@@ -29,10 +30,10 @@ impl CompanionCodeHello {
     pub fn reference(&self) -> &str {
         &self.reference
     }
-    pub fn wrapped_ephemeral(&self) -> &[u8; 80] {
+    pub fn wrapped_ephemeral(&self) -> &WrappedEphemeralKey {
         &self.wrapped_ephemeral
     }
-    pub fn noise_public_key(&self) -> &[u8; 32] {
+    pub fn noise_public_key(&self) -> &MobileStaticKey {
         &self.noise_public
     }
     pub fn platform(&self) -> Option<CompanionQrPlatform> {
@@ -46,7 +47,7 @@ impl CompanionCodeHello {
 pub struct CompanionCodeFinish {
     reference: String,
     wrapped_bundle: [u8; 156],
-    identity: [u8; 32],
+    identity: IdentityKeyBytes,
 }
 
 impl CompanionCodeFinish {
@@ -56,7 +57,7 @@ impl CompanionCodeFinish {
     pub fn wrapped_bundle(&self) -> &[u8; 156] {
         &self.wrapped_bundle
     }
-    pub fn identity_public_key(&self) -> &[u8; 32] {
+    pub fn identity_public_key(&self) -> &IdentityKeyBytes {
         &self.identity
     }
 }
@@ -101,8 +102,8 @@ impl PrimaryCodeNotification {
                     optional_text(node, "companion_platform_display", 256)?.map(str::to_owned);
                 Ok(Some(Self::Hello(CompanionCodeHello {
                     reference,
-                    wrapped_ephemeral,
-                    noise_public,
+                    wrapped_ephemeral: WrappedEphemeralKey::from_bytes(wrapped_ephemeral),
+                    noise_public: MobileStaticKey::from_bytes(noise_public),
                     platform,
                     display,
                 })))
@@ -117,7 +118,7 @@ impl PrimaryCodeNotification {
                 Ok(Some(Self::Finish(CompanionCodeFinish {
                     reference,
                     wrapped_bundle,
-                    identity,
+                    identity: IdentityKeyBytes::from_bytes(identity),
                 })))
             }
             _ => Ok(None),
@@ -243,8 +244,11 @@ mod tests {
             panic!("hello")
         };
         assert_eq!(parsed.reference(), "synthetic-code-ref");
-        assert_eq!(parsed.noise_public_key(), &[2; 32]);
-        assert_eq!(parsed.wrapped_ephemeral(), &[1; 80]);
+        assert_eq!(parsed.noise_public_key().as_bytes(), &[2; 32]);
+        assert_eq!(
+            parsed.wrapped_ephemeral(),
+            &WrappedEphemeralKey::from_bytes([1; 80])
+        );
         assert_eq!(parsed.platform(), Some(CompanionQrPlatform::ANDROID_PHONE));
         assert_eq!(parsed.display(), Some("Synthetic phone"));
         for content in [vec![], vec![1; 79], vec![1; 81]] {

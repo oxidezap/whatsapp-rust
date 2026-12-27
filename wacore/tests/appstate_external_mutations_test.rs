@@ -65,7 +65,7 @@ fn create_value_blob(
         wa::syncd_mutation::SyncdOperation::SET,
         &content,
         key_id,
-        &keys.value_mac,
+        keys.value_mac.as_bytes(),
     );
     let mut value_blob = content;
     value_blob.extend_from_slice(&value_mac);
@@ -265,7 +265,7 @@ fn test_validate_patch_macs_reports_divergence_regardless_of_has_missing_remove(
 
     let state = HashState {
         version: 1,
-        hash: [42u8; 128], // arbitrary non-zero hash
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([42u8; 128]), // arbitrary non-zero hash
         ..Default::default()
     };
 
@@ -294,7 +294,7 @@ fn test_validate_patch_macs_reports_divergence_regardless_of_has_missing_remove(
     patch.patch_mac = Some(generate_patch_mac(
         &patch,
         collection_name,
-        &keys.patch_mac,
+        keys.patch_mac.as_bytes(),
         2,
     ));
     let verdict = validate_patch_macs(&patch, &state, &keys, collection_name)

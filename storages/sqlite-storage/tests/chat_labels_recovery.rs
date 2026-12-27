@@ -272,13 +272,16 @@ async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_rest
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[AppStateMutationMAC {
-                    index_mac: vec![1; 32],
-                    value_mac: vec![11; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![1; 32]),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![
+                        11;
+                        32
+                    ]),
                 }],
                 Some(LabelCommit {
                     replace: true,
@@ -302,14 +305,17 @@ async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_rest
                 "regular",
                 HashState {
                     version: 2,
-                    hash: [2; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 &[],
                 &[AppStateMutationMAC {
-                    index_mac: vec![2; 32],
-                    value_mac: vec![22; 32],
+                    index_mac: wacore::appstate::processor::AppStateIndexMac::from_vec(vec![2; 32]),
+                    value_mac: wacore::appstate::processor::AppStateValueMac::from_vec(vec![
+                        22;
+                        32
+                    ]),
                 }],
                 Some(LabelCommit {
                     replace: false,
@@ -340,7 +346,7 @@ async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_rest
                 "regular",
                 HashState {
                     version: 3,
-                    hash: [3; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([3; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -393,7 +399,7 @@ async fn sqlite_upgraded_already_paired_device_stays_uninitialized_until_snapsho
             "regular",
             HashState {
                 version: 41,
-                hash: [9; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([9; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -418,7 +424,7 @@ async fn sqlite_upgraded_already_paired_device_stays_uninitialized_until_snapsho
             "regular",
             HashState {
                 version: 42,
-                hash: [10; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([10; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -440,7 +446,7 @@ async fn sqlite_upgraded_already_paired_device_stays_uninitialized_until_snapsho
             "regular",
             HashState {
                 version: 45,
-                hash: [11; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([11; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -481,7 +487,7 @@ async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades
         "regular",
         HashState {
             version: 10,
-            hash: [4; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([4; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Pending,
             ..Default::default()
         },
@@ -513,7 +519,7 @@ async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades
         "regular",
         HashState {
             version: 11,
-            hash: [5; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([5; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         },
@@ -546,7 +552,7 @@ async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades
         "regular",
         HashState {
             version: 12,
-            hash: [6; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([6; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         },
@@ -568,7 +574,7 @@ async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades
         "regular",
         HashState {
             version: 1,
-            hash: [7; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         },
@@ -613,7 +619,7 @@ async fn sqlite_corrupt_version_genesis_recovery_clears_stale_labels_and_preserv
             "regular",
             HashState {
                 version: high_ver,
-                hash: [7; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -654,7 +660,7 @@ async fn sqlite_corrupt_version_genesis_recovery_clears_stale_labels_and_preserv
             "regular",
             HashState {
                 version: 1,
-                hash: [8; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([8; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -704,7 +710,7 @@ async fn sqlite_shared_cache_pool_reads_are_consistent_under_concurrent_commits(
                 "regular",
                 HashState {
                     version: ver,
-                    hash: [ver as u8; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([ver as u8; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -784,7 +790,9 @@ async fn independent_shared_cache_pools_read_one_committed_label_version() {
                     "regular",
                     HashState {
                         version,
-                        hash: [version as u8; 128],
+                        hash: wacore::appstate::hash::AppStateLtHash::from_bytes(
+                            [version as u8; 128],
+                        ),
                         bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
@@ -856,7 +864,7 @@ async fn sqlite_snapshot_without_labels_invalidates_an_equal_version_projection(
     let store = db.provision_device(1).await.unwrap();
     let state = HashState {
         version: 42,
-        hash: [1; 128],
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
         bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
         ..Default::default()
     };
@@ -873,7 +881,7 @@ async fn sqlite_snapshot_without_labels_invalidates_an_equal_version_projection(
         .await
         .unwrap();
     let replacement = HashState {
-        hash: [2; 128],
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
         ..state
     };
     store
@@ -921,7 +929,7 @@ async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
             "regular",
             HashState {
                 version: 1,
-                hash: [1; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -940,7 +948,7 @@ async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
             "regular",
             HashState {
                 version: 2,
-                hash: [2; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -965,7 +973,7 @@ async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
             "regular",
             HashState {
                 version: 3,
-                hash: [3; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([3; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             },
@@ -1024,7 +1032,7 @@ async fn sqlite_read_all_chat_labels_persists_and_recovers_predefined_and_favori
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -1049,7 +1057,7 @@ async fn sqlite_read_all_chat_labels_persists_and_recovers_predefined_and_favori
                 "regular",
                 HashState {
                     version: 2,
-                    hash: [2; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },

@@ -88,11 +88,12 @@ impl Client {
 
         // Bind the token payloads up front so the match arms encode the choice
         // without re-checking invariants that choose_privacy_token already proved.
-        let valid_tc_token: Option<&[u8]> = existing.as_ref().and_then(|entry| {
-            (!entry.token.is_empty()
-                && !is_tc_token_expired_with_at(entry.token_timestamp, &tc_config, now))
-            .then_some(entry.token.as_slice())
-        });
+        let valid_tc_token: Option<&wacore::types::byte_roles::TcToken> =
+            existing.as_ref().and_then(|entry| {
+                (!entry.token.is_empty()
+                    && !is_tc_token_expired_with_at(entry.token_timestamp, &tc_config, now))
+                .then_some(&entry.token)
+            });
         // cstoken needs both the NCT salt and a resolved account LID.
         let snapshot = self.persistence_manager.get_device_snapshot();
         let cs_token_inputs: Option<(&[u8], &wacore_binary::CompactString)> =
@@ -113,9 +114,11 @@ impl Client {
             cs_token_inputs.is_some(),
         );
         match choice {
-            PrivacyTokenChoice::TcToken => {
-                extra_nodes.extend(valid_tc_token.map(build_tc_token_node))
-            }
+            PrivacyTokenChoice::TcToken => extra_nodes.extend(
+                valid_tc_token
+                    .as_ref()
+                    .map(|token| build_tc_token_node(token)),
+            ),
             PrivacyTokenChoice::CsToken => {
                 extra_nodes.extend(cs_token_inputs.map(|(salt, lid_user)| {
                     // HMAC input is "user@lid" (account LID without device suffix),
@@ -324,7 +327,10 @@ impl Client {
     /// Look up a valid (non-expired) tctoken for a JID. Returns the raw token bytes if found.
     ///
     /// Used by profile picture, presence subscribe, and other features that need tctoken gating.
-    pub(crate) async fn lookup_tc_token_for_jid(&self, jid: &Jid) -> Option<Vec<u8>> {
+    pub(crate) async fn lookup_tc_token_for_jid(
+        &self,
+        jid: &Jid,
+    ) -> Option<wacore::types::byte_roles::TcToken> {
         let token_key = self.resolve_tc_token_key(jid).await;
         self.lookup_tc_token_for_key(jid, &token_key).await
     }
@@ -334,7 +340,7 @@ impl Client {
         &self,
         jid: &Jid,
         token_key: &str,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<wacore::types::byte_roles::TcToken> {
         use wacore::iq::tctoken::is_tc_token_expired_with_at;
 
         let tc_config = self.tc_token_config().await;
@@ -364,7 +370,10 @@ impl Client {
     /// [`lookup_tc_token_for_jid`](Self::lookup_tc_token_for_jid) does both per
     /// JID. The reconnect presence re-subscribe walks the entire tracked
     /// contact set, so per-JID is a query per contact against one store.
-    pub(crate) async fn lookup_tc_tokens_for_jids(&self, jids: &[Jid]) -> Vec<Option<Vec<u8>>> {
+    pub(crate) async fn lookup_tc_tokens_for_jids(
+        &self,
+        jids: &[Jid],
+    ) -> Vec<Option<wacore::types::byte_roles::TcToken>> {
         use wacore::iq::tctoken::is_tc_token_expired_with_at;
 
         if jids.is_empty() {
@@ -540,7 +549,7 @@ mod tests {
             .put_tc_token(
                 "770000002",
                 &TcTokenEntry {
-                    token: vec![1, 2, 3],
+                    token: wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
                     token_timestamp: 1_700_000_000,
                     sender_timestamp: None,
                 },
@@ -552,7 +561,11 @@ mod tests {
         client.record_tc_token_sender_timestamp(&jid).await;
 
         let entry = backend.get_tc_token("770000002").await.unwrap().unwrap();
-        assert_eq!(entry.token, vec![1, 2, 3], "received token is preserved");
+        assert_eq!(
+            entry.token,
+            wacore::types::byte_roles::TcToken::from_vec(vec![1, 2, 3]),
+            "received token is preserved"
+        );
         assert_eq!(entry.token_timestamp, 1_700_000_000);
         assert!(
             entry.sender_timestamp.is_some(),
@@ -581,7 +594,7 @@ mod tests {
             .put_tc_token(
                 "770000004",
                 &TcTokenEntry {
-                    token: Vec::new(),
+                    token: wacore::types::byte_roles::TcToken::from_vec(Vec::new()),
                     token_timestamp: 0,
                     sender_timestamp: Some(wacore::time::now_secs()),
                 },
@@ -631,7 +644,11 @@ mod tests {
         let sender = wacore::time::now_secs() + 1000;
         // A notification and another successful issuance landed while this IQ was pending.
         backend
-            .store_received_tc_token(&jid.user, b"notification", 6000)
+            .store_received_tc_token(
+                &jid.user,
+                &wacore::types::byte_roles::TcToken::from_vec(b"notification".to_vec()),
+                6000,
+            )
             .await
             .unwrap();
         backend
@@ -644,7 +661,7 @@ mod tests {
         ] {
             let tokens = [ReceivedTcToken {
                 jid: jid.clone(),
-                token: token.to_vec(),
+                token: wacore::types::byte_roles::TcToken::from_vec(token.to_vec()),
                 timestamp,
             }];
             if reissue {
@@ -655,7 +672,7 @@ mod tests {
                 client.store_issued_tc_tokens(&tokens).await;
             }
             let held = backend.get_tc_token(&jid.user).await.unwrap().unwrap();
-            assert_eq!(held.token, expected);
+            assert_eq!(held.token.as_slice(), expected);
             assert_eq!(held.token_timestamp, timestamp.max(6000));
             assert_eq!(held.sender_timestamp, Some(sender));
         }

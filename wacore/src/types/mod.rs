@@ -1,3 +1,4 @@
+pub mod byte_roles;
 pub mod call;
 pub mod chat_theme;
 pub mod events;

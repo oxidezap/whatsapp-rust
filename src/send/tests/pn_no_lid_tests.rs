@@ -1851,9 +1851,13 @@ async fn tc_token_migration_preserves_replacement_pn_token() {
         )
         .await
         .unwrap();
-    raw.store_received_tc_token(PEER_PN, b"old-token", 1000)
-        .await
-        .unwrap();
+    raw.store_received_tc_token(
+        PEER_PN,
+        &wacore::types::byte_roles::TcToken::from_vec(b"old-token".to_vec()),
+        1000,
+    )
+    .await
+    .unwrap();
 
     let relearn = {
         let client = client.clone();
@@ -1870,9 +1874,13 @@ async fn tc_token_migration_preserves_replacement_pn_token() {
         .await
         .expect("token migration must reach the parked LID store")
         .unwrap();
-    raw.store_received_tc_token(PEER_PN, b"new-token", 2000)
-        .await
-        .unwrap();
+    raw.store_received_tc_token(
+        PEER_PN,
+        &wacore::types::byte_roles::TcToken::from_vec(b"new-token".to_vec()),
+        2000,
+    )
+    .await
+    .unwrap();
     release.send(()).await.unwrap();
 
     let relearn = tokio::time::timeout(std::time::Duration::from_secs(5), relearn)
@@ -2880,9 +2888,13 @@ async fn parked_first_learn_setup_inner(
         arm_token_gate = Some(arm_token);
     }
     let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
-    raw.store_received_tc_token(PEER_PN, b"old-token", wacore::time::now_secs())
-        .await
-        .unwrap();
+    raw.store_received_tc_token(
+        PEER_PN,
+        &wacore::types::byte_roles::TcToken::from_vec(b"old-token".to_vec()),
+        wacore::time::now_secs(),
+    )
+    .await
+    .unwrap();
     client
         .persistence_manager
         .process_command(DeviceCommand::SetLidMigrated(true))
@@ -3271,9 +3283,13 @@ async fn scoped_first_learn_token_survives_remap_behind_parked_put() {
         .await
         .expect("first learn must reach the parked put")
         .unwrap();
-    raw.store_received_tc_token(PEER_PN, b"new-token", wacore::time::now_secs() + 10)
-        .await
-        .unwrap();
+    raw.store_received_tc_token(
+        PEER_PN,
+        &wacore::types::byte_roles::TcToken::from_vec(b"new-token".to_vec()),
+        wacore::time::now_secs() + 10,
+    )
+    .await
+    .unwrap();
     let remap_scope = client.cold_lid_scope();
     let remap = {
         let client = client.clone();
@@ -3343,9 +3359,13 @@ async fn scoped_relearn_repairs_token_exactly_once() {
         )
         .await
         .unwrap();
-    raw.store_received_tc_token(PEER_PN, b"old-token", wacore::time::now_secs())
-        .await
-        .unwrap();
+    raw.store_received_tc_token(
+        PEER_PN,
+        &wacore::types::byte_roles::TcToken::from_vec(b"old-token".to_vec()),
+        wacore::time::now_secs(),
+    )
+    .await
+    .unwrap();
     arm_gate.store(true, std::sync::atomic::Ordering::Release);
 
     let scope = client.cold_lid_scope();
@@ -3366,9 +3386,13 @@ async fn scoped_relearn_repairs_token_exactly_once() {
         .await
         .expect("token repair must reach the parked store")
         .unwrap();
-    raw.store_received_tc_token(PEER_PN, b"new-token", wacore::time::now_secs() + 10)
-        .await
-        .unwrap();
+    raw.store_received_tc_token(
+        PEER_PN,
+        &wacore::types::byte_roles::TcToken::from_vec(b"new-token".to_vec()),
+        wacore::time::now_secs() + 10,
+    )
+    .await
+    .unwrap();
     release.send(()).await.unwrap();
 
     let relearn = tokio::time::timeout(std::time::Duration::from_secs(5), relearn)

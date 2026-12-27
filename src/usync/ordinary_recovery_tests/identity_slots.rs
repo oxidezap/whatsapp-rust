@@ -168,7 +168,11 @@ async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
 fn replaced_identity_reports_the_lid_slot() {
     use crate::usync::account_identity::replaced_identity;
     let (pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
-    let (old_pn, old_lid, new) = ([1; 32], [2; 32], [3; 32]);
+    let (old_pn, old_lid, new) = (
+        IdentityKeyBytes::from_bytes([1; 32]),
+        IdentityKeyBytes::from_bytes([2; 32]),
+        IdentityKeyBytes::from_bytes([3; 32]),
+    );
     let slot = |user: &Jid, key| (user.to_protocol_address(), Some(key));
     let by_pn = [slot(&pn, old_pn), slot(&lid, old_lid)];
     let by_lid = [slot(&lid, old_lid), slot(&pn, old_pn)];
@@ -190,10 +194,10 @@ async fn companion_anchor_matches_the_key_that_verified_the_list() {
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
     let (client, _transport) = create_iq_test_client().await;
     let (pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
-    let stale = [42; 32];
+    let stale = IdentityKeyBytes::from_bytes([42; 32]);
     client
         .signal_cache
-        .put_identity(&pn.to_protocol_address(), &stale)
+        .put_identity(&pn.to_protocol_address(), stale.as_bytes())
         .await;
     crate::test_utils::seed_adv_primary(&client, &lid).await;
     let anchor = async |jid: Jid| client.companion_account_identity(&jid).await.unwrap();
@@ -218,7 +222,7 @@ async fn companion_anchor_matches_the_key_that_verified_the_list() {
     assert_eq!(anchor(hosted).await, trusted);
     client
         .signal_cache
-        .put_identity(&pn.to_protocol_address(), &stale)
+        .put_identity(&pn.to_protocol_address(), stale.as_bytes())
         .await;
     // An empty LID slot falls back to the reciprocal phone-number key, the
     // fallback device-list verification itself uses, so a known companion
@@ -337,7 +341,9 @@ async fn explicit_group_refresh_recovers_a_disagreeing_contact() {
         .unwrap();
     assert!(devices.contains(&pn.with_device(2)), "{devices:?}");
     assert!(!devices.contains(&pn.with_device(7)), "{devices:?}");
-    let recovered = Some(*account.public_key.public_key_bytes());
+    let recovered = Some(IdentityKeyBytes::from_bytes(
+        *account.public_key.public_key_bytes(),
+    ));
     assert_eq!(
         client.cached_adv_account_identity(&pn).await.unwrap(),
         recovered

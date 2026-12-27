@@ -3526,14 +3526,14 @@ mod udp_relay_e2e {
             direction: CallDirection::Incoming,
             self_lid: SELF_LID.into(),
             peer_lid: PEER_LID.into(),
-            call_key: (0u8..32).collect(),
+            call_key: crate::CallKey::from_vec((0u8..32).collect()),
             ssrc: SSRC,
             audio: wacore::voip::AudioConfig::MLOW_PCM,
-            relay_token: vec![0xAB; 16],
-            auth_token: vec![0xCD; 8],
+            relay_token: crate::RelayToken::from_vec(vec![0xAB; 16]),
+            auth_token: crate::VoipAuthToken::from_vec(vec![0xCD; 8]),
             relay_ip: relay_addr.ip().to_string(),
             relay_port: relay_addr.port(),
-            integrity_key: b"relay-key".to_vec(),
+            integrity_key: crate::VoipIntegrityKey::from_vec(b"relay-key".to_vec()),
             warp_mi_tag_len: 4,
             enable_media: true,
             enable_video: false,
@@ -3580,9 +3580,9 @@ mod udp_relay_e2e {
 
                 // A mirrored peer: its self LID is the engine's peer LID, so its protect keys match the
                 // engine's unprotect keys.
-                let call_key: Vec<u8> = (0u8..32).collect();
+                let call_key = crate::CallKey::from_vec((0u8..32).collect());
                 let mut peer = MediaPipeline::new(&MediaPipelineParams {
-                    call_key: &call_key,
+                    key_material: wacore::voip::e2e_srtp::SrtpKeyMaterial::Call(&call_key),
                     self_lid: PEER_LID,
                     peer_lid: SELF_LID,
                     ssrc: SSRC,

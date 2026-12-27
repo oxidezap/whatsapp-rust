@@ -5,6 +5,7 @@
 //!   `*_newsletter*` modules in `crate::iq::mex_operations` for document IDs
 //!   and typed variables
 //! - Standard IQ (xmlns="newsletter") for message operations
+use crate::types::byte_roles::PollOptionHash;
 
 /// IQ namespace for newsletter operations (message history, reactions, live updates).
 pub const NEWSLETTER_XMLNS: &str = "newsletter";
@@ -71,7 +72,7 @@ pub struct NewsletterMyPollVote {
     /// The selected options, each the SHA-256 of an option name
     /// ([`crate::poll::compute_option_hash`]), the key channel poll tallies
     /// are counted by. Empty after the vote was removed.
-    pub option_hashes: Vec<[u8; 32]>,
+    pub option_hashes: Vec<PollOptionHash>,
 }
 
 /// Read this account's own add-ons on a newsletter's recent messages:
@@ -179,7 +180,7 @@ fn parse_my_addons_message(
                 .get_children_by_tag("vote")
                 .map(|vote| {
                     vote.content_bytes()
-                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .and_then(|bytes| PollOptionHash::try_from(bytes).ok())
                         .ok_or(NewsletterParseError::InvalidVoteHash)
                 })
                 .collect::<Result<_, _>>()?;
@@ -294,7 +295,7 @@ mod tests {
         assert_eq!(addons[0].reaction, None);
         let vote = addons[0].poll_vote.as_ref().expect("a vote");
         assert_eq!(vote.timestamp, 1790340039);
-        assert_eq!(vote.option_hashes, hashes);
+        assert_eq!(vote.option_hashes, hashes.map(PollOptionHash::from_bytes));
     }
 
     /// A removed vote stays on the server as a dated empty `<votes t/>`,
@@ -360,7 +361,7 @@ mod tests {
                 .poll_vote
                 .as_ref()
                 .map(|v| v.option_hashes.clone()),
-            Some(vec![hash(MONDAYS_HASH)])
+            Some(vec![PollOptionHash::from_bytes(hash(MONDAYS_HASH))])
         );
     }
 
