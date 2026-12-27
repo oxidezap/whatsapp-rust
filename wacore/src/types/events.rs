@@ -4862,10 +4862,7 @@ mod tests {
             impl serde::ser::$trait for SomeCounter {
                 type Ok = ();
                 type Error = serde_json::Error;
-                fn $method<T: ?Sized + Serialize>(
-                    &mut self,
-                    value: &T,
-                ) -> Result<(), Self::Error> {
+                fn $method<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
                     value.serialize(self.clone())
                 }
                 fn end(self) -> Result<(), Self::Error> {
@@ -4950,7 +4947,9 @@ mod tests {
                 }
             }),
             ("queued_secs", |c| c.queued_secs = Some(3)),
-            ("caller_username", |c| c.caller_username = Some("user".into())),
+            ("caller_username", |c| {
+                c.caller_username = Some("user".into())
+            }),
             ("video_orientation", |c| c.video_orientation = Some(2)),
             ("participant", |c| {
                 c.participant = Some("5511888888888@s.whatsapp.net".parse().unwrap())
