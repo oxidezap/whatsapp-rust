@@ -133,7 +133,8 @@ async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
         let mut snapshot = wa::SyncdSnapshot::default();
         snapshot.version.get_or_insert_default().version = Some(snapshot_version);
         snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
-        snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+        snapshot.mac =
+            Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
         let (reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
@@ -656,7 +657,7 @@ fn signed_snapshot_fixture(
     let mut snapshot = wa::SyncdSnapshot::default();
     snapshot.version.get_or_insert_default().version = Some(version);
     snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
-    snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+    snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()));
     let (mut reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
     reference.direct_path = Some(format!("/blob-{}", name.as_str()));
     (reference, body)

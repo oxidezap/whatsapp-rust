@@ -569,7 +569,8 @@ fn process_folded_snapshot(
             return Err(AppStateError::SnapshotMACMissing);
         };
         let keys = get_keys(key_id)?;
-        let computed = initial_state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
+        let computed =
+            initial_state.generate_snapshot_mac(collection_name, keys.snapshot_mac.as_bytes());
         if !bool::from(computed.as_slice().ct_eq(mac_expected)) {
             // Two things can produce this, and they need opposite fixes: the key
             // we derived is wrong, or the ltHash we folded is. They are
@@ -1018,7 +1019,7 @@ pub fn validate_patch_macs(
         Some(patch_mac) => {
             let version = patch.version.version.unwrap_or(0);
             let computed_patch =
-                generate_patch_mac(patch, collection_name, &keys.patch_mac, version);
+                generate_patch_mac(patch, collection_name, keys.patch_mac.as_bytes(), version);
             if !bool::from(computed_patch.as_slice().ct_eq(patch_mac)) {
                 debug!(
                     target: "AppState",
@@ -1044,7 +1045,8 @@ pub fn validate_patch_macs(
     }
 
     if let Some(snap_mac) = patch.snapshot_mac.as_ref() {
-        let computed_snap = state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
+        let computed_snap =
+            state.generate_snapshot_mac(collection_name, keys.snapshot_mac.as_bytes());
         trace!(
             target: "AppState",
             "Patch {} v{} snapshotMAC: computed={}, expected={}",
@@ -1167,7 +1169,7 @@ pub fn validate_snapshot_mac(
     let Some(mac_expected) = snapshot.mac.as_ref() else {
         return Err(AppStateError::SnapshotMACMissing);
     };
-    let computed = state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
+    let computed = state.generate_snapshot_mac(collection_name, keys.snapshot_mac.as_bytes());
     if !bool::from(computed.as_slice().ct_eq(mac_expected)) {
         return Err(AppStateError::SnapshotMACMismatch);
     }
@@ -1223,12 +1225,13 @@ mod tests {
             collection,
         )
         .expect("probe apply");
-        patch.snapshot_mac = Some(probe.generate_snapshot_mac(collection, &keys.snapshot_mac));
+        patch.snapshot_mac =
+            Some(probe.generate_snapshot_mac(collection, keys.snapshot_mac.as_bytes()));
         let version = patch.version.version.unwrap_or(0);
         patch.patch_mac = Some(generate_patch_mac(
             patch,
             collection,
-            &keys.patch_mac,
+            keys.patch_mac.as_bytes(),
             version,
         ));
     }
@@ -1256,12 +1259,17 @@ mod tests {
 
         let iv = vec![0u8; 16];
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(&plaintext, &keys.value_encryption, &iv, &mut ciphertext)
-            .expect("test data should be valid");
+        aes_256_cbc_encrypt_into(
+            &plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .expect("test data should be valid");
 
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id, &keys.value_mac);
+        let value_mac = generate_content_mac(op, &value_with_iv, key_id, keys.value_mac.as_bytes());
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -1269,7 +1277,7 @@ mod tests {
             let mut proto = wa::SyncdRecord::default();
             proto.index = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdIndex::default();
-                proto.blob = Some(generate_index_mac(index_mac, &keys.index));
+                proto.blob = Some(generate_index_mac(index_mac, keys.index.as_bytes()));
                 proto
             });
             proto.value = waproto::protobuf::MessageField::some({
@@ -1527,7 +1535,7 @@ mod tests {
         // Exact MAC bytes (not just counts): catches empty/swapped MACs.
         assert_eq!(
             result.mutation_macs[0].index_mac,
-            generate_index_mac(&index_mac, &keys.index)
+            generate_index_mac(&index_mac, keys.index.as_bytes())
         );
         assert!(!result.mutation_macs[0].value_mac.is_empty());
         assert_ne!(
@@ -1787,7 +1795,7 @@ mod tests {
         // Exact MAC bytes (not just counts): catches empty/swapped MACs.
         assert_eq!(
             result.added_macs[0].index_mac,
-            generate_index_mac(&index_mac, &keys.index)
+            generate_index_mac(&index_mac, keys.index.as_bytes())
         );
         assert!(!result.added_macs[0].value_mac.is_empty());
         assert_ne!(
@@ -1882,7 +1890,12 @@ mod tests {
             proto.snapshot_mac = Some(vec![0u8; 32]);
             proto
         };
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            2,
+        ));
         let state = state_at(2, 3);
 
         let verdict = validate_patch_macs(&patch, &state, &keys, "regular")
@@ -1906,7 +1919,12 @@ mod tests {
             proto.snapshot_mac = Some(vec![0u8; 32]);
             proto
         };
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 3));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            3,
+        ));
         let mut state = state_at(3, 3);
         state.mac_trust = crate::hash::MacTrust::MismatchFatal;
 
@@ -1999,7 +2017,12 @@ mod tests {
             });
             proto
         };
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 1));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            1,
+        ));
         let err = validate_patch_macs(&patch, &state_at(1, 3), &keys, "regular")
             .expect_err("genesis patch without snapshotMAC must be rejected");
         assert!(matches!(err, AppStateError::PatchSnapshotMACMismatch));
@@ -2058,7 +2081,12 @@ mod tests {
             validate_patch_macs(&patch, &state, &keys, "regular"),
             Err(AppStateError::PatchMACMismatch)
         ));
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            2,
+        ));
         assert!(matches!(
             validate_patch_macs(&patch, &state, &keys, "regular"),
             Err(AppStateError::PatchSnapshotMACMismatch)
@@ -2080,8 +2108,14 @@ mod tests {
             });
             proto
         };
-        patch.snapshot_mac = Some(state.generate_snapshot_mac("regular", &keys.snapshot_mac));
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 1));
+        patch.snapshot_mac =
+            Some(state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            1,
+        ));
         let verdict = validate_patch_macs(&patch, &state, &keys, "regular")
             .expect("legitimate genesis patch with correct MACs must be accepted");
         assert!(!verdict.snapshot_mac_diverged);
@@ -2118,11 +2152,17 @@ mod tests {
                 proto
             }); // Signed over an ltHash this client does not share.
 
-            proto.snapshot_mac =
-                Some(state_at(6, 0xEE).generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.snapshot_mac = Some(
+                state_at(6, 0xEE).generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()),
+            );
             proto
         };
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 6));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            6,
+        ));
 
         let gk = |_: &[u8]| Ok(Arc::new(keys.clone()));
         let gp = |_: &[u8]| Ok(None);
@@ -2395,7 +2435,7 @@ mod tests {
 
         let get_keys = |_: &[u8]| Ok(Arc::new(keys.clone()));
         // process_patch looks up by the stored index MAC (HMAC of the index bytes).
-        let stored_index_mac = generate_index_mac(&index_mac, &keys.index);
+        let stored_index_mac = generate_index_mac(&index_mac, keys.index.as_bytes());
         let get_prev = |idx: &[u8]| {
             if idx == stored_index_mac.as_slice() {
                 Ok(Some(initial_value_mac.clone()))
@@ -2843,7 +2883,7 @@ mod tests {
             // The MAC store ends with the index present (delete-then-put), so the
             // hash above is the only self-consistent answer. The wire blob is the
             // HMAC of the index identity, recomputed by decode_record.
-            let wire_index_mac = generate_index_mac(&index_mac, &keys.index);
+            let wire_index_mac = generate_index_mac(&index_mac, keys.index.as_bytes());
             assert_eq!(result.added_macs.len(), 1, "{label}");
             assert_eq!(result.added_macs[0].index_mac, wire_index_mac, "{label}");
             assert_eq!(result.added_macs[0].value_mac, set_tail, "{label}");

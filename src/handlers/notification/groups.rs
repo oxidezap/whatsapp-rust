@@ -1903,13 +1903,19 @@ mod tests {
             version.version = Some(2);
             version
         });
-        patch.snapshot_mac = Some(state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+        patch.snapshot_mac =
+            Some(state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
         patch.key_id = waproto::protobuf::MessageField::some({
             let mut key = waproto::whatsapp::KeyId::default();
             key.id = Some(key_id.to_vec());
             key
         });
-        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            keys.patch_mac.as_bytes(),
+            2,
+        ));
         NodeBuilder::new("iq")
             .attr("type", "result")
             .attr("id", request_id.to_owned())

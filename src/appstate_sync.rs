@@ -477,11 +477,17 @@ pub(crate) mod tests {
         let iv = vec![0u8; 16];
 
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(plaintext, &keys.value_encryption, &iv, &mut ciphertext)
-            .expect("AES-CBC encryption should succeed with valid inputs");
+        aes_256_cbc_encrypt_into(
+            plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .expect("AES-CBC encryption should succeed with valid inputs");
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id_bytes, &keys.value_mac);
+        let value_mac =
+            generate_content_mac(op, &value_with_iv, key_id_bytes, keys.value_mac.as_bytes());
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -1492,7 +1498,7 @@ pub(crate) mod tests {
         // an index has nothing to subtract.
         let expected_index_mac = wacore::appstate::hash::generate_index_mac(
             br#"["mute","1@s.whatsapp.net"]"#,
-            &keys.index,
+            keys.index.as_bytes(),
         );
         let got = backend
             .get_mutation_mac(
@@ -1673,7 +1679,8 @@ pub(crate) mod tests {
 
         // And what the store kept is the winner's MAC, which is what the next
         // patch overwriting this index has to subtract.
-        let index_mac = wacore::appstate::hash::generate_index_mac(index.as_bytes(), &keys.index);
+        let index_mac =
+            wacore::appstate::hash::generate_index_mac(index.as_bytes(), keys.index.as_bytes());
         let got = backend
             .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(index_mac))
             .await
@@ -1687,8 +1694,10 @@ pub(crate) mod tests {
         // And the other key's record has its own row, which is why it is not a
         // duplicate: collapsing the two would leave this one out of the ltHash
         // the primary just handed over.
-        let other_index_mac =
-            wacore::appstate::hash::generate_index_mac(index.as_bytes(), &other_keys.index);
+        let other_index_mac = wacore::appstate::hash::generate_index_mac(
+            index.as_bytes(),
+            other_keys.index.as_bytes(),
+        );
         assert_ne!(
             other_index_mac, index_mac,
             "a different key, a different MAC"
@@ -1773,7 +1782,7 @@ pub(crate) mod tests {
         let keys = expand_app_state_keys(&master_key);
         let index_mac = wacore::appstate::hash::generate_index_mac(
             br#"["mute","1@s.whatsapp.net"]"#,
-            &keys.index,
+            keys.index.as_bytes(),
         );
         assert!(
             backend
@@ -2567,8 +2576,8 @@ pub(crate) mod tests {
             expected_state.update_hash(&mutations, |mac, _| Ok(old_value_macs.get(mac).cloned()));
         assert!(res.is_ok() && !hash_result.has_missing_remove);
         expected_state.version = 2;
-        let expected_snapshot_mac =
-            expected_state.generate_snapshot_mac(collection_name.as_str(), &keys.snapshot_mac);
+        let expected_snapshot_mac = expected_state
+            .generate_snapshot_mac(collection_name.as_str(), keys.snapshot_mac.as_bytes());
 
         let patch =
             wa::SyncdPatch::decode_from_slice(patch_bytes.as_slice()).expect("patch should decode");
@@ -3172,12 +3181,13 @@ pub(crate) mod tests {
             hash: foreign_hash,
             ..Default::default()
         };
-        patch.snapshot_mac = Some(foreign.generate_snapshot_mac(collection, &keys.snapshot_mac));
+        patch.snapshot_mac =
+            Some(foreign.generate_snapshot_mac(collection, keys.snapshot_mac.as_bytes()));
         // patchMac is computed over snapshot_mac, so it must be stamped last.
         patch.patch_mac = Some(generate_patch_mac(
             patch,
             collection,
-            &keys.patch_mac,
+            keys.patch_mac.as_bytes(),
             version,
         ));
     }
@@ -3204,7 +3214,7 @@ pub(crate) mod tests {
         .encode_to_vec();
         create_encrypted_mutation(
             wa::syncd_mutation::SyncdOperation::SET,
-            &wacore::appstate::hash::generate_index_mac(index, &keys.index),
+            &wacore::appstate::hash::generate_index_mac(index, keys.index.as_bytes()),
             &plaintext,
             keys,
             key_id,
@@ -3365,8 +3375,9 @@ pub(crate) mod tests {
                 proto.id = Some(key_id.clone());
                 proto
             });
-            proto.mac =
-                Some(snapshot_state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+            proto.mac = Some(
+                snapshot_state.generate_snapshot_mac(name.as_str(), keys.snapshot_mac.as_bytes()),
+            );
             proto
         };
 

@@ -1500,14 +1500,20 @@ mod tests {
         use wacore::appstate::hash::{generate_content_mac, generate_index_mac};
         use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
 
-        let index_mac = generate_index_mac(index_json.as_bytes(), &keys.index);
+        let index_mac = generate_index_mac(index_json.as_bytes(), keys.index.as_bytes());
         let plaintext = waproto::codec::sync_action_data_to_vec(index_json.as_bytes(), &value, 3);
         let iv = vec![0u8; 16];
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(&plaintext, &keys.value_encryption, &iv, &mut ciphertext).unwrap();
+        aes_256_cbc_encrypt_into(
+            &plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .unwrap();
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id, &keys.value_mac);
+        let value_mac = generate_content_mac(op, &value_with_iv, key_id, keys.value_mac.as_bytes());
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -1561,7 +1567,7 @@ mod tests {
             let vmac = val[val.len() - 32..].to_vec();
             prev_macs.insert(idx, vmac);
         }
-        let snap_mac = state.generate_snapshot_mac("regular", &keys.snapshot_mac);
+        let snap_mac = state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes());
         let mut patch = wa::SyncdPatch::default();
         patch.version = waproto::protobuf::MessageField::some({
             let mut v = wa::SyncdVersion::default();
@@ -1578,7 +1584,7 @@ mod tests {
         patch.patch_mac = Some(generate_patch_mac(
             &patch,
             "regular",
-            &keys.patch_mac,
+            keys.patch_mac.as_bytes(),
             version,
         ));
         patch
@@ -1694,7 +1700,8 @@ mod tests {
                 .iter()
                 .map(|m| m.record.as_option().unwrap().clone())
                 .collect();
-            proto.mac = Some(sim_state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.mac =
+                Some(sim_state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut kid = wa::KeyId::default();
                 kid.id = Some(key_id.clone());
@@ -2169,7 +2176,8 @@ mod tests {
                 .iter()
                 .map(|m| m.record.as_option().unwrap().clone())
                 .collect();
-            proto.mac = Some(sim_state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.mac =
+                Some(sim_state.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes()));
             proto.key_id = waproto::protobuf::MessageField::some({
                 let mut kid = wa::KeyId::default();
                 kid.id = Some(key_id.clone());

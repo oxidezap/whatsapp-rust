@@ -1910,7 +1910,7 @@ impl AppStateProcessor {
 
                 macs.push(AppStateMutationMAC {
                     index_mac: crate::appstate::processor::AppStateIndexMac::from_vec(
-                        generate_index_mac(&index, &keys.index),
+                        generate_index_mac(&index, keys.index.as_bytes()),
                     ),
                     value_mac: crate::appstate::processor::AppStateValueMac::from_vec(value_mac),
                 });
@@ -2597,7 +2597,8 @@ impl AppStateProcessor {
         state.version += 1;
 
         // Generate snapshot MAC
-        let snapshot_mac = state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
+        let snapshot_mac =
+            state.generate_snapshot_mac(collection_name, keys.snapshot_mac.as_bytes());
 
         // Build the patch — matching whatsmeow: no Version or DeviceIndex fields
         let mut patch = {
@@ -2613,7 +2614,12 @@ impl AppStateProcessor {
         };
 
         // Generate and set patch MAC
-        let patch_mac = generate_patch_mac(&patch, collection_name, &keys.patch_mac, state.version);
+        let patch_mac = generate_patch_mac(
+            &patch,
+            collection_name,
+            keys.patch_mac.as_bytes(),
+            state.version,
+        );
         patch.patch_mac = Some(patch_mac);
 
         // Encode to protobuf

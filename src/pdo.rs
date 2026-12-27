@@ -5863,7 +5863,7 @@ mod tests {
             let keys = wacore::appstate::keys::expand_app_state_keys(&RECOVERY_KEY);
             wacore::appstate::hash::generate_index_mac(
                 format!(r#"["mute","{chat}"]"#).as_bytes(),
-                &keys.index,
+                keys.index.as_bytes(),
             )
         }
 

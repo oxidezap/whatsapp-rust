@@ -398,11 +398,6 @@ impl GroupParticipantOptions {
     }
 }
 
-/// Options for creating a new group.
-// `member_link_mode` and the three that follow default to `Some(..)` rather
-// than `None`, which bon spells only on a member marked `required` (its
-// `Option` shorthand hardcodes a `None` default). `with` restores the
-// bare-value setter that shorthand would otherwise have provided.
 /// Community-only creation settings, carried by
 /// [`GroupCreationKind::Community`] and by the community create IQ.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
@@ -429,6 +424,11 @@ pub enum GroupCreationKind {
     Subgroup { parent: Jid },
 }
 
+/// Options for creating a new group.
+// `member_link_mode` and the three that follow default to `Some(..)` rather
+// than `None`, which bon spells only on a member marked `required` (its
+// `Option` shorthand hardcodes a `None` default). `with` restores the
+// bare-value setter that shorthand would otherwise have provided.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(finish_fn = finish)]
 #[non_exhaustive]

@@ -155,10 +155,11 @@ impl BatchRecordDecoder {
         }) {
             self.prepared = Some(PreparedRecordCrypto {
                 keys: Arc::clone(keys),
-                cipher: PreparedAes256CbcDecryptor::new(&keys.value_encryption),
+                cipher: PreparedAes256CbcDecryptor::new(keys.value_encryption.as_bytes()),
                 macs: mac_validation.is_enabled().then(|| PreparedRecordMacs {
-                    content: Hmac::new_from_slice(&keys.value_mac).expect("valid HMAC key"),
-                    index: Hmac::new_from_slice(&keys.index).expect("valid HMAC key"),
+                    content: Hmac::new_from_slice(keys.value_mac.as_bytes())
+                        .expect("valid HMAC key"),
+                    index: Hmac::new_from_slice(keys.index.as_bytes()).expect("valid HMAC key"),
                 }),
             });
         }
@@ -196,7 +197,7 @@ fn decode_record_into(
         let data = &value_blob[..value_blob.len() - 32];
         let expected = match prepared.and_then(|prepared| prepared.macs.as_ref()) {
             Some(macs) => content_mac_with(operation, data, key_id, macs.content.clone()),
-            None => generate_content_mac(operation, data, key_id, &keys.value_mac),
+            None => generate_content_mac(operation, data, key_id, keys.value_mac.as_bytes()),
         };
         if !bool::from(expected.as_slice().ct_eq(value_mac)) {
             return Err(AppStateError::MismatchingContentMAC);
@@ -207,7 +208,9 @@ fn decode_record_into(
     plaintext.reserve_exact(ciphertext.len());
     match prepared {
         Some(prepared) => prepared.cipher.decrypt_into(ciphertext, iv, plaintext),
-        None => aes_256_cbc_decrypt_into(ciphertext, &keys.value_encryption, iv, plaintext),
+        None => {
+            aes_256_cbc_decrypt_into(ciphertext, keys.value_encryption.as_bytes(), iv, plaintext)
+        }
     }
     .map_err(|_| AppStateError::DecryptionFailed)?;
 
@@ -226,7 +229,7 @@ fn decode_record_into(
         let index = action.index.as_deref().unwrap_or(&[]);
         match prepared.and_then(|prepared| prepared.macs.as_ref()) {
             Some(macs) => validate_index_mac_with(index, stored, macs.index.clone())?,
-            None => validate_index_mac(index, stored, &keys.index)?,
+            None => validate_index_mac(index, stored, keys.index.as_bytes())?,
         }
     }
 
@@ -348,12 +351,17 @@ mod tests {
         let plaintext = action_data.encode_to_vec();
         let iv = vec![0u8; 16];
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(&plaintext, &keys.value_encryption, &iv, &mut ciphertext)
-            .expect("test encryption should succeed");
+        aes_256_cbc_encrypt_into(
+            &plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .expect("test encryption should succeed");
 
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id, &keys.value_mac);
+        let value_mac = generate_content_mac(op, &value_with_iv, key_id, keys.value_mac.as_bytes());
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -362,7 +370,7 @@ mod tests {
             let mut proto = wa::SyncdRecord::default();
             proto.index = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdIndex::default();
-                proto.blob = Some(generate_index_mac(index_bytes, &keys.index));
+                proto.blob = Some(generate_index_mac(index_bytes, keys.index.as_bytes()));
                 proto
             });
             proto.value = waproto::protobuf::MessageField::some({
@@ -514,7 +522,10 @@ mod tests {
         assert_eq!(mutation.operation, wa::syncd_mutation::SyncdOperation::SET);
         // MACs are returned separately and must carry the real bytes, not empty
         // or swapped values: index_mac is the HMAC of the (absent here) index.
-        assert_eq!(macs.index_mac, generate_index_mac(&[], &keys.index));
+        assert_eq!(
+            macs.index_mac,
+            generate_index_mac(&[], keys.index.as_bytes())
+        );
         assert!(!macs.value_mac.is_empty());
         assert_ne!(macs.index_mac, macs.value_mac);
     }
@@ -629,12 +640,17 @@ mod tests {
     ) -> wa::SyncdRecord {
         let iv = vec![0u8; 16];
         let mut ciphertext = Vec::new();
-        aes_256_cbc_encrypt_into(plaintext, &keys.value_encryption, &iv, &mut ciphertext)
-            .expect("test encryption should succeed");
+        aes_256_cbc_encrypt_into(
+            plaintext,
+            keys.value_encryption.as_bytes(),
+            &iv,
+            &mut ciphertext,
+        )
+        .expect("test encryption should succeed");
 
         let mut value_with_iv = iv;
         value_with_iv.extend_from_slice(&ciphertext);
-        let value_mac = generate_content_mac(op, &value_with_iv, key_id, &keys.value_mac);
+        let value_mac = generate_content_mac(op, &value_with_iv, key_id, keys.value_mac.as_bytes());
         let mut value_blob = value_with_iv;
         value_blob.extend_from_slice(&value_mac);
 
@@ -642,7 +658,7 @@ mod tests {
             let mut proto = wa::SyncdRecord::default();
             proto.index = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdIndex::default();
-                proto.blob = Some(generate_index_mac(index_bytes, &keys.index));
+                proto.blob = Some(generate_index_mac(index_bytes, keys.index.as_bytes()));
                 proto
             });
             proto.value = waproto::protobuf::MessageField::some({
