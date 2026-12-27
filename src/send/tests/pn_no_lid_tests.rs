@@ -22,7 +22,24 @@ async fn pn_recipient_client(
     Arc<crate::transport::mock::CapturingMockTransport>,
     Jid,
 ) {
-    let (client, transport) = crate::test_utils::create_iq_test_client().await;
+    pn_recipient_client_with_cache(seed_session, crate::cache_config::CacheConfig::default()).await
+}
+
+async fn pn_recipient_client_with_cache(
+    seed_session: bool,
+    config: crate::cache_config::CacheConfig,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+) {
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
     crate::test_utils::authenticate_iq_test_client(&client);
     let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
     let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
@@ -411,6 +428,71 @@ fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {
                 .build()])
             .build()])
         .build()
+}
+
+#[tokio::test]
+async fn failed_phone_cache_read_keeps_a_server_confirmed_native_session() {
+    let store = Arc::new(crate::test_utils::MappingReadFault::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, transport, phone) = pn_recipient_client_with_cache(true, config).await;
+    store.fail_reads("lid_pn_by_pn", Some(&phone.user));
+    let send = spawn_send(&client, phone.clone(), "NATIVE_PHONE_CACHE_UNAVAILABLE");
+    let id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &id, &lid_answer(&id, &phone, None)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), send)
+        .await
+        .expect("an existing verified PN session needs no prekey lookup")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_phone_cache_read_keeps_own_companion_repair() {
+    let store = Arc::new(crate::test_utils::MappingReadFault::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, transport, peer) = pn_recipient_client_with_cache(false, config).await;
+    let own = Jid::pn(OWN_PN);
+    let companion = own.with_device(2);
+    crate::test_utils::seed_adv_primary(&client, &own).await;
+    store.fail_reads("lid_pn_by_pn", Some(&peer.user));
+    let repair = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        let own = own.clone();
+        async move {
+            let addressed = DmSentFanout {
+                devices: Arc::new(wacore::send::ResolvedDmDevices::new(
+                    vec![peer.clone()],
+                    &own,
+                    None,
+                )),
+                primary: None,
+            };
+            client
+                .resolve_missing_dm_devices(
+                    &peer,
+                    &own,
+                    None,
+                    "CACHE_UNAVAILABLE_REPAIR",
+                    &addressed,
+                    &[],
+                )
+                .await
+        }
+    });
+    let id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&own, Some(2))).await;
+    let targets = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the sender roster can still refresh");
+    assert_eq!(targets.uncovered, [companion]);
+    assert_eq!(transport.sent_count(), 1);
 }
 
 async fn request_id_of(

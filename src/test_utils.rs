@@ -1137,6 +1137,63 @@ pub(crate) async fn create_iq_test_client_with_runtime(
 }
 
 #[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MappingReadFault(std::sync::Mutex<Option<(&'static str, Option<String>)>>);
+
+#[cfg(test)]
+impl MappingReadFault {
+    pub(crate) fn fail_reads(&self, namespace: &'static str, key: Option<&str>) {
+        *self.0.lock().unwrap() = Some((namespace, key.map(str::to_owned)));
+    }
+
+    pub(crate) fn resume_reads(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl crate::cache_store::CacheStore for MappingReadFault {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(blocked, wanted)| {
+                *blocked == namespace && wanted.as_deref().is_none_or(|wanted| wanted == key)
+            })
+        {
+            return Err(std::io::Error::other("synthetic cache read failed").into());
+        }
+        Ok(None)
+    }
+
+    async fn set(
+        &self,
+        _namespace: &str,
+        _key: &str,
+        _value: &[u8],
+        _ttl: Option<std::time::Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+
+    async fn delete(&self, _namespace: &str, _key: &str) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+
+    async fn clear(&self, _namespace: &str) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn create_iq_test_client_with_runtime_and_config(
     backend: Arc<dyn Backend>,
     runtime: Arc<dyn wacore::runtime::Runtime>,

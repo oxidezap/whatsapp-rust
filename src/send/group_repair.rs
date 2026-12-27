@@ -36,6 +36,17 @@ impl GroupIdentitySnapshot {
                 .mapping_history_unchanged_for(self.aliases, [])
     }
 
+    pub(super) fn unchanged_signal_for<'a>(
+        &self,
+        client: &Client,
+        users: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        client
+            .signal_cache
+            .identity_continuity
+            .unchanged_for(self.signal, users)
+    }
+
     pub(super) async fn unchanged_for(&self, client: &Client, user: &str) -> bool {
         let cache = &client.lid_pn_cache;
         let pn = cache.get_phone_number(user).await;

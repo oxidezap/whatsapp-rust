@@ -180,58 +180,12 @@ mod tests {
     use crate::test_utils::create_test_client;
     use wacore::store::traits::LidPnMappingEntry;
 
-    #[derive(Default)]
-    struct MappingReadFault(std::sync::Mutex<Option<&'static str>>);
-
-    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-    impl crate::cache_store::CacheStore for MappingReadFault {
-        async fn get(
-            &self,
-            namespace: &str,
-            _key: &str,
-        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
-            if self
-                .0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|blocked| *blocked == namespace)
-            {
-                return Err(std::io::Error::other("synthetic cache read failed").into());
-            }
-            Ok(None)
-        }
-
-        async fn set(
-            &self,
-            _namespace: &str,
-            _key: &str,
-            _value: &[u8],
-            _ttl: Option<std::time::Duration>,
-        ) -> crate::cache_store::CacheResult<()> {
-            Ok(())
-        }
-
-        async fn delete(
-            &self,
-            _namespace: &str,
-            _key: &str,
-        ) -> crate::cache_store::CacheResult<()> {
-            Ok(())
-        }
-
-        async fn clear(&self, _namespace: &str) -> crate::cache_store::CacheResult<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn cache_read_failures_cannot_supply_pair_absence_or_ownership() {
         use crate::cache_config::{CacheConfig, CacheStores};
         use std::sync::Arc;
 
-        let store = Arc::new(MappingReadFault::default());
+        let store = Arc::new(crate::test_utils::MappingReadFault::default());
         let config = CacheConfig::default()
             .with_cache_stores(CacheStores::default().with_lid_pn_cache(store.clone()));
         let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
@@ -246,7 +200,7 @@ mod tests {
         let lid = "100000000000189";
         assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Absent);
         for namespace in ["lid_pn_by_pn", "lid_pn_by_lid"] {
-            *store.0.lock().unwrap() = Some(namespace);
+            store.fail_reads(namespace, None);
             assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Unknown);
         }
         client
@@ -256,7 +210,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Unknown);
-        *store.0.lock().unwrap() = None;
+        store.resume_reads();
         assert_eq!(client.pair_verdict(phone, lid).await, PairVerdict::Current);
     }
 

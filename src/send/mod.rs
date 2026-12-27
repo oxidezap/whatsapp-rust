@@ -4320,15 +4320,23 @@ impl Client {
             .persistence_manager
             .get_device_snapshot_and_account_revision();
         let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
-        let mut cold_outcome = if chat.server.is_pn_family()
-            && let Some(lid) = self.scoped_dm_forward_lid(chat, &scope).await.ok()?
-        {
-            match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
-                .await
-                .ok()?
-            {
-                Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => return None,
-                evidence => evidence,
+        let mut cold_outcome = if chat.server.is_pn_family() {
+            match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
+                Ok(Some(lid)) => match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
+                    .await
+                    .ok()?
+                {
+                    Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => return None,
+                    evidence => evidence,
+                },
+                Ok(None) => None,
+                Err(_) => {
+                    return self
+                        .resolve_own_dm_repair_devices(
+                            chat, own_jid, own_lid, addressed, unreached, &scope,
+                        )
+                        .await;
+                }
             }
         } else {
             None
@@ -4452,6 +4460,56 @@ impl Client {
             cold_outcome,
             original_peer,
             upgrade,
+        })
+    }
+
+    async fn resolve_own_dm_repair_devices(
+        &self,
+        chat: &Jid,
+        own: &Jid,
+        own_lid: Option<&Jid>,
+        addressed: &DmSentFanout,
+        unreached: &[Jid],
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Option<DmRepairTargets> {
+        use futures::FutureExt as _;
+
+        let refreshed = async {
+            self.refresh_user_devices(vec![own.to_non_ad()]).await?;
+            self.get_devices_from_registry_checked(own).await
+        }
+        .fuse();
+        futures::pin_mut!(refreshed);
+        let (devices, _) = futures::select_biased! {
+            _ = self.wait_cold_lid_scope_retired(scope).fuse() => return None,
+            result = refreshed.as_mut() => result.ok()?,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope).ok()?;
+        let recipient = addressed
+            .devices
+            .recipient_devices()
+            .first()
+            .map_or_else(|| chat.to_non_ad(), Jid::to_non_ad);
+        let mut devices = devices?;
+        if recipient.is_lid() {
+            let own_lid = own_lid?;
+            for device in &mut devices {
+                *device = own_lid.with_device_hosting(device.device, device.is_hosted());
+            }
+        }
+        let fresh = wacore::send::ResolvedDmDevices::new(devices, own, own_lid);
+        let uncovered = devices_missed_by_send(
+            addressed.devices.devices(),
+            unreached,
+            fresh.own_other_devices(),
+            None,
+        );
+        (!uncovered.is_empty()).then_some(DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome: None,
+            original_peer: None,
+            upgrade: None,
         })
     }
 
@@ -4584,9 +4642,6 @@ impl Client {
         if self.connection_generation.load(Ordering::Acquire) != scheduled.generation {
             return Ok(());
         }
-        if !scheduled.identity.has_history(self) {
-            return Ok(());
-        }
         let socket = self.get_noise_socket()?;
         let (device, revision) = self
             .persistence_manager
@@ -4599,21 +4654,25 @@ impl Client {
             original_peer,
             upgrade,
         } = targets;
+        let scope = self.cold_lid_scope_from_snapshot(&device, revision);
         let to = dm_stanza_to(&recipient, chat);
         let mut eligible = Vec::with_capacity(uncovered.len());
         for target in uncovered {
-            let proved_upgrade = upgrade.as_ref().is_some_and(|proof| {
-                (proof.authorizes(&target) || same_dm_peer(&target, &proof.phone))
-                    && proof.identity_is_current(self)
-            });
-            if proved_upgrade || scheduled.identity.unchanged_for(self, &target.user).await {
+            if self
+                .scheduled_dm_repair_target_is_current(
+                    &target,
+                    upgrade.as_ref(),
+                    &scheduled.identity,
+                    &scope,
+                )
+                .await
+            {
                 eligible.push(target);
             }
         }
         if eligible.is_empty() {
             return Ok(());
         }
-        let scope = self.cold_lid_scope_from_snapshot(&device, revision);
         let resolved = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
         let DmRepairAddressing {
             devices,
@@ -4695,15 +4754,15 @@ impl Client {
                 guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
             }
             for target in devices.devices().iter().chain(addressing.encryption()) {
-                let allowed = if let Some(proof) = upgrade
-                    .as_ref()
-                    .filter(|proof| proof.authorizes(target) || same_dm_peer(target, &proof.phone))
+                if !self
+                    .scheduled_dm_repair_target_is_current(
+                        target,
+                        upgrade.as_ref(),
+                        &scheduled.identity,
+                        &scope,
+                    )
+                    .await
                 {
-                    proof.can_encrypt(self)
-                } else {
-                    scheduled.identity.unchanged_for(self, &target.user).await
-                };
-                if !allowed {
                     return Ok(());
                 }
             }
@@ -4742,7 +4801,15 @@ impl Client {
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit();
         let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         for target in devices.devices().iter().chain(addressing.encryption()) {
-            if !scheduled.identity.unchanged_for(self, &target.user).await {
+            if !self
+                .scheduled_dm_repair_target_is_current(
+                    target,
+                    upgrade.as_ref(),
+                    &scheduled.identity,
+                    &scope,
+                )
+                .await
+            {
                 return Ok(());
             }
         }
@@ -4758,6 +4825,30 @@ impl Client {
         )
         .await?;
         Ok(())
+    }
+
+    async fn scheduled_dm_repair_target_is_current(
+        &self,
+        target: &Jid,
+        upgrade: Option<&DmRepairUpgrade>,
+        identity: &group_repair::GroupIdentitySnapshot,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> bool {
+        if self.ensure_cold_lid_scope_ref_current(scope).is_err() {
+            return false;
+        }
+        let own = scope.account_pn.into_iter().chain(scope.account_lid);
+        // The paired account snapshot identifies our companions even when the
+        // contact directory has no continuity proof for the recipient.
+        if own.clone().any(|own| same_dm_peer(target, own)) {
+            return identity.unchanged_signal_for(self, own.map(|own| own.user.as_str()));
+        }
+        if let Some(proof) =
+            upgrade.filter(|proof| proof.authorizes(target) || same_dm_peer(target, &proof.phone))
+        {
+            return proof.can_encrypt(self);
+        }
+        identity.unchanged_for(self, &target.user).await
     }
 
     async fn send_group_history_message(

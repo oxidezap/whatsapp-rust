@@ -67,7 +67,23 @@ impl Client {
             return Ok(None);
         }
 
-        let forward = self.scoped_dm_forward_lid(to, scope).await?;
+        let forward = match self.scoped_dm_forward_lid(to, scope).await? {
+            Ok(forward) => forward,
+            Err(_) => {
+                // An empty lookup can authorize existing PN sessions if the
+                // durable phone index and the actual fan-out agree.
+                if matches!(outcome, Some(ColdLidOutcome::AnsweredNoLid))
+                    && wire.server.is_pn_family()
+                    && wire.user == to.user
+                    && recipient_signals
+                        .all(|signal| signal.server.is_pn_family() && signal.user == to.user)
+                    && self.scoped_dm_durable_lid(to, scope).await?.is_none()
+                {
+                    return Ok(None);
+                }
+                return Err(conflict.into());
+            }
+        };
 
         let proved_lid = match outcome {
             Some(ColdLidOutcome::Resolved(lid) | ColdLidOutcome::RetiredAlias(lid)) => {
@@ -155,7 +171,8 @@ impl Client {
         &self,
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
-    ) -> Result<Option<wacore_binary::CompactString>, SendError> {
+    ) -> Result<crate::cache_store::CacheResult<Option<wacore_binary::CompactString>>, SendError>
+    {
         use futures::FutureExt as _;
 
         let read = self.lid_pn_cache.get_current_lid_checked(&to.user).fuse();
@@ -165,7 +182,25 @@ impl Client {
             forward = read.as_mut() => forward,
         };
         self.ensure_cold_lid_scope_ref_current(scope)?;
-        forward.map_err(|_| SendInternalError::DmRecipientIdentityConflict.into())
+        Ok(forward)
+    }
+
+    async fn scoped_dm_durable_lid(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<wacore_binary::CompactString>, SendError> {
+        use futures::FutureExt as _;
+
+        let backend = self.persistence_manager.backend();
+        let read = backend.get_pn_mapping(&to.user).fuse();
+        futures::pin_mut!(read);
+        let row = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+            row = read.as_mut() => row?,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        Ok(row.map(|row| row.lid.into()))
     }
 
     pub(super) async fn scoped_dm_wire_jid(
@@ -194,30 +229,18 @@ impl Client {
         use crate::client::PairVerdict;
 
         let (cached, durable) = match self.scoped_dm_forward_lid(to, scope).await? {
-            Some(lid) => (Some(lid), None),
-            None => {
-                use futures::FutureExt as _;
-
+            Ok(Some(lid)) => (Some(lid), None),
+            _ => {
                 // Cache eviction loses historical ownership. Read the phone index
                 // directly instead of testing the known other owner's LID.
-                let backend = self.persistence_manager.backend();
-                let read = backend.get_pn_mapping(&to.user).fuse();
-                futures::pin_mut!(read);
-                let durable = futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-                    result = read.as_mut() => result,
-                };
-                self.ensure_cold_lid_scope_ref_current(scope)?;
-                let cached = self.scoped_dm_forward_lid(to, scope).await?;
-                if cached.is_none() && durable.is_err() {
-                    return Err(SendInternalError::DmRecipientIdentityConflict.into());
-                }
-                (cached, durable.ok().flatten())
+                let durable = self.scoped_dm_durable_lid(to, scope).await?;
+                let cached = self.scoped_dm_forward_lid(to, scope).await?.ok().flatten();
+                (cached, durable)
             }
         };
         let candidate = match (&cached, durable) {
             (Some(lid), _) => lid.clone(),
-            (None, Some(row)) => row.lid.into(),
+            (None, Some(lid)) => lid,
             (None, None) => return Ok(NativePhonePrecedence::Stable),
         };
         match self
@@ -387,7 +410,7 @@ impl Client {
         epoch: u64,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<Option<DmRepairUpgrade>, SendError> {
-        let Some(lid) = self.scoped_dm_forward_lid(chat, scope).await? else {
+        let Ok(Some(lid)) = self.scoped_dm_forward_lid(chat, scope).await? else {
             return Ok(None);
         };
         let lid = Jid::lid(lid);
