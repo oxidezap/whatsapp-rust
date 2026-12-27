@@ -193,9 +193,9 @@ impl Client {
         if !props.is_seeded() {
             // Interest turned on after the seed fetch (or no fetch landed
             // yet): fetch now, full because the seed was invalidated, so
-            // the reads below see the server's PQ values instead of the
-            // registry defaults forever.
-            if let Err(error) = self.fetch_initial_props().await {
+            // the reads below see the server's PQ values. Keep the IQ
+            // future out of the seeded send path's frame.
+            if let Err(error) = Box::pin(self.fetch_initial_props()).await {
                 log::warn!("PQ gate props fetch failed, treating PQ as off: {error}");
             }
         }

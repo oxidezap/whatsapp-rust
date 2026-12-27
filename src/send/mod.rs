@@ -6984,17 +6984,14 @@ impl Client {
                     devices
                 };
                 if devices.signal_addressing().is_none() {
-                    let built = Box::pin(async {
-                        let encryption = self
-                            .resolve_dm_route_encryption_jids(
-                                &wire,
-                                devices.devices(),
-                                cold_lid_outcome.as_ref(),
-                            )
-                            .await;
-                        self.dm_signal_addressing(encryption).await
-                    })
-                    .await;
+                    let encryption = self
+                        .resolve_dm_route_encryption_jids(
+                            &wire,
+                            devices.devices(),
+                            cold_lid_outcome.as_ref(),
+                        )
+                        .await;
+                    let built = self.dm_signal_addressing(encryption).await;
                     devices
                         .signal_addressing_or_init(built)
                         .map_err(|_| SendInternalError::DmRecipientIdentityConflict)?;
@@ -7048,24 +7045,17 @@ impl Client {
                     && self.lid_pn_cache.get_current_lid(&to.user).await.is_none());
             drop(cold_lid_outcome);
             if check_pn_sessions {
-                Box::pin(async {
-                    for device in addressing.encryption() {
-                        if device.user == to.user
-                            && !device.is_lid()
-                            && !self
-                                .signal_cache
-                                .has_session(
-                                    &device.to_protocol_address(),
-                                    &*device_snapshot.backend,
-                                )
-                                .await?
-                        {
-                            return Err(SendError::RecipientNoLid(to.to_non_ad()));
-                        }
+                for device in addressing.encryption() {
+                    if device.user == to.user
+                        && !device.is_lid()
+                        && !self
+                            .signal_cache
+                            .has_session(&device.to_protocol_address(), &*device_snapshot.backend)
+                            .await?
+                    {
+                        return Err(SendError::RecipientNoLid(to.to_non_ad()));
                     }
-                    Ok(())
-                })
-                .await?;
+                }
             }
             // Only 1:1 fan-outs use PQ sessions; status stays classic.
             let pq_fanout = wacore::send::PqFanout::from_allowed(
