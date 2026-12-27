@@ -5,7 +5,7 @@ pub use wacore_appstate as appstate;
 pub use wacore_noise as noise;
 
 // Re-export derive macros
-pub use wacore_derive::{EmptyNode, ProtocolNode, WireEnum};
+pub use wacore_derive::{ProtocolNode, WireEnum};
 
 macro_rules! debug_as_display {
     ($($error:ty),+ $(,)?) => {

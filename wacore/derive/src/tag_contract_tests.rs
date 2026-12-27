@@ -1,6 +1,9 @@
 use super::*;
+use crate::wire_tagged::expand_wire_enum_tagged;
+use quote::quote;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use syn::Data;
 
 // Compile the emitted declaration across a real crate boundary. Strip only
 // the recursive wire derive and its helper attributes: serde/wire behavior

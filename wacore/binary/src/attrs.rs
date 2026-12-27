@@ -9,7 +9,7 @@ use crate::node::{Attrs, Node, NodeRef, NodeStr, NodeValue, ValueRef};
 /// as `"true"`/`"false"`; `str::parse::<bool>()` only accepts the latter and
 /// would silently reject `"1"`. Mirrors whatsmeow's `strconv.ParseBool` and WA
 /// Web's gating coercion. Returns `None` for any other value.
-fn coerce_protocol_bool(s: &str) -> Option<bool> {
+pub fn coerce_protocol_bool(s: &str) -> Option<bool> {
     match s {
         "1" | "true" | "True" | "t" | "T" | "TRUE" => Some(true),
         "0" | "false" | "False" | "f" | "F" | "FALSE" => Some(false),

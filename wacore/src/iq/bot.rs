@@ -88,12 +88,12 @@ impl crate::protocol::ProtocolNodeErrorFactory for BotParseError {
             crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
                 Self::UnexpectedTag { expected, actual }
             }
-            crate::protocol::ProtocolNodeError::AttributeOverflow { name } => {
+            crate::protocol::ProtocolNodeError::AttributeOverflow { name, .. } => {
                 Self::AttributeOverflow { name }
             }
             crate::protocol::ProtocolNodeError::Binary(e) => Self::Binary(e),
             crate::protocol::ProtocolNodeError::UnknownWireValue(e) => Self::UnknownWireValue(e),
-            other @ crate::protocol::ProtocolNodeError::InvalidInteger { .. } => Self::Node(other),
+            other => Self::Node(other),
         }
     }
 }

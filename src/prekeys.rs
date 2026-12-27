@@ -3599,9 +3599,9 @@ mod digest_record_tests {
         let loaded = vec![(1, record(1)), (2, record(2))];
         let hash = pq_digest_prekey_records(
             &crate::runtime_impl::TokioRuntime,
-            &[1; 32],
-            &[2; 32],
-            &[3; 64],
+            &IdentityKeyBytes::from_bytes([1; 32]),
+            &crate::SignedPreKeyPublicKey::from_bytes([2; 32]),
+            &crate::SignedPreKeySignature::from_bytes([3; 64]),
             &response,
             loaded.clone(),
             &backend,
