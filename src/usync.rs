@@ -2134,7 +2134,17 @@ impl Client {
         // Probed by reference so the normalized subjects stay available
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
-        let external_scope = (!self.device_memos_enabled)
+        let includes_paired_roster = {
+            let own = self.persistence_manager.get_device_snapshot();
+            own.pn
+                .as_ref()
+                .zip(own.lid.as_ref())
+                .is_some_and(|(pn, lid)| {
+                    jids.iter()
+                        .any(|jid| jid.is_same_chat_as(pn) || jid.is_same_chat_as(lid))
+                })
+        };
+        let external_scope = (!self.device_memos_enabled || includes_paired_roster)
             .then(|| self.cold_scope_for_miss(generation_at_entry))
             .transpose()?;
         let plan = self.plan_device_registry_probe(&jids, routing, None);
@@ -4652,13 +4662,26 @@ impl Client {
                         Some(&registry_guard),
                     )
                     .await;
-                match (group_sender, devices.is_empty()) {
-                    (Some(sender), true) => {
-                        // Omission can recover only a native roster belonging to
-                        // the paired account, including an unmigrated phone row.
-                        let (saved, observed) = self
-                            .get_saved_paired_roster(&sender.lid, &sender.phone, &registry_guard)
-                            .await;
+                match (identities.refresh_scope, group_sender, devices.is_empty()) {
+                    (Some(refresh), Some(sender), true) => {
+                        // The durable publication has settled. The omitted sender's
+                        // native roster is a read and can stop when this scope retires.
+                        let scope = ColdFetchScope {
+                            generation: refresh.generation,
+                            shutdown: refresh.shutdown.clone(),
+                        };
+                        let (saved, observed) = race_scope_shutdown(
+                            &scope,
+                            self.get_saved_paired_roster(
+                                &sender.lid,
+                                &sender.phone,
+                                &registry_guard,
+                            ),
+                        )
+                        .await?;
+                        if !refresh.is_live(self) {
+                            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                        }
                         certain &= observed;
                         match saved {
                             Some(saved) => roster.extend(saved),
@@ -4668,8 +4691,8 @@ impl Client {
                             }
                         }
                     }
-                    (Some(_), false) => roster.extend(devices),
-                    (None, _) => {}
+                    (_, Some(_), false) => roster.extend(devices),
+                    _ => {}
                 }
                 // For cache-preferred calls, retry only accounts whose
                 // response we dropped and whose cache cannot answer.

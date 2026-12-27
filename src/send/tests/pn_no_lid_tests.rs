@@ -496,6 +496,46 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
 }
 
 #[tokio::test]
+async fn cold_status_sender_roster_queries_the_paired_phone() {
+    let (client, transport) = crate::test_utils::create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn(OWN_PN);
+    let lid = Jid::lid(OWN_LID);
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    crate::test_utils::seed_adv_primary(&client, &phone).await;
+    let result = tokio::spawn({
+        let client = client.clone();
+        let phone = phone.clone();
+        let lid = lid.clone();
+        async move { client.resolve_status_sender_devices(&lid, &phone).await }
+    });
+    let iq = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let usync = iq.get().get_optional_child("usync").unwrap();
+    let list = usync.get_optional_child("list").unwrap();
+    let requested: Vec<_> = list
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&phone, Some(2))).await;
+    let devices = tokio::time::timeout(std::time::Duration::from_secs(5), result)
+        .await
+        .expect("the PN query resolves the sender's status roster")
+        .unwrap()
+        .unwrap();
+    assert!(devices.contains(&lid.with_device(2)));
+    assert!(devices.iter().all(|device| device.is_same_chat_as(&lid)));
+}
+
+#[tokio::test]
 async fn lid_retry_phone_hint_stops_when_its_durable_read_outlives_the_connection() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;

@@ -463,7 +463,10 @@ impl Client {
         jid: &Jid,
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         if let Some(lookup) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
-            let (record, read) = self.load_visible_paired_roster(&lookup, None).await;
+            let scope = ColdFetchScope::capture(self);
+            let (record, read) =
+                race_scope_shutdown(&scope, self.load_visible_paired_roster(&lookup, None)).await?;
+            scope.ensure_current(self)?;
             let devices = record
                 .filter(|record| !record.devices.is_empty())
                 .map(|record| Self::reconstruct_device_jids(jid, &record));

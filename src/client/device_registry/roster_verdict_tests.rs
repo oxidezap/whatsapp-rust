@@ -426,3 +426,68 @@ async fn native_fallback_stops_while_the_registry_read_is_parked() {
         .expect("the cancelled native read releases the registry guard"),
     );
 }
+
+#[tokio::test]
+async fn paired_registry_reads_release_the_guard_on_disconnect() {
+    use crate::store::commands::DeviceCommand;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    for batch in [false, true] {
+        let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (_release, gate) = async_channel::unbounded();
+        let (entered, parked) = async_channel::unbounded();
+        backend.gate_method = "get_devices_batch";
+        backend.gate_enabled = Some(enabled.clone());
+        backend.gate = Some(gate);
+        backend.entered = Some(entered);
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let phone = Jid::pn("15550103194");
+        let lid = Jid::lid("100000000000194");
+        for command in [
+            DeviceCommand::SetId(Some(phone.clone())),
+            DeviceCommand::SetLid(Some(lid.clone())),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        setup_device_record(&client, &lid.user, &[0, 7]).await;
+        assert!(client.device_memos_enabled);
+
+        enabled.store(true, Ordering::Release);
+        let lookup = tokio::spawn({
+            let client = client.clone();
+            async move {
+                if batch {
+                    client.get_user_devices_owned(vec![lid]).await.map(|_| ())
+                } else {
+                    client
+                        .get_devices_from_registry_checked(&lid)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .expect("paired roster read reaches the backend")
+            .unwrap();
+        client.notify_connection_shutdown();
+        let error = tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .expect("disconnect stops the paired read")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("not connected"));
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                client.device_topology.lock_registry(),
+            )
+            .await
+            .expect("the cancelled read releases the registry guard"),
+        );
+    }
+}

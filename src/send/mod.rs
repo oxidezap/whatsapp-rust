@@ -3001,22 +3001,31 @@ impl Client {
         if let Some(devices) = self.get_native_devices_from_registry(lid).await {
             return Ok(devices);
         }
-        match self.get_native_devices_from_registry(phone).await {
-            Some(devices) => match self.pair_verdict(&phone.user, &lid.user).await {
-                crate::client::PairVerdict::Current | crate::client::PairVerdict::Absent => {
-                    Ok(devices
-                        .into_iter()
-                        .filter(|device| !device.is_hosted())
-                        .map(|device| lid.with_device(device.device))
-                        .collect())
-                }
+        let require_sender_pair = async || -> Result<(), crate::usync::DeviceSyncError> {
+            match self.pair_verdict(&phone.user, &lid.user).await {
+                crate::client::PairVerdict::Current | crate::client::PairVerdict::Absent => Ok(()),
                 _ => Err(
                     crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
                         .into(),
                 ),
-            },
-            None => self.get_user_devices_owned(vec![lid.to_non_ad()]).await,
-        }
+            }
+        };
+        let devices = match self.get_native_devices_from_registry(phone).await {
+            Some(devices) => devices,
+            None => {
+                require_sender_pair().await?;
+                self.get_user_devices_owned(vec![phone.to_non_ad()]).await?
+            }
+        };
+        require_sender_pair().await?;
+        Ok(devices
+            .into_iter()
+            .filter(|device| {
+                !device.is_hosted()
+                    && (device.is_same_chat_as(phone) || device.is_same_chat_as(lid))
+            })
+            .map(|device| lid.with_device(device.device))
+            .collect())
     }
 
     /// SKDM target resolution for the status path, whose `GroupRoutingInfo` is built
