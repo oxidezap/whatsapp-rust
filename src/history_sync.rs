@@ -1,12 +1,11 @@
 mod parse_job;
+mod tctoken;
 use parse_job::HistoryParseJob;
 
 use crate::types::events::{CallLogHistory, Event, LazyHistorySync};
 use bytes::Bytes;
 use std::sync::Arc;
-use wacore::history_sync::{
-    HistoryMsgSecretRecordRef, HistoryMsgSecretRecordVisitor, TcTokenCandidate,
-};
+use wacore::history_sync::{HistoryMsgSecretRecordRef, HistoryMsgSecretRecordVisitor};
 use wacore::messages::DetachedHistorySyncNotification;
 use wacore::msg_secret::{MsgSecretPolicy, MsgSecretRetention, RetentionClass};
 use wacore::store::traits::MsgSecretEntry;
@@ -1351,41 +1350,6 @@ impl Client {
         self.send_node(node).await?;
         Ok(())
     }
-
-    /// Store a tctoken candidate extracted during history sync streaming.
-    /// An unparseable candidate id is ignored without failing the copy. Only
-    /// a failed persistence attempt reports false.
-    async fn store_tc_token_candidate(&self, candidate: TcTokenCandidate) -> bool {
-        let jid: Jid = match candidate.id.parse() {
-            Ok(j) => j,
-            Err(_) => return true,
-        };
-
-        // A u64 past i64::MAX must not wrap into a negative stored timestamp.
-        let Ok(token_timestamp) = i64::try_from(candidate.tc_token_timestamp) else {
-            return true;
-        };
-
-        if let Err(e) = self
-            .persist_tc_token_owned(
-                jid.clone(),
-                Some((
-                    wacore::types::byte_roles::TcToken::from_vec(candidate.tc_token.into_vec()),
-                    token_timestamp,
-                )),
-                candidate
-                    .tc_token_sender_timestamp
-                    .and_then(|timestamp| i64::try_from(timestamp).ok()),
-                false,
-            )
-            .await
-        {
-            log::warn!(target: "Client/TcToken", "Failed to store history sync tctoken for {}: {e}", jid.observe());
-            return false;
-        }
-        log::debug!(target: "Client/TcToken", "Stored tctoken from history sync for {} (t={})", jid.observe(), candidate.tc_token_timestamp);
-        true
-    }
 }
 
 /// At most two aliases are persisted for one secret: the account's PN/LID
@@ -1464,6 +1428,7 @@ mod tests {
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use wacore::history_sync::TcTokenCandidate;
     use waproto::protobuf::Message as ProtoMessage;
     use waproto::whatsapp as wa;
     use waproto::whatsapp::message::HistorySyncNotification;
