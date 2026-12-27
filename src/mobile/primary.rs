@@ -4389,10 +4389,7 @@ mod tests {
             *source,
             PrimaryManagementError::ApprovalChallengeDeclined
         ));
-        assert_eq!(
-            resume.invitation().adv_secret_key(),
-            &crate::AdvSecretKey::from_bytes(secret)
-        );
+        assert_eq!(resume.invitation().adv_secret_key(), &secret);
         assert!(
             wire.client
                 .mobile_primary()

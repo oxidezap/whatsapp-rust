@@ -24,7 +24,7 @@ async fn mobile_primary_uses_its_bound_identity_as_its_own_account_anchor() {
         .signal_cache
         .put_identity(
             &snapshot.pn.as_ref().unwrap().to_protocol_address(),
-            &changed,
+            changed.as_bytes(),
         )
         .await;
     assert!(matches!(

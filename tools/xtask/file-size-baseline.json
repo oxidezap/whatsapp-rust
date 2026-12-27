@@ -78,7 +78,7 @@
     "src/message/receive.rs": 4960,
     "src/message/tests.rs": 28858,
     "src/message/tests/pdo_alias_tests.rs": 1178,
-    "src/mobile/primary.rs": 6309,
+    "src/mobile/primary.rs": 6306,
     "src/mobile/primary/code.rs": 809,
     "src/mobile/registration.rs": 1248,
     "src/mobile/registration_tests.rs": 1410,
