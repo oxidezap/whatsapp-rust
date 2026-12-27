@@ -1138,7 +1138,7 @@ pub(crate) async fn create_iq_test_client_with_runtime(
 
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct MappingReadFault(std::sync::Mutex<Option<(&'static str, Option<String>)>>);
+pub(crate) struct MappingReadFault(Mutex<Option<(&'static str, Option<String>)>>);
 
 #[cfg(test)]
 impl MappingReadFault {
