@@ -211,7 +211,7 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
     retire_peer_alias(&client, &peer).await;
     let own = Jid::pn(OWN_PN);
     let own_companion = own.with_device(2);
-    crate::test_utils::seed_adv_primary(&client, &own).await;
+    seed_paired_roster_signer(&client).await;
     let own_list = dm_device_list_answer(&own, Some(2));
     let repair = tokio::spawn({
         let client = client.clone();
@@ -243,18 +243,8 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
     let (refresh, requested) = dm_roster_query_at(&transport, 1).await;
     assert_eq!(requested, Jid::pn(OWN_PN));
     crate::test_utils::answer_iq(&client, &refresh, &own_list).await;
-    let mut peer_refresh = None;
-    for index in 2..=crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS + 1 {
-        let (refresh, requested) = dm_roster_query_at(&transport, index).await;
-        if requested == peer {
-            peer_refresh = Some(refresh);
-            break;
-        }
-        assert_eq!(requested, Jid::pn(OWN_PN));
-        assert!(index <= crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS);
-        crate::test_utils::answer_iq(&client, &refresh, &own_list).await;
-    }
-    let peer_refresh = peer_refresh.expect("own roster refresh precedes the peer query");
+    let (peer_refresh, requested) = dm_roster_query_at(&transport, 2).await;
+    assert_eq!(requested, peer);
     let empty = NodeBuilder::new("iq")
         .attr("type", "result")
         .children([NodeBuilder::new("usync")
@@ -421,6 +411,20 @@ async fn native_phone_refresh_rejects_an_unsigned_roster_without_using_saved_dev
     assert!(refresh.await.unwrap().unwrap().is_empty());
 }
 
+async fn seed_paired_roster_signer(client: &Client) {
+    let mut account = peer_test_account_proto();
+    account.account_signature_key = Some(
+        crate::test_utils::adv_test_account()
+            .public_key
+            .public_key_bytes()
+            .to_vec(),
+    );
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(account)))
+        .await;
+}
+
 fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {
     let mut devices = vec![NodeBuilder::new("device").attr("id", "0").build()];
     let mut children = Vec::new();
@@ -487,9 +491,9 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
     let (client, transport, peer) = pn_recipient_client_with_cache(false, config).await;
     let own = Jid::pn(OWN_PN);
     let companion = own.with_device(2);
-    crate::test_utils::seed_adv_primary(&client, &own).await;
+    seed_paired_roster_signer(&client).await;
     store.fail_reads("lid_pn_by_pn", Some(&peer.user));
-    let mut repair = tokio::spawn({
+    let repair = tokio::spawn({
         let client = client.clone();
         let peer = peer.clone();
         let own = own.clone();
@@ -518,25 +522,13 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
     assert_eq!(requested, own);
     let own_roster = dm_device_list_answer(&own, Some(2));
     crate::test_utils::answer_iq(&client, &id, &own_roster).await;
-    let targets = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        for index in 1..crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS {
-            let (id, requested) = tokio::select! {
-                biased;
-                result = &mut repair => return result,
-                query = dm_roster_query_at(&transport, index) => query,
-            };
-            assert_eq!(requested, own);
-            crate::test_utils::answer_iq(&client, &id, &own_roster).await;
-        }
-        repair.await
-    })
-    .await
-    .unwrap()
-    .unwrap()
-    .expect("the sender roster can still refresh");
+    let targets = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the sender roster can still refresh");
     assert_eq!(targets.uncovered, [companion]);
-    let count = transport.sent_count();
-    assert!((1..=crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS).contains(&count));
+    assert_eq!(transport.sent_count(), 1);
 }
 
 #[tokio::test]
