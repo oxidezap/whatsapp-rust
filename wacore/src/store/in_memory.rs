@@ -547,7 +547,6 @@ struct InMemoryState {
 
     // --- AppSync ---
     sync_keys: HashMap<AppStateKeyId, AppStateSyncKey>,
-    // The latest-key hint only needs an owned slice, with no spare capacity.
     latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
@@ -1887,13 +1886,8 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn get_latest_sync_key_id(&self) -> Result<Option<AppStateKeyId>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .latest_sync_key_id
-            .as_deref()
-            .map(|id| AppStateKeyId::from_vec(id.to_vec())))
+        let state = self.state.lock().await;
+        Ok(state.latest_sync_key_id.as_deref().map(AppStateKeyId::from))
     }
 
     async fn commit_patch_with_labels(

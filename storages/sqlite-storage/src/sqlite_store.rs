@@ -11927,34 +11927,32 @@ mod tests {
         let sibling = database.import_mobile_device(&device).await.unwrap();
         assert_ne!(allocated.device_id(), sibling.device_id());
         assert!(sibling.device_id() > allocated.device_id());
-        let imported_key = IdentityKeyBytes::from_bytes([7; 32]);
-        let orphan_key = IdentityKeyBytes::from_bytes([8; 32]);
         allocated
-            .put_identity("import-marker", imported_key)
+            .put_identity("import-marker", [7; 32].into())
             .await
             .unwrap();
         assert_eq!(allocated.load().await.unwrap().unwrap().pn, device.pn);
         assert_eq!(sibling.load().await.unwrap().unwrap().pn, device.pn);
         assert_eq!(
             allocated.load_identity("import-marker").await.unwrap(),
-            Some(imported_key)
+            Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
         let future_id = sibling.device_id() + 1;
         let orphan = database.store(future_id);
         orphan
-            .put_identity("preexisting-orphan", orphan_key)
+            .put_identity("preexisting-orphan", [8; 32].into())
             .await
             .unwrap();
         assert!(database.import_mobile_device(&device).await.is_err());
         assert!(!database.device_exists(future_id).await.unwrap());
         assert_eq!(
             orphan.load_identity("preexisting-orphan").await.unwrap(),
-            Some(orphan_key)
+            Some(IdentityKeyBytes::from_bytes([8; 32]))
         );
         assert_eq!(database.list_devices().await.unwrap().len(), before + 2);
         assert_eq!(
             allocated.load_identity("import-marker").await.unwrap(),
-            Some(imported_key)
+            Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
     }
 
