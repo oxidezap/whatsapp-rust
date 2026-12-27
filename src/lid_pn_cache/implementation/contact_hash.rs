@@ -21,23 +21,40 @@ pub(super) fn contact_hash_key(user: &str) -> u32 {
 #[derive(Clone)]
 struct ContactHashBinding {
     lid: Arc<str>,
-    phone: Option<Arc<PhoneWitness>>,
+    alias: ContactAlias,
+}
+
+#[derive(Clone)]
+enum ContactAlias {
+    Lid(Option<Arc<PhoneWitness>>),
+    Phone(Arc<PhoneWitness>),
 }
 
 impl ContactHashBinding {
+    fn phone_witness(&self) -> Option<&Arc<PhoneWitness>> {
+        match &self.alias {
+            ContactAlias::Lid(_) => None,
+            ContactAlias::Phone(witness) => Some(witness),
+        }
+    }
+
     fn phone(&self) -> Option<&str> {
-        self.phone.as_ref().map(|witness| witness.phone.as_ref())
+        self.phone_witness().map(|witness| witness.phone.as_ref())
     }
 
     fn same_alias(&self, other: &Self) -> bool {
-        self.phone() == other.phone() && (self.phone.is_some() || self.lid == other.lid)
+        self.phone() == other.phone() && (self.phone_witness().is_some() || self.lid == other.lid)
     }
 
     fn same_observation(&self, other: &Self) -> bool {
         self.lid == other.lid
-            && match (&self.phone, &other.phone) {
-                (Some(this), Some(other)) => Arc::ptr_eq(this, other),
-                (None, None) => true,
+            && match (&self.alias, &other.alias) {
+                (ContactAlias::Phone(this), ContactAlias::Phone(other))
+                | (ContactAlias::Lid(Some(this)), ContactAlias::Lid(Some(other))) => {
+                    Arc::ptr_eq(this, other)
+                }
+                (ContactAlias::Lid(Some(this)), ContactAlias::Lid(None)) => this.is_current(),
+                (ContactAlias::Lid(None), ContactAlias::Lid(None)) => true,
                 _ => false,
             }
     }
@@ -126,8 +143,7 @@ impl ContactHashEntry {
             .chain(self.others.iter().flat_map(|others| others.iter()))
             .filter(|binding| {
                 binding
-                    .phone
-                    .as_ref()
+                    .phone_witness()
                     .is_none_or(|witness| witness.is_current())
             });
         let Some(first) = live.next() else {
@@ -138,7 +154,7 @@ impl ContactHashEntry {
             if binding.lid != first.lid {
                 return Err(());
             }
-            if binding.phone.is_some() {
+            if binding.phone_witness().is_some() {
                 candidate = binding;
             }
         }
@@ -152,12 +168,12 @@ impl ContactHashEntry {
             }
             Ok(Some(binding)) => PictureHashMatch::Candidate(PictureHashCandidate {
                 lid: Arc::clone(&binding.lid),
-                phone: binding.phone.clone(),
+                phone: binding.phone_witness().cloned(),
                 has_lid: self
                     .first
                     .iter()
                     .chain(self.others.iter().flat_map(|others| others.iter()))
-                    .any(|entry| entry.phone.is_none()),
+                    .any(|entry| entry.phone_witness().is_none()),
             }),
             Ok(None) => PictureHashMatch::Missing,
             Err(()) => PictureHashMatch::Ambiguous,
@@ -190,6 +206,12 @@ pub(crate) enum PictureHashMatch {
     Candidate(PictureHashCandidate),
     Verified(Arc<str>),
     Ambiguous,
+}
+
+pub(crate) enum PicturePhoneOwner {
+    Durable,
+    Cached(Arc<str>),
+    Unsettled,
 }
 
 pub(crate) struct PictureHashCandidate {
@@ -234,6 +256,40 @@ impl CachedMapping {
 }
 
 impl LidPnCache {
+    pub(crate) async fn picture_phone_owner(
+        &self,
+        durable: &LidPnMappingEntry,
+    ) -> CacheResult<PicturePhoneOwner> {
+        let phone = durable.phone_number.as_str();
+        let cached = self.pn_to_entry.get_checked(phone).await?;
+        let Some(replacement) = cached.filter(|entry| {
+            entry.lid.as_ref() != durable.lid.as_str()
+                && entry
+                    .picture_correction_time()
+                    .is_some_and(|at| at >= durable.updated_at)
+        }) else {
+            return Ok(PicturePhoneOwner::Durable);
+        };
+        let reverse = self
+            .lid_to_entry
+            .get_checked(replacement.lid.as_ref())
+            .await?;
+        let reciprocal = reverse.as_ref().map_or_else(
+            || {
+                !self.has_custom_store()
+                    && self
+                        .contact_phone_witnesses
+                        .confirms(&replacement.lid, phone)
+            },
+            |entry| entry.phone_number.as_ref() == phone,
+        );
+        Ok(if reciprocal {
+            PicturePhoneOwner::Cached(Arc::clone(&replacement.lid))
+        } else {
+            PicturePhoneOwner::Unsettled
+        })
+    }
+
     pub(crate) async fn picture_phone_retired(
         &self,
         durable: &LidPnMappingEntry,
@@ -358,13 +414,13 @@ impl LidPnCache {
         phone: Option<(&Arc<str>, Option<i64>)>,
     ) {
         let mut entry = self.contact_hash_entry(key).await;
-        let witness = match phone {
+        let alias = match phone {
             Some((phone, correction_at)) => {
                 match self
                     .contact_phone_witnesses
                     .observe(lid, phone, correction_at)
                 {
-                    Some(witness) => Some(witness),
+                    Some(witness) => ContactAlias::Phone(witness),
                     None => {
                         entry.remove_picture_phone(phone);
                         entry.device_lid = Some(Arc::clone(lid));
@@ -373,11 +429,25 @@ impl LidPnCache {
                     }
                 }
             }
-            None => None,
+            None => ContactAlias::Lid(None),
         };
         entry.add(ContactHashBinding {
             lid: Arc::clone(lid),
-            phone: witness,
+            alias,
+        });
+        self.contact_hash_to_lid.insert(key, entry).await;
+    }
+
+    pub(super) async fn remember_lid_hash(&self, mapping: &CachedMapping) {
+        let key = mapping.lid_hash_key();
+        let mut entry = self.contact_hash_entry(key).await;
+        let witness = mapping.picture_correction_time().and_then(|at| {
+            self.contact_phone_witnesses
+                .observe(&mapping.lid, &mapping.phone_number, Some(at))
+        });
+        entry.add(ContactHashBinding {
+            lid: Arc::clone(&mapping.lid),
+            alias: ContactAlias::Lid(witness),
         });
         self.contact_hash_to_lid.insert(key, entry).await;
     }
@@ -462,6 +532,40 @@ impl LidPnCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reverse_only_correction_retires_old_phone_without_claiming_the_new_phone() {
+        use crate::lid_pn_cache::LidPnEntry;
+
+        let cache = LidPnCache::new();
+        let lid = "111111111111111";
+        let owner = "111111111111112";
+        let old = "12025550111";
+        let new = "12025550112";
+        for (lid, phone, at) in [(lid, old, 1), (owner, new, 3), (lid, new, 2)] {
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        cache.evict_reverse_for_tests(lid).await;
+        let durable = LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: old.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        };
+        assert!(cache.picture_phone_retired(&durable).await.unwrap());
+        assert!(matches!(
+            cache.picture_hash_match(wacore::crypto::contact_notification_hash(new)).await,
+            PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == owner
+        ));
+    }
 
     #[tokio::test]
     async fn picture_hash_recovers_when_many_competing_aliases_retire() {

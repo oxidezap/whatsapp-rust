@@ -1,5 +1,5 @@
 use crate::client::{Client, NotificationScope};
-use crate::lid_pn_cache::PictureHashMatch;
+use crate::lid_pn_cache::{PictureHashMatch, PicturePhoneOwner};
 use std::time::Duration;
 use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash};
 use wacore::store::error::Result as StoreResult;
@@ -103,6 +103,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             && cache.durable_mapping_generation() == durable_generation
         {
             let target = match result? {
+                DurableHashMatch::Unsettled => continue,
                 DurableHashMatch::Ambiguous => None,
                 DurableHashMatch::Missing => {
                     candidate.map(|binding| Jid::lid(binding.lid.as_ref()))
@@ -134,6 +135,7 @@ enum DurableHashMatch {
     Missing,
     Unique { lid: String, phone: Option<String> },
     Ambiguous,
+    Unsettled,
 }
 
 fn picture_alias_cache_error(
@@ -190,13 +192,23 @@ async fn read_durable_picture_target(
     // reverse owner rather than the unspecified order of the warm-up rows.
     let phone_lid = if let Some(phone) = &phone
         && let Some(mapping) = backend.get_pn_mapping(phone).await?
-        && !client
-            .lid_pn_cache
-            .picture_phone_retired(&mapping)
+    {
+        let cache = &client.lid_pn_cache;
+        match cache
+            .picture_phone_owner(&mapping)
             .await
             .map_err(picture_alias_cache_error)?
-    {
-        Some(mapping.lid)
+        {
+            PicturePhoneOwner::Cached(lid) => Some(lid.to_string()),
+            PicturePhoneOwner::Unsettled => return Ok(DurableHashMatch::Unsettled),
+            PicturePhoneOwner::Durable => {
+                let retired = cache
+                    .picture_phone_retired(&mapping)
+                    .await
+                    .map_err(picture_alias_cache_error)?;
+                (!retired).then_some(mapping.lid)
+            }
+        }
     } else {
         None
     };
@@ -330,6 +342,51 @@ mod tests {
             );
             client.lid_pn_cache.evict_reverse_for_tests(lid).await;
         }
+    }
+
+    #[tokio::test]
+    async fn picture_hash_prefers_a_newer_reciprocal_phone_owner() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use std::sync::atomic::Ordering;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let old_lid = "111111111111111";
+        let new_lid = "111111111111112";
+        let phone = "12025550111";
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: old_lid.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        for (lid, at) in [(old_lid, 1), (new_lid, 2)] {
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        let shutdown = client.connection_shutdown_signal();
+        let scope = NotificationScope::new(
+            client.connection_generation.load(Ordering::Acquire),
+            &shutdown,
+        );
+        assert_eq!(
+            resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
+            Ok(Some(Jid::lid(new_lid)))
+        );
     }
 
     #[tokio::test]

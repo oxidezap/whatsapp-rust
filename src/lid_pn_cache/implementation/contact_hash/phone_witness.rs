@@ -41,16 +41,31 @@ impl Drop for PhoneWitness {
 }
 
 impl PhoneWitnesses {
+    fn current(&self, lid: &str, updated_at: Option<i64>) -> Option<Arc<PhoneWitness>> {
+        self.0
+            .get()
+            .and_then(|index| {
+                index
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(lid)
+                    .filter(|entry| {
+                        updated_at
+                            .is_none_or(|bound| entry.correction_at.is_some_and(|at| at >= bound))
+                    })
+                    .and_then(|entry| entry.witness.upgrade())
+            })
+            .filter(|entry| entry.is_current())
+    }
+
     pub(super) fn supersedes(&self, lid: &str, phone: &str, updated_at: i64) -> bool {
-        let current = self.0.get().and_then(|index| {
-            index
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(lid)
-                .filter(|entry| entry.correction_at.is_some_and(|at| at >= updated_at))
-                .and_then(|entry| entry.witness.upgrade())
-        });
-        current.is_some_and(|entry| entry.is_current() && entry.phone.as_ref() != phone)
+        self.current(lid, Some(updated_at))
+            .is_some_and(|entry| entry.phone.as_ref() != phone)
+    }
+
+    pub(super) fn confirms(&self, lid: &str, phone: &str) -> bool {
+        self.current(lid, None)
+            .is_some_and(|entry| entry.phone.as_ref() == phone)
     }
 
     pub(super) fn observe(

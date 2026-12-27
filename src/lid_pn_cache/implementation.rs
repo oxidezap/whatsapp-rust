@@ -21,7 +21,7 @@ mod contact_hash;
 use contact_hash::{
     ContactHashEntry, DurableMappingFence, PhoneWitnesses, contact_hash_key, pack_contact_hash,
 };
-pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch};
+pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch, PicturePhoneOwner};
 
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
@@ -1038,8 +1038,7 @@ impl LidPnCache {
                 self.lid_to_entry
                     .insert(shared.lid.clone(), Arc::clone(&shared))
                     .await;
-                self.remember_contact_hash(shared.lid_hash_key(), &shared.lid, None)
-                    .await;
+                self.remember_lid_hash(&shared).await;
             }
             if should_update_pn {
                 self.remember_phone_hash(&shared, protected_lid).await;
