@@ -539,6 +539,8 @@ pub(crate) struct DeviceListPublication {
     pub(crate) certain: bool,
 }
 
+type SavedSenderRoster = (Option<Vec<Jid>>, bool);
+
 /// One consistent connection scope for a whole cold operation: the
 /// generation and the shutdown signal of the same connection. Captured
 /// once at entry and rechecked against the live client after every wait
@@ -2977,7 +2979,7 @@ impl Client {
         &'a self,
         scope: &'a DeviceRefreshScope,
         publication: Option<&'a crate::client::device_topology::DeviceRegistryMutationGuard<'_>>,
-    ) -> wacore::runtime::BoxFuture<'a, Result<(Option<Vec<Jid>>, bool), DeviceSyncError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<SavedSenderRoster, DeviceSyncError>> {
         Box::pin(async move {
             use futures::FutureExt as _;
 
