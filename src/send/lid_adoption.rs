@@ -2,6 +2,12 @@
 
 use super::*;
 
+enum NativePhonePrecedence {
+    Stable,
+    Current(wacore_binary::CompactString),
+    Adopt(String),
+}
+
 impl Client {
     #[inline(never)]
     pub(super) async fn scoped_pair_verdict(
@@ -33,7 +39,6 @@ impl Client {
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<Option<Jid>, SendError> {
         use crate::client::PairVerdict;
-        use futures::FutureExt as _;
 
         let conflict = SendInternalError::DmRecipientIdentityConflict;
         let mut recipient_signals =
@@ -50,25 +55,22 @@ impl Client {
                         && device.server.is_lid_family() == wire.server.is_lid_family();
                     (belongs_to_chat || !self_device).then_some(signal)
                 });
-        if matches!(outcome, Some(ColdLidOutcome::NativePhone)) {
-            self.ensure_cold_lid_scope_ref_current(scope)?;
+        if let Some(ColdLidOutcome::NativePhone(retired_lid)) = outcome {
             if !wire.server.is_pn_family()
                 || wire.user != to.user
                 || recipient_signals
                     .any(|signal| !signal.server.is_pn_family() || signal.user != to.user)
+                || !matches!(
+                    self.native_phone_precedence(to, retired_lid, scope).await?,
+                    NativePhonePrecedence::Stable
+                )
             {
                 return Err(conflict.into());
             }
             return Ok(None);
         }
 
-        let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
-        futures::pin_mut!(read);
-        let forward = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            forward = read.as_mut() => forward,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
+        let forward = self.scoped_dm_forward_lid(to, scope).await?;
 
         let proved_lid = match outcome {
             Some(ColdLidOutcome::Resolved(lid) | ColdLidOutcome::RetiredAlias(lid)) => {
@@ -141,19 +143,127 @@ impl Client {
             PairVerdict::Conflict | PairVerdict::Absent | PairVerdict::Unknown => {}
         }
         let outcome = Box::pin(self.cold_query_lid_for_pn(to, scope)).await?;
-        Ok(Some(match (verdict, outcome) {
-            (PairVerdict::RetiredPhone { .. }, ColdLidOutcome::AnsweredNoLid) => {
-                ColdLidOutcome::NativePhone
-            }
-            (_, outcome) => outcome,
-        }))
+        if matches!(verdict, PairVerdict::RetiredPhone { .. })
+            && outcome == ColdLidOutcome::AnsweredNoLid
+        {
+            let replacement = self.recheck_native_phone_route(to, lid, scope).await?;
+            return Ok(Some(
+                replacement.unwrap_or_else(|| ColdLidOutcome::NativePhone(lid.into())),
+            ));
+        }
+        Ok(Some(outcome))
     }
 
-    pub(super) async fn resolve_native_phone_dm_encryption_jids(
+    pub(super) async fn scoped_dm_forward_lid(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<wacore_binary::CompactString>, SendError> {
+        use futures::FutureExt as _;
+
+        let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
+        futures::pin_mut!(read);
+        let forward = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+            forward = read.as_mut() => forward,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        Ok(forward)
+    }
+
+    pub(super) async fn scoped_dm_wire_jid(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Jid, SendError> {
+        use futures::FutureExt as _;
+
+        let read = self.resolve_dm_wire_jid(to).fuse();
+        futures::pin_mut!(read);
+        let wire = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+            wire = read.as_mut() => wire,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        Ok(wire)
+    }
+
+    async fn native_phone_precedence(
+        &self,
+        to: &Jid,
+        retired_lid: &str,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<NativePhonePrecedence, SendError> {
+        use crate::client::PairVerdict;
+
+        let cached = self.scoped_dm_forward_lid(to, scope).await?;
+        let candidate = cached.as_deref().unwrap_or(retired_lid);
+        match self.scoped_pair_verdict(&to.user, candidate, scope).await? {
+            PairVerdict::Current => Ok(match cached {
+                Some(lid) => NativePhonePrecedence::Current(lid),
+                None => NativePhonePrecedence::Adopt(retired_lid.to_owned()),
+            }),
+            PairVerdict::Superseded { lid } => Ok(NativePhonePrecedence::Adopt(lid)),
+            PairVerdict::RetiredPhone { .. } if candidate == retired_lid => {
+                Ok(NativePhonePrecedence::Stable)
+            }
+            PairVerdict::Absent if cached.is_none() => Ok(NativePhonePrecedence::Stable),
+            _ => Err(SendInternalError::DmRecipientIdentityConflict.into()),
+        }
+    }
+
+    pub(super) async fn recheck_native_phone_route(
+        &self,
+        to: &Jid,
+        retired_lid: &str,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        match self.native_phone_precedence(to, retired_lid, scope).await? {
+            NativePhonePrecedence::Stable => Ok(None),
+            NativePhonePrecedence::Current(lid) => Ok(Some(ColdLidOutcome::Resolved(lid))),
+            NativePhonePrecedence::Adopt(lid) => {
+                if self.adopt_superseded_durable_pair(to, &lid, scope).await? {
+                    Ok(Some(ColdLidOutcome::Resolved(lid.into())))
+                } else {
+                    Err(SendInternalError::DmRecipientIdentityConflict.into())
+                }
+            }
+        }
+    }
+
+    pub(super) async fn resolve_devices_for_dm_route(
+        &self,
+        to: &Jid,
+        wire: &Jid,
+        own: &Jid,
+        own_lid: Option<&Jid>,
+        freshness: crate::cache::Freshness,
+        outcome: Option<&ColdLidOutcome>,
+    ) -> Result<std::sync::Arc<wacore::send::ResolvedDmDevices>, SendError> {
+        if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            if !wire.server.is_pn_family() || wire.user != to.user {
+                return Err(SendInternalError::DmRecipientIdentityConflict.into());
+            }
+            Ok(
+                Box::pin(self.resolve_dm_native_phone_devices(wire, own, own_lid, freshness))
+                    .await?,
+            )
+        } else {
+            Ok(self
+                .resolve_dm_devices_memoized(to, wire, own, own_lid, freshness)
+                .await?)
+        }
+    }
+
+    pub(super) async fn resolve_dm_route_encryption_jids(
         &self,
         phone: &Jid,
         devices: &[Jid],
+        outcome: Option<&ColdLidOutcome>,
     ) -> Vec<Jid> {
+        if !matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            return self.resolve_encryption_jids(devices).await;
+        }
         let mut encryption = Vec::with_capacity(devices.len());
         for device in devices {
             let signal = if device.server.is_pn_family() && device.user == phone.user {

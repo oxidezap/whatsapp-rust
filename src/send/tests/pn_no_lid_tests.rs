@@ -61,12 +61,7 @@ async fn pn_recipient_client(
 #[tokio::test]
 async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup() {
     let (client, transport, retired_phone) = pn_recipient_client(false).await;
-    for phone in [retired_phone.user.as_str(), "13025550109"] {
-        client
-            .add_lid_pn_mapping(PEER_LID, phone, crate::lid_pn_cache::LearningSource::Usync)
-            .await
-            .unwrap();
-    }
+    retire_peer_alias(&client, &retired_phone).await;
     crate::test_utils::seed_peer_session(&client, &retired_phone).await;
     let send = spawn_send(&client, retired_phone.clone(), "RETIRED_ALIAS_NATIVE_PHONE");
     let request = request_id_of(&transport, 0).await;
@@ -88,14 +83,8 @@ async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup
 #[tokio::test]
 async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
     let (client, transport, retired_phone) = pn_recipient_client(false).await;
-    let current_phone = "13025550109";
     let lid = Jid::lid(PEER_LID);
-    for phone in [retired_phone.user.as_str(), current_phone] {
-        client
-            .add_lid_pn_mapping(&lid.user, phone, crate::lid_pn_cache::LearningSource::Usync)
-            .await
-            .unwrap();
-    }
+    retire_peer_alias(&client, &retired_phone).await;
     assert!(!client.is_lid_migrated().await);
     let route = tokio::spawn({
         let client = client.clone();
@@ -120,7 +109,7 @@ async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
     .await;
     assert_eq!(
         route.await.unwrap().unwrap(),
-        Some(ColdLidOutcome::NativePhone)
+        Some(ColdLidOutcome::NativePhone(lid.user.clone()))
     );
 
     client
@@ -138,6 +127,105 @@ async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
             .unwrap(),
         Some(ColdLidOutcome::RetiredAlias(lid.user))
     );
+}
+
+async fn retire_peer_alias(client: &Client, old_phone: &Jid) {
+    for phone in [old_phone.user.as_str(), "13025550109"] {
+        client
+            .add_lid_pn_mapping(PEER_LID, phone, crate::lid_pn_cache::LearningSource::Usync)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn retired_alias_empty_reply_respects_a_pair_learned_during_lookup() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            let (snapshot, revision) = client
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+            client.resolve_cached_dm_lid(&peer, PEER_LID, &scope).await
+        }
+    });
+    let request = request_id_of(&transport, 0).await;
+    let new_lid = "100000000000103";
+    client
+        .add_lid_pn_mapping(
+            new_lid,
+            &peer.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::answer_iq(&client, &request, &lid_answer(&request, &peer, None)).await;
+    assert_eq!(
+        lookup.await.unwrap().unwrap(),
+        Some(ColdLidOutcome::Resolved(new_lid.into()))
+    );
+}
+
+#[tokio::test]
+async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let own = Jid::pn(OWN_PN);
+    let own_companion = own.with_device(2);
+    client
+        .update_device_list(wacore::store::traits::DeviceListRecord {
+            user: OWN_PN.into(),
+            devices: [
+                wacore::store::traits::DeviceInfo::new(0, None),
+                wacore::store::traits::DeviceInfo::new(2, Some(1)),
+            ]
+            .into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let repair = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            let own_lid = Jid::lid(OWN_LID);
+            let addressed =
+                wacore::send::ResolvedDmDevices::new(vec![peer.clone()], &own, Some(&own_lid));
+            client
+                .resolve_missing_dm_devices(
+                    &peer,
+                    &own,
+                    Some(&own_lid),
+                    "NATIVE_PHONE_REPAIR",
+                    &addressed,
+                    &[],
+                )
+                .await
+        }
+    });
+    let query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &peer, None)).await;
+    let refresh = request_id_of(&transport, 1).await;
+    let empty = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    crate::test_utils::answer_iq(&client, &refresh, &empty).await;
+    let repair = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .expect("repair finishes after refreshing the roster")
+        .expect("repair task")
+        .expect("the sender has another device to reach");
+    assert_eq!(repair.recipient, peer);
+    assert_eq!(repair.uncovered, vec![own_companion]);
 }
 
 async fn request_id_of(

@@ -2109,7 +2109,7 @@ enum ColdLidOutcome {
     /// The server answered and returned no LID for the queried number.
     AnsweredNoLid,
     /// An empty server reply for a retired alias permits only native PN sessions.
-    NativePhone,
+    NativePhone(wacore_binary::CompactString),
     /// The query itself failed, so nothing is known.
     Failed,
 }
@@ -4109,7 +4109,9 @@ impl Client {
             uncovered,
             cold_outcome,
         } = targets;
-        let encryption = self.resolve_encryption_jids(&uncovered).await;
+        let encryption = self
+            .resolve_dm_route_encryption_jids(chat, &uncovered, cold_outcome.as_ref())
+            .await;
         if chat.server.is_pn_family() {
             let scope = self.cold_lid_scope_from_snapshot(&device_snapshot, revision);
             if self
@@ -4196,38 +4198,35 @@ impl Client {
         addressed: &wacore::send::ResolvedDmDevices,
         unreached: &[Jid],
     ) -> Option<DmRepairTargets> {
-        let cold_outcome = if chat.server.is_pn_family()
-            && let Some(lid) = self.lid_pn_cache.get_current_lid(&chat.user).await
+        let (snapshot, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
+        let mut cold_outcome = if chat.server.is_pn_family()
+            && let Some(lid) = self.scoped_dm_forward_lid(chat, &scope).await.ok()?
         {
-            let (snapshot, revision) = self
-                .persistence_manager
-                .get_device_snapshot_and_account_revision();
-            let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
             match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
                 .await
                 .ok()?
             {
-                Some(
-                    ColdLidOutcome::AnsweredNoLid
-                    | ColdLidOutcome::NativePhone
-                    | ColdLidOutcome::Failed,
-                ) => return None,
+                Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => return None,
                 evidence => evidence,
             }
         } else {
             None
         };
-        let mut recipient_bare = self.resolve_dm_wire_jid(chat).await;
+        let mut recipient_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
         let mut refreshes = 0;
         let fresh = loop {
             refreshes += 1;
             let devices = match self
-                .resolve_dm_devices_memoized(
+                .resolve_devices_for_dm_route(
                     chat,
                     &recipient_bare,
                     own_jid,
                     own_lid,
                     crate::cache::Freshness::Refresh,
+                    cold_outcome.as_ref(),
                 )
                 .await
             {
@@ -4240,16 +4239,56 @@ impl Client {
                     return None;
                 }
             };
-            let refreshed_bare = self.resolve_dm_wire_jid(chat).await;
-            if refreshed_bare == recipient_bare {
+            let replacement = match &cold_outcome {
+                Some(ColdLidOutcome::NativePhone(retired_lid)) => self
+                    .recheck_native_phone_route(chat, retired_lid, &scope)
+                    .await
+                    .ok()?,
+                _ => None,
+            };
+            let refreshed_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+            if replacement.is_none() && refreshed_bare == recipient_bare {
                 break devices;
             }
             if refreshes == 2 {
                 return None;
             }
+            if let Some(replacement) = replacement {
+                cold_outcome = Some(replacement);
+            }
             recipient_bare = refreshed_bare;
         };
-        let uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
+        let mut uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
+        if matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            use futures::FutureExt as _;
+
+            let eligible = async {
+                let mut devices = Vec::with_capacity(uncovered.len());
+                for device in uncovered {
+                    // An empty LID reply permits existing PN sessions only.
+                    // The sender's companions still use ordinary discovery.
+                    if !device.server.is_pn_family()
+                        || device.user != chat.user
+                        || matches!(
+                            self.signal_cache
+                                .has_session(&device.to_protocol_address(), &*snapshot.backend)
+                                .await,
+                            Ok(true)
+                        )
+                    {
+                        devices.push(device);
+                    }
+                }
+                devices
+            }
+            .fuse();
+            futures::pin_mut!(eligible);
+            uncovered = futures::select_biased! {
+                _ = self.wait_cold_lid_scope_retired(&scope).fuse() => return None,
+                devices = eligible.as_mut() => devices,
+            };
+            self.ensure_cold_lid_scope_ref_current(&scope).ok()?;
+        }
         if uncovered.is_empty() {
             // The set disagreed with the server's without gaining a device:
             // the divergence was a device we sent to and the server no longer
@@ -4427,7 +4466,9 @@ impl Client {
             return Ok(());
         }
         let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
-        let encryption = self.resolve_encryption_jids(devices.devices()).await;
+        let encryption = self
+            .resolve_dm_route_encryption_jids(chat, devices.devices(), cold_outcome.as_ref())
+            .await;
         let peer_recipient_pn = if chat.server.is_pn_family() {
             let scope = self.cold_lid_scope_from_snapshot(&device, revision);
             self.confirm_dm_phone_route(
@@ -6551,53 +6592,40 @@ impl Client {
             }
 
             let mapping_generation = self.lid_pn_cache.mutation_generation();
-            let cold_lid_outcome = if to.server.is_pn_family() {
+            let mut cold_lid_outcome = if to.server.is_pn_family() {
                 self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
                     .await?
             } else {
                 None
             };
 
-            // Wire namespace is account-level: unmigrated accounts get
-            // 400-nacks for LID-addressed DMs (issue #941). The storage
-            // fallback inside races retirement like cold resolution.
-            let recipient_bare = {
-                use futures::FutureExt as _;
-                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
-                let read = self.resolve_dm_wire_jid(to).fuse();
-                futures::pin_mut!(read);
-                futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                        return Err(error);
-                    }
-                    recipient = read.as_mut() => recipient,
+            let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+            let (recipient_bare, dm_devices) = loop {
+                // Unmigrated accounts keep their PN wire namespace (issue #941).
+                let wire = self.scoped_dm_wire_jid(to, &scope).await?;
+                let devices = self
+                    .resolve_devices_for_dm_route(
+                        to,
+                        &wire,
+                        own_jid,
+                        device_snapshot.lid.as_ref(),
+                        device_freshness,
+                        cold_lid_outcome.as_ref(),
+                    )
+                    .await?;
+                if let Some(ColdLidOutcome::NativePhone(retired_lid)) = &cold_lid_outcome
+                    && let Some(replacement) = self
+                        .recheck_native_phone_route(to, retired_lid, &scope)
+                        .await?
+                {
+                    // A new pair exits the native route, so this can repeat only once.
+                    cold_lid_outcome = Some(replacement);
+                    continue;
                 }
+                break (wire, devices);
             };
-
+            let native_phone = matches!(cold_lid_outcome, Some(ColdLidOutcome::NativePhone(_)));
             let stanza_to = dm_stanza_to(&recipient_bare, to);
-
-            let native_phone = cold_lid_outcome == Some(ColdLidOutcome::NativePhone);
-            let dm_devices = if native_phone {
-                if !recipient_bare.server.is_pn_family() || recipient_bare.user != to.user {
-                    return Err(SendInternalError::DmRecipientIdentityConflict.into());
-                }
-                self.resolve_dm_native_phone_devices(
-                    &recipient_bare,
-                    own_jid,
-                    device_snapshot.lid.as_ref(),
-                    device_freshness,
-                )
-                .await?
-            } else {
-                self.resolve_dm_devices_memoized(
-                    to,
-                    &recipient_bare,
-                    own_jid,
-                    device_snapshot.lid.as_ref(),
-                    device_freshness,
-                )
-                .await?
-            };
 
             // Status addons borrow this branch; WA Web excludes hosted
             // devices from status contexts.
@@ -6624,15 +6652,13 @@ impl Client {
             let addressing = match dm_devices.signal_addressing() {
                 Some(addressing) => addressing,
                 None => {
-                    let encryption = if native_phone {
-                        self.resolve_native_phone_dm_encryption_jids(
+                    let encryption = self
+                        .resolve_dm_route_encryption_jids(
                             &recipient_bare,
                             dm_devices.devices(),
+                            cold_lid_outcome.as_ref(),
                         )
-                        .await
-                    } else {
-                        self.resolve_encryption_jids(dm_devices.devices()).await
-                    };
+                        .await;
                     let built = self.dm_signal_addressing(encryption).await;
                     match dm_devices.signal_addressing_or_init(built) {
                         Ok(memoized) => memoized,
@@ -6649,7 +6675,6 @@ impl Client {
                     || self.lid_pn_cache.mutation_generation() != mapping_generation
                     || self.lid_pn_cache.has_custom_store())
             {
-                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
                 let phone = self
                     .confirm_dm_phone_route(
                         to,
