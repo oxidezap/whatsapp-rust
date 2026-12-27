@@ -1878,9 +1878,9 @@ impl Client {
             let primary = wacore::types::jid::adv_account_jid(jid);
             if !bootstrap_primaries.contains(&primary) {
                 bootstrap_primaries.push(primary.clone());
-            }
-            if !requested.contains(&primary) {
-                requested.push(primary);
+                if !requested.contains(&primary) {
+                    requested.push(primary);
+                }
             }
         }
         let refetch_reason = reason.clone();
