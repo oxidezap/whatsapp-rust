@@ -485,15 +485,9 @@ mod tests {
             .participant_uuid("participant".into())
             .attribute_padding(false)
             .warp_mi_tag_len(4)
-            .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(
-                b"relay-key".to_vec(),
-            ))
-            .tokens(vec![crate::types::byte_roles::RelayToken::from_vec(
-                vec![0xAB; 16],
-            )])
-            .auth_tokens(vec![crate::types::byte_roles::VoipAuthToken::from_vec(
-                vec![0xCD; 8],
-            )])
+            .key(b"relay-key".to_vec())
+            .tokens(vec![vec![0xAB; 16]])
+            .auth_tokens(vec![vec![0xCD; 8]])
             .endpoints(vec![
                 GroupCallRelayEndpoint::builder()
                     .relay_id(1)

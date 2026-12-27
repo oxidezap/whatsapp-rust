@@ -1102,9 +1102,9 @@ mod tests {
             .uuid("uuid".to_string())
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
-            .key(VoipIntegrityKey::from_vec(vec![0xAB; 8]))
-            .tokens(vec![RelayToken::from_vec(vec![0xCD; 8])])
-            .auth_tokens(vec![VoipAuthToken::from_vec(vec![0xEF; 8])])
+            .key(vec![0xAB; 8])
+            .tokens(vec![vec![0xCD; 8]])
+            .auth_tokens(vec![vec![0xEF; 8]])
             .endpoints(vec![
                 GroupCallRelayEndpoint::builder()
                     .relay_id(1)

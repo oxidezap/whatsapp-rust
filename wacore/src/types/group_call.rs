@@ -193,16 +193,16 @@ pub struct GroupCallRelay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warp_mi_tag_len: Option<u32>,
     #[serde(skip)]
-    #[builder(default)]
+    #[builder(default, with = |bytes: Vec<u8>| VoipIntegrityKey::from_vec(bytes))]
     pub(crate) key: VoipIntegrityKey,
     #[serde(skip)]
-    #[builder(default)]
+    #[builder(default, with = |bytes: Vec<u8>| HbhKey::from_vec(bytes))]
     pub(crate) hbh_key: HbhKey,
     #[serde(skip)]
-    #[builder(default)]
+    #[builder(default, with = |bytes: Vec<Vec<u8>>| bytes.into_iter().map(RelayToken::from_vec).collect())]
     pub(crate) tokens: Vec<RelayToken>,
     #[serde(skip)]
-    #[builder(default)]
+    #[builder(default, with = |bytes: Vec<Vec<u8>>| bytes.into_iter().map(VoipAuthToken::from_vec).collect())]
     pub(crate) auth_tokens: Vec<VoipAuthToken>,
     pub endpoints: Vec<GroupCallRelayEndpoint>,
 }
@@ -520,16 +520,10 @@ mod tests {
             .uuid("relay".to_string())
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
-            .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![
-                1, 2, 3,
-            ]))
-            .hbh_key(crate::types::byte_roles::HbhKey::from_vec(vec![4, 5, 6]))
-            .tokens(vec![crate::types::byte_roles::RelayToken::from_vec(vec![
-                7, 8, 9,
-            ])])
-            .auth_tokens(vec![crate::types::byte_roles::VoipAuthToken::from_vec(
-                vec![10, 11, 12],
-            )])
+            .key(vec![1, 2, 3])
+            .hbh_key(vec![4, 5, 6])
+            .tokens(vec![vec![7, 8, 9]])
+            .auth_tokens(vec![vec![10, 11, 12]])
             .endpoints(Vec::new())
             .build();
         assert!(!relay.key.is_empty());

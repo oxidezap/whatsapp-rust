@@ -4764,14 +4764,8 @@ mod tests {
             .participant_uuid("TEST-PARTICIPANT".to_string())
             .attribute_padding(false)
             .warp_mi_tag_len(4)
-            .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(vec![
-                7;
-                32
-            ]))
-            .tokens(vec![crate::types::byte_roles::RelayToken::from_vec(vec![
-                9;
-                16
-            ])])
+            .key(vec![7; 32])
+            .tokens(vec![vec![9; 16]])
             .endpoints(vec![GroupCallRelayEndpoint {
                 relay_id: 1,
                 token_id: 0,

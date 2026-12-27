@@ -727,12 +727,8 @@ fn parse_group_relay(node: &NodeRef<'_>) -> Result<GroupCallRelay, GroupCallPars
         .participant_uuid(participant_uuid)
         .attribute_padding(attribute_padding)
         .maybe_warp_mi_tag_len(warp_mi_tag_len)
-        .key(crate::types::byte_roles::VoipIntegrityKey::from_vec(
-            content("key"),
-        ))
-        .hbh_key(crate::types::byte_roles::HbhKey::from_vec(content(
-            "hbh_key",
-        )))
+        .key(content("key"))
+        .hbh_key(content("hbh_key"))
         .tokens(parse_indexed_tokens(children, "token"))
         .auth_tokens(parse_indexed_tokens(children, "auth_token"))
         .endpoints(endpoints)
@@ -787,7 +783,7 @@ fn parse_group_relay_endpoint(
 
 #[cold]
 #[inline(never)]
-fn parse_indexed_tokens<T: From<Vec<u8>> + Default>(children: &[NodeRef<'_>], tag: &str) -> Vec<T> {
+fn parse_indexed_tokens(children: &[NodeRef<'_>], tag: &str) -> Vec<Vec<u8>> {
     let mut values = Vec::new();
     for child in children.iter().filter(|child| child.tag.as_ref() == tag) {
         let Some(value) = child.content_bytes() else {
@@ -802,9 +798,9 @@ fn parse_indexed_tokens<T: From<Vec<u8>> + Default>(children: &[NodeRef<'_>], ta
             continue;
         }
         if values.len() <= index {
-            values.resize_with(index + 1, T::default);
+            values.resize_with(index + 1, Vec::new);
         }
-        values[index] = T::from(value.to_vec());
+        values[index] = value.to_vec();
     }
     values
 }

@@ -2038,8 +2038,8 @@ mod tests {
                 .participant_uuid("TEST-PARTICIPANT".to_string())
                 .attribute_padding(false)
                 .warp_mi_tag_len(4)
-                .key(crate::VoipIntegrityKey::from_vec(vec![7; 32]))
-                .tokens(vec![crate::RelayToken::from_vec(vec![9; 16])])
+                .key(vec![7; 32])
+                .tokens(vec![vec![9; 16]])
                 .endpoints(vec![
                     wacore::types::group_call::GroupCallRelayEndpoint::builder()
                         .relay_id(1)
@@ -2366,9 +2366,9 @@ mod tests {
             .uuid("relay".to_string())
             .participant_uuid("participant".to_string())
             .attribute_padding(false)
-            .key(crate::VoipIntegrityKey::from_vec(b"relay-key".to_vec()))
-            .tokens(vec![crate::RelayToken::from_vec(vec![1])])
-            .auth_tokens(vec![crate::VoipAuthToken::from_vec(vec![2])])
+            .key(b"relay-key".to_vec())
+            .tokens(vec![vec![1]])
+            .auth_tokens(vec![vec![2]])
             .endpoints(vec![
                 wacore::types::group_call::GroupCallRelayEndpoint::builder()
                     .relay_id(1)

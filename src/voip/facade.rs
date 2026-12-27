@@ -6000,8 +6000,8 @@ mod tests {
             .participant_uuid("TEST-PARTICIPANT".to_string())
             .attribute_padding(false)
             .warp_mi_tag_len(4)
-            .key(crate::VoipIntegrityKey::from_vec(vec![7; 32]))
-            .tokens(vec![crate::RelayToken::from_vec(vec![9; 16])])
+            .key(vec![7; 32])
+            .tokens(vec![vec![9; 16]])
             .endpoints(vec![
                 GroupCallRelayEndpoint::builder()
                     .relay_id(1)
