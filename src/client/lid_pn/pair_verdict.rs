@@ -120,6 +120,15 @@ impl Client {
                 .as_deref()
                 == Some(lid)
         {
+            match backend.get_pn_mapping(&owner.phone_number).await {
+                Err(_) => return PairVerdict::Unknown,
+                Ok(Some(forward))
+                    if forward.lid != lid && forward.updated_at > owner.updated_at =>
+                {
+                    return PairVerdict::Conflict;
+                }
+                _ => {}
+            }
             return PairVerdict::RetiredPhone {
                 current: owner.phone_number.clone(),
             };
@@ -271,7 +280,7 @@ mod tests {
             .await
             .unwrap();
         backend
-            .put_lid_mapping(&durable_row(lid, current, i64::MAX))
+            .put_lid_mapping(&durable_row(lid, current, 200))
             .await
             .unwrap();
         assert_eq!(
@@ -288,6 +297,14 @@ mod tests {
             PairVerdict::RetiredPhone {
                 current: current.into()
             }
+        );
+        backend
+            .put_lid_mapping(&durable_row("100000000000152", current, i64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::Conflict
         );
     }
     #[tokio::test]

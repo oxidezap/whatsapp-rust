@@ -1,6 +1,7 @@
 //! Roster provenance classification and alias gating.
 
 use super::*;
+use crate::usync::{ColdFetchScope, DeviceSyncError, race_scope_shutdown};
 
 /// Bounded overlap for pair-verdict batches.
 const VERDICT_BATCH: usize = 64;
@@ -100,20 +101,26 @@ impl Client {
     pub(super) async fn resolve_roster_candidate(
         &self,
         candidate: RosterCandidate,
-    ) -> (Option<Vec<Jid>>, bool) {
+    ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         match candidate {
-            RosterCandidate::Ready(devices) => (Some(devices), true),
-            RosterCandidate::Missing => (None, true),
+            RosterCandidate::Ready(devices) => Ok((Some(devices), true)),
+            RosterCandidate::Missing => Ok((None, true)),
             RosterCandidate::Alias {
                 pn,
                 lid,
                 devices,
                 fallback,
-            } => match self.pair_verdict(&pn, &lid).await {
-                crate::client::PairVerdict::Current => (Some(devices), true),
-                crate::client::PairVerdict::Unknown => (fallback, false),
-                _ => (fallback, true),
-            },
+            } => {
+                let scope = ColdFetchScope::capture(self);
+                let verdict = race_scope_shutdown(&scope, self.pair_verdict(&pn, &lid)).await?;
+                scope.ensure_current(self)?;
+                let roster = if verdict == crate::client::PairVerdict::Current {
+                    Some(devices)
+                } else {
+                    fallback
+                };
+                Ok((roster, false))
+            }
         }
     }
 
@@ -140,11 +147,11 @@ impl Client {
                 RosterCandidate::Alias {
                     devices, fallback, ..
                 } => {
-                    match current.next() {
-                        Some(crate::client::PairVerdict::Current) => (Some(devices), true),
-                        // Unknown must not memoize the smaller fallback.
-                        Some(crate::client::PairVerdict::Unknown) => (fallback, false),
-                        _ => (fallback, true),
+                    // The durable owner may change without a local topology bump.
+                    if current.next() == Some(crate::client::PairVerdict::Current) {
+                        (Some(devices), false)
+                    } else {
+                        (fallback, false)
                     }
                 }
             })
@@ -180,7 +187,7 @@ impl Client {
         &self,
         group_info: &wacore::client::context::GroupRoutingInfo,
         mut devices: Vec<Jid>,
-    ) -> (Vec<Jid>, bool, Vec<wacore_binary::CompactString>) {
+    ) -> Result<(Vec<Jid>, bool, Vec<wacore_binary::CompactString>), DeviceSyncError> {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         let mut pair_index: HashMap<&str, usize> = HashMap::new();
         for device in &devices {
@@ -195,16 +202,17 @@ impl Client {
             }
         }
         if pairs.is_empty() {
-            return (devices, true, Vec::new());
+            return Ok((devices, true, Vec::new()));
         }
-        let verdicts = self.current_pairs(&pairs).await;
+        let scope = ColdFetchScope::capture(self);
+        let verdicts = race_scope_shutdown(&scope, self.current_pairs(&pairs)).await?;
+        scope.ensure_current(self)?;
         let unknown: Vec<_> = pairs
             .iter()
             .zip(&verdicts)
             .filter(|(_, verdict)| **verdict == crate::client::PairVerdict::Unknown)
             .map(|((pn, _), _)| (*pn).into())
             .collect();
-        let certain = unknown.is_empty();
         for device in &mut devices {
             if device.is_pn()
                 && pair_index
@@ -214,7 +222,7 @@ impl Client {
                 *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
             }
         }
-        (devices, certain, unknown)
+        Ok((devices, false, unknown))
     }
 
     /// Reciprocal addressing conversions for devices resolved in the
@@ -230,10 +238,13 @@ impl Client {
         &self,
         devices: &[Jid],
         is_lid_mode: bool,
-    ) -> (
-        HashMap<wacore_binary::CompactString, wacore_binary::CompactString>,
-        bool,
-    ) {
+    ) -> Result<
+        (
+            HashMap<wacore_binary::CompactString, wacore_binary::CompactString>,
+            bool,
+        ),
+        DeviceSyncError,
+    > {
         let mut users: Vec<&str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for device in devices {
@@ -246,17 +257,20 @@ impl Client {
                 users.push(device.user.as_str());
             }
         }
+        if users.is_empty() {
+            return Ok((HashMap::new(), true));
+        }
+        let scope = ColdFetchScope::capture(self);
         let mut conversions = HashMap::new();
-        let mut certain = true;
         for batch in users.chunks(VERDICT_BATCH) {
-            let counterparts = futures::future::join_all(batch.iter().map(|user| async {
+            let lookup = futures::future::join_all(batch.iter().map(|user| async {
                 if is_lid_mode {
                     self.lid_pn_cache.reciprocal_lid(user).await
                 } else {
                     self.lid_pn_cache.reciprocal_phone_number(user).await
                 }
-            }))
-            .await;
+            }));
+            let counterparts = race_scope_shutdown(&scope, lookup).await?;
             let pairs: Vec<(&str, &str)> = batch
                 .iter()
                 .zip(&counterparts)
@@ -270,20 +284,22 @@ impl Client {
                     })
                 })
                 .collect();
-            let mut verdicts = self.current_pairs(&pairs).await.into_iter();
+            let mut verdicts = race_scope_shutdown(&scope, self.current_pairs(&pairs))
+                .await?
+                .into_iter();
+            scope.ensure_current(self)?;
             for (user, counterpart) in batch.iter().zip(counterparts) {
                 if let Some(counterpart) = counterpart {
                     match verdicts.next() {
                         Some(crate::client::PairVerdict::Current) => {
                             conversions.insert((*user).into(), counterpart);
                         }
-                        Some(crate::client::PairVerdict::Unknown) => certain = false,
                         _ => {}
                     }
                 }
             }
         }
-        (conversions, certain)
+        Ok((conversions, false))
     }
 
     /// Look up device JIDs from the device registry (cache + DB) for a single user.
@@ -295,14 +311,14 @@ impl Client {
     /// then the backend database.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.get_devices_from_registry", level = "trace", skip_all, fields(peer = %jid.observe())))]
     pub(crate) async fn get_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
-        self.get_devices_from_registry_checked(jid).await.0
+        self.get_devices_from_registry_checked(jid).await.ok()?.0
     }
 
     /// As above, plus verdict certainty for memo completeness.
     pub(crate) async fn get_devices_from_registry_checked(
         &self,
         jid: &Jid,
-    ) -> (Option<Vec<Jid>>, bool) {
+    ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         // Use the borrowed `&str` keys directly: both the in-process cache and the
         // backend take `&str`, so going through `get_lookup_keys` (which re-owns
         // the already-cloned keys into a `Vec<String>`) just churns per member on
@@ -327,13 +343,13 @@ impl Client {
         }
         let candidate = candidate.unwrap_or_else(|| classifier.finish());
         if !matches!(candidate, RosterCandidate::Missing) {
-            let (resolved, certain) = self.resolve_roster_candidate(candidate).await;
+            let (resolved, certain) = self.resolve_roster_candidate(candidate).await?;
             if resolved.is_some() {
-                return (resolved, certain);
+                return Ok((resolved, certain));
             }
             // The alias roster was rejected and no native roster is
             // cached; a native durable row may still sit behind it.
-            return (self.get_native_devices_from_registry(jid).await, certain);
+            return Ok((self.get_native_devices_from_registry(jid).await, certain));
         }
 
         // L2: backend DB. The single read stops at the first key with
@@ -355,11 +371,11 @@ impl Client {
             Ok(records) => records,
             Err(error) => {
                 warn!("get_devices_from_registry: DB lookup failed: {error}");
-                return (None, false);
+                return Ok((None, false));
             }
         };
         let Some(record) = records.first() else {
-            return (None, true);
+            return Ok((None, true));
         };
         let mut classifier = RosterClassifier::default();
         let candidate = classifier
@@ -370,11 +386,11 @@ impl Client {
                 Some(Self::reconstruct_device_jids(jid, record)),
             )
             .unwrap_or_else(|| classifier.finish());
-        let (resolved, certain) = self.resolve_roster_candidate(candidate).await;
+        let (resolved, certain) = self.resolve_roster_candidate(candidate).await?;
         if resolved.is_some() {
-            return (resolved, certain);
+            return Ok((resolved, certain));
         }
-        (self.get_native_devices_from_registry(jid).await, certain)
+        Ok((self.get_native_devices_from_registry(jid).await, certain))
     }
 
     /// Roster under the query's own key only, cache then durable:
@@ -413,7 +429,7 @@ impl Client {
         group_info: &wacore::client::context::GroupRoutingInfo,
         mut devices: Vec<Jid>,
         unknown: Vec<wacore_binary::CompactString>,
-    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
         if unknown.is_empty() {
             return Ok(devices);
         }
@@ -422,8 +438,19 @@ impl Client {
         let refreshed = self.refresh_user_devices(retry).await?;
         let (converted, _, still_unknown) = self
             .phone_devices_into_current_group_lids(group_info, refreshed)
-            .await;
-        if !still_unknown.is_empty() {
+            .await?;
+        let resolved_lids: HashSet<_> = converted
+            .iter()
+            .filter(|device| device.server.is_lid_family())
+            .map(|device| device.user.as_str())
+            .collect();
+        if !still_unknown.is_empty()
+            || unknown.iter().any(|phone| {
+                group_info
+                    .lid_user_for_phone_user(phone)
+                    .is_none_or(|lid| !resolved_lids.contains(lid.as_str()))
+            })
+        {
             return Err(
                 crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into(),
             );

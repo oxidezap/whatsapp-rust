@@ -600,13 +600,37 @@ impl Client {
         if is_lid_mode {
             let (converted, certain, _) = self
                 .phone_devices_into_current_group_lids(group_info, devices)
-                .await;
+                .await?;
             devices = converted;
             complete &= certain;
         }
+        let lid_audience = is_lid_mode.then(|| {
+            group_info
+                .participants
+                .iter()
+                .flat_map(|member| {
+                    let native = (member.server.user_server(), member.user.as_str());
+                    let mapped = member
+                        .server
+                        .is_pn_family()
+                        .then(|| group_info.lid_user_for_phone_user(&member.user))
+                        .flatten()
+                        .map(|lid| (Server::Lid, lid.as_str()));
+                    std::iter::once(native).chain(mapped)
+                })
+                .chain(std::iter::once((
+                    Server::Lid,
+                    own_sending_jid.user.as_str(),
+                )))
+                .collect::<HashSet<_>>()
+        });
         let (devices, certain) = self
-            .normalize_group_devices_for_addressing_mode(devices, is_lid_mode)
-            .await;
+            .normalize_group_devices_for_addressing_mode(
+                devices,
+                is_lid_mode,
+                lid_audience.as_ref(),
+            )
+            .await?;
         Ok((devices, complete && certain))
     }
 
@@ -636,14 +660,18 @@ impl Client {
         &self,
         devices: Vec<Jid>,
         is_lid_mode: bool,
-    ) -> (wacore::send::ResolvedGroupDevices, bool) {
+        lid_audience: Option<&HashSet<(Server, &str)>>,
+    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
         let (conversions, certain) = self
             .current_addressing_conversions(&devices, is_lid_mode)
-            .await;
+            .await?;
         let mut normalized = Vec::with_capacity(devices.len());
         let mut frozen: Vec<(Jid, Jid)> = Vec::new();
         let mut dropped = 0usize;
         for device in devices {
+            let listed_phone = device.server.is_pn_family()
+                && lid_audience
+                    .is_some_and(|audience| audience.contains(&(Server::Pn, device.user.as_str())));
             // `Some(wire)` survives, `None` drops. Only the PN-mode LID
             // conversion differs from its wire form, so only it records a
             // frozen pair. The LID-mode PN conversion lands on its own
@@ -667,8 +695,15 @@ impl Client {
                 _ => None,
             };
             match wire {
-                Some(wire) => normalized.push(wire),
-                None => dropped += 1,
+                Some(wire)
+                    if listed_phone
+                        || lid_audience.is_none_or(|audience| {
+                            audience.contains(&(Server::Lid, wire.user.as_str()))
+                        }) =>
+                {
+                    normalized.push(wire);
+                }
+                _ => dropped += 1,
             }
         }
         if dropped > 0 {
@@ -679,10 +714,10 @@ impl Client {
         }
         // The constructor sorts and deduplicates under the canonical device
         // key and prunes the frozen pairs to surviving wire devices.
-        (
+        Ok((
             wacore::send::ResolvedGroupDevices::with_frozen_signal_addresses(normalized, frozen),
-            certain,
-        )
+            certain && dropped == 0,
+        ))
     }
 
     /// Resolve the DM fan-out (recipient devices + our own companions),
@@ -816,16 +851,18 @@ impl Client {
         }
 
         // Local registry first; network warm only on miss.
-        let (mut recipient_cached, mut certain) =
-            self.get_devices_from_registry_checked(recipient_bare).await;
+        let (mut recipient_cached, mut certain) = self
+            .get_devices_from_registry_checked(recipient_bare)
+            .await?;
         if recipient_cached.is_none() {
             if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
                 // The bare-JID fallback below can drop companion devices, so
                 // leave a trace when the warmup that would prevent it fails.
                 warn!("device-list warmup for {} failed: {e:#}", to.observe());
             }
-            (recipient_cached, certain) =
-                self.get_devices_from_registry_checked(recipient_bare).await;
+            (recipient_cached, certain) = self
+                .get_devices_from_registry_checked(recipient_bare)
+                .await?;
         }
         if recipient_cached.is_none()
             && recipient_bare.server.is_lid_family()
@@ -862,12 +899,12 @@ impl Client {
             (None, true)
         } else {
             let (mut cached, mut own_certain) =
-                self.get_devices_from_registry_checked(own_jid).await;
+                self.get_devices_from_registry_checked(own_jid).await?;
             if cached.is_none() {
                 if let Err(e) = self.get_user_devices(std::slice::from_ref(own_jid)).await {
                     warn!("own device-list warmup failed: {e:#}");
                 }
-                (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await;
+                (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await?;
             }
             (cached, own_certain)
         };

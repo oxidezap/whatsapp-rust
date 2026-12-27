@@ -486,7 +486,7 @@ impl DeviceListFlights {
 /// the signal still stops the operation instead of feeding stale rows
 /// into the next claim.
 #[inline(never)]
-async fn race_scope_shutdown<T>(
+pub(crate) async fn race_scope_shutdown<T>(
     scope: &ColdFetchScope,
     future: impl Future<Output = T>,
 ) -> Result<T, DeviceSyncError> {
@@ -529,13 +529,13 @@ async fn wait_device_list_flights(
 /// scope (generation moved, or the signal fired with no bump) stops the
 /// operation with the connection error instead of mixing results across a
 /// reconnect or pairing a retired generation with a fresh signal.
-struct ColdFetchScope {
+pub(crate) struct ColdFetchScope {
     generation: u64,
     shutdown: wacore::runtime::ShutdownSignal,
 }
 
 impl ColdFetchScope {
-    fn capture(client: &Client) -> Self {
+    pub(crate) fn capture(client: &Client) -> Self {
         loop {
             let generation = client
                 .connection_generation
@@ -555,7 +555,7 @@ impl ColdFetchScope {
     }
 
     #[inline(never)]
-    fn ensure_current(&self, client: &Client) -> Result<(), DeviceSyncError> {
+    pub(crate) fn ensure_current(&self, client: &Client) -> Result<(), DeviceSyncError> {
         if self.is_current(client) {
             Ok(())
         } else {

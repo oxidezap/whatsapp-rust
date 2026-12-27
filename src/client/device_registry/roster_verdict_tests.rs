@@ -268,10 +268,9 @@ async fn group_roster_relabel_requires_current_pair() {
             LearningSource::Usync,
         ))
         .await;
-    assert_eq!(
-        device_ids_of(&resolve().await, new_lid),
-        vec![0, 7],
-        "adopted pair: normalization converts the PN roster to the new LID"
+    assert!(
+        device_ids_of(&resolve().await, new_lid).is_empty(),
+        "adopting an alias cannot add a LID to the group's membership"
     );
 }
 

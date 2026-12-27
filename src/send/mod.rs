@@ -2935,7 +2935,7 @@ impl Client {
                 if is_lid_mode {
                     let (converted, _, unknown) = self
                         .phone_devices_into_current_group_lids(group_info, devices)
-                        .await;
+                        .await?;
                     devices = self
                         .convert_unknown_status_devices(group_info, converted, unknown)
                         .await?;
@@ -2945,10 +2945,13 @@ impl Client {
                         .filter(|participant| participant.server.is_lid_family())
                         .map(|participant| participant.user.as_str())
                         .collect();
-                    // A refresh can discover a replacement LID after the audience was built.
-                    devices.retain(|device| {
-                        device.server.is_lid_family() && audience.contains(device.user.as_str())
-                    });
+                    if devices.iter().any(|device| {
+                        !device.server.is_lid_family()
+                            || (device.user != own_sending_jid.user
+                                && !audience.contains(device.user.as_str()))
+                    }) {
+                        return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
+                    }
                 }
                 if force_distribution {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);
@@ -4147,9 +4150,17 @@ impl Client {
                 .persistence_manager
                 .get_device_snapshot_and_account_revision();
             let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
-            self.adopt_superseded_durable_pair(chat, &lid, &scope)
+            if self
+                .adopt_superseded_durable_pair(chat, &lid, &scope)
                 .await
-                .ok()?;
+                .ok()?
+                && !matches!(
+                    self.cold_query_lid_for_pn(chat, &scope).await.ok()?,
+                    ColdLidOutcome::Resolved(_),
+                )
+            {
+                return None;
+            }
         }
         let mut recipient_bare = self.resolve_dm_wire_jid(chat).await;
         let mut refreshes = 0;
