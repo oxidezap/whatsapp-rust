@@ -2940,13 +2940,10 @@ impl Client {
         &self,
         lid: &Jid,
         phone: &Jid,
+        revision: u64,
         users: Vec<Jid>,
         freshness: crate::cache::Freshness,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        let revision = self
-            .persistence_manager
-            .lock_published_snapshot()
-            .account_revision();
         let scope = self.capture_paired_sender_scope(lid, phone, revision)?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
@@ -3012,7 +3009,7 @@ impl Client {
         })
     }
 
-    fn capture_paired_sender_scope(
+    pub(crate) fn capture_paired_sender_scope(
         &self,
         lid: &Jid,
         phone: &Jid,
@@ -7999,7 +7996,11 @@ impl Client {
         // this refresh cannot report success over cleanup still
         // owed, even though its own roster landed.
         if let Some(scope) = context.refresh_scope {
-            let cleanup_users = self.cleanup_users_with_aliases(&planned_users).await;
+            let mut cleanup_users = self.cleanup_users_with_aliases(&planned_users).await;
+            if let Some(sender) = &scope.group_sender {
+                cleanup_users.insert(sender.phone.to_non_ad());
+                cleanup_users.insert(sender.lid.to_non_ad());
+            }
             if self.pending_device_sync.has_cleanup(
                 &cleanup_users,
                 scope.account.as_ref(),

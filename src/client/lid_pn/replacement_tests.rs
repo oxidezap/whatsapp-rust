@@ -1,12 +1,7 @@
-//! Replacement pairs inherit unfinished migration work.
-
 use super::*;
 use crate::lid_pn_cache::LearningSource;
 use crate::test_utils::create_test_client;
 
-/// A replacement LID inherits the old pair's unfinished
-/// migration and, on durable adoption, the durable row's
-/// timestamp instead of a fresh wall-clock stamp.
 #[tokio::test]
 async fn test_record_replacement_inherits_pending_migration() {
     let client = create_test_client().await;

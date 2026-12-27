@@ -24,6 +24,58 @@ enum SenderRosterReply {
 }
 
 #[tokio::test]
+async fn omitted_sender_refresh_does_not_ack_retained_cleanup() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, _) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103199");
+    let lid = Jid::lid("100000000000199");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let revision = client
+        .persistence_manager
+        .lock_published_snapshot()
+        .account_revision();
+    let scope = client
+        .capture_paired_sender_scope(&lid, &phone, revision)
+        .unwrap();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: phone.to_non_ad(),
+            removals: vec![(7, Some(1))],
+            reset: None,
+            pending_registry_invalidation: None,
+            in_flight: false,
+        }],
+        scope.account.as_ref(),
+        scope.account_revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let result = client
+        .finish_device_list_commit(
+            Vec::new(),
+            Vec::new(),
+            DeviceListIdentityContext {
+                refresh_scope: Some(&scope),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        result.unwrap_err().kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+}
+
+#[tokio::test]
 async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
     for freshness in [
         crate::cache::Freshness::CachePreferred,

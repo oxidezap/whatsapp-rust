@@ -1,8 +1,6 @@
 //! Device registry cache: LID-first storage, bidirectional lookup.
 use super::Client;
-use super::device_topology::{
-    DeviceRegistryMutationGuard, PairedRosterPrecedence, PairedRosterSnapshot,
-};
+use super::device_topology::{DeviceRegistryMutationGuard, PairedRosterPrecedence};
 use super::member_index::MemberIndex;
 use log::{debug, info, warn};
 use portable_atomic::AtomicU64;
@@ -11,6 +9,8 @@ use std::sync::Arc;
 use wacore_binary::{Jid, JidExt as _, Server};
 mod roster_candidate;
 pub(crate) use roster_candidate::DeviceRegistryProbe;
+#[cfg(test)]
+mod roster_race_tests;
 #[cfg(test)]
 mod roster_verdict_tests;
 use roster_candidate::{ResolvedRoster, RosterCandidate, RosterClassifier};
@@ -97,7 +97,7 @@ pub(crate) fn same_device_record(
         && left.raw_id == right.raw_id
 }
 
-pub(super) fn same_optional_device_record(
+fn same_optional_device_record(
     left: Option<&wacore::store::traits::DeviceListRecord>,
     right: Option<&wacore::store::traits::DeviceListRecord>,
 ) -> bool {
@@ -685,6 +685,12 @@ impl Client {
             let (sender_revision, sender_projection) = {
                 let published = self.persistence_manager.lock_published_snapshot();
                 let revision = self.persistence_manager.group_sender_revision();
+                if !is_lid_mode
+                    && let Some(phone) = &published.device().pn
+                    && phone != own_sending_jid
+                {
+                    return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
                 let projection = if is_lid_mode {
                     GroupSenderProjection::capture(published.device(), group_info, own_sending_jid)
                 } else {
@@ -977,28 +983,34 @@ impl Client {
             if recipient_cached.is_none()
                 && recipient_bare.server.is_lid_family()
                 && to.server.is_pn_family()
-                && let Some(devices) = self.get_devices_from_registry(to).await
-                && devices
-                    .iter()
-                    .all(|device| device.server.is_pn_family() && device.user == to.user)
-                && self.pair_verdict(&to.user, &recipient_bare.user).await
-                    == crate::client::PairVerdict::Current
             {
-                // Roster still keyed by PN (migration pending): align its
-                // devices to the LID wire namespace.
-                recipient_cached = Some(
-                    devices
-                        .into_iter()
-                        .map(|device| {
-                            if device.server.is_pn_family() {
-                                recipient_bare
-                                    .with_device_hosting(device.device, device.is_hosted())
-                            } else {
-                                device
-                            }
-                        })
-                        .collect(),
-                );
+                let scope = crate::usync::ColdFetchScope::capture(self);
+                recipient_cached = crate::usync::race_scope_shutdown(&scope, async {
+                    let devices = self.get_devices_from_registry(to).await?;
+                    if devices
+                        .iter()
+                        .all(|device| device.server.is_pn_family() && device.user == to.user)
+                        && self.pair_verdict(&to.user, &recipient_bare.user).await
+                            == crate::client::PairVerdict::Current
+                    {
+                        // The accepted pair still has its roster keyed by PN.
+                        return Some(
+                            devices
+                                .into_iter()
+                                .map(|device| {
+                                    recipient_bare
+                                        .with_device_hosting(device.device, device.is_hosted())
+                                })
+                                .collect(),
+                        );
+                    }
+                    None
+                })
+                .await?;
+                scope.ensure_current(self)?;
+                if recipient_cached.is_some() {
+                    certain = false;
+                }
             }
 
             let is_self_dm = crate::send::is_self_dm_recipient(recipient_bare, own_jid, own_lid);
@@ -1195,7 +1207,9 @@ impl Client {
         let custom = self.device_registry_cache.is_custom();
         // Local cache and durable publication evidence belong to the same
         // read. Host cache callbacks still run outside the registry guard.
-        let local_guard = if publication.is_none() && !custom {
+        let host_observed =
+            (publication.is_none() && custom).then(|| self.device_topology.current());
+        let _local_guard = if publication.is_none() && !custom {
             Some(self.device_topology.lock_registry().await)
         } else {
             None
@@ -1208,28 +1222,32 @@ impl Client {
                 }
             }
         }
-        let backend = self.persistence_manager.backend();
-        let durable = if publication.is_some() || local_guard.is_some() {
-            backend.get_devices_batch(&keys).await
+        let _host_guard = if let Some(observed) = host_observed {
+            let guard = self.device_topology.lock_registry().await;
+            if self.device_topology.current() != observed
+                && !self
+                    .device_topology
+                    .unchanged_for(observed, &MemberIndex::from_users(keys.iter().copied()))
+            {
+                cached.clear();
+            }
+            Some(guard)
         } else {
-            let _guard = self.device_topology.lock_registry().await;
-            backend.get_devices_batch(&keys).await
+            None
         };
+        let durable = self
+            .persistence_manager
+            .backend_ref()
+            .get_devices_batch(&keys)
+            .await;
         let stored = durable.as_deref().unwrap_or_default();
         let mut certain = durable.is_ok();
         let ordered = keys.into_iter().flat_map(|key| {
             let saved = stored.iter().find(|row| row.user.as_ref() == key);
             let cached = cached.iter().find(|row| row.user.as_ref() == key);
             let precedence = cached.map_or(PairedRosterPrecedence::DurableFirst, |row| {
-                self.device_topology.paired_roster_precedence(
-                    row,
-                    durable.as_deref().ok(),
-                    |rows| {
-                        newest_paired_roster(lookup.all_keys().filter_map(|key| {
-                            rows.iter().find(|record| record.user.as_ref() == key)
-                        }))
-                    },
-                )
+                self.device_topology
+                    .paired_roster_precedence(row, durable.as_deref().ok())
             });
             let rows = match precedence {
                 PairedRosterPrecedence::DurableFirst => [saved, cached.map(Arc::as_ref)],
@@ -1322,32 +1340,29 @@ impl Client {
         if let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
             return keys;
         }
-        if jid.server == Server::Lid {
-            if let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await
-                && self
-                    .paired_device_registry_keys(&pn, Some(Server::Pn))
-                    .is_none()
-            {
-                return UserLookupKeys::LidWithPn {
-                    lid: jid.user.as_str().into(),
-                    pn,
-                };
-            }
-            return UserLookupKeys::Unknown {
-                user: jid.user.as_str().into(),
+        if jid.server == Server::Lid
+            && let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await
+            && self
+                .paired_device_registry_keys(&pn, Some(Server::Pn))
+                .is_none()
+        {
+            return UserLookupKeys::LidWithPn {
+                lid: jid.user.as_str().into(),
+                pn,
             };
         }
-        if jid.server == Server::Pn {
-            if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await
-                && self
-                    .paired_device_registry_keys(&lid, Some(Server::Lid))
-                    .is_none()
-            {
-                return UserLookupKeys::PnWithLid {
-                    lid,
-                    pn: jid.user.as_str().into(),
-                };
-            }
+        if jid.server == Server::Pn
+            && let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await
+            && self
+                .paired_device_registry_keys(&lid, Some(Server::Lid))
+                .is_none()
+        {
+            return UserLookupKeys::PnWithLid {
+                lid,
+                pn: jid.user.as_str().into(),
+            };
+        }
+        if matches!(jid.server, Server::Lid | Server::Pn) {
             return UserLookupKeys::Unknown {
                 user: jid.user.as_str().into(),
             };
@@ -1814,14 +1829,12 @@ impl Client {
                             "paired roster publication base changed".into(),
                         ));
                     }
-                    Some(PairedRosterSnapshot::Rows(rows.into_boxed_slice()))
+                    Some(rows.into_boxed_slice())
                 }
-                Err(_) => match basis {
-                    GuardedWriteBasis::Unobserved => None,
-                    GuardedWriteBasis::Selected(row) => {
-                        Some(PairedRosterSnapshot::Selected(row.map(Box::new)))
-                    }
-                },
+                Err(error) if matches!(basis, GuardedWriteBasis::Selected(_)) => {
+                    return Err(error);
+                }
+                Err(_) => None,
             }
         } else {
             None
@@ -2098,13 +2111,10 @@ impl Client {
         all_evicted
     }
 
-    /// Scoped publish for refresh callers. The scope is rechecked after
-    /// the alias lookup waits and immediately before the first cache
-    /// insert, so a refresh that retired during planning publishes
-    /// nothing. Once the inserts and the durable write start, the
-    /// publish always runs to its ACK: a cache failure after that ACK
-    /// comes back as a deferred outcome so the caller can finish its
-    /// post-commit cleanup before reporting the failure.
+    /// A scoped refresh can retire while a host cache insert is pending.
+    /// Reconcile the optimistic cache before returning when retirement
+    /// comes before the durable dispatch. Once dispatched, the write
+    /// runs to its acknowledgement so committed rows can finish cleanup.
     pub(crate) async fn update_device_lists_guarded_scoped(
         &self,
         records: Vec<wacore::store::traits::DeviceListRecord>,
@@ -2211,6 +2221,14 @@ impl Client {
             .device_registry_cache
             .try_insert_batch(cache_rows)
             .await;
+        if scope.is_some_and(|scope| !scope.is_live(self)) {
+            let all_positions: Vec<_> = (0..lookups.len()).collect();
+            self.reconcile_failed_cache_positions(&lookups, &all_positions, guard)
+                .await;
+            return Err(wacore::store::error::StoreError::Validation(
+                "device refresh scope retired before durable write".into(),
+            ));
+        }
         // Record successful rows before the durable write, as before.
         // Failed rows record later, after their eviction below, so a
         // memo stamped at the early bump cannot restamp a stale failed
@@ -2264,6 +2282,11 @@ impl Client {
             self.device_registry_cache
                 .invalidate(guard, original_user)
                 .await;
+            if scope.is_some_and(|scope| {
+                scope.sender_registry_pair(original_user).is_some() && !scope.is_live(self)
+            }) {
+                continue;
+            }
             if let Err(e) = backend.delete_devices(original_user).await {
                 warn!(
                     "Failed to delete stale device row under {} after canonical flip: {e}",
@@ -5176,11 +5199,11 @@ mod tests {
         assert_eq!(collect(5, &[0]), vec![1, 2, 3, 4]);
     }
 
-    /// In-memory custom registry store whose `set` can park while
-    /// armed, so phased-publication interleaves stay deterministic.
-    struct ParkableRegistryStore {
+    /// In-memory custom registry store with controllable callback completion.
+    pub(super) struct ParkableRegistryStore {
         rows: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
-        armed: std::sync::atomic::AtomicBool,
+        pub(super) armed: std::sync::atomic::AtomicBool,
+        pub(super) park_get: std::sync::atomic::AtomicBool,
         fail_set: std::sync::atomic::AtomicBool,
         fail_delete: std::sync::atomic::AtomicBool,
         entered: async_channel::Sender<usize>,
@@ -5195,12 +5218,17 @@ mod tests {
             namespace: &str,
             key: &str,
         ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
-            Ok(self
+            let row = self
                 .rows
                 .lock()
                 .unwrap()
                 .get(&(namespace.into(), key.into()))
-                .cloned())
+                .cloned();
+            if row.is_some() && self.park_get.load(std::sync::atomic::Ordering::Acquire) {
+                self.entered.send(1).await.unwrap();
+                self.release.recv().await.unwrap();
+            }
+            Ok(row)
         }
 
         async fn set(
@@ -5244,7 +5272,7 @@ mod tests {
         }
     }
 
-    fn parkable_store() -> (
+    pub(super) fn parkable_store() -> (
         Arc<ParkableRegistryStore>,
         async_channel::Receiver<usize>,
         async_channel::Sender<()>,
@@ -5255,6 +5283,7 @@ mod tests {
             Arc::new(ParkableRegistryStore {
                 rows: std::sync::Mutex::new(HashMap::new()),
                 armed: std::sync::atomic::AtomicBool::new(false),
+                park_get: std::sync::atomic::AtomicBool::new(false),
                 fail_set: std::sync::atomic::AtomicBool::new(false),
                 fail_delete: std::sync::atomic::AtomicBool::new(false),
                 entered,
@@ -5265,7 +5294,7 @@ mod tests {
         )
     }
 
-    async fn custom_cache_client(
+    pub(super) async fn custom_cache_client(
         backend: Arc<dyn wacore::store::traits::Backend>,
         store: Arc<ParkableRegistryStore>,
     ) -> Arc<Client> {

@@ -1042,6 +1042,11 @@ impl PersistenceManager {
         (Arc::clone(&snapshot.device), snapshot.account_revision)
     }
 
+    pub(crate) fn get_device_snapshot_and_group_sender_revision(&self) -> (Arc<Device>, u64) {
+        let snapshot = self.lock_published_snapshot();
+        (Arc::clone(&snapshot.device), self.group_sender_revision())
+    }
+
     /// Hold the published snapshot against the next publication. The
     /// revision is read under the same lock the publisher bumps it
     /// under, so the pair is coherent for as long as the guard lives.

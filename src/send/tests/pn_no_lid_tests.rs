@@ -549,11 +549,23 @@ async fn cold_status_sender_roster_releases_read_when_paired_device_changes() {
         client.persistence_manager.process_command(command).await;
     }
 
+    let revision = client
+        .persistence_manager
+        .lock_published_snapshot()
+        .account_revision();
     let lookup = tokio::spawn({
         let client = client.clone();
         let phone = phone.clone();
         let lid = lid.clone();
-        async move { client.resolve_status_sender_devices(&lid, &phone).await }
+        async move {
+            client
+                .resolve_status_sender_devices(StatusSender {
+                    phone: &phone,
+                    lid: &lid,
+                    revision,
+                })
+                .await
+        }
     });
     let id = request_id_of(&transport, 0).await;
     enabled.store(true, Ordering::Release);
@@ -601,6 +613,11 @@ async fn cold_status_sender_roster_rejects_phone_device_replaced_before_query() 
 }
 
 #[tokio::test]
+async fn cold_status_sender_roster_rejects_account_replaced_before_query() {
+    assert_status_sender_phone_query(StatusSenderChange::BeforeQueryAccount).await;
+}
+
+#[tokio::test]
 async fn cold_status_sender_roster_uses_host_cache_after_omitted_retry() {
     assert_status_sender_phone_query(StatusSenderChange::OmittedRetryHostCache).await;
 }
@@ -614,6 +631,7 @@ enum StatusSenderChange {
     OmittedRetry,
     CacheWrite,
     BeforeQueryPhoneDevice,
+    BeforeQueryAccount,
     OmittedRetryHostCache,
 }
 
@@ -660,11 +678,20 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
     }
     crate::test_utils::seed_adv_primary(&client, &phone).await;
     let wire_phone = phone.to_non_ad();
-    if matches!(change, StatusSenderChange::BeforeQueryPhoneDevice) {
-        client
-            .persistence_manager
-            .process_command(DeviceCommand::SetId(Some(phone.with_device(4))))
-            .await;
+    let revision = client
+        .persistence_manager
+        .lock_published_snapshot()
+        .account_revision();
+    if let Some(command) = match change {
+        StatusSenderChange::BeforeQueryPhoneDevice => {
+            Some(DeviceCommand::SetId(Some(phone.with_device(4))))
+        }
+        StatusSenderChange::BeforeQueryAccount => {
+            Some(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
+        }
+        _ => None,
+    } {
+        client.persistence_manager.process_command(command).await;
         let info = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
             vec![lid.to_non_ad()],
             AddressingMode::Lid,
@@ -674,8 +701,11 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
             .resolve_status_skdm_targets(
                 "status@broadcast",
                 &info,
-                &phone,
-                &lid,
+                StatusSender {
+                    phone: &phone,
+                    lid: &lid,
+                    revision,
+                },
                 crate::cache::Freshness::Refresh,
                 true,
             )
@@ -692,7 +722,15 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
         let client = client.clone();
         let phone = phone.clone();
         let lid = lid.clone();
-        async move { client.resolve_status_sender_devices(&lid, &phone).await }
+        async move {
+            client
+                .resolve_status_sender_devices(StatusSender {
+                    phone: &phone,
+                    lid: &lid,
+                    revision,
+                })
+                .await
+        }
     });
     let iq = crate::test_utils::decode_sent_iq(&transport, 0).await;
     let usync = iq.get().get_optional_child("usync").unwrap();
@@ -744,7 +782,9 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
             .unwrap()
             .fail_set
             .store(true, std::sync::atomic::Ordering::Release),
-        StatusSenderChange::None | StatusSenderChange::BeforeQueryPhoneDevice => {}
+        StatusSenderChange::None
+        | StatusSenderChange::BeforeQueryPhoneDevice
+        | StatusSenderChange::BeforeQueryAccount => {}
     }
     let answer = dm_device_list_answer(&wire_phone, Some(2));
     crate::test_utils::answer_iq(&client, &id, &answer).await;

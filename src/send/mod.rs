@@ -700,6 +700,28 @@ struct GroupBranchRequest<'a> {
     is_scheduled: bool,
 }
 
+#[derive(Clone, Copy)]
+struct StatusSender<'a> {
+    phone: &'a Jid,
+    lid: &'a Jid,
+    revision: u64,
+}
+
+impl StatusSender<'_> {
+    fn ensure_current(self, client: &Client) -> Result<(), crate::usync::DeviceSyncError> {
+        let published = client.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        if published.account_revision() == self.revision
+            && device.pn.as_ref() == Some(self.phone)
+            && device.lid.as_ref() == Some(self.lid)
+        {
+            Ok(())
+        } else {
+            Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into())
+        }
+    }
+}
+
 struct DmBranchRequest<'a> {
     to: &'a Jid,
     message: &'a wa::Message,
@@ -2636,7 +2658,9 @@ impl Client {
             .unwrap_or_else(|| self.generate_message_id_at(self.runtime.wall_time_secs_u64()));
 
         // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let (device_snapshot, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         let account_info = &device_snapshot.account;
         let own_jid = device_snapshot.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
         // Status is LID-addressed (matches WA Web post-LID-migration). Without
@@ -2647,6 +2671,12 @@ impl Client {
                 crate::error::MissingMaterial::OwnLid,
             ))
         })?;
+
+        let sender = StatusSender {
+            phone: own_jid,
+            lid: own_lid,
+            revision,
+        };
 
         // Fail fast for any JID that isn't a user (PN or LID). Mirrors WA
         // Web's `asUserWidOrThrow` inside `toUserLid`: non-user inputs are a
@@ -2698,6 +2728,7 @@ impl Client {
         let device_store_arc = self.persistence_manager.clone();
         let to_str = to.to_string();
         let distribution_guard = self.group_distribution_lock_bounded(&to).await?;
+        sender.ensure_current(self)?;
 
         let (force_skdm, expected_chain) = {
             use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -2732,8 +2763,7 @@ impl Client {
                 self.resolve_status_skdm_targets(
                     &to_str,
                     &group_info,
-                    own_jid,
-                    own_lid,
+                    sender,
                     options.device_freshness,
                     force_skdm,
                 )
@@ -2742,6 +2772,7 @@ impl Client {
                 None
             };
 
+        sender.ensure_current(self)?;
         // prepare_group_stanza and ensure_status_participants both read the
         // participant list and expect self present. Done after SKDM resolution
         // to preserve the prior ordering (resolve ran without self appended).
@@ -2884,11 +2915,15 @@ impl Client {
         self.add_recent_message(&to, &request_id, &message, shared_content.clone())
             .await;
 
-        if let Err(e) = self.send_node(stanza).await {
+        let sent = match sender.ensure_current(self) {
+            Ok(()) => self.send_node(stanza).await.map_err(SendError::from),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = sent {
             if awaiting_skdm_ack {
                 self.response_waiters_guard().remove(&request_id);
             }
-            return Err(e.into());
+            return Err(error);
         }
         drop(distribution_guard);
 
@@ -2990,9 +3025,14 @@ impl Client {
 
     async fn resolve_status_sender_devices(
         &self,
-        lid: &Jid,
-        phone: &Jid,
+        sender: StatusSender<'_>,
     ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+        sender.ensure_current(self)?;
+        let StatusSender {
+            lid,
+            phone,
+            revision,
+        } = sender;
         if self
             .paired_device_registry_keys(&lid.user, Some(lid.server))
             .is_some()
@@ -3019,6 +3059,7 @@ impl Client {
                 self.fetch_status_devices_for_paired_sender(
                     lid,
                     phone,
+                    revision,
                     vec![phone.to_non_ad()],
                     crate::cache::Freshness::CachePreferred,
                 )
@@ -3043,11 +3084,11 @@ impl Client {
         &self,
         group_jid: &str,
         group_info: &wacore::client::context::GroupRoutingInfo,
-        published_phone: &Jid,
-        own_sending_jid: &Jid,
+        sender: StatusSender<'_>,
         freshness: crate::cache::Freshness,
         force_distribution: bool,
     ) -> Result<Option<Vec<Jid>>, crate::usync::DeviceSyncError> {
+        let own_sending_jid = sender.lid;
         let cached_map = if force_distribution {
             None
         } else {
@@ -3058,7 +3099,10 @@ impl Client {
         let bound_phone = is_lid_mode
             .then(|| group_info.phone_jid_for_lid_user(&own_sending_jid.user))
             .flatten()
-            .map(|_| published_phone);
+            .map(|_| sender.phone);
+        if bound_phone.is_some() {
+            sender.ensure_current(self)?;
+        }
         let own_phone =
             bound_phone.filter(|_| freshness == crate::cache::Freshness::CachePreferred);
         let jids_to_resolve: Vec<Jid> = group_info
@@ -3085,6 +3129,7 @@ impl Client {
                     self.fetch_status_devices_for_paired_sender(
                         own_sending_jid,
                         phone,
+                        sender.revision,
                         jids_to_resolve,
                         freshness,
                     )
@@ -3095,11 +3140,11 @@ impl Client {
         };
         let targets = match resolved {
             Ok(mut devices) => {
-                if let Some(phone) = own_phone {
+                if own_phone.is_some() {
                     let scope = crate::usync::ColdFetchScope::capture(self);
                     let own_devices = crate::usync::race_scope_shutdown(
                         &scope,
-                        self.resolve_status_sender_devices(own_sending_jid, phone),
+                        self.resolve_status_sender_devices(sender),
                     )
                     .await??;
                     scope.ensure_current(self)?;
@@ -3156,14 +3201,8 @@ impl Client {
             }
             Err(error) => Err(error),
         };
-        if let Some(phone) = bound_phone
-            && {
-                let published = self.persistence_manager.get_device_snapshot();
-                published.pn.as_ref() != Some(phone)
-                    || published.lid.as_ref() != Some(own_sending_jid)
-            }
-        {
-            return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+        if bound_phone.is_some() {
+            sender.ensure_current(self)?;
         }
         targets
     }
@@ -5917,6 +5956,7 @@ impl Client {
         let retry_payload: Option<std::sync::Arc<Vec<u8>>>;
         let audience_permit: Option<crate::retry::AudiencePermit>;
         let mut distribution_guard: Option<async_lock::MutexGuardArc<()>> = None;
+        let sender_revision;
         let node = {
             // Serializing the payload is pure computation, so it
             // and the atomic base reservation run before any
@@ -5941,7 +5981,10 @@ impl Client {
             let group_info = std::sync::Arc::clone(&routing.info);
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
-            let device_snapshot = self.persistence_manager.get_device_snapshot();
+            let (device_snapshot, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_group_sender_revision();
+            sender_revision = revision;
             let account_info = &device_snapshot.account;
             let own_jid = device_snapshot
                 .pn
@@ -5959,6 +6002,12 @@ impl Client {
             };
             self.retry_pending_sender_key_cold(to, &to_str, Some(&own_sending_jid))
                 .await?;
+            if sender_revision != self.persistence_manager.group_sender_revision() {
+                return Err(crate::usync::DeviceSyncError::from(
+                    crate::usync::DeviceSyncErrorKind::StaleDeviceResponse,
+                )
+                .into());
+            }
 
             // Memo identity must be the CACHED Arc: ensure_self_in_group clones
             // a fresh GroupRoutingInfo whenever self is absent from the snapshot, which
@@ -6358,6 +6407,12 @@ impl Client {
                 }
             }
         };
+        if sender_revision != self.persistence_manager.group_sender_revision() {
+            return Err(crate::usync::DeviceSyncError::from(
+                crate::usync::DeviceSyncErrorKind::StaleDeviceResponse,
+            )
+            .into());
+        }
         Ok(SendBranchOutput {
             node: wacore::session_engine::publication::PreparedSignal::new(node),
             msg_secret: outbound_msg_secret,
@@ -14585,8 +14640,11 @@ mod tests {
             .resolve_status_skdm_targets(
                 group_jid,
                 &group_info,
-                &Jid::pn("15550103198"),
-                &own_lid,
+                StatusSender {
+                    phone: &Jid::pn("15550103198"),
+                    lid: &own_lid,
+                    revision: 0,
+                },
                 crate::cache::Freshness::CachePreferred,
                 false,
             )

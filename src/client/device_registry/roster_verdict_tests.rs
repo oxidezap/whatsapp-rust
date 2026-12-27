@@ -675,6 +675,7 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
         .unwrap();
     let mapping = client.lid_pn_cache.lock_mutation().await;
     let guard = client.device_topology.lock_registry().await;
+    failing.store(false, Ordering::Release);
     failing_basis.store(true, Ordering::Release);
     let saved = client
         .publish_record_phased(
@@ -692,6 +693,10 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
         .await;
     failing_basis.store(false, Ordering::Release);
     assert!(!saved);
+    assert!(same_optional_device_record(
+        Some(&stored),
+        storage.get_devices(&lid.user).await.unwrap().as_ref(),
+    ));
     let (visible, certain) = client
         .get_devices_from_registry_checked(&phone)
         .await
