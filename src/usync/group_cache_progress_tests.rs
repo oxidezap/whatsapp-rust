@@ -2027,7 +2027,7 @@ async fn retired_paired_sender_cannot_admit_a_device_query() {
     assert_eq!(client.persistence_manager.account_revision(), revision);
     let request = DeviceListSpec::new(vec![phone], client.generate_request_id());
     let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        Duration::from_secs(1),
         client.execute_device_list_query(request, false, Some(&scope)),
     )
     .await
