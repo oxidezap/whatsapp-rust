@@ -368,66 +368,39 @@ impl OfferState {
     }
 }
 
-impl Serialize for OfferState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(None)?;
-        if let Self::Ended { terminate_reason } = self {
-            map.serialize_entry("call_ended", &true)?;
-            if let Some(reason) = terminate_reason {
-                map.serialize_entry("terminate_reason", reason)?;
-            }
-        }
-        map.end()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[derive(Debug, Clone, bon::Builder)]
 #[non_exhaustive]
 pub struct IncomingCall {
     pub from: Jid,
     /// Stanza id; distinct from `CallAction::call_id`.
     pub stanza_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// Companion-routing metadata copied from the outer `<call>` wrapper.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub participant: Option<Jid>,
     /// Companion recipient metadata copied from the outer `<call>` wrapper.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient: Option<Jid>,
     /// Server timestamp, absent on mid-call `enc_rekey` stanzas that omit `t`.
     /// Key rotation is ordered by its transaction id and does not need a date.
-    #[serde(
-        with = "crate::time::serde_seconds_option",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub timestamp: Option<Timestamp>,
     pub offline: bool,
     /// Whether this offer is live or already ended; see [`OfferState`].
-    /// Flattened so the JSON shape keeps the historical `call_ended` /
-    /// `terminate_reason` keys.
+    /// Serializes as the historical `call_ended` / `terminate_reason` keys
+    /// (see the manual `Serialize` impl below).
     #[builder(default)]
-    #[serde(flatten)]
     pub offer_state: OfferState,
     /// Seconds the stanza waited in the server's offline queue: the `<call>`
     /// wrapper's `e` attribute. WA Web reads it as a time and names the parsed
     /// value `queuedMs` (`WAWebVoipCallOfferStanzaParser`); it is not a
     /// timestamp. `None` when absent, which WA Web treats as zero.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_secs: Option<u64>,
     pub action: CallAction,
     /// Peer measurements retained as metadata, never as trusted transport destinations.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_latency: Option<Box<super::relay_latency::RelayLatencyReport>>,
     /// The offer's `username` attribute, used to enforce calling phone-number
     /// privacy before learning a LID/PN mapping. Kept on this extensible payload
     /// rather than adding a field to the public `CallAction::Offer` variant.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_username: Option<String>,
     /// The rotation the sending device announced on this stanza's `<video>`
     /// child, in `0..=3`. Only an `<offer>` and an `<accept>` carry one; `None`
@@ -445,14 +418,11 @@ pub struct IncomingCall {
     /// `Event` stability policy reserves for a payload that has to grow.
     ///
     /// [`Accept`]: CallAction::Accept
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_orientation: Option<u8>,
     /// Group snapshot embedded in an initial offer or active-call invitation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<Box<GroupCallUpdate>>,
     /// Registry generation assigned before the offer is dispatched. This is internal routing
     /// metadata, not part of the serialized event payload.
-    #[serde(skip)]
     #[builder(skip)]
     pub(crate) ringing_generation: Option<u64>,
     /// Media material from an `<offer>` (the encrypted callKey + parsed relay), captured by the
@@ -468,9 +438,83 @@ pub struct IncomingCall {
     /// alternative -- the type carries a parsed `RelayData`, so making it always present would
     /// link the relay parser into every build.
     #[cfg(feature = "voip-control")]
-    #[serde(skip)]
     #[builder(skip)]
     pub(crate) media: Option<Box<MediaOffer>>,
+}
+
+/// Manual so `offer_state` expands to the historical `call_ended` /
+/// `terminate_reason` keys inside a struct of known length. A
+/// `#[serde(flatten)]` field would turn the payload into a map of unknown
+/// length (`serialize_map(None)`), which the non-self-describing formats
+/// the event API supports (bincode, postcard) reject outright -- every
+/// incoming call would fail to serialize there. Field order and the
+/// skip-if-absent set match the derived form this replaces, so both the
+/// JSON keys and the positional binary sequence are unchanged.
+impl Serialize for IncomingCall {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let terminate_reason = self.offer_state.terminate_reason();
+        let len = 4
+            + usize::from(self.notify.is_some())
+            + usize::from(self.platform.is_some())
+            + usize::from(self.version.is_some())
+            + usize::from(self.participant.is_some())
+            + usize::from(self.recipient.is_some())
+            + usize::from(self.timestamp.is_some())
+            + usize::from(self.offer_state.is_ended())
+            + usize::from(terminate_reason.is_some())
+            + usize::from(self.queued_secs.is_some())
+            + usize::from(self.relay_latency.is_some())
+            + usize::from(self.caller_username.is_some())
+            + usize::from(self.video_orientation.is_some())
+            + usize::from(self.group.is_some());
+        let mut state = serializer.serialize_struct("IncomingCall", len)?;
+        state.serialize_field("from", &self.from)?;
+        state.serialize_field("stanza_id", &self.stanza_id)?;
+        if let Some(notify) = &self.notify {
+            state.serialize_field("notify", notify)?;
+        }
+        if let Some(platform) = &self.platform {
+            state.serialize_field("platform", platform)?;
+        }
+        if let Some(version) = &self.version {
+            state.serialize_field("version", version)?;
+        }
+        if let Some(participant) = &self.participant {
+            state.serialize_field("participant", participant)?;
+        }
+        if let Some(recipient) = &self.recipient {
+            state.serialize_field("recipient", recipient)?;
+        }
+        if let Some(timestamp) = &self.timestamp {
+            state.serialize_field("timestamp", &timestamp.as_secs())?;
+        }
+        state.serialize_field("offline", &self.offline)?;
+        if self.offer_state.is_ended() {
+            state.serialize_field("call_ended", &true)?;
+            if let Some(reason) = terminate_reason {
+                state.serialize_field("terminate_reason", reason)?;
+            }
+        }
+        if let Some(queued_secs) = &self.queued_secs {
+            state.serialize_field("queued_secs", queued_secs)?;
+        }
+        state.serialize_field("action", &self.action)?;
+        if let Some(relay_latency) = &self.relay_latency {
+            state.serialize_field("relay_latency", relay_latency)?;
+        }
+        if let Some(caller_username) = &self.caller_username {
+            state.serialize_field("caller_username", caller_username)?;
+        }
+        if let Some(video_orientation) = &self.video_orientation {
+            state.serialize_field("video_orientation", video_orientation)?;
+        }
+        if let Some(group) = &self.group {
+            state.serialize_field("group", group)?;
+        }
+        state.end()
+    }
 }
 
 /// A call that must NOT ring: surfaced instead of [`IncomingCall`] so a consumer cannot auto-accept
@@ -662,5 +706,45 @@ impl IncomingCall {
             .offline(false)
             .action(action)
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn incoming(offer_state: OfferState) -> IncomingCall {
+        IncomingCall::builder()
+            .from("5511999999999@s.whatsapp.net".parse().unwrap())
+            .stanza_id("STANZA".to_string())
+            .timestamp(Timestamp::from_secs(1_700_000_000).unwrap())
+            .offline(false)
+            .offer_state(offer_state)
+            .action(CallAction::RelayLatency {
+                call_id: "CALL".to_string(),
+                call_creator: "5511999999999@s.whatsapp.net".parse().unwrap(),
+            })
+            .build()
+    }
+
+    #[test]
+    fn live_offer_serializes_without_ended_keys() {
+        let json = serde_json::to_value(incoming(OfferState::Live)).unwrap();
+        assert!(json.get("call_ended").is_none());
+        assert!(json.get("terminate_reason").is_none());
+        assert!(json.get("offer_state").is_none());
+        assert_eq!(json["timestamp"], serde_json::json!(1_700_000_000_i64));
+        assert_eq!(json["offline"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn ended_offer_serializes_historical_ended_keys() {
+        let json = serde_json::to_value(incoming(OfferState::Ended {
+            terminate_reason: Some("timeout".to_string()),
+        }))
+        .unwrap();
+        assert_eq!(json["call_ended"], serde_json::json!(true));
+        assert_eq!(json["terminate_reason"], serde_json::json!("timeout"));
+        assert!(json.get("offer_state").is_none());
     }
 }

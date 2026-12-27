@@ -244,7 +244,7 @@
     "wacore/src/store/signal_cache.rs": 13468,
     "wacore/src/store/signal_cache_durability_chaos.rs": 1065,
     "wacore/src/store/traits.rs": 2945,
-    "wacore/src/types/events.rs": 5791,
+    "wacore/src/types/events.rs": 5825,
     "wacore/src/types/message.rs": 1318,
     "wacore/src/upload.rs": 1345,
     "wacore/src/voip/driver.rs": 5424,

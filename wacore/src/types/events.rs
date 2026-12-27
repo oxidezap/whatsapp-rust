@@ -77,6 +77,16 @@ impl Serialize for AppStateSyncOrigin {
     }
 }
 
+/// `GroupUpdate`'s addressing mode in its historical serialized form: the
+/// `is_lid_addressing_mode` boolean. The typed field is what Rust consumers
+/// match on; the event payload shape does not change.
+fn serialize_is_lid_addressing_mode<S: serde::Serializer>(
+    mode: &crate::types::message::AddressingMode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(*mode == crate::types::message::AddressingMode::Lid)
+}
+
 /// A lazily-parsed history sync blob.
 ///
 /// Carries the original **compressed** payload (one immutable `Bytes`,
@@ -3923,7 +3933,12 @@ pub struct GroupUpdate {
     pub participant_country_code: Option<String>,
     /// When the change occurred
     pub timestamp: Timestamp,
-    /// The group's addressing mode.
+    /// The group's addressing mode. Serializes as the historical
+    /// `is_lid_addressing_mode` boolean.
+    #[serde(
+        rename = "is_lid_addressing_mode",
+        serialize_with = "serialize_is_lid_addressing_mode"
+    )]
     pub addressing_mode: crate::types::message::AddressingMode,
     /// Whether participant identity information was incomplete in the source stanza.
     #[builder(default)]
@@ -4676,6 +4691,25 @@ mod tests {
 
         assert_eq!(update.action_index, 0);
         assert!(!update.has_incomplete_participant_information);
+        // The serialized payload keeps the historical boolean property.
+        let json = serde_json::to_value(&update).unwrap();
+        assert_eq!(json["is_lid_addressing_mode"], serde_json::json!(false));
+        assert!(json.get("addressing_mode").is_none());
+    }
+
+    #[test]
+    fn group_update_lid_addressing_serializes_as_historical_bool() {
+        let update = GroupUpdate::builder()
+            .group_jid("120363000000000001@g.us".parse().unwrap())
+            .timestamp(Timestamp::UNIX_EPOCH)
+            .addressing_mode(crate::types::message::AddressingMode::Lid)
+            .action(Box::new(
+                crate::stanza::groups::GroupNotificationAction::Unlocked,
+            ))
+            .build();
+        let json = serde_json::to_value(&update).unwrap();
+        assert_eq!(json["is_lid_addressing_mode"], serde_json::json!(true));
+        assert!(json.get("addressing_mode").is_none());
     }
 
     #[test]
