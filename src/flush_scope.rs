@@ -28,13 +28,21 @@ pub enum DrainOutcome {
 
 /// Bit 0 of [`FlushScope::state`]: the scope is closed to new work.
 const CLOSED: usize = 1;
+/// Bit 1: a drain rendered its `TimedOut` verdict. Children of tracked
+/// parents are admitted only while the drain they belong to is still
+/// undecided; once the deadline wins, admission after the verdict would
+/// queue work the teardown has already reported as not drained — and may
+/// land it on a socket the caller is about to close, or the next
+/// connection after `reopen`. Sealing in the same word makes the verdict
+/// and the refusal one decision point.
+const SEALED: usize = 2;
 /// One tracked unit of work, i.e. one live [`FlushGuard`]; the count lives in
-/// bits 1.. of the same word. Packing the flag next to the counter is what
+/// bits 2.. of the same word. Packing the flags next to the counter is what
 /// makes "refuse if closed, otherwise increment" a single read-modify-write,
 /// and that in turn is what upholds the promise `close` makes: once it
 /// returns, nothing further is tracked. Split across two atomics there would
 /// be a window between the two operations, and that window is the whole bug.
-const ONE_TRACKED: usize = 2;
+const ONE_TRACKED: usize = 4;
 
 thread_local! {
     /// Scope whose already-tracked parent may spawn child work during a
@@ -89,7 +97,7 @@ impl FlushScope {
     }
 
     pub fn reopen(&self) {
-        self.state.fetch_and(!CLOSED, Ordering::Relaxed);
+        self.state.fetch_and(!(CLOSED | SEALED), Ordering::Relaxed);
     }
 
     /// Track a unit of outbound work without spawning a task (e.g. an item
@@ -106,7 +114,8 @@ impl FlushScope {
             .state
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 if state & CLOSED != 0
-                    && CHILD_SCOPE.get() != std::ptr::from_ref(self.as_ref()) as usize
+                    && (state & SEALED != 0
+                        || CHILD_SCOPE.get() != std::ptr::from_ref(self.as_ref()) as usize)
                 {
                     return None;
                 }
@@ -165,6 +174,11 @@ impl FlushScope {
                     .await
                     .is_err()
             {
+                // The verdict seals child admission before it is reported:
+                // work a tracked parent tries to queue from here on belongs
+                // to a drain that already lost, so it is withheld for
+                // redelivery instead of escaping the reported outcome.
+                self.state.fetch_or(SEALED, Ordering::Relaxed);
                 log::warn!(
                     "FlushScope timed out with {} pending task(s)",
                     self.tracked()
@@ -178,7 +192,7 @@ impl FlushScope {
     /// caller that tears the transport down once this reads zero has observed
     /// everything the tracked work did.
     fn tracked(&self) -> usize {
-        self.state.load(Ordering::Acquire) >> 1
+        self.state.load(Ordering::Acquire) >> 2
     }
 
     #[cfg(test)]
@@ -210,7 +224,7 @@ impl Drop for FlushGuard {
     fn drop(&mut self) {
         // Release so the finished work is visible to whoever reads the counter
         // down to zero; the flusher's acquire load closes the pair.
-        if self.scope.state.fetch_sub(ONE_TRACKED, Ordering::Release) >> 1 == 1 {
+        if self.scope.state.fetch_sub(ONE_TRACKED, Ordering::Release) >> 2 == 1 {
             self.scope.idle.notify(usize::MAX);
         }
     }
@@ -383,6 +397,50 @@ mod tests {
         drop(guard);
         assert_eq!(scope.pending(), 0);
         assert_eq!(verdict, DrainOutcome::TimedOut);
+    }
+
+    /// Children belong to the drain only while it is undecided: admitted
+    /// after `close` before the verdict, refused after `TimedOut` even
+    /// under `allow_children`, and admitted again only once `reopen`
+    /// starts a fresh connection's scope.
+    #[tokio::test]
+    async fn timed_out_verdict_seals_child_admission_until_reopen() {
+        let scope = Arc::new(FlushScope::new());
+        let parent = scope.try_track().unwrap();
+        scope.close();
+        {
+            let _children = scope.allow_children();
+            assert!(
+                scope.try_track().is_some(),
+                "child inside the undecided drain must track"
+            );
+        }
+        assert_eq!(
+            scope.flush(&*rt(), Duration::ZERO).await,
+            DrainOutcome::TimedOut
+        );
+        {
+            let _children = scope.allow_children();
+            assert!(
+                scope.try_track().is_none(),
+                "child after the TimedOut verdict must be withheld"
+            );
+        }
+        // A repeated drain keeps the seal; it does not reopen the window.
+        assert_eq!(
+            scope.flush(&*rt(), Duration::ZERO).await,
+            DrainOutcome::TimedOut
+        );
+        {
+            let _children = scope.allow_children();
+            assert!(scope.try_track().is_none());
+        }
+        drop(parent);
+        scope.reopen();
+        assert!(
+            scope.try_track().is_some(),
+            "reopen starts a fresh scope for the next connection"
+        );
     }
 
     #[tokio::test]

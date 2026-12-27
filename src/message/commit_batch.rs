@@ -2479,9 +2479,10 @@ impl Client {
         // acceptance, and fails the receipt scopes otherwise.
         let (ack_tx, ack_rx) = futures::channel::oneshot::channel::<Option<bool>>();
         let mut ack_tx = Some(ack_tx);
+        let connection = self.connection_shutdown_signal();
         let ack_tracked = {
             let client = Arc::downgrade(self);
-            let connection = self.connection_shutdown_signal();
+            let connection = connection.clone();
             // The ack task must not pin retention charges: admission for
             // the next stanza retries as soon as this commit returns, and
             // a queued task holding the batch would keep the budget full.
@@ -2513,7 +2514,7 @@ impl Client {
                 client
                     .inbound_commit_batch
                     .clear_failed_publication(&pending);
-                if connection.is_fired() && !client.shutdown_signal().is_fired() {
+                if Self::receipt_withheld_for_retired_connection(&connection, &client) {
                     Self::fail_pending_receipt_scopes(&pending);
                     return;
                 }
@@ -2689,13 +2690,16 @@ impl Client {
             None => true,
         };
         if let Some(tx) = ack_tx.take() {
-            if accepted {
-                // The ack task above is tracked until `tx` resolves, so a
-                // shutdown that closed the scope after publication is still
-                // flushing on that guard: this synchronous ack is its child,
-                // exactly like the ack task's own late path. Without this,
-                // the receipt admission raced the close and was dropped
-                // while the flush reported Completed.
+            if accepted && Self::receipt_withheld_for_retired_connection(&connection, self) {
+                // Cleanup can outlive the connection; withhold like the
+                // ack task's late path instead of queueing onto the next
+                // connection after `reopen`.
+                Self::fail_pending_receipt_scopes(&pending);
+                let _ = tx.send(None);
+            } else if accepted {
+                // The tracked ack task's guard bounds this child admission
+                // inside the undecided drain; a TimedOut verdict seals it,
+                // so the receipt cannot queue after that either.
                 let _children = ack_tracked.then(|| self.outbound_flush.allow_children());
                 self.acknowledge_pending_batch(&pending, acknowledge);
                 if is_drain {
@@ -2909,6 +2913,15 @@ impl Client {
         }
     }
 
+    /// One withholding decision for both ack paths: a retired connection
+    /// (pause/reconnect, not terminal shutdown) keeps its receipt unsent.
+    fn receipt_withheld_for_retired_connection(
+        connection: &wacore::runtime::ShutdownSignal,
+        client: &Client,
+    ) -> bool {
+        connection.is_fired() && !client.shutdown_signal().is_fired()
+    }
+
     /// Fail the receipt scopes of a batch whose publication was not
     /// accepted, so no receipt is marshaled for an unseen message.
     #[inline(never)]
@@ -3034,6 +3047,10 @@ pub(crate) fn chat_theme_update(item: &InboundMessage) -> Option<Event> {
             .build(),
     )))
 }
+
+#[cfg(test)]
+#[path = "commit_ack_tests.rs"]
+mod commit_ack_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4636,54 +4653,6 @@ mod tests {
         );
     }
 
-    /// Publication makes the message visible before the synchronous ack
-    /// runs, so a shutdown can close the outbound scope in between. The
-    /// ack task was tracked before publication and the flush is waiting
-    /// on it, so the receipt must still be admitted as its child —
-    /// dropping it reported a Completed drain with the receipt lost
-    /// (E2E `concurrent_disconnect_with_pending_receipts`).
-    #[tokio::test]
-    async fn receipt_survives_outbound_close_during_publication() {
-        struct CloseOnPublish(Arc<crate::flush_scope::FlushScope>);
-        impl wacore::types::events::EventHandler for CloseOnPublish {
-            fn handle_event(&self, event: Arc<Event>) {
-                if matches!(&*event, Event::Messages(_)) {
-                    self.0.close();
-                }
-            }
-        }
-
-        let client = create_test_client_with_failing_http("ack_close_on_publish").await;
-        let _subscription = client
-            .core
-            .event_bus
-            .subscribe_handler(Arc::new(CloseOnPublish(Arc::clone(&client.outbound_flush))));
-        let mut receipt =
-            client.wait_for_sent_node(crate::NodeFilter::tag("receipt").attr("id", "ACK-CLOSE"));
-        let outcome = client
-            .commit_pending_batch_result(
-                vec![PendingDelivery::from(item("ACK-CLOSE"))].into(),
-                BatchOrigin::Live,
-                None,
-                true,
-            )
-            .await;
-        assert!(outcome.delivered);
-        assert!(client.outbound_flush.is_closed());
-        assert_eq!(
-            client
-                .outbound_flush
-                .flush(&*client.runtime, Duration::from_secs(5))
-                .await,
-            crate::flush_scope::DrainOutcome::Completed
-        );
-        let node = receipt
-            .try_recv()
-            .expect("receipt waiter must not be canceled")
-            .expect("receipt must be marshalled before the drain completes");
-        assert_eq!(node.as_node_ref().tag.as_ref(), "receipt");
-    }
-
     #[tokio::test]
     async fn late_mailbox_acceptance_without_a_journal_completes_the_dispatch_claim() {
         use wacore::types::events::EventInterest;
@@ -5526,32 +5495,6 @@ mod tests {
         assert!(!client.inbound_commit_batch.live_transition_pending());
         assert!(!client.inbound_commit_batch.is_active());
         assert!(client.offline_receipt_buffer_len() == 0);
-    }
-
-    // WA Web createSnapshot flushes aggregate offline receipts per snapshot;
-    // a durable OfflineDrain commit must drain the buffer instead of holding it
-    // until end-of-drain.
-    #[tokio::test]
-    async fn durable_drain_commit_flushes_offline_receipts_per_snapshot() {
-        let client = create_test_client_with_failing_http("batch_offline_flush").await;
-        client.inbound_commit_batch.reset(); // back into drain mode
-
-        // Batcher active → the receipt buffers instead of going 1:1.
-        let buffered = item("R1").info;
-        assert!(client.try_buffer_offline_receipt(&buffered));
-        assert_eq!(client.offline_receipt_buffer_len(), 1);
-
-        client.commit_or_batch_inbound(item("D1"), false).await;
-        assert!(
-            client
-                .flush_inbound_commits_under_permit(false, None, None)
-                .await,
-            "the drain batch must commit durably"
-        );
-        assert!(
-            client.offline_receipt_buffer_len() == 0,
-            "a durable drain commit flushes the buffered offline receipts per snapshot"
-        );
     }
 
     fn available_permits(client: &Client) -> usize {
