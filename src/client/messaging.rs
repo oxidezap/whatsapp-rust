@@ -688,9 +688,7 @@ impl Client {
         dm_devices: Option<crate::send::DmSentFanout>,
         dm_unreached: Vec<Jid>,
     ) {
-        let (devices, primary) = dm_devices
-            .map(|send| (send.devices, send.primary.map(Box::new)))
-            .unzip();
+        let (devices, primary) = dm_devices.map(|send| (send.devices, send.primary)).unzip();
         let mut waiters = self.response_waiters_guard();
         // Stamped with the sweep epoch under the lock the insert already holds:
         // a deadline derived from the instant the send started would already be
@@ -705,7 +703,9 @@ impl Client {
             registered_epoch,
         };
         let waiter = match primary.flatten() {
-            Some(primary) => ResponseWaiter::PhonePhash(waiter, primary),
+            Some(primary) => {
+                ResponseWaiter::PhonePhash(Box::new(PhonePhashWaiter { waiter, primary }))
+            }
             None => ResponseWaiter::Phash(waiter),
         };
         waiters.insert(message_id.to_string(), waiter);

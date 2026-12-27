@@ -1579,7 +1579,7 @@ fn deliver_waiter(
         // as the receive path does for streaming IQs with a raw observer.
         ResponseWaiter::Stream(sink) => sink(StreamedResponse::Node(&delivered)),
         ResponseWaiter::Phash(_)
-        | ResponseWaiter::PhonePhash(_, _)
+        | ResponseWaiter::PhonePhash(_)
         | ResponseWaiter::GroupPhash(_, _)
         | ResponseWaiter::TimedAck(_)
         | ResponseWaiter::StatusSkdm(_) => {

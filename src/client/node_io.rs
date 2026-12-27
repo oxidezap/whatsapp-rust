@@ -24,7 +24,7 @@ pub(crate) enum PermitSuspension {
 #[derive(Default)]
 struct PhashAudience {
     group: Option<crate::send::group_repair::GroupSendSnapshot>,
-    primary: Option<Box<crate::send::DmSentPrimary>>,
+    primary: Option<crate::send::DmSentPrimary>,
 }
 
 /// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
@@ -1022,7 +1022,7 @@ impl Client {
                     sink(StreamedResponse::Node(&node));
                 }
                 ResponseWaiter::Phash(_)
-                | ResponseWaiter::PhonePhash(_, _)
+                | ResponseWaiter::PhonePhash(_)
                 | ResponseWaiter::GroupPhash(_, _)
                 | ResponseWaiter::TimedAck(_)
                 | ResponseWaiter::StatusSkdm(_) => {
@@ -2932,7 +2932,8 @@ impl Client {
                     false,
                 );
             }
-            ResponseWaiter::PhonePhash(waiter, primary) => {
+            ResponseWaiter::PhonePhash(saved) => {
+                let PhonePhashWaiter { waiter, primary } = *saved;
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
@@ -3000,7 +3001,8 @@ impl Client {
                     false,
                 );
             }
-            ResponseWaiter::PhonePhash(waiter, primary) => {
+            ResponseWaiter::PhonePhash(saved) => {
+                let PhonePhashWaiter { waiter, primary } = *saved;
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
@@ -3257,7 +3259,7 @@ impl Client {
                 repair.waiter,
                 PhashAudience {
                     group: repair.group,
-                    primary: repair.dm_primary,
+                    primary: repair.dm_primary.map(|proof| *proof),
                 },
                 repair.resend_payload,
                 repair.marked_devices,
@@ -3425,10 +3427,7 @@ impl Client {
                 let resend = match (message_id.as_deref(), waiter.dm_devices) {
                     (Some(message_id), Some(devices)) => Some(crate::send::DmDeltaResend {
                         message_id,
-                        addressed: crate::send::DmSentFanout {
-                            devices,
-                            primary: primary.map(|proof| *proof),
-                        },
+                        addressed: crate::send::DmSentFanout { devices, primary },
                         unreached,
                     }),
                     _ => None,

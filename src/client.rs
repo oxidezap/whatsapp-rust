@@ -1689,8 +1689,8 @@ pub(crate) enum ResponseWaiter {
     TimedAck(TimedAckSender),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
-    /// Only native-phone sends with repair evidence retain this extra allocation.
-    PhonePhash(PhashWaiter, Box<crate::send::DmSentPrimary>),
+    /// Box the entire native waiter so this variant cannot widen the shared map.
+    PhonePhash(Box<PhonePhashWaiter>),
     /// Boxed: the snapshot sits in every bucket of the retained
     /// waiter map, so its inline size is paid per bucket even when
     /// no group send is in flight; one allocation per group send
@@ -1707,6 +1707,20 @@ pub(crate) enum ResponseWaiter {
     /// [`Client::execute_streaming`].
     Stream(StreamSink),
 }
+
+pub(crate) struct PhonePhashWaiter {
+    pub(crate) waiter: PhashWaiter,
+    pub(crate) primary: crate::send::DmSentPrimary,
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+const _: () = assert!(
+    size_of::<ResponseWaiter>()
+        == size_of::<(
+            PhashWaiter,
+            Box<crate::send::group_repair::GroupSendSnapshot>
+        )>()
+);
 
 pub(crate) struct PhashWaiter {
     pub(crate) expected: wacore_binary::CompactString,
@@ -1877,9 +1891,10 @@ impl ResponseWaiterMap {
     pub(crate) fn drop_expired_ack_waiters(&mut self) {
         let epoch = u64::from(self.sweep_epoch);
         self.entries.retain(|_, waiter| match waiter {
-            ResponseWaiter::Phash(waiter)
-            | ResponseWaiter::PhonePhash(waiter, _)
-            | ResponseWaiter::GroupPhash(waiter, _) => waiter.registered_epoch >= epoch,
+            ResponseWaiter::Phash(waiter) | ResponseWaiter::GroupPhash(waiter, _) => {
+                waiter.registered_epoch >= epoch
+            }
+            ResponseWaiter::PhonePhash(saved) => saved.waiter.registered_epoch >= epoch,
             ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
             ResponseWaiter::Iq(_) | ResponseWaiter::TimedAck(_) | ResponseWaiter::Stream(_) => true,
         });
