@@ -496,6 +496,7 @@ async fn paired_registry_reads_release_the_guard_on_disconnect() {
 async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     use crate::store::commands::DeviceCommand;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
     let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
     let failing = Arc::new(AtomicBool::new(false));
@@ -511,7 +512,16 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
     ] {
         client.persistence_manager.process_command(command).await;
     }
-    setup_device_record(&client, &lid.user, &[0, 8]).await;
+    client
+        .update_device_list(DeviceListRecord {
+            user: lid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, None)].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
 
     failing.store(true, Ordering::Release);
     assert!(!client.patch_device_remove(&lid.user, 8).await);

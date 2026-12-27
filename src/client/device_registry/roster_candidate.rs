@@ -508,17 +508,21 @@ impl Client {
         // classify by the row's own key and fall through to the
         // native read when the alias pair is no longer current.
         let keys: Vec<_> = lookup.all_keys().collect();
-        let records = match self
-            .read_device_registry_rows(
+        let scope = ColdFetchScope::capture(self);
+        let read = race_scope_shutdown(
+            &scope,
+            self.read_device_registry_rows(
                 &keys,
                 RegistryReadKind::Single {
                     include_empty: false,
                     checked: false,
                 },
                 None,
-            )
-            .await
-        {
+            ),
+        )
+        .await?;
+        scope.ensure_current(self)?;
+        let records = match read {
             Ok(records) => records,
             Err(error) => {
                 warn!("get_devices_from_registry: DB lookup failed: {error}");

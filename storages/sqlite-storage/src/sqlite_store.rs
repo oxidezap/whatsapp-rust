@@ -13864,11 +13864,10 @@ mod read_routing_tests {
              out a concurrent secret write rather than read the snapshot before it",
         ),
         (
-            "get_lid_mapping",
+            "get_single_lid_pn_mapping",
             "resolves the alternate namespace for that same secret lookup, with no \
              cache in front on that path, so a stale miss loses the addon too",
         ),
-        ("get_pn_mapping", "same as get_lid_mapping"),
         (
             "get_app_state_sync_key_for_device",
             "a stale absent answer is sent on the wire as an orphan reply to a \

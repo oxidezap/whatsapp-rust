@@ -6953,7 +6953,7 @@ impl Client {
             };
 
             let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
-            let (recipient_bare, dm_devices, local_addressing) = loop {
+            let (recipient_bare, dm_devices) = loop {
                 // Unmigrated accounts keep their PN wire namespace (issue #941).
                 let wire = self.scoped_dm_wire_jid(to, &scope).await?;
                 let devices = self
@@ -6983,19 +6983,22 @@ impl Client {
                 } else {
                     devices
                 };
-                let local = if devices.signal_addressing().is_none() {
-                    let encryption = self
-                        .resolve_dm_route_encryption_jids(
-                            &wire,
-                            devices.devices(),
-                            cold_lid_outcome.as_ref(),
-                        )
-                        .await;
-                    let built = self.dm_signal_addressing(encryption).await;
-                    devices.signal_addressing_or_init(built).err()
-                } else {
-                    None
-                };
+                if devices.signal_addressing().is_none() {
+                    let built = Box::pin(async {
+                        let encryption = self
+                            .resolve_dm_route_encryption_jids(
+                                &wire,
+                                devices.devices(),
+                                cold_lid_outcome.as_ref(),
+                            )
+                            .await;
+                        self.dm_signal_addressing(encryption).await
+                    })
+                    .await;
+                    devices
+                        .signal_addressing_or_init(built)
+                        .map_err(|_| SendInternalError::DmRecipientIdentityConflict)?;
+                }
                 if let Some(ColdLidOutcome::NativePhone(retired_lid)) = &cold_lid_outcome
                     && let Some(replacement) = self
                         .recheck_native_phone_route(to, retired_lid, &scope)
@@ -7005,13 +7008,12 @@ impl Client {
                     cold_lid_outcome = Some(replacement);
                     continue;
                 }
-                break (wire, devices, local);
+                break (wire, devices);
             };
             let native_phone = matches!(cold_lid_outcome, Some(ColdLidOutcome::NativePhone(_)));
             let stanza_to = dm_stanza_to(&recipient_bare, to);
             let addressing = dm_devices
                 .signal_addressing()
-                .or(local_addressing.as_ref())
                 .ok_or(SendInternalError::DmRecipientIdentityConflict)?;
             let peer_recipient_pn = if to.server.is_pn_family()
                 && (cold_lid_outcome.is_some()
@@ -7035,33 +7037,35 @@ impl Client {
             } else {
                 None
             };
+            drop(recipient_bare);
             // Answered no-LID leaves only a PN session, whose prekey fetch
             // the server refuses: fail typed instead of spending that IQ.
             // Recheck the cache (a mapping may have been learned since) and
             // count only recipient devices: own companions resolving to LID
             // say nothing about the recipient namespace.
-            if native_phone
+            let check_pn_sessions = native_phone
                 || (cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
-                    && self.lid_pn_cache.get_current_lid(&to.user).await.is_none())
-            {
-                let mut needs_session = false;
-                for device in addressing.encryption() {
-                    if device.user != to.user || device.is_lid() {
-                        continue;
+                    && self.lid_pn_cache.get_current_lid(&to.user).await.is_none());
+            drop(cold_lid_outcome);
+            if check_pn_sessions {
+                Box::pin(async {
+                    for device in addressing.encryption() {
+                        if device.user == to.user
+                            && !device.is_lid()
+                            && !self
+                                .signal_cache
+                                .has_session(
+                                    &device.to_protocol_address(),
+                                    &*device_snapshot.backend,
+                                )
+                                .await?
+                        {
+                            return Err(SendError::RecipientNoLid(to.to_non_ad()));
+                        }
                     }
-                    // A failed probe propagates: it is not "session present".
-                    if !self
-                        .signal_cache
-                        .has_session(&device.to_protocol_address(), &*device_snapshot.backend)
-                        .await?
-                    {
-                        needs_session = true;
-                        break;
-                    }
-                }
-                if needs_session {
-                    return Err(SendError::RecipientNoLid(to.to_non_ad()));
-                }
+                    Ok(())
+                })
+                .await?;
             }
             // Only 1:1 fan-outs use PQ sessions; status stays classic.
             let pq_fanout = wacore::send::PqFanout::from_allowed(

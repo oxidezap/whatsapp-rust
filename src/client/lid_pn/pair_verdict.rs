@@ -80,8 +80,13 @@ impl Client {
             return PairVerdict::Unknown;
         }
         let other_durable_lid = by_pn.as_ref().filter(|row| row.lid != lid);
-        if let Some(row) =
-            other_durable_lid.filter(|row| cached_precedence.is_none_or(|at| row.updated_at > at))
+        let requested_durable_precedence = by_lid
+            .as_ref()
+            .filter(|row| row.phone_number == pn)
+            .map(|row| row.updated_at);
+        let replacement_precedence = cached_precedence.max(requested_durable_precedence);
+        if let Some(row) = other_durable_lid
+            .filter(|row| replacement_precedence.is_none_or(|at| row.updated_at > at))
         {
             // The replacement must not overwrite another phone's
             // pair, in either tier, before it can supersede. This
@@ -285,6 +290,7 @@ mod tests {
     #[tokio::test]
     async fn older_durable_row_never_outranks_newer_cache() {
         let client = create_test_client().await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
         let backend = client.persistence_manager.backend();
         let pn = "15555550131";
         let cached = "100000000000141";
@@ -432,6 +438,7 @@ mod tests {
     #[tokio::test]
     async fn a_tied_durable_row_cannot_displace_the_cached_pair() {
         let client = create_test_client().await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
         let backend = client.persistence_manager.backend();
         let pn = "15555550161";
         let current = "100000000000161";

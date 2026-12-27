@@ -21,96 +21,98 @@ impl Client {
     }
 
     #[inline(never)]
-    pub(super) async fn confirm_dm_phone_route(
-        &self,
-        to: &Jid,
-        wire: &Jid,
-        outcome: Option<&ColdLidOutcome>,
-        devices: &[Jid],
-        encryption: &[Jid],
-        scope: &ColdLidScopeRef<'_>,
-    ) -> Result<Option<Jid>, SendError> {
-        use crate::client::PairVerdict;
+    pub(super) fn confirm_dm_phone_route<'a>(
+        &'a self,
+        to: &'a Jid,
+        wire: &'a Jid,
+        outcome: Option<&'a ColdLidOutcome>,
+        devices: &'a [Jid],
+        encryption: &'a [Jid],
+        scope: &'a ColdLidScopeRef<'_>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<Jid>, SendError>> {
+        Box::pin(async move {
+            use crate::client::PairVerdict;
 
-        let conflict = SendInternalError::DmRecipientIdentityConflict;
-        let mut recipient_signals =
-            devices
-                .iter()
-                .zip(encryption)
-                .filter_map(|(device, signal)| {
-                    let self_device = crate::retry::is_own_account_jid(
-                        device,
-                        scope.account_pn,
-                        scope.account_lid,
-                    );
-                    let belongs_to_chat = device.user == wire.user
-                        && device.server.is_lid_family() == wire.server.is_lid_family();
-                    (belongs_to_chat || !self_device).then_some(signal)
-                });
-        if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
-            self.ensure_cold_lid_scope_ref_current(scope)?;
-            if !wire.server.is_pn_family()
-                || wire.user != to.user
+            let conflict = SendInternalError::DmRecipientIdentityConflict;
+            let mut recipient_signals =
+                devices
+                    .iter()
+                    .zip(encryption)
+                    .filter_map(|(device, signal)| {
+                        let self_device = crate::retry::is_own_account_jid(
+                            device,
+                            scope.account_pn,
+                            scope.account_lid,
+                        );
+                        let belongs_to_chat = device.user == wire.user
+                            && device.server.is_lid_family() == wire.server.is_lid_family();
+                        (belongs_to_chat || !self_device).then_some(signal)
+                    });
+            if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+                self.ensure_cold_lid_scope_ref_current(scope)?;
+                if !wire.server.is_pn_family()
+                    || wire.user != to.user
+                    || recipient_signals
+                        .any(|signal| !signal.server.is_pn_family() || signal.user != to.user)
+                {
+                    return Err(conflict.into());
+                }
+                return Ok(None);
+            }
+
+            let forward = match self.scoped_dm_forward_lid(to, scope).await? {
+                Ok(forward) => forward,
+                Err(_) => {
+                    // An empty lookup can authorize existing PN sessions if the
+                    // durable phone index and the actual fan-out agree.
+                    if matches!(outcome, Some(ColdLidOutcome::AnsweredNoLid))
+                        && wire.server.is_pn_family()
+                        && wire.user == to.user
+                        && recipient_signals
+                            .all(|signal| signal.server.is_pn_family() && signal.user == to.user)
+                        && self.scoped_dm_durable_lid(to, scope).await?.is_none()
+                    {
+                        return Ok(None);
+                    }
+                    return Err(conflict.into());
+                }
+            };
+
+            let proved_lid = match outcome {
+                Some(ColdLidOutcome::Resolved(lid) | ColdLidOutcome::RetiredAlias(lid)) => {
+                    Some(lid.as_str())
+                }
+                _ => None,
+            };
+            let wire_lid = wire.server.is_lid_family().then_some(wire.user.as_str());
+            let observed_lid = recipient_signals
+                .clone()
+                .find(|jid| jid.server.is_lid_family());
+            let expected = proved_lid
+                .or(wire_lid)
+                .or(forward.as_deref())
+                .or_else(|| observed_lid.map(|jid| jid.user.as_str()));
+            let Some(lid) = expected else {
+                return Ok(None);
+            };
+            if wire_lid.is_some_and(|wire| wire != lid)
+                || forward.as_deref().is_some_and(|forward| forward != lid)
                 || recipient_signals
-                    .any(|signal| !signal.server.is_pn_family() || signal.user != to.user)
+                    .any(|signal| !signal.server.is_lid_family() || signal.user.as_str() != lid)
             {
                 return Err(conflict.into());
             }
-            return Ok(None);
-        }
-
-        let forward = match self.scoped_dm_forward_lid(to, scope).await? {
-            Ok(forward) => forward,
-            Err(_) => {
-                // An empty lookup can authorize existing PN sessions if the
-                // durable phone index and the actual fan-out agree.
-                if matches!(outcome, Some(ColdLidOutcome::AnsweredNoLid))
-                    && wire.server.is_pn_family()
-                    && wire.user == to.user
-                    && recipient_signals
-                        .all(|signal| signal.server.is_pn_family() && signal.user == to.user)
-                    && self.scoped_dm_durable_lid(to, scope).await?.is_none()
-                {
-                    return Ok(None);
+            match self.scoped_pair_verdict(&to.user, lid, scope).await? {
+                PairVerdict::Current => Ok(wire
+                    .server
+                    .is_lid_family()
+                    .then(|| Jid::pn(to.user.as_str()))),
+                PairVerdict::RetiredPhone { current } if wire.server.is_lid_family() => {
+                    Ok(Some(Jid::pn(&current)))
                 }
-                return Err(conflict.into());
+                _ => Err(conflict.into()),
             }
-        };
-
-        let proved_lid = match outcome {
-            Some(ColdLidOutcome::Resolved(lid) | ColdLidOutcome::RetiredAlias(lid)) => {
-                Some(lid.as_str())
-            }
-            _ => None,
-        };
-        let wire_lid = wire.server.is_lid_family().then_some(wire.user.as_str());
-        let observed_lid = recipient_signals
-            .clone()
-            .find(|jid| jid.server.is_lid_family());
-        let expected = proved_lid
-            .or(wire_lid)
-            .or(forward.as_deref())
-            .or_else(|| observed_lid.map(|jid| jid.user.as_str()));
-        let Some(lid) = expected else {
-            return Ok(None);
-        };
-        if wire_lid.is_some_and(|wire| wire != lid)
-            || forward.as_deref().is_some_and(|forward| forward != lid)
-            || recipient_signals
-                .any(|signal| !signal.server.is_lid_family() || signal.user.as_str() != lid)
-        {
-            return Err(conflict.into());
-        }
-        match self.scoped_pair_verdict(&to.user, lid, scope).await? {
-            PairVerdict::Current => Ok(wire
-                .server
-                .is_lid_family()
-                .then(|| Jid::pn(to.user.as_str()))),
-            PairVerdict::RetiredPhone { current } if wire.server.is_lid_family() => {
-                Ok(Some(Jid::pn(&current)))
-            }
-            _ => Err(conflict.into()),
-        }
+        })
     }
 
     #[inline(never)]
@@ -231,23 +233,25 @@ impl Client {
         }
     }
 
-    pub(super) async fn recheck_native_phone_route(
-        &self,
-        to: &Jid,
-        retired_lid: &str,
-        scope: &ColdLidScopeRef<'_>,
-    ) -> Result<Option<ColdLidOutcome>, SendError> {
-        match self.native_phone_precedence(to, retired_lid, scope).await? {
-            NativePhonePrecedence::Stable => Ok(None),
-            NativePhonePrecedence::Current(lid) => Ok(Some(ColdLidOutcome::Resolved(lid))),
-            NativePhonePrecedence::Adopt(lid) => {
-                if self.adopt_superseded_durable_pair(to, &lid, scope).await? {
-                    Ok(Some(ColdLidOutcome::Resolved(lid.into())))
-                } else {
-                    Err(SendInternalError::DmRecipientIdentityConflict.into())
+    pub(super) fn recheck_native_phone_route<'a>(
+        &'a self,
+        to: &'a Jid,
+        retired_lid: &'a str,
+        scope: &'a ColdLidScopeRef<'_>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<ColdLidOutcome>, SendError>> {
+        Box::pin(async move {
+            match self.native_phone_precedence(to, retired_lid, scope).await? {
+                NativePhonePrecedence::Stable => Ok(None),
+                NativePhonePrecedence::Current(lid) => Ok(Some(ColdLidOutcome::Resolved(lid))),
+                NativePhonePrecedence::Adopt(lid) => {
+                    if self.adopt_superseded_durable_pair(to, &lid, scope).await? {
+                        Ok(Some(ColdLidOutcome::Resolved(lid.into())))
+                    } else {
+                        Err(SendInternalError::DmRecipientIdentityConflict.into())
+                    }
                 }
             }
-        }
+        })
     }
 
     pub(super) async fn resolve_devices_for_dm_route(
