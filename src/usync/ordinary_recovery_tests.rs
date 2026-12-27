@@ -2848,12 +2848,13 @@ async fn adv_review_round7_retired_hosted_epoch_does_not_reject_a_valid_group_pe
             .device_lists
             .extend(hosted_epoch_response(&valid).device_lists);
         let devices = client
-            .try_process_group_device_list_response_in_epoch(
+            .apply_device_list_response_in_epoch(
                 &response,
-                &[retired.clone(), valid.clone()],
-                client.device_topology.current(),
+                DeviceListApplyMode::GroupRefresh,
+                Some(client.device_topology.current()),
+                Some(&[retired.clone(), valid.clone()]),
                 epoch,
-                Freshness::CachePreferred,
+                None,
                 None,
             )
             .await
