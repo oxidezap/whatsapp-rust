@@ -292,17 +292,14 @@ impl Client {
 struct GroupSenderProjection {
     phone: Jid,
     lid: Jid,
-    account_revision: u64,
 }
 
 impl GroupSenderProjection {
     fn capture(
-        client: &Client,
+        device: &crate::store::Device,
         info: &wacore::client::context::GroupRoutingInfo,
         sender: &Jid,
     ) -> Option<Self> {
-        let published = client.persistence_manager.lock_published_snapshot();
-        let device = published.device();
         let (phone, lid) = device.pn.as_ref().zip(device.lid.as_ref())?;
         if sender != phone
             && (sender != lid
@@ -316,30 +313,23 @@ impl GroupSenderProjection {
         Some(Self {
             phone: phone.clone(),
             lid: lid.clone(),
-            account_revision: published.account_revision(),
         })
     }
 
-    fn is_current(&self, client: &Client, sender: &Jid) -> bool {
-        if sender != &self.phone && sender != &self.lid {
-            return false;
-        }
-        let published = client.persistence_manager.lock_published_snapshot();
-        let device = published.device();
-        published.account_revision() == self.account_revision
-            && device.pn.as_ref() == Some(&self.phone)
-            && device.lid.as_ref() == Some(&self.lid)
+    fn matches_sender(&self, sender: &Jid) -> bool {
+        sender == &self.phone || sender == &self.lid
     }
 }
 
 struct GroupDeviceResolution {
     devices: wacore::send::ResolvedGroupDevices,
     complete: bool,
+    sender_revision: u64,
     sender_projection: Option<GroupSenderProjection>,
 }
 
 /// Per-group device-list snapshot for `resolve_group_devices_memoized`.
-/// Its metadata, topology and any authenticated sender projection remain bound.
+/// Its metadata, topology and published sender binding remain bound.
 pub(crate) struct GroupDevicesMemo {
     /// Weak identity of the producing GroupRoutingInfo: pointer equality is ABA-safe
     /// because the Weak keeps the allocation alive, while the heavy data
@@ -352,6 +342,7 @@ pub(crate) struct GroupDevicesMemo {
     /// tests the topology log's touched users against this set.
     pub(crate) members: MemberIndex,
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
+    sender_revision: u64,
     sender_projection: Option<Box<GroupSenderProjection>>,
 }
 
@@ -514,9 +505,8 @@ impl Client {
 
     /// Resolve a group's full (LID-converted) device list, memoized per group.
     ///
-    /// A memo binds the routing snapshot, the device topology, and any
-    /// projection of the authenticated sender. Metadata replacement,
-    /// relevant topology writes, or a retired sender projection cause a miss.
+    /// A memo binds the routing snapshot, device topology and published
+    /// sender. Paired roster reads can depend on either sender address.
     /// On a warm repeat send this turns the per-member cache fan-out
     /// (2 lookups per participant) into one memo hit.
     pub(crate) async fn resolve_group_devices_memoized(
@@ -556,10 +546,11 @@ impl Client {
             if !std::ptr::eq(memo.group_info.as_ptr(), Arc::as_ptr(group_info)) {
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissGroupInfo);
-            } else if memo
-                .sender_projection
-                .as_deref()
-                .is_some_and(|sender| !sender.is_current(self, own_sending_jid))
+            } else if memo.sender_revision != self.persistence_manager.group_sender_revision()
+                || memo
+                    .sender_projection
+                    .as_deref()
+                    .is_some_and(|sender| !sender.matches_sender(own_sending_jid))
             {
                 self.device_memo_counters
                     .record_group_devices(Outcome::MissTopology);
@@ -595,6 +586,7 @@ impl Client {
         let GroupDeviceResolution {
             devices,
             complete,
+            sender_revision,
             sender_projection,
         } = self
             .resolve_group_devices_checked(
@@ -650,16 +642,11 @@ impl Client {
             generation: AtomicU64::new(generation),
             members,
             devices: Arc::clone(&devices),
+            sender_revision,
             sender_projection: sender_projection.map(Box::new),
         });
-        self.group_devices_memo
-            .insert(group.clone(), Arc::clone(&memo))
-            .await;
-        if memo
-            .sender_projection
-            .as_deref()
-            .is_some_and(|sender| !sender.is_current(self, own_sending_jid))
-        {
+        self.group_devices_memo.insert(group.clone(), memo).await;
+        if sender_revision != self.persistence_manager.group_sender_revision() {
             return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
         Ok(devices)
@@ -695,10 +682,15 @@ impl Client {
         Box::pin(async move {
             let is_lid_mode =
                 group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
-            let sender_projection = if is_lid_mode {
-                GroupSenderProjection::capture(self, group_info, own_sending_jid)
-            } else {
-                None
+            let (sender_revision, sender_projection) = {
+                let published = self.persistence_manager.lock_published_snapshot();
+                let revision = self.persistence_manager.group_sender_revision();
+                let projection = if is_lid_mode {
+                    GroupSenderProjection::capture(published.device(), group_info, own_sending_jid)
+                } else {
+                    None
+                };
+                (revision, projection)
             };
             let (wire_sender, own_phone) = match &sender_projection {
                 Some(sender) => (&sender.lid, Some(&sender.phone)),
@@ -734,15 +726,13 @@ impl Client {
                 )
                 .await?;
             drop(lid_audience);
-            if sender_projection
-                .as_ref()
-                .is_some_and(|sender| !sender.is_current(self, own_sending_jid))
-            {
+            if sender_revision != self.persistence_manager.group_sender_revision() {
                 return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
             Ok(GroupDeviceResolution {
                 devices,
                 complete: complete && certain,
+                sender_revision,
                 sender_projection,
             })
         })
@@ -12092,6 +12082,7 @@ mod tests {
             generation: AtomicU64::new(0),
             members: member_index.build(),
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(devices)),
+            sender_revision: 0,
             sender_projection: None,
         }
         // `group_info` drops here on purpose: the memo retains only the

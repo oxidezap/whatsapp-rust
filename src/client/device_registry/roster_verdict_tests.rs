@@ -493,6 +493,69 @@ async fn paired_registry_reads_release_the_guard_on_disconnect() {
 }
 
 #[tokio::test]
+async fn group_device_memos_invalidate_when_the_sender_alias_changes() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    for mode in [AddressingMode::Lid, AddressingMode::Pn] {
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let phone = Jid::pn("15550103201");
+        let lid = Jid::lid("100000000000201");
+        let (sender, alias, replacement, change) = match mode {
+            AddressingMode::Lid => {
+                let replacement = Jid::pn("15550103202");
+                (
+                    &lid,
+                    &phone,
+                    replacement.clone(),
+                    DeviceCommand::SetId(Some(replacement)),
+                )
+            }
+            AddressingMode::Pn => {
+                let replacement = Jid::lid("100000000000202");
+                (
+                    &phone,
+                    &lid,
+                    replacement.clone(),
+                    DeviceCommand::SetLid(Some(replacement)),
+                )
+            }
+        };
+        for command in [
+            DeviceCommand::SetId(Some(phone.clone())),
+            DeviceCommand::SetLid(Some(lid.clone())),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        setup_device_record(&client, &alias.user, &[0, 4]).await;
+        setup_device_record(&client, &replacement.user, &[0, 6]).await;
+        let info = Arc::new(GroupRoutingInfo::new(vec![sender.clone()], mode));
+        let group: Jid = "120363000000000098@g.us".parse().unwrap();
+        let before = client
+            .resolve_group_devices_memoized(&group, &info, sender)
+            .await
+            .unwrap();
+        assert_eq!(device_ids_of(before.devices(), &sender.user), [0, 4]);
+        let warm = client
+            .resolve_group_devices_memoized(&group, &info, sender)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &warm));
+
+        let topology = client.device_topology.current();
+        client.persistence_manager.process_command(change).await;
+        assert_eq!(client.device_topology.current(), topology);
+        let after = client
+            .resolve_group_devices_memoized(&group, &info, sender)
+            .await
+            .unwrap();
+        assert_eq!(device_ids_of(after.devices(), &sender.user), [0, 6]);
+    }
+}
+
+#[tokio::test]
 async fn lid_group_memo_projects_the_published_sender_phone() {
     use crate::store::commands::DeviceCommand;
     use wacore::client::context::GroupRoutingInfo;

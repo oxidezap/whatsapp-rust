@@ -138,6 +138,9 @@ pub struct PersistenceManager {
     /// widening the snapshot allocation. Wraps after 2^32 paired
     /// changes; a scope lives for one lookup, never that long.
     account_revision: AtomicU32,
+    /// Exact sender binding used by group rosters. Covers both addresses,
+    /// their device IDs, and the signed account material.
+    group_sender_revision: AtomicU64,
     save_state: AtomicU8,
     /// Readreceipts publication scopes, boxed only while tickets are
     /// alive. One lock serializes admission, settlement, release, and
@@ -629,6 +632,11 @@ impl Drop for DeviceMutation<'_> {
                     .account_revision
                     .fetch_add(1, Ordering::Relaxed);
             }
+            if account_changed || published.pn != snapshot.pn || published.lid != snapshot.lid {
+                self.manager
+                    .group_sender_revision
+                    .fetch_add(1, Ordering::Release);
+            }
             std::mem::replace(&mut *published, snapshot)
         };
         drop(previous);
@@ -704,6 +712,7 @@ impl PersistenceManager {
                 uncertain: false,
             }),
             account_revision: AtomicU32::new(0),
+            group_sender_revision: AtomicU64::new(0),
             backend: BackendLease::new(backend),
             save_state: AtomicU8::new(DeviceSaveState::Clean as u8),
             read_receipts_pref: std::sync::Mutex::new(None),
@@ -1045,6 +1054,10 @@ impl PersistenceManager {
             account_revision: u64::from(self.account_revision.load(Ordering::Relaxed)),
             device,
         }
+    }
+
+    pub(crate) fn group_sender_revision(&self) -> u64 {
+        self.group_sender_revision.load(Ordering::Acquire)
     }
 
     fn device_save_state(&self) -> DeviceSaveState {
