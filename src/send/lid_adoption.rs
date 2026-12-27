@@ -8,7 +8,7 @@ impl Client {
     /// branch future frame. Returns whether the caller must
     /// re-resolve from the server instead of using the cached pair.
     #[inline(never)]
-    async fn adopt_superseded_durable_pair(
+    pub(super) async fn adopt_superseded_durable_pair(
         &self,
         to: &Jid,
         lid: &str,

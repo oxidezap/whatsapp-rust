@@ -74,7 +74,9 @@ impl Drop for RetainedCleanupRestore {
 
 mod account_identity;
 mod staged_accounts;
-use staged_accounts::{StagedAccounts, staged_identity, staged_mapping, staged_rejected};
+use staged_accounts::{
+    StagedAccount, StagedAccounts, staged_identity, staged_mapping, staged_rejected,
+};
 #[cfg(test)]
 #[path = "usync/hosted_recovery_tests.rs"]
 mod hosted_recovery_tests;
@@ -4452,9 +4454,7 @@ impl Client {
         let mut current = HashMap::new();
         // One-way edges that are neither reciprocal ownership
         // nor a hosted sibling: `(user, old alias, old alias's current
-        // partner)`. They stay out of `current` so no consumer treats
-        // them as ownership, but a historical LID pointing at a phone
-        // names another LID contradicts any row or remap naming it,
+        // partner)`. They stay out of `current`; a historical LID
         // and only identity proof of the same account (checked once
         // the response's desired keys are known) can clear it.
         let mut contradictory: Vec<(Jid, Jid, Option<Jid>)> = Vec::new();
