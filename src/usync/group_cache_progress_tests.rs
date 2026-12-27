@@ -253,6 +253,120 @@ async fn paired_status_refresh_drains_requested_alias_cleanup_after_sender_repla
     assert_eq!(devices, [peer]);
 }
 
+#[tokio::test]
+async fn paired_status_refresh_ignores_cleanup_for_the_previous_sender_alias() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut probe, _) = ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    probe.fail_before_method = Some(("get_devices", failing.clone()));
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103219");
+    let old_lid = Jid::lid("100000000000219");
+    let new_lid = Jid::lid("100000000000220");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(old_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    client
+        .add_lid_pn_mapping(
+            &old_lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: old_lid.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+        .await;
+    assert_eq!(
+        client.device_sync_account_and_revision(),
+        (account.clone(), revision)
+    );
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&phone.user)
+            .await
+            .as_deref(),
+        Some(old_lid.user.as_str())
+    );
+    client
+        .update_device_list(DeviceListRecord {
+            user: new_lid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    failing.store(true, Ordering::Release);
+
+    let expected = [new_lid.clone(), new_lid.with_device(8)];
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &new_lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    answer_iq(
+        &client,
+        &id,
+        &NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").build()])
+                .build()])
+            .build(),
+    )
+    .await;
+    let devices = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the refresh uses the current sender's saved roster");
+    assert_eq!(devices, expected);
+    assert!(client.pending_device_sync.has_cleanup(
+        &[old_lid].into_iter().collect(),
+        account.as_ref(),
+        None,
+        revision,
+    ));
+}
+
 enum CleanupAdmissionWait {
     ReceivePermits,
     Registry,
@@ -298,16 +412,20 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
         || client.device_sync_account_and_revision(),
     ));
 
+    let (_, pool) = client.read_message_semaphore();
     let (registry_guard, permits) = match waiting {
         CleanupAdmissionWait::ReceivePermits => {
-            (None, Some(client.acquire_message_quiescence().await))
+            // In live mode a maintenance admission needs only one permit.
+            let held: Vec<_> = std::iter::from_fn(|| pool.try_acquire_arc()).collect();
+            assert!(!held.is_empty());
+            (None, held)
         }
-        CleanupAdmissionWait::Registry => {
-            (Some(client.device_topology.lock_registry().await), None)
-        }
+        CleanupAdmissionWait::Registry => (
+            Some(client.device_topology.lock_registry().await),
+            Vec::new(),
+        ),
     };
     let registry_refs = client.device_topology.registry_lock_refs_for_test();
-    let (_, pool) = client.read_message_semaphore();
     let query = tokio::spawn({
         let client = client.clone();
         let peer = peer.clone();

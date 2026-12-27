@@ -3,10 +3,7 @@
 use super::*;
 
 impl Client {
-    /// Adopt a durable pair a precedence verdict selected. The
-    /// worker revalidates the durable row and its precedence under
-    /// the mutation guard, so a mapping learned after the verdict
-    /// is never overwritten by the captured selection.
+    /// Adopt a durable pair selected by a precedence verdict.
     pub(crate) async fn adopt_durable_lid_pn_mapping_scoped(
         &self,
         lid: &str,
@@ -33,14 +30,7 @@ impl Client {
             .map(|_| ())
     }
 
-    /// Resume-only repair for a cached pair whose migration is
-    /// pending or whose mapping is not yet durable. Admission is
-    /// nonblocking: if another learn holds the mutation lock or
-    /// device ownership, the pair stays pending and the caller
-    /// proceeds on the cached mapping. The worker revalidates that
-    /// the captured pair is still current and reciprocal before
-    /// recording anything, so it never replays a stale alias over
-    /// a newer mapping.
+    /// Resume pending publication or migration for a cached pair.
     pub(crate) async fn resume_lid_pn_migration_scoped(
         &self,
         lid: &str,

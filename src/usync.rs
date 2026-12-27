@@ -1850,12 +1850,6 @@ impl DeviceRefreshScope {
         self.group_sender.is_none()
     }
 
-    fn sender_cleanup_aliases(&self) -> impl Iterator<Item = Jid> + '_ {
-        self.group_sender
-            .iter()
-            .flat_map(|sender| [sender.phone.to_non_ad(), sender.lid.to_non_ad()])
-    }
-
     pub(crate) fn sender_registry_pair(&self, source: &str) -> Option<(&str, &str)> {
         let sender = self.group_sender.as_ref()?;
         sender
@@ -1935,7 +1929,7 @@ impl Client {
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         let mut users: Vec<Jid> = jids.iter().map(|jid| jid.to_non_ad()).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
-        let targets = self.cleanup_users_with_aliases(&users).await;
+        let targets = self.cleanup_users_with_aliases(&users, None).await;
         if matches!(
             self.drain_refresh_cleanup(targets, scope).await?,
             RefreshCleanup::Blocked(_)
@@ -1945,7 +1939,7 @@ impl Client {
             let mut queryable = Vec::with_capacity(users.len());
             for user in &users {
                 let expanded = self
-                    .cleanup_users_with_aliases(std::slice::from_ref(user))
+                    .cleanup_users_with_aliases(std::slice::from_ref(user), None)
                     .await;
                 if !self.pending_device_sync.has_cleanup(
                     &expanded,
@@ -2039,7 +2033,10 @@ impl Client {
             return Ok(());
         }
         let aliases = self
-            .wait_in_refresh_scope(scope, self.refresh_cleanup_targets(users, scope))
+            .wait_in_refresh_scope(
+                scope,
+                self.cleanup_users_with_aliases(users, scope.group_sender.as_deref()),
+            )
             .await?;
         match self.drain_refresh_cleanup(aliases, scope).await? {
             RefreshCleanup::Complete => Ok(()),
@@ -8063,7 +8060,10 @@ impl Client {
             )
         {
             let cleanup_users = self
-                .wait_in_refresh_scope(scope, self.refresh_cleanup_targets(&planned_users, scope))
+                .wait_in_refresh_scope(
+                    scope,
+                    self.cleanup_users_with_aliases(&planned_users, scope.group_sender.as_deref()),
+                )
                 .await?;
             if self.pending_device_sync.has_cleanup(
                 &cleanup_users,
@@ -8315,9 +8315,20 @@ impl Client {
     /// scanning a user list per retained entry. An empty input
     /// returns an empty set without allocating.
     #[inline(never)]
-    async fn cleanup_users_with_aliases(&self, users: &[Jid]) -> std::collections::HashSet<Jid> {
+    async fn cleanup_users_with_aliases(
+        &self,
+        users: &[Jid],
+        sender: Option<&GroupSenderRoster>,
+    ) -> std::collections::HashSet<Jid> {
         let mut seen = std::collections::HashSet::with_capacity(users.len());
+        if let Some(sender) = sender {
+            // The published pair supersedes any older cached alias for the sender.
+            seen.extend([sender.phone.to_non_ad(), sender.lid.to_non_ad()]);
+        }
         for user in users {
+            if sender.is_some_and(|sender| sender.contains_address(user)) {
+                continue;
+            }
             let user = user.to_non_ad();
             let alias = if user.is_pn() {
                 self.lid_pn_cache
@@ -8338,16 +8349,6 @@ impl Client {
             }
         }
         seen
-    }
-
-    async fn refresh_cleanup_targets(
-        &self,
-        users: &[Jid],
-        scope: &DeviceRefreshScope,
-    ) -> std::collections::HashSet<Jid> {
-        let mut targets = self.cleanup_users_with_aliases(users).await;
-        targets.extend(scope.sender_cleanup_aliases());
-        targets
     }
 
     /// Run cleanup owed by a durable publish, removing each entry
