@@ -76,6 +76,72 @@ async fn omitted_sender_refresh_does_not_ack_retained_cleanup() {
 }
 
 #[tokio::test]
+async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103210");
+    let lid = Jid::lid("100000000000210");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let (account, revision) = client.device_sync_account_and_revision();
+    let users = [phone.to_non_ad(), lid.to_non_ad()].into_iter().collect();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: lid.to_non_ad(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::Refresh,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    assert!(
+        !client
+            .pending_device_sync
+            .has_cleanup(&users, account.as_ref(), None, revision)
+    );
+    let empty = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &empty).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
     for freshness in [
         crate::cache::Freshness::CachePreferred,

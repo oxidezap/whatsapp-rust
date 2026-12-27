@@ -73,6 +73,11 @@ impl Drop for RetainedCleanupRestore {
     }
 }
 
+enum RefreshCleanup {
+    Complete,
+    Blocked(DeviceSyncError),
+}
+
 mod account_identity;
 mod staged_accounts;
 use staged_accounts::{
@@ -1845,6 +1850,12 @@ impl DeviceRefreshScope {
         self.group_sender.is_none()
     }
 
+    fn sender_cleanup_aliases(&self) -> impl Iterator<Item = Jid> + '_ {
+        self.group_sender
+            .iter()
+            .flat_map(|sender| [sender.phone.to_non_ad(), sender.lid.to_non_ad()])
+    }
+
     pub(crate) fn sender_registry_pair(&self, source: &str) -> Option<(&str, &str)> {
         let sender = self.group_sender.as_ref()?;
         sender
@@ -1924,99 +1935,105 @@ impl Client {
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         let mut users: Vec<Jid> = jids.iter().map(|jid| jid.to_non_ad()).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
-        // Cleanup retained from an earlier commit whose roster already
-        // landed cannot be replanned from that roster. Drain it under
-        // this scope's binding before querying, so this refresh cannot
-        // succeed (and the flush cannot retire the user) while a
-        // sender-key deletion or identity reset is still owed.
-        // Take the retained work only after the maintenance and
-        // registry waits, with the scope rechecked behind them: an
-        // error or cancellation during a wait then leaves it
-        // retained, and an account change during a wait cannot let
-        // the old account's cleanup delete current state.
-        // Retained cleanup is keyed by the namespace the committing
-        // response used, which can be the verified alias of the
-        // requested user; match both namespaces so a PN refresh
-        // cannot succeed over debt retained under its LID (or the
-        // reverse). Equal digits in unrelated namespaces stay
-        // distinct: only a verified mapping expands the set.
-        let cleanup_users = self.cleanup_users_with_aliases(&users).await;
-        if self.pending_device_sync.has_cleanup(
-            &cleanup_users,
-            scope.account.as_ref(),
-            Some(scope.epoch),
-            scope.account_revision,
+        let targets = self.cleanup_users_with_aliases(&users).await;
+        if matches!(
+            self.drain_refresh_cleanup(targets, scope).await?,
+            RefreshCleanup::Blocked(_)
         ) {
-            if !scope.is_live(self) {
-                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-            }
-            let maintenance = self.begin_signal_maintenance().await?;
-            let guard = self.device_topology.lock_registry().await;
-            if !scope.is_live(self) {
-                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-            }
-            let mut restore = RetainedCleanupRestore {
-                client: std::sync::Arc::clone(self),
-                account: scope.account.clone(),
-                epoch: scope.epoch,
-                account_revision: scope.account_revision,
-                users: Box::new(cleanup_users),
-                items: Vec::new(),
-            };
-            restore.items = self.pending_device_sync.begin_cleanup(
-                &restore.users,
-                scope.account.as_ref(),
-                scope.epoch,
-                scope.account_revision,
-            );
-            // On error or cancellation the unfinished work stays in
-            // `restore.items` and its drop settles it back under the
-            // origin binding. Entries another drain already owns
-            // stay in flight here; the publication recheck in the
-            // commit below keeps this refresh from succeeding over
-            // them.
-            let cleanup_result = self
-                .run_device_list_cleanup(
-                    &mut restore.items,
-                    Some(&maintenance),
-                    &guard,
-                    Some(scope),
-                )
-                .await;
-            drop(restore);
-            if cleanup_result.is_err() {
-                // The fallback fetch publishes under the same registry
-                // lock this drain holds; drop both guards first or the
-                // flush waits on itself (and holds every message permit
-                // while parked).
-                drop(guard);
-                drop(maintenance);
-                // One user's failed cleanup must not block the chunk:
-                // query only users with no cleanup still owed. The
-                // failed users stay queued — their cleanup was
-                // re-retained by the settle on drop above — for the
-                // next flush.
-                let mut queryable = Vec::with_capacity(users.len());
-                for user in &users {
-                    let expanded = self
-                        .cleanup_users_with_aliases(std::slice::from_ref(user))
-                        .await;
-                    if !self.pending_device_sync.has_cleanup(
-                        &expanded,
-                        scope.account.as_ref(),
-                        Some(scope.epoch),
-                        scope.account_revision,
-                    ) {
-                        queryable.push(user.clone());
-                    }
+            // An unsuccessful drain settles its unfinished users back on the
+            // queue. The flush can still query the rest of the chunk.
+            let mut queryable = Vec::with_capacity(users.len());
+            for user in &users {
+                let expanded = self
+                    .cleanup_users_with_aliases(std::slice::from_ref(user))
+                    .await;
+                if !self.pending_device_sync.has_cleanup(
+                    &expanded,
+                    scope.account.as_ref(),
+                    Some(scope.epoch),
+                    scope.account_revision,
+                ) {
+                    queryable.push(user.clone());
                 }
-                if queryable.is_empty() {
-                    return Ok(Vec::new());
-                }
-                return self.fetch_user_devices_scoped(queryable, Some(scope)).await;
             }
+            if queryable.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self.fetch_user_devices_scoped(queryable, Some(scope)).await;
         }
         self.fetch_user_devices_scoped(users, Some(scope)).await
+    }
+
+    #[inline(never)]
+    async fn drain_refresh_cleanup(
+        &self,
+        targets: std::collections::HashSet<Jid>,
+        scope: &DeviceRefreshScope,
+    ) -> Result<RefreshCleanup, DeviceSyncError> {
+        let claimed_epoch = scope.requires_flush_ack().then_some(scope.epoch);
+        if !self.pending_device_sync.has_cleanup(
+            &targets,
+            scope.account.as_ref(),
+            claimed_epoch,
+            scope.account_revision,
+        ) {
+            return Ok(RefreshCleanup::Complete);
+        }
+        if !scope.is_live(self) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        let client = scope.client.upgrade().ok_or_else(not_connected_error)?;
+        let maintenance = client.begin_signal_maintenance().await?;
+        let registry = self.device_topology.lock_registry().await;
+        if !scope.is_live(self) {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        let epoch = claimed_epoch.unwrap_or_else(|| {
+            scope.account.as_ref().map_or(0, |account| {
+                self.pending_device_sync
+                    .bound_epoch(account, scope.account_revision)
+            })
+        });
+        let mut restore = RetainedCleanupRestore {
+            client: std::sync::Arc::clone(&client),
+            account: scope.account.clone(),
+            epoch,
+            account_revision: scope.account_revision,
+            users: Box::new(targets),
+            items: Vec::new(),
+        };
+        // Claim only after both admissions so cancellation settles every
+        // started removal against the revision that owned the roster.
+        restore.items = self.pending_device_sync.begin_cleanup(
+            &restore.users,
+            scope.account.as_ref(),
+            epoch,
+            scope.account_revision,
+        );
+        let result = self
+            .run_device_list_cleanup(
+                &mut restore.items,
+                Some(&maintenance),
+                &registry,
+                Some(scope),
+            )
+            .await;
+        drop(restore);
+        Ok(match result {
+            Ok(()) => RefreshCleanup::Complete,
+            Err(error) => RefreshCleanup::Blocked(error),
+        })
+    }
+
+    async fn drain_paired_sender_cleanup(
+        &self,
+        scope: &DeviceRefreshScope,
+    ) -> Result<(), DeviceSyncError> {
+        let aliases: std::collections::HashSet<_> = scope.sender_cleanup_aliases().collect();
+        match self.drain_refresh_cleanup(aliases, scope).await? {
+            RefreshCleanup::Complete => Ok(()),
+            RefreshCleanup::Blocked(error) => Err(error),
+        }
     }
 
     /// Group fanout: a contact whose PN and LID carry conflicting primaries is
@@ -2844,6 +2861,9 @@ impl Client {
             .map(|(lid, phone)| self.capture_paired_sender_scope(lid, phone, account_revision))
             .transpose()?;
         let sender_scope = sender_scope.as_ref();
+        if let Some(scope) = sender_scope {
+            self.drain_paired_sender_cleanup(scope).await?;
+        }
         let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
         let mode = match freshness {
             crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
@@ -2948,6 +2968,7 @@ impl Client {
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
+        self.drain_paired_sender_cleanup(&scope).await?;
         let mut users: Vec<_> = users.into_iter().map(Jid::into_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
         let mut devices = self
@@ -7997,10 +8018,7 @@ impl Client {
         // owed, even though its own roster landed.
         if let Some(scope) = context.refresh_scope {
             let mut cleanup_users = self.cleanup_users_with_aliases(&planned_users).await;
-            if let Some(sender) = &scope.group_sender {
-                cleanup_users.insert(sender.phone.to_non_ad());
-                cleanup_users.insert(sender.lid.to_non_ad());
-            }
+            cleanup_users.extend(scope.sender_cleanup_aliases());
             if self.pending_device_sync.has_cleanup(
                 &cleanup_users,
                 scope.account.as_ref(),

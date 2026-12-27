@@ -688,7 +688,7 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
             mapping,
             guard,
             Some(&lookup),
-            None,
+            NotificationSignal::Unchanged,
         )
         .await;
     failing_basis.store(false, Ordering::Release);
@@ -725,7 +725,7 @@ async fn paired_roster_preserves_a_cache_first_removal_after_a_failed_write() {
             mapping,
             guard,
             Some(&lookup),
-            None,
+            NotificationSignal::Unchanged,
         )
         .await;
     assert!(!saved);

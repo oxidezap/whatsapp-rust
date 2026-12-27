@@ -200,9 +200,52 @@ struct VisiblePairedRoster {
     certain: bool,
 }
 
-enum GuardedWriteBasis {
+enum GuardedWriteBasis<'a, 'm> {
     Unobserved,
-    Selected(Option<wacore::store::traits::DeviceListRecord>),
+    Selected {
+        prior: Option<wacore::store::traits::DeviceListRecord>,
+        retirement: Option<CompanionRetirement<'a, 'm>>,
+    },
+}
+
+struct CompanionRetirement<'a, 'm> {
+    lookup: &'a UserLookupKeys,
+    maintenance: &'a super::SignalMaintenance<'m>,
+    device: u16,
+}
+
+enum NotificationSignal<'m> {
+    Unchanged,
+    Maintained(super::SignalMaintenance<'m>),
+    Remove {
+        maintenance: super::SignalMaintenance<'m>,
+        device: u16,
+    },
+}
+
+impl<'m> NotificationSignal<'m> {
+    fn retirement<'a>(&'a self, lookup: &'a UserLookupKeys) -> Option<CompanionRetirement<'a, 'm>> {
+        match self {
+            Self::Remove {
+                maintenance,
+                device,
+            } => Some(CompanionRetirement {
+                lookup,
+                maintenance,
+                device: *device,
+            }),
+            Self::Unchanged | Self::Maintained(_) => None,
+        }
+    }
+
+    fn generation(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Unchanged => None,
+            Self::Maintained(maintenance) | Self::Remove { maintenance, .. } => {
+                Some(maintenance.generation())
+            }
+        }
+    }
 }
 
 impl Client {
@@ -1801,7 +1844,7 @@ impl Client {
         guard: &DeviceRegistryMutationGuard<'_>,
         checked_flip_delete: bool,
         given_lookup: Option<&UserLookupKeys>,
-        basis: GuardedWriteBasis,
+        basis: GuardedWriteBasis<'_, '_>,
     ) -> Result<(), wacore::store::error::StoreError> {
         let resolved = self
             .resolve_guarded_write_with_lookup(&mut record, update, given_lookup)
@@ -1819,7 +1862,7 @@ impl Client {
                 .await
             {
                 Ok(rows) => {
-                    if let GuardedWriteBasis::Selected(prior) = &basis
+                    if let GuardedWriteBasis::Selected { prior, .. } = &basis
                         && !same_optional_device_record(
                             prior.as_ref(),
                             self.select_registry_row(&resolved.lookup, &rows),
@@ -1831,7 +1874,7 @@ impl Client {
                     }
                     Some(rows.into_boxed_slice())
                 }
-                Err(error) if matches!(basis, GuardedWriteBasis::Selected(_)) => {
+                Err(error) if matches!(basis, GuardedWriteBasis::Selected { .. }) => {
                     return Err(error);
                 }
                 Err(_) => None,
@@ -1839,6 +1882,13 @@ impl Client {
         } else {
             None
         };
+        if let GuardedWriteBasis::Selected {
+            retirement: Some(retirement),
+            ..
+        } = basis
+        {
+            self.retire_notification_companion(retirement).await?;
+        }
         let cached = Arc::new(record.clone());
         let paired_write = paired_basis.as_ref().map(|_| Arc::downgrade(&cached));
         let cache_result = self
@@ -2774,14 +2824,13 @@ impl Client {
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
         given_lookup: Option<&UserLookupKeys>,
-        maintenance: Option<super::SignalMaintenance<'m>>,
+        signal: NotificationSignal<'m>,
     ) -> bool {
         if !self.device_registry_cache.is_custom() {
             // Local fast path: in-process cache effects are
             // callback-free, so the whole publication stays
             // serialized under the caller's guards.
             let _mapping_hold = mapping_guard;
-            let _maintenance_hold = maintenance;
             let original_before = Arc::clone(&record.user);
             if let Err(error) = self
                 .update_device_list_guarded_inner_with_lookup(
@@ -2790,7 +2839,10 @@ impl Client {
                     &guard,
                     true,
                     given_lookup,
-                    GuardedWriteBasis::Selected(base_snapshot),
+                    GuardedWriteBasis::Selected {
+                        prior: base_snapshot,
+                        retirement: signal.retirement(notification_lookup),
+                    },
                 )
                 .await
             {
@@ -2841,7 +2893,7 @@ impl Client {
             mapping_guard,
             guard,
             given_lookup,
-            maintenance,
+            signal,
         )
         .await
     }
@@ -2870,7 +2922,7 @@ impl Client {
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
         given_lookup: Option<&UserLookupKeys>,
-        mut maintenance: Option<super::SignalMaintenance<'m>>,
+        signal: NotificationSignal<'m>,
     ) -> bool {
         let resolved = match self
             .resolve_guarded_write_with_lookup(&mut record, update, given_lookup)
@@ -2942,6 +2994,16 @@ impl Client {
             // so aborting needs no cache repair.
             return false;
         }
+        if let Some(retirement) = signal.retirement(notification_lookup)
+            && let Err(error) = self.retire_notification_companion(retirement).await
+        {
+            warn!(
+                "guarded device retirement failed for {}: {}",
+                wacore_binary::jid::ObservedJid::from(user),
+                store_error_classification(&error)
+            );
+            return false;
+        }
         // Record the durable publication boundary before the backend
         // await, covering cancellation and post-commit errors
         // conservatively. A competing writer that snapshot after our
@@ -2975,7 +3037,7 @@ impl Client {
             // recompute, then withhold acknowledgement.
             drop(mapping_guard);
             drop(guard);
-            drop(maintenance.take());
+            drop(signal);
             self.device_topology
                 .record(alias_keys.iter().map(String::as_str));
             for key in &alias_keys {
@@ -3008,8 +3070,8 @@ impl Client {
         }
         drop(mapping_guard);
         drop(guard);
-        let maintenance_generation = maintenance.as_ref().map(|scope| scope.generation());
-        drop(maintenance.take());
+        let maintenance_generation = signal.generation();
+        drop(signal);
 
         // Cache confirmation. Sample the generation and read the
         // durable row under Registry, so a cache-first writer (which
@@ -3505,7 +3567,7 @@ impl Client {
                 mapping_guard,
                 guard,
                 Some(&lookup),
-                Some(maintenance),
+                NotificationSignal::Maintained(maintenance),
             )
             .await
         })
@@ -3771,28 +3833,6 @@ impl Client {
                 // already absent; the owed alias deletion must still
                 // finish instead of acknowledging over the old row.
                 if present || stale_alias_key.is_some() {
-                    // WA Web's `updateGroupParticipantsInTransaction` deletes the
-                    // device JID from each affected group's senderKey Map. Skip
-                    // the registry update on failure: a half-applied state where
-                    // `resolve_devices` says "gone" but the tracker still vouches
-                    // `has_key=true` would silently skip SKDM redistribution.
-                    if let Err(e) = self
-                        .delete_sender_key_rows_for_lookup(&lookup, device_id)
-                        .await
-                    {
-                        warn!(
-                            "patch_device_remove: sender-key cleanup failed for {user}:{device_id}: {e} \
-                         — aborting registry update",
-                            user = wacore_binary::jid::ObservedJid::from(user)
-                        );
-                        return false;
-                    }
-                    self.delete_sessions_for_lookup_unflushed(&lookup, &[device_id])
-                        .await;
-                    if let Err(error) = maintenance.flush().await {
-                        warn!("patch_device_remove: cannot persist session retirement: {error}");
-                        return false;
-                    }
                     record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
                     return self
                         .publish_record_phased(
@@ -3805,13 +3845,41 @@ impl Client {
                             mapping_guard,
                             guard,
                             Some(&lookup),
-                            Some(maintenance),
+                            NotificationSignal::Remove {
+                                maintenance,
+                                device: device_id,
+                            },
                         )
                         .await;
                 }
             }
             true
         })
+    }
+
+    #[inline(never)]
+    async fn retire_notification_companion(
+        &self,
+        retirement: CompanionRetirement<'_, '_>,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        let CompanionRetirement {
+            lookup,
+            maintenance,
+            device,
+        } = retirement;
+        // A failed roster recheck leaves the old roster visible. Retire its
+        // companion only after the publisher has validated its write basis.
+        maintenance
+            .ensure_current()
+            .map_err(|error| wacore::store::error::StoreError::Io(std::io::Error::other(error)))?;
+        self.delete_sender_key_rows_for_lookup(lookup, device)
+            .await?;
+        self.delete_sessions_for_lookup_unflushed(lookup, &[device])
+            .await;
+        maintenance
+            .flush()
+            .await
+            .map_err(|error| wacore::store::error::StoreError::Io(std::io::Error::other(error)))
     }
 
     /// Delete `sender_key_devices` rows whose `device_jid` matches the given
@@ -4035,7 +4103,7 @@ impl Client {
                         mapping_guard,
                         guard,
                         Some(&lookup),
-                        None,
+                        NotificationSignal::Unchanged,
                     )
                     .await
             {
@@ -5205,7 +5273,7 @@ mod tests {
         pub(super) armed: std::sync::atomic::AtomicBool,
         pub(super) park_get: std::sync::atomic::AtomicBool,
         fail_set: std::sync::atomic::AtomicBool,
-        fail_delete: std::sync::atomic::AtomicBool,
+        pub(super) fail_delete: std::sync::atomic::AtomicBool,
         entered: async_channel::Sender<usize>,
         release: async_channel::Receiver<()>,
     }

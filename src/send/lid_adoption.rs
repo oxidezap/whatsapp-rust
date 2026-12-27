@@ -123,7 +123,6 @@ impl Client {
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<Option<ColdLidOutcome>, SendError> {
         use crate::client::PairVerdict;
-        use futures::FutureExt as _;
 
         let verdict = self.scoped_pair_verdict(&to.user, lid, scope).await?;
         match &verdict {
@@ -131,13 +130,9 @@ impl Client {
             PairVerdict::RetiredPhone { .. } => {
                 // This alias proves a LID route. A phone-addressed send must
                 // resolve the original number with the server.
-                let migrated = self.is_lid_migrated().fuse();
-                futures::pin_mut!(migrated);
-                let migrated = futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-                    migrated = migrated.as_mut() => migrated,
-                };
-                self.ensure_cold_lid_scope_ref_current(scope)?;
+                let migrated = self
+                    .race_cold_lid_read(scope, self.is_lid_migrated())
+                    .await?;
                 if migrated {
                     return Ok(Some(ColdLidOutcome::RetiredAlias(lid.into())));
                 }
@@ -429,18 +424,12 @@ impl Client {
         newer: &str,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<bool, SendError> {
-        use futures::FutureExt as _;
-
-        let learn = self
-            .adopt_durable_lid_pn_mapping_scoped(newer, &to.user, scope.to_owned())
-            .fuse();
-        futures::pin_mut!(learn);
-        let outcome = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                return Err(error);
-            }
-            outcome = learn.as_mut() => outcome,
-        };
+        let outcome = self
+            .race_cold_lid_read(
+                scope,
+                self.adopt_durable_lid_pn_mapping_scoped(newer, &to.user, scope.to_owned()),
+            )
+            .await?;
         match outcome {
             Ok(()) => {}
             Err(crate::client::ScopedLearnError::Stale) => {
@@ -453,7 +442,6 @@ impl Client {
                 );
             }
         }
-        self.ensure_cold_lid_scope_ref_current(scope)?;
         // Adoption declined under the guard (a newer
         // learn landed, or a reread failed): the wire
         // must not keep the retired LID, so re-resolve

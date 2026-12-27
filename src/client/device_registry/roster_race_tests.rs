@@ -44,7 +44,83 @@ async fn paired_roster_discards_host_row_invalidated_while_read_is_parked() {
 }
 
 #[tokio::test]
+async fn paired_remove_keeps_sender_keys_if_durable_recheck_fails() {
+    use crate::store::commands::DeviceCommand;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let storage = Arc::clone(&probe.backend);
+    let fail_read = Arc::new(AtomicBool::new(false));
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (entered, parked) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    probe.gate_method = "get_devices_batch";
+    probe.gate_enabled = Some(enabled.clone());
+    probe.gate_skip = 2;
+    probe.gate_once = true;
+    probe.entered = Some(entered);
+    probe.gate = Some(gate);
+    probe.fail_before_method = Some(("get_devices_batch", fail_read.clone()));
+    let (client, _) = crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103209");
+    let lid = Jid::lid("100000000000209");
+    for command in [
+        DeviceCommand::SetId(Some(phone)),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    storage
+        .update_device_list(DeviceListRecord {
+            user: lid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let group = "120363000000000209@g.us";
+    let companion = lid.with_device(7).to_string();
+    storage
+        .set_sender_key_status(group, &[(&companion, true)])
+        .await
+        .unwrap();
+
+    enabled.store(true, Ordering::Release);
+    let remove = tokio::spawn({
+        let client = client.clone();
+        async move { client.patch_device_remove(&lid.user, 7).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .expect("the final roster recheck is pending")
+        .unwrap();
+    fail_read.store(true, Ordering::Release);
+    release.send(()).await.unwrap();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), remove)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        storage.get_sender_key_devices(group).await.unwrap(),
+        [(companion, true)]
+    );
+}
+
+#[tokio::test]
 async fn scoped_batch_reconciles_host_cache_when_sender_retires_before_durable_write() {
+    for fail_delete in [false, true] {
+        assert_scoped_batch_skips_retired_host_rows(fail_delete).await;
+    }
+}
+
+async fn assert_scoped_batch_skips_retired_host_rows(fail_delete: bool) {
     use crate::store::commands::DeviceCommand;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -98,6 +174,7 @@ async fn scoped_batch_reconciles_host_cache_when_sender_retires_before_durable_w
         .persistence_manager
         .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000208"))))
         .await;
+    store.fail_delete.store(fail_delete, Ordering::Release);
     release.send(()).await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(5), publish)

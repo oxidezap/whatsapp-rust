@@ -4493,41 +4493,35 @@ impl Client {
                 upgrade.as_ref(),
             );
             if matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
-                use futures::FutureExt as _;
-
-                let eligible = async {
-                    let mut devices = Vec::with_capacity(uncovered.len());
-                    for device in uncovered {
-                        // An empty LID reply permits existing PN sessions only.
-                        // The sender's companions still use ordinary discovery.
-                        if !device.server.is_pn_family()
-                            || device.user != chat.user
-                            || ((same_dm_peer(&device, own_jid)
-                                || original_peer
-                                    .as_ref()
-                                    .is_some_and(|peer| same_dm_peer(&device, &peer.address)))
-                                && matches!(
-                                    self.signal_cache
-                                        .has_session(
-                                            &device.to_protocol_address(),
-                                            &*snapshot.backend
-                                        )
-                                        .await,
-                                    Ok(true)
-                                ))
-                        {
-                            devices.push(device);
+                uncovered = self
+                    .race_cold_lid_read(&scope, async {
+                        let mut devices = Vec::with_capacity(uncovered.len());
+                        for device in uncovered {
+                            // An empty LID reply permits existing PN sessions only.
+                            // The sender's companions still use ordinary discovery.
+                            if !device.server.is_pn_family()
+                                || device.user != chat.user
+                                || ((same_dm_peer(&device, own_jid)
+                                    || original_peer
+                                        .as_ref()
+                                        .is_some_and(|peer| same_dm_peer(&device, &peer.address)))
+                                    && matches!(
+                                        self.signal_cache
+                                            .has_session(
+                                                &device.to_protocol_address(),
+                                                &*snapshot.backend
+                                            )
+                                            .await,
+                                        Ok(true)
+                                    ))
+                            {
+                                devices.push(device);
+                            }
                         }
-                    }
-                    devices
-                }
-                .fuse();
-                futures::pin_mut!(eligible);
-                uncovered = futures::select_biased! {
-                    _ = self.wait_cold_lid_scope_retired(&scope).fuse() => return None,
-                    devices = eligible.as_mut() => devices,
-                };
-                self.ensure_cold_lid_scope_ref_current(&scope).ok()?;
+                        devices
+                    })
+                    .await
+                    .ok()?;
             }
             if uncovered.is_empty() {
                 // The set disagreed with the server's without gaining a device:
@@ -4565,19 +4559,14 @@ impl Client {
         unreached: &[Jid],
         scope: &ColdLidScopeRef<'_>,
     ) -> Option<DmRepairTargets> {
-        use futures::FutureExt as _;
-
-        let refreshed = async {
-            self.refresh_user_devices(vec![own.to_non_ad()]).await?;
-            self.get_devices_from_registry_checked(own).await
-        }
-        .fuse();
-        futures::pin_mut!(refreshed);
-        let (devices, _) = futures::select_biased! {
-            _ = self.wait_cold_lid_scope_retired(scope).fuse() => return None,
-            result = refreshed.as_mut() => result.ok()?,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope).ok()?;
+        let (devices, _) = self
+            .race_cold_lid_read(scope, async {
+                self.refresh_user_devices(vec![own.to_non_ad()]).await?;
+                self.get_devices_from_registry_checked(own).await
+            })
+            .await
+            .ok()?
+            .ok()?;
         let recipient = addressed
             .devices
             .recipient_devices()
@@ -6684,7 +6673,6 @@ impl Client {
         device_snapshot: &crate::store::Device,
         account_revision: u64,
     ) -> Result<Option<ColdLidOutcome>, SendError> {
-        use futures::FutureExt as _;
         // The scope is bound to the snapshot the send branch already
         // read, before the cache await, and revalidated after it: a
         // stale cache hit must not proceed with this sender after a
@@ -6694,18 +6682,12 @@ impl Client {
         // query: a host-supplied remote cache can stall, and a
         // retired scope must not wait on it. The post-read
         // check still runs on both hits and misses.
-        let read = self
-            .lid_pn_cache
-            .get_current_lid_and_persisted(&to.user)
-            .fuse();
-        futures::pin_mut!(read);
-        let cached = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                return Err(error);
-            }
-            cached = read.as_mut() => cached,
-        };
-        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        let cached = self
+            .race_cold_lid_read(
+                &scope,
+                self.lid_pn_cache.get_current_lid_and_persisted(&to.user),
+            )
+            .await?;
         // A storage-only pair (cache eviction, retired caller number)
         // resumes here, under the send scope: the owned resume worker
         // records, persists and migrates it, so wire resolution never
@@ -6715,14 +6697,9 @@ impl Client {
             Some(cached) => Some(cached),
             None => {
                 let backend = self.persistence_manager.backend();
-                let read = backend.get_pn_mapping(&to.user).fuse();
-                futures::pin_mut!(read);
-                let entry = futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                        return Err(error);
-                    }
-                    entry = read.as_mut() => entry,
-                };
+                let entry = self
+                    .race_cold_lid_read(&scope, backend.get_pn_mapping(&to.user))
+                    .await?;
                 match entry {
                     Ok(Some(entry)) => Some((entry.lid.into(), false, true)),
                     Ok(None) => None,
@@ -6736,7 +6713,6 @@ impl Client {
                 }
             }
         };
-        self.ensure_cold_lid_scope_ref_current(&scope)?;
         match cached {
             None => Box::pin(self.cold_query_lid_for_pn(to, &scope))
                 .await
@@ -6758,16 +6734,12 @@ impl Client {
                     // the next send. The wait races retirement
                     // like the cold query; the detached worker
                     // keeps running.
-                    let resume = self
-                        .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
-                        .fuse();
-                    futures::pin_mut!(resume);
-                    let outcome = futures::select_biased! {
-                        error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                            return Err(error);
-                        }
-                        outcome = resume.as_mut() => outcome,
-                    };
+                    let outcome = self
+                        .race_cold_lid_read(
+                            &scope,
+                            self.resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned()),
+                        )
+                        .await?;
                     match outcome {
                         Ok(()) => {}
                         Err(crate::client::ScopedLearnError::Stale) => {
@@ -6780,7 +6752,6 @@ impl Client {
                             );
                         }
                     }
-                    self.ensure_cold_lid_scope_ref_current(&scope)?;
                 }
                 Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await
             }
@@ -6802,7 +6773,6 @@ impl Client {
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<ColdLidOutcome, SendError> {
-        use futures::FutureExt as _;
         loop {
             // Before any flight admission, including takeover claims.
             self.ensure_cold_lid_scope_ref_current(scope)?;
@@ -6813,15 +6783,9 @@ impl Client {
                     // cancels the detached learn worker if it was already
                     // spawned; the lease drop on return wakes joiners
                     // unpublished.
-                    let fetch = Box::pin(self.fetch_cold_lid_for_pn(to, scope)).fuse();
-                    futures::pin_mut!(fetch);
-                    let outcome = futures::select_biased! {
-                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                            return Err(error);
-                        }
-                        result = fetch.as_mut() => result?,
-                    };
-                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    let outcome = self
+                        .race_cold_lid_read(scope, Box::pin(self.fetch_cold_lid_for_pn(to, scope)))
+                        .await??;
                     *lease
                         .flight
                         .result
@@ -6830,14 +6794,16 @@ impl Client {
                     return Ok(outcome);
                 }
                 ColdLidClaim::Joined(flight) => {
-                    let published = futures::select_biased! {
-                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                            return Err(error);
-                        }
-                        _ = flight.released.recv().fuse() =>
-                            flight.result.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-                    };
-                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    let published = self
+                        .race_cold_lid_read(scope, async {
+                            let _ = flight.released.recv().await;
+                            flight
+                                .result
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone()
+                        })
+                        .await?;
                     if let Some(outcome) = published {
                         return Ok(outcome);
                     }
