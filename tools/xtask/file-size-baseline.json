@@ -91,7 +91,7 @@
     "src/pending_device_sync.rs": 1410,
     "src/plugins/events.rs": 1261,
     "src/plugins/mod.rs": 6861,
-    "src/portable_cache/implementation.rs": 4605,
+    "src/portable_cache/implementation.rs": 4606,
     "src/pq_signal.rs": 1859,
     "src/prekeys.rs": 4370,
     "src/prekeys/adv_bootstrap_tests.rs": 3088,

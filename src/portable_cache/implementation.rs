@@ -1843,6 +1843,7 @@ where
     /// Entry count plus the bytes of the table and eviction order alone, for
     /// a cache whose payload is already charged elsewhere. No per-entry walk,
     /// so nothing is instantiated per `<K, V>` beyond the size arithmetic.
+    #[cfg(feature = "bench-harness")]
     pub async fn structural_stats(&self) -> wacore::stats::CollectionStats {
         let guard = self.inner.read().await;
         let bytes = match &*guard {
