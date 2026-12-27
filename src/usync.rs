@@ -2777,61 +2777,99 @@ impl Client {
                 certain: true,
             });
         }
+        let (own, account_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        // LID USync can omit our own roster. Prefer the authenticated account's
+        // phone on the wire while leaving the registry probe in the requested namespace.
+        let own_route = own
+            .lid
+            .as_ref()
+            .zip(own.pn.as_ref())
+            .filter(|(lid, phone)| {
+                jids.iter().any(|jid| jid.is_same_chat_as(lid))
+                    && !jids.iter().any(|jid| jid.is_same_chat_as(phone))
+            });
+        let wire_users: Option<Vec<Jid>> = own_route.map(|(lid, phone)| {
+            jids.iter()
+                .map(|jid| {
+                    if jid.is_same_chat_as(lid) {
+                        phone.to_non_ad()
+                    } else {
+                        jid.clone()
+                    }
+                })
+                .collect()
+        });
+        let jids = wire_users.as_deref().unwrap_or(jids);
         let mut recovery_budget = GroupAdvRecoveryBudget {
             remaining: GROUP_ADV_RECOVERY_LIMIT,
             attempted: std::collections::HashSet::new(),
         };
         let mut pending: Option<Vec<Jid>> = None;
-        for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
-            let generation = self.device_topology.current();
-            let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-            let attempt = pending.as_deref().unwrap_or(jids);
-            let response = match self
-                .execute_device_list_query(
-                    DeviceListSpec::new(attempt.to_vec(), self.generate_request_id()),
-                    false,
-                    None,
-                )
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    return Err(wrap_server_refusal(error.into(), attempt, false));
-                }
-            };
-            self.recover_group_adv_identities(
-                &response,
-                &mut recovery_budget,
-                lease.clone(),
-                freshness,
-            )
-            .await;
-            if let Some(result) = self
-                .try_process_group_device_list_response_in_epoch(
+        let mut result = 'refresh: {
+            for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
+                let generation = self.device_topology.current();
+                let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
+                let attempt = pending.as_deref().unwrap_or(jids);
+                let response = match self
+                    .execute_device_list_query(
+                        DeviceListSpec::new(attempt.to_vec(), self.generate_request_id()),
+                        false,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return Err(wrap_server_refusal(error.into(), attempt, false));
+                    }
+                };
+                self.recover_group_adv_identities(
                     &response,
-                    jids,
-                    generation,
-                    authentication_epoch,
-                    freshness,
+                    &mut recovery_budget,
                     lease.clone(),
+                    freshness,
                 )
-                .await?
-            {
-                return Ok(result);
-            }
-            if freshness == crate::cache::Freshness::CachePreferred {
-                // A concurrent publication can satisfy the original cache miss.
-                // Keep its current records and query only the unresolved accounts.
-                let (devices, missing, certain) = self
-                    .get_devices_from_registry_batch_with_certainty(jids, None)
-                    .await;
-                if missing.is_empty() {
-                    return Ok(DeviceListPublication { devices, certain });
+                .await;
+                if let Some(result) = self
+                    .try_process_group_device_list_response_in_epoch(
+                        &response,
+                        jids,
+                        generation,
+                        authentication_epoch,
+                        freshness,
+                        lease.clone(),
+                    )
+                    .await?
+                {
+                    break 'refresh result;
                 }
-                pending = Some(missing);
+                if freshness == crate::cache::Freshness::CachePreferred {
+                    // A concurrent publication can satisfy the original cache miss.
+                    // Keep its current records and query only the unresolved accounts.
+                    let (devices, missing, certain) = self
+                        .get_devices_from_registry_batch_with_certainty(jids, None)
+                        .await;
+                    if missing.is_empty() {
+                        break 'refresh DeviceListPublication { devices, certain };
+                    }
+                    pending = Some(missing);
+                }
+            }
+            return Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into());
+        };
+        if let Some((lid, phone)) = own_route {
+            if self.persistence_manager.account_revision() != account_revision {
+                return Err(not_connected_error());
+            }
+            for device in &mut result.devices {
+                if device.is_same_chat_as(phone) {
+                    *device = lid.with_device_hosting(device.device, device.is_hosted());
+                }
             }
         }
-        Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
+        Ok(result)
     }
 
     /// Recover rotated contacts individually before the group topology CAS.

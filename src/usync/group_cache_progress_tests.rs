@@ -10,6 +10,72 @@ use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 use wacore_binary::builder::NodeBuilder;
 
 #[tokio::test]
+async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
+    use crate::store::commands::DeviceCommand;
+    use std::collections::HashMap;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    for freshness in [
+        crate::cache::Freshness::CachePreferred,
+        crate::cache::Freshness::Refresh,
+    ] {
+        let (client, transport) = create_iq_test_client().await;
+        let phone = Jid::pn("15550103188");
+        let lid = Jid::lid("100000000000188");
+        for command in [
+            DeviceCommand::SetId(Some(phone.clone())),
+            DeviceCommand::SetLid(Some(lid.clone())),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        seed_adv_primary(&client, &phone).await;
+        let running = client.clone();
+        let sender = lid.clone();
+        let group = GroupRoutingInfo::with_lid_to_pn_map(
+            vec![lid.clone()],
+            AddressingMode::Lid,
+            HashMap::from([(lid.user.clone(), phone.clone())]),
+        );
+        let operation = tokio::spawn(async move {
+            running
+                .resolve_group_devices_uncached(&group, &sender, freshness)
+                .await
+        });
+
+        let iq = decode_sent_iq(&transport, 0).await;
+        let requested: Vec<_> = iq
+            .get()
+            .get_optional_child("usync")
+            .unwrap()
+            .get_optional_child("list")
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .map(|user| user.attrs().optional_jid("jid").unwrap())
+            .collect();
+        assert_eq!(requested, [phone.clone()]);
+        let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let response = adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2);
+        answer_iq(&client, &request_id, &response).await;
+
+        let devices = tokio::time::timeout(Duration::from_secs(5), operation)
+            .await
+            .expect("sender roster resolves from the PN response")
+            .unwrap()
+            .unwrap();
+        assert!(devices.devices().contains(&lid.with_device(2)));
+        assert!(
+            devices
+                .devices()
+                .iter()
+                .all(|device| device.server.is_lid_family())
+        );
+    }
+}
+
+#[tokio::test]
 async fn cold_group_registry_progress_preserves_current_devices_and_strict_refresh_fences() {
     for freshness in [
         crate::cache::Freshness::CachePreferred,
