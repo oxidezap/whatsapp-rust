@@ -447,9 +447,10 @@ pub struct IncomingCall {
 /// `#[serde(flatten)]` field would turn the payload into a map of unknown
 /// length (`serialize_map(None)`), which the non-self-describing formats
 /// the event API supports (bincode, postcard) reject outright -- every
-/// incoming call would fail to serialize there. Field order and the
-/// skip-if-absent set match the derived form this replaces, so both the
-/// JSON keys and the positional binary sequence are unchanged.
+/// incoming call would fail to serialize there. Field order, the
+/// skip-if-absent set and the `Some` markers on present optional fields
+/// match the derived form this replaces, so both the JSON keys and the
+/// positional binary sequence are unchanged.
 impl Serialize for IncomingCall {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
@@ -472,46 +473,46 @@ impl Serialize for IncomingCall {
         let mut state = serializer.serialize_struct("IncomingCall", len)?;
         state.serialize_field("from", &self.from)?;
         state.serialize_field("stanza_id", &self.stanza_id)?;
-        if let Some(notify) = &self.notify {
-            state.serialize_field("notify", notify)?;
+        if self.notify.is_some() {
+            state.serialize_field("notify", &self.notify)?;
         }
-        if let Some(platform) = &self.platform {
-            state.serialize_field("platform", platform)?;
+        if self.platform.is_some() {
+            state.serialize_field("platform", &self.platform)?;
         }
-        if let Some(version) = &self.version {
-            state.serialize_field("version", version)?;
+        if self.version.is_some() {
+            state.serialize_field("version", &self.version)?;
         }
-        if let Some(participant) = &self.participant {
-            state.serialize_field("participant", participant)?;
+        if self.participant.is_some() {
+            state.serialize_field("participant", &self.participant)?;
         }
-        if let Some(recipient) = &self.recipient {
-            state.serialize_field("recipient", recipient)?;
+        if self.recipient.is_some() {
+            state.serialize_field("recipient", &self.recipient)?;
         }
-        if let Some(timestamp) = &self.timestamp {
-            state.serialize_field("timestamp", &timestamp.as_secs())?;
+        if let Some(timestamp) = self.timestamp {
+            state.serialize_field("timestamp", &Some(timestamp.as_secs()))?;
         }
         state.serialize_field("offline", &self.offline)?;
         if self.offer_state.is_ended() {
             state.serialize_field("call_ended", &true)?;
             if let Some(reason) = terminate_reason {
-                state.serialize_field("terminate_reason", reason)?;
+                state.serialize_field("terminate_reason", &Some(reason))?;
             }
         }
-        if let Some(queued_secs) = &self.queued_secs {
-            state.serialize_field("queued_secs", queued_secs)?;
+        if self.queued_secs.is_some() {
+            state.serialize_field("queued_secs", &self.queued_secs)?;
         }
         state.serialize_field("action", &self.action)?;
-        if let Some(relay_latency) = &self.relay_latency {
-            state.serialize_field("relay_latency", relay_latency)?;
+        if self.relay_latency.is_some() {
+            state.serialize_field("relay_latency", &self.relay_latency)?;
         }
-        if let Some(caller_username) = &self.caller_username {
-            state.serialize_field("caller_username", caller_username)?;
+        if self.caller_username.is_some() {
+            state.serialize_field("caller_username", &self.caller_username)?;
         }
-        if let Some(video_orientation) = &self.video_orientation {
-            state.serialize_field("video_orientation", video_orientation)?;
+        if self.video_orientation.is_some() {
+            state.serialize_field("video_orientation", &self.video_orientation)?;
         }
-        if let Some(group) = &self.group {
-            state.serialize_field("group", group)?;
+        if self.group.is_some() {
+            state.serialize_field("group", &self.group)?;
         }
         state.end()
     }

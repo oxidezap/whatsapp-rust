@@ -4712,6 +4712,197 @@ mod tests {
         assert!(json.get("addressing_mode").is_none());
     }
 
+    /// Counts `serialize_some` calls: the presence markers a binary format
+    /// (bincode, postcard) writes for present optional fields. JSON cannot
+    /// distinguish `Some(value)` from `value`, so the frozen-shape tests
+    /// above cannot pin this half of the payload contract.
+    #[derive(Clone, Default)]
+    struct SomeCounter(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl serde::Serializer for SomeCounter {
+        type Ok = ();
+        type Error = serde_json::Error;
+        type SerializeSeq = Self;
+        type SerializeTuple = Self;
+        type SerializeTupleStruct = Self;
+        type SerializeTupleVariant = Self;
+        type SerializeMap = Self;
+        type SerializeStruct = Self;
+        type SerializeStructVariant = Self;
+
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), Self::Error> {
+            self.0.set(self.0.get() + 1);
+            value.serialize(self)
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            value: &T,
+        ) -> Result<(), Self::Error> {
+            value.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            _variant: &'static str,
+            value: &T,
+        ) -> Result<(), Self::Error> {
+            value.serialize(self)
+        }
+        fn serialize_seq(self, _len: Option<usize>) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        fn serialize_tuple(self, _len: usize) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        fn serialize_tuple_struct(
+            self,
+            _name: &'static str,
+            _len: usize,
+        ) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        fn serialize_map(self, _len: Option<usize>) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+        serde::forward_to_serialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+            bytes none unit unit_variant
+        }
+    }
+
+    macro_rules! counter_compound {
+        ($trait:ident, $method:ident) => {
+            impl serde::ser::$trait for SomeCounter {
+                type Ok = ();
+                type Error = serde_json::Error;
+                fn $method<T: ?Sized + Serialize>(
+                    &mut self,
+                    value: &T,
+                ) -> Result<(), Self::Error> {
+                    value.serialize(self.clone())
+                }
+                fn end(self) -> Result<(), Self::Error> {
+                    Ok(())
+                }
+            }
+        };
+    }
+    counter_compound!(SerializeSeq, serialize_element);
+    counter_compound!(SerializeTuple, serialize_element);
+    counter_compound!(SerializeTupleStruct, serialize_field);
+    counter_compound!(SerializeTupleVariant, serialize_field);
+
+    macro_rules! counter_keyed {
+        ($trait:ident) => {
+            impl serde::ser::$trait for SomeCounter {
+                type Ok = ();
+                type Error = serde_json::Error;
+                fn serialize_field<T: ?Sized + Serialize>(
+                    &mut self,
+                    _key: &'static str,
+                    value: &T,
+                ) -> Result<(), Self::Error> {
+                    value.serialize(self.clone())
+                }
+                fn end(self) -> Result<(), Self::Error> {
+                    Ok(())
+                }
+            }
+        };
+    }
+    counter_keyed!(SerializeStruct);
+    counter_keyed!(SerializeStructVariant);
+
+    impl serde::ser::SerializeMap for SomeCounter {
+        type Ok = ();
+        type Error = serde_json::Error;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), Self::Error> {
+            k.serialize(self.clone())
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Self::Error> {
+            v.serialize(self.clone())
+        }
+        fn end(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// Each present optional field of `IncomingCall` keeps its `Some`
+    /// marker, as the pre-#2542 derive wrote it; absent fields are omitted
+    /// entirely. One field at a time against the same base, so markers
+    /// inside nested values (Jid, CallAction) cancel out.
+    #[test]
+    fn incoming_call_present_optionals_keep_some_markers() {
+        use crate::types::call::{CallAction, OfferState};
+
+        let base = IncomingCall::builder()
+            .from("5511999999999@s.whatsapp.net".parse().unwrap())
+            .stanza_id("STANZA".to_string())
+            .offline(false)
+            .action(CallAction::RelayLatency {
+                call_id: "CALL".to_string(),
+                call_creator: "5511999999999@s.whatsapp.net".parse().unwrap(),
+            })
+            .build();
+        let count = |call: &IncomingCall| {
+            let counter = SomeCounter::default();
+            call.serialize(counter.clone()).unwrap();
+            counter.0.get()
+        };
+        let base_count = count(&base);
+
+        type Mutate = fn(&mut IncomingCall);
+        let variants: [(&str, Mutate); 8] = [
+            ("notify", |c| c.notify = Some("name".into())),
+            ("platform", |c| c.platform = Some("android".into())),
+            ("version", |c| c.version = Some("1".into())),
+            ("timestamp", |c| c.timestamp = Some(Timestamp::UNIX_EPOCH)),
+            ("terminate_reason", |c| {
+                c.offer_state = OfferState::Ended {
+                    terminate_reason: Some("timeout".into()),
+                }
+            }),
+            ("queued_secs", |c| c.queued_secs = Some(3)),
+            ("caller_username", |c| c.caller_username = Some("user".into())),
+            ("video_orientation", |c| c.video_orientation = Some(2)),
+        ];
+        for (field, mutate) in variants {
+            let mut call = base.clone();
+            mutate(&mut call);
+            assert_eq!(
+                count(&call),
+                base_count + 1,
+                "present {field} lost its Some marker"
+            );
+        }
+    }
+
     #[test]
     fn dirty_state_preserves_wire_type_and_optional_timestamp() {
         let dirty = DirtyState::builder()
