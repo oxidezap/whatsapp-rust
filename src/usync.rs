@@ -492,25 +492,59 @@ impl DeviceListFlights {
 /// shutdown branch wins ties, so a probe completing in the same poll as
 /// the signal still stops the operation instead of feeding stale rows
 /// into the next claim.
-pub(crate) async fn race_scope_shutdown<T>(
+pub(crate) async fn race_scope_shutdown<T: wacore::sync_marker::MaybeSend>(
     scope: &ColdFetchScope,
     future: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
 ) -> Result<T, DeviceSyncError> {
-    let mut future = std::pin::pin!(future);
-    race_scope_read(scope, future.as_mut()).await
+    wait_for_scoped_device_operation(&scope.shutdown, None, future).await
+}
+
+async fn wait_for_scoped_device_operation<T: wacore::sync_marker::MaybeSend>(
+    shutdown: &wacore::runtime::ShutdownSignal,
+    refresh: Option<(&Client, &DeviceRefreshScope)>,
+    future: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
+) -> Result<T, DeviceSyncError> {
+    // Keep the shutdown and account listeners out of each result type's
+    // polling implementation. The caller still owns its result on the stack.
+    let mut result = None;
+    {
+        let mut operation = std::pin::pin!(async {
+            result = Some(future.await);
+        });
+        wait_for_scoped_device_operation_erased(shutdown, refresh, operation.as_mut()).await?;
+    }
+    Ok(result.expect("the scoped operation completed"))
 }
 
 #[inline(never)]
-async fn race_scope_read<T>(
-    scope: &ColdFetchScope,
-    mut future: crate::PinnedFuture<'_, T>,
-) -> Result<T, DeviceSyncError> {
-    let mut shutdown = std::pin::pin!(wacore::runtime::wait_for_shutdown(&scope.shutdown));
-    std::future::poll_fn(|cx| {
-        if shutdown.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(Err(not_connected_error()));
+async fn wait_for_scoped_device_operation_erased(
+    shutdown: &wacore::runtime::ShutdownSignal,
+    refresh: Option<(&Client, &DeviceRefreshScope)>,
+    mut operation: crate::PinnedFuture<'_, ()>,
+) -> Result<(), DeviceSyncError> {
+    let mut shutdown = std::pin::pin!(wacore::runtime::wait_for_shutdown(shutdown));
+    let mut retired = std::pin::pin!(async {
+        let Some((client, scope)) = refresh else {
+            return std::future::pending::<()>().await;
+        };
+        loop {
+            let changed = client.persistence_manager.save_notification().listen();
+            if !scope.is_live(client) {
+                return;
+            }
+            changed.await;
         }
-        future.as_mut().poll(cx).map(Ok)
+    });
+    std::future::poll_fn(|cx| {
+        use std::task::Poll;
+
+        if shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(not_connected_error()));
+        }
+        if retired.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(DeviceSyncErrorKind::StaleDeviceResponse.into()));
+        }
+        operation.as_mut().poll(cx).map(Ok)
     })
     .await
 }
@@ -3024,44 +3058,13 @@ impl Client {
         Ok(())
     }
 
-    pub(crate) async fn wait_in_refresh_scope<T>(
+    pub(crate) async fn wait_in_refresh_scope<T: wacore::sync_marker::MaybeSend>(
         &self,
         scope: &DeviceRefreshScope,
         read: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
     ) -> Result<T, DeviceSyncError> {
-        let mut read = std::pin::pin!(read);
-        self.wait_in_refresh_scope_erased(scope, read.as_mut())
-            .await
-    }
-
-    #[inline(never)]
-    async fn wait_in_refresh_scope_erased<T>(
-        &self,
-        scope: &DeviceRefreshScope,
-        mut read: crate::PinnedFuture<'_, T>,
-    ) -> Result<T, DeviceSyncError> {
-        use std::task::Poll;
-
-        let mut retired = std::pin::pin!(async {
-            loop {
-                let changed = self.persistence_manager.save_notification().listen();
-                if !scope.is_live(self) {
-                    return;
-                }
-                changed.await;
-            }
-        });
-        let mut shutdown = std::pin::pin!(wacore::runtime::wait_for_shutdown(&scope.shutdown));
-        let result = std::future::poll_fn(|cx| {
-            if shutdown.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(not_connected_error()));
-            }
-            if retired.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(DeviceSyncErrorKind::StaleDeviceResponse.into()));
-            }
-            read.as_mut().poll(cx).map(Ok)
-        })
-        .await?;
+        let result =
+            wait_for_scoped_device_operation(&scope.shutdown, Some((self, scope)), read).await?;
         self.ensure_refresh_scope(Some(scope))?;
         Ok(result)
     }
