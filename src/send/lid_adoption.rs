@@ -44,29 +44,40 @@ impl Client {
         self.ensure_cold_lid_scope_ref_current(scope)?;
 
         let conflict = SendInternalError::DmRecipientIdentityConflict;
-        let expected = match outcome {
-            Some(ColdLidOutcome::Resolved(lid)) if forward.as_deref() != Some(lid.as_str()) => {
-                return Err(conflict.into());
-            }
-            _ if wire.server.is_lid_family() && forward.as_deref() != Some(wire.user.as_str()) => {
-                return Err(conflict.into());
-            }
-            _ => forward,
+        let recipient_signals = devices
+            .iter()
+            .zip(encryption)
+            .filter_map(|(device, signal)| {
+                let self_device =
+                    crate::retry::is_own_account_jid(device, scope.account_pn, scope.account_lid);
+                let belongs_to_chat = device.user == wire.user
+                    && device.server.is_lid_family() == wire.server.is_lid_family();
+                (belongs_to_chat || !self_device).then_some(signal)
+            });
+        let server_lid = match outcome {
+            Some(ColdLidOutcome::Resolved(lid)) => Some(lid.as_str()),
+            _ => None,
         };
+        let wire_lid = wire.server.is_lid_family().then_some(wire.user.as_str());
+        let observed_lid = recipient_signals
+            .clone()
+            .find(|jid| jid.server.is_lid_family());
+        let expected = server_lid
+            .or(wire_lid)
+            .or(forward.as_deref())
+            .or_else(|| observed_lid.map(|jid| jid.user.as_str()));
         let Some(lid) = expected else {
             return Ok(None);
         };
-
-        // The roster can refresh the pair, and a memo hit can retain an old
-        // Signal address. Compare the address that will actually be encrypted.
-        if devices.iter().zip(encryption).any(|(device, signal)| {
-            device.user == wire.user
-                && (device.server.is_lid_family() == wire.server.is_lid_family())
-                && (!signal.server.is_lid_family() || signal.user != lid)
-        }) {
+        if wire_lid.is_some_and(|wire| wire != lid)
+            || forward.as_deref().is_some_and(|forward| forward != lid)
+            || recipient_signals
+                .clone()
+                .any(|signal| !signal.server.is_lid_family() || signal.user.as_str() != lid)
+        {
             return Err(conflict.into());
         }
-        match self.scoped_pair_verdict(&to.user, &lid, scope).await? {
+        match self.scoped_pair_verdict(&to.user, lid, scope).await? {
             PairVerdict::Current => Ok(wire.server.is_lid_family().then(|| Jid::pn(&to.user))),
             PairVerdict::RetiredPhone { current } if wire.server.is_lid_family() => {
                 Ok(Some(Jid::pn(&current)))

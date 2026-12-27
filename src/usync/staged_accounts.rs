@@ -91,11 +91,14 @@ impl StagedAccounts {
         let mut keys = std::iter::once(user)
             .chain(proposed)
             .filter_map(|address| self.row(address))
-            .flat_map(|row| [row.identity, row.prepared, row.desired].into_iter().flatten())
+            .flat_map(|row| {
+                [row.identity, row.prepared, row.desired]
+                    .into_iter()
+                    .flatten()
+            })
             .peekable();
         keys.peek().is_some() && keys.all(|key| key == old_key)
     }
-
 }
 
 // Share collection probes without changing the full JID hash/equality or

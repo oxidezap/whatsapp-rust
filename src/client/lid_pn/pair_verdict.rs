@@ -48,15 +48,92 @@ impl Client {
                 other = found;
                 other.as_ref()
             };
-            Some(stored.filter(|row| row.phone_number == pn)
-                .map_or(entry.created_at, |row| row.updated_at.max(entry.created_at)))
+            Some(
+                stored
+                    .filter(|row| row.phone_number == pn)
+                    .map_or(entry.created_at, |row| row.updated_at.max(entry.created_at)),
+            )
         } else {
             None
         };
         if let Some(row) = &by_pn
             && row.lid != lid
         {
-            if cached.as_ref().is_some_and(|entry| entry.lid.as_ref() != lid)
+            // A cached pair learned no earlier than the durable row
+            // outranks it, whichever LID was asked about: the row
+            // must not supersede a newer cache that moved on to a
+            // third LID after the caller captured this one.
+            let cache_outranks =
+                cached_precedence.is_some_and(|updated_at| row.updated_at <= updated_at);
+            if cache_outranks {
+                // Current only for the cached pair itself, proven
+                // both ways; a durable owner naming another phone
+                // for this LID vetoes it like any conflicting owner.
+                let cached_is_asked = cached
+                    .as_ref()
+                    .is_some_and(|entry| entry.lid.as_ref() == lid);
+                let owner_veto = by_lid
+                    .as_ref()
+                    .is_some_and(|owner| owner.lid != lid || owner.phone_number != pn);
+                return if cached_is_asked && reverse.as_deref() == Some(pn) && !owner_veto {
+                    PairVerdict::Current
+                } else {
+                    PairVerdict::Conflict
+                };
+            }
+            // The replacement must not overwrite another phone's
+            // pair, in either tier, before it can supersede. This
+            // also covers the old LID having been reassigned: a
+            // strictly newer durable replacement still wins.
+            let (replacement_reverse, replacement_row) = futures::join!(
+                self.lid_pn_cache.get_phone_number(&row.lid),
+                backend.get_lid_mapping(&row.lid),
+            );
+            let Ok(replacement_row) = replacement_row else {
+                return PairVerdict::Unknown;
+            };
+            if replacement_reverse
+                .as_deref()
+                .is_some_and(|owner| owner != pn)
+                || replacement_row
+                    .as_ref()
+                    .is_some_and(|owner| owner.phone_number != pn)
+            {
+                return PairVerdict::Conflict;
+            }
+            return PairVerdict::Superseded {
+                lid: row.lid.clone(),
+            };
+        }
+        if let Some(owner) = by_lid.as_ref()
+            && owner.lid == lid
+            && owner.phone_number != pn
+            && (cached
+                .as_ref()
+                .is_some_and(|entry| entry.lid.as_ref() == lid)
+                || by_pn.as_ref().is_some_and(|entry| entry.lid == lid))
+            && reverse.as_deref() == Some(owner.phone_number.as_str())
+            && self
+                .lid_pn_cache
+                .reciprocal_lid(&owner.phone_number)
+                .await
+                .as_deref()
+                == Some(lid)
+        {
+            return PairVerdict::RetiredPhone {
+                current: owner.phone_number.clone(),
+            };
+        }
+        if reverse.as_deref().is_some_and(|owner| owner != pn)
+            || by_lid
+                .as_ref()
+                .is_some_and(|row| row.lid != lid || row.phone_number != pn)
+        {
+            return PairVerdict::Conflict;
+        }
+        if cached
+            .as_ref()
+            .is_some_and(|entry| entry.lid.as_ref() != lid)
             && by_pn.as_ref().is_none_or(|row| {
                 cached_precedence.is_some_and(|updated_at| row.updated_at <= updated_at)
             })
@@ -220,13 +297,27 @@ mod tests {
         let pn = "15555550161";
         let current = "100000000000161";
         let historical = "100000000000162";
-        client.lid_pn_cache.add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
-            current, pn, 100, LearningSource::Usync,
-        )).await;
-        backend.put_lid_mapping(&durable_row(current, pn, 200)).await.unwrap();
-        backend.put_lid_mapping(&durable_row(historical, pn, 200)).await.unwrap();
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                current,
+                pn,
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        backend
+            .put_lid_mapping(&durable_row(current, pn, 200))
+            .await
+            .unwrap();
+        backend
+            .put_lid_mapping(&durable_row(historical, pn, 200))
+            .await
+            .unwrap();
         assert_eq!(client.pair_verdict(pn, current).await, PairVerdict::Current);
-        assert_eq!(client.pair_verdict(pn, historical).await, PairVerdict::Conflict);
+        assert_eq!(
+            client.pair_verdict(pn, historical).await,
+            PairVerdict::Conflict
+        );
     }
-
 }

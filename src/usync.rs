@@ -2069,26 +2069,35 @@ impl Client {
         // Probed by reference so the normalized subjects stay available
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
-        let external_scope = if self.device_memos_enabled {
-            None
+        let (probe, external_scope) = if self.device_memos_enabled {
+            let plan = self.plan_device_registry_probe(&jids).await;
+            let scope = plan
+                .needs_verdict
+                .then(|| self.cold_scope_for_miss(generation_at_entry))
+                .transpose()?;
+            let resolve = self.resolve_device_registry_probe(&jids, plan);
+            let probe = if let Some(scope) = &scope {
+                race_scope_shutdown(scope, resolve).await?
+            } else {
+                resolve.await
+            };
+            (probe, scope)
         } else {
-            Some(self.cold_scope_for_miss(generation_at_entry)?)
+            let scope = self.cold_scope_for_miss(generation_at_entry)?;
+            let probe =
+                race_scope_shutdown(&scope, self.probe_device_registry_cache(&jids)).await?;
+            (probe, Some(scope))
         };
-        let probe = if let Some(scope) = &external_scope {
-            race_scope_shutdown(scope, self.probe_device_registry_cache(&jids)).await?
-        } else {
-            self.probe_device_registry_cache(&jids).await
-        };
+        if let Some(scope) = &external_scope {
+            scope.ensure_current(self)?;
+        }
         if probe.is_complete() {
             return Ok((probe.devices, probe.certain));
         }
         // Registry may stay locked through a storage ACK. Subscribe before
         // joining its queue, while keeping cache-only hits subscription-free.
         let scope = match external_scope {
-            Some(scope) => {
-                scope.ensure_current(self)?;
-                scope
-            }
+            Some(scope) => scope,
             None => self.cold_scope_for_miss(generation_at_entry)?,
         };
 
@@ -5006,14 +5015,19 @@ impl Client {
                     (&alias, &plain)
                 };
                 let accepted_pair = accepted_pairs.contains(&(pn.user.as_str(), lid.user.as_str()));
-                if !accepted_pair && !accounts.proves_historical_account(&user, &alias, None, None) {
+                if !accepted_pair && !accounts.proves_historical_account(&user, &alias, None, None)
+                {
                     if !mode.is_group() {
-                        return Err(DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into());
+                        return Err(
+                            DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into()
+                        );
                     }
                     accounts.reject(&user);
                 }
             }
-            accepted.device_lists.retain(|list| !staged_rejected(&accounts, &list.user.with_device(0)));
+            accepted
+                .device_lists
+                .retain(|list| !staged_rejected(&accounts, &list.user.with_device(0)));
         }
         if metadata_only {
             // Cold mapped contacts can share a response with a different peer

@@ -12,6 +12,12 @@ pub(crate) use roster_candidate::DeviceRegistryProbe;
 #[cfg(test)]
 mod roster_verdict_tests;
 use roster_candidate::{RosterCandidate, RosterClassifier};
+pub(crate) struct DeviceRegistryProbePlan {
+    pub(crate) needs_verdict: bool,
+    candidates: Vec<RosterCandidate>,
+    lookups: Vec<Option<UserLookupKeys>>,
+}
+
 const SIGNAL_NAMESPACE_COUNT: usize = 4;
 /// Typed classification for backend errors in logs. Backend source
 /// text can carry arbitrary application strings, so only the variant
@@ -3931,13 +3937,20 @@ impl Client {
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
         let probe = self.probe_device_registry_cache(jids).await;
-        self.complete_device_registry_probe(probe, publication).await
+        self.complete_device_registry_probe(probe, publication)
+            .await
     }
 
     pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {
+        let plan = self.plan_device_registry_probe(jids).await;
+        self.resolve_device_registry_probe(jids, plan).await
+    }
+
+    pub(crate) async fn plan_device_registry_probe(&self, jids: &[Jid]) -> DeviceRegistryProbePlan {
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
         let can_skip_alias_lookup = self.lid_pn_cache.is_unbounded_local();
         let mut candidates: Vec<RosterCandidate> = Vec::with_capacity(jids.len());
+        let mut needs_verdict = false;
         let mut lookups: Vec<Option<UserLookupKeys>> = Vec::with_capacity(jids.len());
         for jid in jids {
             // For a LID query, its own key is always first, even with a PN alias.
@@ -3986,8 +3999,26 @@ impl Client {
                 } => None,
                 _ => Some(lookup),
             });
+            needs_verdict |= matches!(candidate, RosterCandidate::Alias { .. });
             candidates.push(candidate);
         }
+        DeviceRegistryProbePlan {
+            candidates,
+            lookups,
+            needs_verdict,
+        }
+    }
+
+    pub(crate) async fn resolve_device_registry_probe(
+        &self,
+        jids: &[Jid],
+        plan: DeviceRegistryProbePlan,
+    ) -> DeviceRegistryProbe {
+        let DeviceRegistryProbePlan {
+            candidates,
+            lookups,
+            ..
+        } = plan;
         let was_alias: Vec<bool> = candidates
             .iter()
             .map(|candidate| matches!(candidate, RosterCandidate::Alias { .. }))

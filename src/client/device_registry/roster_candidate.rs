@@ -424,7 +424,9 @@ impl Client {
             .phone_devices_into_current_group_lids(group_info, refreshed)
             .await;
         if !still_unknown.is_empty() {
-            return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
+            return Err(
+                crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into(),
+            );
         }
         devices.retain(|device| !device.is_pn() || !asked.contains(device.user.as_str()));
         devices.extend(converted);

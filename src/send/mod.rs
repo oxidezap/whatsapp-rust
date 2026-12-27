@@ -4140,6 +4140,17 @@ impl Client {
         addressed: &wacore::send::ResolvedDmDevices,
         unreached: &[Jid],
     ) -> Option<(Jid, Vec<Jid>)> {
+        if chat.server.is_pn_family()
+            && let Some(lid) = self.lid_pn_cache.get_current_lid(&chat.user).await
+        {
+            let (snapshot, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
+            self.adopt_superseded_durable_pair(chat, &lid, &scope)
+                .await
+                .ok()?;
+        }
         let mut recipient_bare = self.resolve_dm_wire_jid(chat).await;
         let mut refreshes = 0;
         let fresh = loop {
@@ -6237,8 +6248,7 @@ impl Client {
                     }
                     self.ensure_cold_lid_scope_ref_current(&scope)?;
                 }
-                if Box::pin(self.adopt_superseded_durable_pair(to, &lid, &scope)).await?
-                {
+                if Box::pin(self.adopt_superseded_durable_pair(to, &lid, &scope)).await? {
                     return Ok(Some(
                         Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
                     ));

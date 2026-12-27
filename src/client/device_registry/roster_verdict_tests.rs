@@ -274,3 +274,51 @@ async fn group_roster_relabel_requires_current_pair() {
         "adopted pair: normalization converts the PN roster to the new LID"
     );
 }
+
+#[tokio::test]
+async fn alias_cache_hit_stops_while_the_durable_verdict_is_parked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::unbounded();
+    let (entered, parked) = async_channel::unbounded();
+    backend.gate_method = "get_pn_mapping";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, _) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    let phone = Jid::pn("15555550163");
+    let lid = Jid::lid("100000000000163");
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            &lid.user,
+            &phone.user,
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+    setup_device_record(&client, &lid.user, &[0, 7]).await;
+    assert!(client.device_memos_enabled);
+
+    enabled.store(true, Ordering::Release);
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        async move { client.get_user_devices_owned(vec![phone]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.notify_connection_shutdown();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+}
