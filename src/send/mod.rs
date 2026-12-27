@@ -199,6 +199,8 @@ pub enum SendInternalError {
     PeerIdentityChangedAfterProof,
     #[error("LID not set, cannot send to group")]
     MissingOwnLidForGroup,
+    #[error("restricted chat prevents linked devices from sending to this group")]
+    RestrictedChat,
     #[error("connection changed while preparing group message")]
     ConnectionChangedDuringGroupPrepare,
     #[error("group membership changed before sender key distribution")]
@@ -685,7 +687,12 @@ struct SendBranchOutput {
     audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
+fn restricted_for_role(role: wacore::send::SenderIdentityRole) -> bool {
+    !matches!(role, wacore::send::SenderIdentityRole::MobilePrimary(_))
+}
+
 struct GroupBranchRequest<'a> {
+    observer: &'a mut Option<Box<crate::send_observer::InternalSendObserver>>,
     to: &'a Jid,
     message: &'a wa::Message,
     request_id: &'a str,
@@ -4908,6 +4915,7 @@ impl Client {
             .await?
         } else if to.is_group() {
             box_send_branch(self.send_group_branch(GroupBranchRequest {
+                observer: &mut send_observer,
                 to: &to,
                 message,
                 request_id,
@@ -5367,6 +5375,7 @@ impl Client {
         request: GroupBranchRequest<'_>,
     ) -> Result<SendBranchOutput, SendError> {
         let GroupBranchRequest {
+            observer,
             to,
             message,
             request_id,
@@ -5413,6 +5422,14 @@ impl Client {
                 .groups()
                 .routing_for_send(to, group_metadata_freshness)
                 .await?;
+            if routing.info.is_restricted_chat()
+                && restricted_for_role(self.sending_identity_role())
+            {
+                return Err(SendInternalError::RestrictedChat.into());
+            }
+            if !routing.roster_is_current() {
+                return Err(SendInternalError::GroupMembershipChanged.into());
+            }
             let group_info = std::sync::Arc::clone(&routing.info);
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
@@ -5645,7 +5662,12 @@ impl Client {
                     targets
                 }
             };
-            if !skdm_target_devices.is_empty() && !routing.can_distribute(self, to) {
+            let can_prepare = if skdm_target_devices.is_empty() {
+                routing.roster_is_current()
+            } else {
+                routing.can_distribute(self, to)
+            };
+            if !can_prepare {
                 return Err(SendInternalError::GroupMembershipChanged.into());
             }
             // Top up the reservation to the final addressed set
@@ -5658,7 +5680,7 @@ impl Client {
             }
             let mut store_adapter = self.signal_adapter();
             let mut stores = store_adapter.as_signal_stores();
-            match wacore::send::prepare_group_stanza_with_expected_chain(
+            let node = match wacore::send::prepare_group_stanza_with_expected_chain(
                 &*self.runtime,
                 &mut stores,
                 self,
@@ -5831,7 +5853,19 @@ impl Client {
                         return Err(e.into());
                     }
                 }
+            };
+            if !routing.roster_is_current() {
+                return Err(SendInternalError::GroupMembershipChanged.into());
             }
+            // A settings notice can arrive while the frame waits for a
+            // durable commit or a socket slot. The writer checks before sealing.
+            *observer = Some(Box::new(
+                crate::send_observer::InternalSendObserver::Group {
+                    routing,
+                    inner: observer.take(),
+                },
+            ));
+            node
         };
         Ok(SendBranchOutput {
             node: wacore::session_engine::publication::PreparedSignal::new(node),
@@ -7293,6 +7327,7 @@ mod tests {
     mod pn_no_lid_tests;
     mod privacy_tokens;
     mod request_tests;
+    mod restricted_chat;
 
     use super::*;
     use crate::test_utils::wait_for_lock_waiter;
