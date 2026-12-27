@@ -744,10 +744,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_sticker_pack_response_rejects_wrong_length_media_key() {
-        // Valid base64, wrong decoded length: strict in the used pack.
+    fn parse_sticker_pack_response_flags_wrong_length_media_key() {
+        // Valid base64, wrong decoded length: the pack loads, the sticker
+        // is flagged, and download validation fails closed on it.
         let body = br#"[{"stickers":[{"media-key":"AQID"}]}]"#;
-        assert!(parse_sticker_pack_response(body).is_err());
+        let pack = parse_sticker_pack_response(body).unwrap();
+        assert!(pack.stickers[0].malformed_media_metadata);
+        assert!(pack.stickers[0].is_encrypted());
+        assert!(pack.stickers[0].media_key().is_none());
     }
 
     #[test]

@@ -244,9 +244,18 @@ impl ChatWallpaper {
             } if animated_wallpaper_id.trim().is_empty() => {
                 Err(ChatThemeValidationError::EmptyAnimatedWallpaperId)
             }
-            Self::Custom { direct_path, .. } => {
+            Self::Custom {
+                direct_path,
+                media_key,
+                ..
+            } => {
                 if direct_path.trim().is_empty() {
                     return Err(ChatThemeValidationError::EmptyDirectPath);
+                }
+                // A zero key is the serde-skip placeholder, never a real
+                // upload key; sending it would strand recipients.
+                if media_key.as_bytes() == &[0; 32] {
+                    return Err(ChatThemeValidationError::MissingCustomMediaKey);
                 }
                 Ok(())
             }
@@ -420,6 +429,8 @@ pub enum ChatThemeValidationError {
     EmptyAnimatedWallpaperId,
     #[error("custom wallpaper direct_path must not be empty")]
     EmptyDirectPath,
+    #[error("custom wallpaper media_key must be present")]
+    MissingCustomMediaKey,
     #[error("dim_level must be finite and within 0.0..=1.0, got {0}")]
     InvalidDimLevel(f32),
 }

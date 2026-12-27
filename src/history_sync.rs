@@ -3533,7 +3533,7 @@ mod tests {
 
         let chat = "5511777776666@s.whatsapp.net";
         let parent_id = "HIST_PARENT";
-        let secret = vec![0x44u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x44u8; 32]);
         let history_sync = {
             let mut proto_value = wa::HistorySync::default();
             proto_value.sync_type = wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP;
@@ -3557,7 +3557,7 @@ mod tests {
                             proto_value.conversation = Some("historical".to_string());
                             proto_value
                         });
-                        proto_value.message_secret = Some(secret.clone());
+                        proto_value.message_secret = Some(secret.as_slice().to_vec());
                         proto_value
                     });
                     proto_value.msg_order_id = Some(1);
@@ -3697,7 +3697,7 @@ mod tests {
 
         let chat = "867051314767696@bot";
         let parent_id = "HIST_BOT_PARENT";
-        let secret = vec![0x61u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x61u8; 32]);
         let history_sync = {
             let mut proto_value = wa::HistorySync::default();
             proto_value.sync_type = wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP;
@@ -3721,7 +3721,7 @@ mod tests {
                             proto_value.conversation = Some("bot historical".to_string());
                             proto_value
                         });
-                        proto_value.message_secret = Some(secret.clone());
+                        proto_value.message_secret = Some(secret.as_slice().to_vec());
                         proto_value
                     });
                     proto_value.msg_order_id = Some(1);
@@ -3751,7 +3751,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(primary, Some(secret.clone()));
+        assert_eq!(primary, Some(secret));
         assert_eq!(alias, Some(secret));
     }
 
@@ -3881,7 +3881,7 @@ mod tests {
                 .get_msg_secret(chat, chat, "RECENT_TEXT")
                 .await
                 .unwrap(),
-            Some(vec![0x22u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x22u8; 32])),
             "a recent text secret must be seeded"
         );
     }
@@ -3909,7 +3909,7 @@ mod tests {
                 .get_msg_secret(chat, chat, "OLD_POLL")
                 .await
                 .unwrap(),
-            Some(vec![0x33u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x33u8; 32])),
             "a poll parent within the 90d horizon must be seeded even past 30d"
         );
     }
@@ -3937,7 +3937,7 @@ mod tests {
                 .get_msg_secret(chat, chat, "ANCIENT")
                 .await
                 .unwrap(),
-            Some(vec![0x44u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x44u8; 32])),
             "Full seeds everything regardless of age"
         );
     }
@@ -4146,7 +4146,7 @@ mod tests {
                 .get_msg_secret(group, participant, "BOT_PROMPT")
                 .await
                 .unwrap(),
-            Some(vec![0x88u8; 32]),
+            Some(crate::MessageSecret::from_bytes([0x88u8; 32])),
             "BotOnly must seed a group bot prompt (botMetadata = bot context)"
         );
         assert_eq!(
@@ -4198,7 +4198,7 @@ mod tests {
         ] {
             assert_eq!(
                 backend.get_msg_secret(group, sender, msg_id).await.unwrap(),
-                Some(vec![secret; 32]),
+                Some(crate::MessageSecret::from_bytes([secret; 32])),
                 "{msg_id} must be filed under its own participant"
             );
         }

@@ -1676,7 +1676,10 @@ pub(crate) mod tests {
         let index_mac =
             wacore::appstate::hash::generate_index_mac(index.as_bytes(), keys.index.as_bytes());
         let got = backend
-            .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(index_mac))
+            .get_mutation_mac(
+                "regular_low",
+                &AppStateIndexMac::from_vec(index_mac.clone()),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1780,7 +1783,10 @@ pub(crate) mod tests {
         );
         assert!(
             backend
-                .get_mutation_mac("regular_low", &AppStateIndexMac::from_vec(index_mac))
+                .get_mutation_mac(
+                    "regular_low",
+                    &AppStateIndexMac::from_vec(index_mac.clone())
+                )
                 .await
                 .unwrap()
                 .is_none(),

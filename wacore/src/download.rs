@@ -96,13 +96,16 @@ macro_rules! media_role32 {
 
         impl serde::Serialize for $name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serde::Serialize::serialize(&self.0, serializer)
+                // Sequence form, matching the `Vec<u8>` these fields
+                // replaced in JSON and positional binary formats alike.
+                serde::Serialize::serialize(&self.0[..], serializer)
             }
         }
 
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                Ok(Self(<[u8; 32] as serde::Deserialize>::deserialize(deserializer)?))
+                let bytes = <Vec<u8> as serde::Deserialize>::deserialize(deserializer)?;
+                Self::try_from(bytes).map_err(serde::de::Error::custom)
             }
         }
     };
