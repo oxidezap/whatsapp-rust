@@ -106,7 +106,7 @@
     "src/sender_key_device_cache.rs": 1284,
     "src/socket/noise_socket.rs": 1782,
     "src/store/persistence_manager.rs": 4579,
-    "src/store/signal_adapter.rs": 1791,
+    "src/store/signal_adapter.rs": 1790,
     "src/test_utils.rs": 1813,
     "src/upload.rs": 1857,
     "src/usync.rs": 21026,

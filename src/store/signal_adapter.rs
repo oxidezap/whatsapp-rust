@@ -150,8 +150,7 @@ pub struct SessionAdapter(
     SharedDevice,
     // Cloned fanout stores keep the caller's locks until their task stops.
     #[allow(dead_code)] Option<Arc<Vec<async_lock::MutexGuardArc<()>>>>,
-    // The one concrete receive commit this SDK installs, held concretely;
-    // it is erased to `dyn` only at the libsignal host boundary below.
+    // The one concrete receive commit this SDK installs, held concretely.
     pub(crate) Option<Arc<WasaReceiveCommit>>,
 );
 #[derive(Clone)]

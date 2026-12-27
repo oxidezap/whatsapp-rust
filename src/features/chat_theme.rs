@@ -115,17 +115,7 @@ impl<'a> ChatThemes<'a> {
         }
         // Validate everything knowable before uploading, so a malformed
         // request does not leave an orphaned upload behind.
-        ChatTheme::new(
-            color_scheme_id.clone(),
-            Some(ChatWallpaper::Custom {
-                direct_path: "pending-upload".into(),
-                media_key: wacore::download::MediaKey::default(),
-                file_enc_sha256: wacore::download::FileEncSha256::default(),
-                file_sha256: wacore::download::FileSha256::default(),
-                dim_level,
-            }),
-        )
-        .validate()?;
+        ChatTheme::validate_custom_image(color_scheme_id.as_deref(), dim_level)?;
         let upload = self
             .client
             .upload(
