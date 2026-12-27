@@ -118,6 +118,14 @@ impl Client {
     pub(crate) fn begin_signal_maintenance(
         self: &Arc<Self>,
     ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
+        self.begin_signal_maintenance_in_scope(None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn begin_signal_maintenance_in_scope<'a>(
+        self: &'a Arc<Self>,
+        scope: Option<&'a crate::usync::DeviceRefreshScope>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<SignalMaintenance<'a>, SignalMaintenanceError>> {
         // Share this state machine across recovery, refresh and notification
         // callers instead of duplicating the commit/permit polling branches.
         Box::pin(async move {
@@ -125,7 +133,16 @@ impl Client {
             let connection_generation = self.connection_generation.load(Ordering::Acquire);
             loop {
                 let (semaphore_generation, _) = self.read_message_semaphore();
-                let permits = self.acquire_message_quiescence().await;
+                let admission = self.acquire_message_quiescence();
+                // A retired caller may drop its partial permit collection.
+                // Once the drain takes buffered rows, finish its commit.
+                let permits = match scope {
+                    Some(scope) => self
+                        .wait_in_refresh_scope(scope, admission)
+                        .await
+                        .map_err(|_| SignalMaintenanceError::ConnectionChanged)?,
+                    None => admission.await,
+                };
                 if self.connection_generation.load(Ordering::Acquire) != connection_generation {
                     return Err(SignalMaintenanceError::ConnectionChanged);
                 }

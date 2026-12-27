@@ -253,6 +253,117 @@ async fn paired_status_refresh_drains_requested_alias_cleanup_after_sender_repla
     assert_eq!(devices, [peer]);
 }
 
+enum CleanupAdmissionWait {
+    ReceivePermits,
+    Registry,
+}
+
+#[tokio::test]
+async fn paired_cleanup_releases_receive_permit_wait_after_sender_retires() {
+    assert_paired_cleanup_admission_retires(CleanupAdmissionWait::ReceivePermits).await;
+}
+
+#[tokio::test]
+async fn paired_cleanup_releases_registry_wait_after_sender_retires() {
+    assert_paired_cleanup_admission_retires(CleanupAdmissionWait::Registry).await;
+}
+
+async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103217");
+    let lid = Jid::lid("100000000000217");
+    let peer = Jid::pn("15550103218");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: peer.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+
+    let (registry_guard, permits) = match waiting {
+        CleanupAdmissionWait::ReceivePermits => {
+            (None, Some(client.acquire_message_quiescence().await))
+        }
+        CleanupAdmissionWait::Registry => {
+            (Some(client.device_topology.lock_registry().await), None)
+        }
+    };
+    let registry_refs = client.device_topology.registry_lock_refs_for_test();
+    let (_, pool) = client.read_message_semaphore();
+    let query = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![peer],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    crate::test_utils::poll_until(
+        "the retained cleanup queues behind admission",
+        || match waiting {
+            CleanupAdmissionWait::ReceivePermits => pool.quiesce_lock.try_lock().is_none(),
+            CleanupAdmissionWait::Registry => {
+                client.device_topology.registry_lock_refs_for_test() > registry_refs
+            }
+        },
+    )
+    .await;
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000218"))))
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("the sender retires while the admission gate is still held")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    assert!(client.pending_device_sync.has_cleanup(
+        &[peer].into_iter().collect(),
+        account.as_ref(),
+        None,
+        revision,
+    ));
+    assert!(pool.quiesce_lock.try_lock().is_some());
+    drop(permits);
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), client.acquire_message_quiescence())
+            .await
+            .expect("the cancelled refresh releases its permit collection"),
+    );
+    drop(registry_guard);
+}
+
 #[tokio::test]
 async fn paired_status_cleanup_cancels_a_retired_sender_roster_read() {
     assert_paired_cleanup_keeps_replacement_marks("get_devices_batch", false).await;

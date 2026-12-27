@@ -1983,11 +1983,12 @@ impl Client {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
         let client = scope.client.upgrade().ok_or_else(not_connected_error)?;
-        let maintenance = client.begin_signal_maintenance().await?;
-        let registry = self.device_topology.lock_registry().await;
-        if !scope.is_live(self) {
-            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-        }
+        let maintenance = client.begin_signal_maintenance_in_scope(Some(scope)).await;
+        self.ensure_refresh_scope(Some(scope))?;
+        let maintenance = maintenance?;
+        let registry = self
+            .wait_in_refresh_scope(scope, self.device_topology.lock_registry())
+            .await?;
         let epoch = claimed_epoch.unwrap_or_else(|| {
             scope.account.as_ref().map_or(0, |account| {
                 self.pending_device_sync
@@ -2038,7 +2039,7 @@ impl Client {
             return Ok(());
         }
         let aliases = self
-            .race_refresh_read(scope, self.refresh_cleanup_targets(users, scope))
+            .wait_in_refresh_scope(scope, self.refresh_cleanup_targets(users, scope))
             .await?;
         match self.drain_refresh_cleanup(aliases, scope).await? {
             RefreshCleanup::Complete => Ok(()),
@@ -3008,7 +3009,7 @@ impl Client {
                 .group_sender
                 .as_deref()
                 .ok_or(DeviceSyncErrorKind::StaleDeviceResponse)?;
-            self.race_refresh_read(
+            self.wait_in_refresh_scope(
                 scope,
                 self.get_saved_paired_roster(&sender.lid, &sender.phone, publication),
             )
@@ -3026,17 +3027,18 @@ impl Client {
         Ok(())
     }
 
-    async fn race_refresh_read<T>(
+    pub(crate) async fn wait_in_refresh_scope<T>(
         &self,
         scope: &DeviceRefreshScope,
         read: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
     ) -> Result<T, DeviceSyncError> {
         let mut read = std::pin::pin!(read);
-        self.race_refresh_read_erased(scope, read.as_mut()).await
+        self.wait_in_refresh_scope_erased(scope, read.as_mut())
+            .await
     }
 
     #[inline(never)]
-    async fn race_refresh_read_erased<T>(
+    async fn wait_in_refresh_scope_erased<T>(
         &self,
         scope: &DeviceRefreshScope,
         mut read: crate::PinnedFuture<'_, T>,
@@ -8061,7 +8063,7 @@ impl Client {
             )
         {
             let cleanup_users = self
-                .race_refresh_read(scope, self.refresh_cleanup_targets(&planned_users, scope))
+                .wait_in_refresh_scope(scope, self.refresh_cleanup_targets(&planned_users, scope))
                 .await?;
             if self.pending_device_sync.has_cleanup(
                 &cleanup_users,
@@ -8434,7 +8436,7 @@ impl Client {
         // published pairing changes while a storage write is in flight.
         let read = self.load_retained_cleanup_view(&entry.user, entry.in_flight, scope);
         let (lookup, current) = match scope {
-            Some(scope) => self.race_refresh_read(scope, read).await??,
+            Some(scope) => self.wait_in_refresh_scope(scope, read).await??,
             None => read.await?,
         };
         if let Some(current) = &current {
