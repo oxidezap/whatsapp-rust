@@ -687,6 +687,10 @@ struct SendBranchOutput {
     audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
+fn restricted_for_role(role: wacore::send::SenderIdentityRole) -> bool {
+    !matches!(role, wacore::send::SenderIdentityRole::MobilePrimary(_))
+}
+
 struct GroupBranchRequest<'a> {
     to: &'a Jid,
     message: &'a wa::Message,
@@ -5415,8 +5419,13 @@ impl Client {
                 .groups()
                 .routing_for_send(to, group_metadata_freshness)
                 .await?;
-            if routing.info.is_restricted_chat() {
+            if routing.info.is_restricted_chat()
+                && restricted_for_role(self.sending_identity_role())
+            {
                 return Err(SendInternalError::RestrictedChat.into());
+            }
+            if !routing.is_current() {
+                return Err(SendInternalError::GroupMembershipChanged.into());
             }
             let group_info = std::sync::Arc::clone(&routing.info);
 
@@ -5650,7 +5659,12 @@ impl Client {
                     targets
                 }
             };
-            if !skdm_target_devices.is_empty() && !routing.can_distribute(self, to) {
+            let can_prepare = if skdm_target_devices.is_empty() {
+                routing.is_current()
+            } else {
+                routing.can_distribute(self, to)
+            };
+            if !can_prepare {
                 return Err(SendInternalError::GroupMembershipChanged.into());
             }
             // Top up the reservation to the final addressed set
@@ -5663,7 +5677,7 @@ impl Client {
             }
             let mut store_adapter = self.signal_adapter();
             let mut stores = store_adapter.as_signal_stores();
-            match wacore::send::prepare_group_stanza_with_expected_chain(
+            let node = match wacore::send::prepare_group_stanza_with_expected_chain(
                 &*self.runtime,
                 &mut stores,
                 self,
@@ -5836,7 +5850,11 @@ impl Client {
                         return Err(e.into());
                     }
                 }
+            };
+            if !routing.is_current() {
+                return Err(SendInternalError::GroupMembershipChanged.into());
             }
+            node
         };
         Ok(SendBranchOutput {
             node: wacore::session_engine::publication::PreparedSignal::new(node),
@@ -7298,6 +7316,7 @@ mod tests {
     mod pn_no_lid_tests;
     mod privacy_tokens;
     mod request_tests;
+    mod restricted_chat;
 
     use super::*;
     use crate::test_utils::wait_for_lock_waiter;
@@ -12445,68 +12464,6 @@ mod tests {
             needs.contains(&member),
             "the member that spoke must be back on the distribution list"
         );
-    }
-
-    #[tokio::test]
-    async fn restricted_chat_blocks_group_send_before_distribution() {
-        use crate::test_utils::{answer_iq, pending_group_query};
-        use wacore::libsignal::store::sender_key_name::SenderKeyName;
-
-        let fixture = GroupSendFixture::new().await;
-        let client = &fixture.client;
-        let group = &fixture.group;
-        let answer = async |index, setting: &'static str| {
-            let id = pending_group_query(&fixture.transport, index).await;
-            let reply = NodeBuilder::new("iq")
-                .attr("id", id.as_str())
-                .attr("type", "result")
-                .attr("from", group)
-                .children([NodeBuilder::new("group")
-                    .attr("id", group.to_string())
-                    .children([
-                        NodeBuilder::new("participant")
-                            .attr("jid", &fixture.member)
-                            .build(),
-                        NodeBuilder::new(setting).build(),
-                    ])
-                    .build()])
-                .build();
-            answer_iq(client, &id, &reply).await;
-        };
-        client.get_group_cache().invalidate(group).await;
-        let send = client.send_message(group.clone(), wa::Message::text("blocked"));
-        let (result, ()) = tokio::join!(send, answer(0, "limit_companion_sharing_enabled"));
-        let cached = client
-            .send_message(group.clone(), wa::Message::text("still blocked"))
-            .await;
-        for outcome in [result, cached] {
-            assert!(
-                matches!(outcome, Err(SendError::Preparation(source)) if matches!(source.as_ref(), SendInternalError::RestrictedChat))
-            );
-        }
-        assert_eq!(fixture.transport.sent_count(), 1, "only the metadata IQ");
-        assert_eq!(fixture.member_has_sender_key().await, None);
-        let key = SenderKeyName::from_parts(
-            &group.to_string(),
-            fixture.own_sending.to_protocol_address().as_str(),
-        );
-        let backend = client.persistence_manager.backend();
-        assert!(
-            client
-                .signal_cache
-                .get_sender_key(&key, backend.as_ref())
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        assert!(client.lock_group_metadata(group).await.invalidate().await);
-        tokio::join!(
-            fixture.send_text("allowed"),
-            answer(1, "limit_sharing_enabled")
-        );
-        assert_eq!(fixture.stanza(2).await.get().tag, "message");
-        assert_eq!(fixture.member_has_sender_key().await, Some(true));
     }
 
     #[tokio::test]

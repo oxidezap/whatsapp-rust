@@ -832,7 +832,7 @@ pub(crate) async fn handle_group_notification(
     // notification would name the server as the group in every event it
     // produced, so it is routed out before that can happen.
     if let Some(groups) = wacore::stanza::groups::parse_groups_dirty(node.get()) {
-        handle_groups_dirty(client, groups);
+        handle_groups_dirty(client, DirtyGroups::Roster(groups));
         client
             .core
             .event_bus
@@ -1262,6 +1262,11 @@ impl Drop for GroupsDirtyDrainGuard {
     }
 }
 
+enum DirtyGroups {
+    Roster(Vec<wacore_binary::Jid>),
+    RestrictedChat(wacore_binary::Jid),
+}
+
 /// The server named these groups' cached metadata stale.
 ///
 /// Dropping the group's snapshot is what every other staleness signal in this
@@ -1312,8 +1317,16 @@ impl Drop for GroupsDirtyDrainGuard {
 /// !is_running`, true between connections as well as at the end of one, so the
 /// work would throw itself away exactly when a reconnect is about to make the
 /// stale metadata reachable again.
-fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
+fn handle_groups_dirty(client: &Arc<Client>, dirty: DirtyGroups) {
     use futures::StreamExt;
+
+    let (groups, restriction) = match dirty {
+        DirtyGroups::Roster(groups) => (groups, None),
+        DirtyGroups::RestrictedChat(group) => {
+            let pending = client.begin_restriction_update(&group);
+            (vec![group], Some(pending))
+        }
+    };
 
     // Each group's work sits behind its own per-JID lane, so entries never
     // contend with one another; this bounds how many storage round trips — and,
@@ -1337,6 +1350,7 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
         .runtime
         .spawn(Box::pin(async move {
             let _drain_guard = drain_guard;
+            let _restriction = restriction;
             futures::stream::iter(groups)
                 .map(|jid| {
                     let client = Arc::clone(&drain_client);
@@ -1506,8 +1520,7 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
             .and_then(|settings| settings.get("limit_companion_sharing_enabled"))
             .is_some_and(serde_json::Value::is_boolean)
     {
-        client.suppress_group_metadata(group);
-        handle_groups_dirty(client, vec![group.clone()]);
+        handle_groups_dirty(client, DirtyGroups::RestrictedChat(group.clone()));
     }
 
     debug!(

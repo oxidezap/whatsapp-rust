@@ -1,0 +1,149 @@
+use super::*;
+
+async fn restrict(fixture: &GroupSendFixture) {
+    let node = NodeBuilder::new("notification")
+        .attr("type", "mex")
+        .attr("from", &fixture.group)
+        .children([NodeBuilder::new("update")
+            .attr("op_name", "NotificationGroupLimitSharingPropertyUpdate")
+            .string_content(r#"{"data":{"xwa2_notify_group_on_prop_change":{"properties":{"limit_sharing":{"limit_companion_sharing_enabled":true}}}}}"#)
+            .build()])
+        .build();
+    let client = &fixture.client;
+    assert!(
+        crate::handlers::notification::NotificationHandler::handle_scoped(
+            client,
+            crate::test_utils::node_to_owned_ref(&node),
+            &client.connection_shutdown_signal(),
+            client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn restricted_chat_update_during_cold_query_rejects_the_old_reply() {
+    use crate::test_utils::{answer_iq, pending_group_query, routing_full_result};
+    let fixture = GroupSendFixture::new().await;
+    let client = &fixture.client;
+    let group = &fixture.group;
+    client.get_group_cache().invalidate(group).await;
+    let send = client.send_text(group.clone(), "racing the query");
+    let (result, ()) = tokio::join!(send, async {
+        let id = pending_group_query(&fixture.transport, 0).await;
+        restrict(&fixture).await;
+        let reply = routing_full_result(&id, group, std::slice::from_ref(&fixture.member));
+        answer_iq(client, &id, &reply).await;
+    });
+    assert!(matches!(result, Err(SendError::Preparation(_))));
+    assert_eq!(fixture.transport.sent_count(), 1);
+    assert_eq!(fixture.member_has_sender_key().await, None);
+}
+
+#[tokio::test]
+async fn restricted_chat_update_during_warm_send_stops_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let (release, gate) = async_channel::bounded(1);
+    let (entered, seen) = async_channel::bounded(1);
+    let enabled = Arc::new(AtomicBool::new(false));
+    probe.gate_method = "get_sender_key_devices";
+    probe.gate_once = true;
+    probe.gate_enabled = Some(enabled.clone());
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+    let client = &fixture.client;
+    fixture.send_text("warm up").await;
+    client
+        .sender_key_device_cache
+        .invalidate(&fixture.group.to_string())
+        .await;
+    enabled.store(true, Ordering::Release);
+    let send = client.send_text(fixture.group.clone(), "already distributed");
+    let (result, ()) = tokio::join!(send, async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        restrict(&fixture).await;
+        wait_for_group_cache_invalidation(&fixture).await;
+        release.send(()).await.unwrap();
+    });
+    assert!(matches!(result, Err(SendError::Preparation(_))));
+    assert_eq!(fixture.transport.sent_count(), 1);
+}
+
+#[test]
+fn restricted_chat_only_recognizes_a_validated_primary() {
+    use wacore::send::SenderIdentityRole;
+    assert!(restricted_for_role(SenderIdentityRole::Companion));
+    assert!(restricted_for_role(SenderIdentityRole::Unknown));
+    assert!(!restricted_for_role(SenderIdentityRole::MobilePrimary(
+        Default::default()
+    )));
+}
+
+#[tokio::test]
+async fn restricted_chat_blocks_group_send_before_distribution() {
+    use crate::test_utils::{answer_iq, pending_group_query};
+    use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+    let fixture = GroupSendFixture::new().await;
+    let client = &fixture.client;
+    let group = &fixture.group;
+    let answer = async |index, setting: &'static str| {
+        let id = pending_group_query(&fixture.transport, index).await;
+        let reply = NodeBuilder::new("iq")
+            .attr("id", id.as_str())
+            .attr("type", "result")
+            .attr("from", group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .children([
+                    NodeBuilder::new("participant")
+                        .attr("jid", &fixture.member)
+                        .build(),
+                    NodeBuilder::new(setting).build(),
+                ])
+                .build()])
+            .build();
+        answer_iq(client, &id, &reply).await;
+    };
+    client.get_group_cache().invalidate(group).await;
+    let send = client.send_message(group.clone(), wa::Message::text("blocked"));
+    let (result, ()) = tokio::join!(send, answer(0, "limit_companion_sharing_enabled"));
+    let cached = client
+        .send_message(group.clone(), wa::Message::text("still blocked"))
+        .await;
+    for outcome in [result, cached] {
+        assert!(
+            matches!(outcome, Err(SendError::Preparation(source)) if matches!(source.as_ref(), SendInternalError::RestrictedChat))
+        );
+    }
+    assert_eq!(fixture.transport.sent_count(), 1, "only the metadata IQ");
+    assert_eq!(fixture.member_has_sender_key().await, None);
+    let key = SenderKeyName::from_parts(
+        &group.to_string(),
+        fixture.own_sending.to_protocol_address().as_str(),
+    );
+    let backend = client.persistence_manager.backend();
+    assert!(
+        client
+            .signal_cache
+            .get_sender_key(&key, backend.as_ref())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(client.lock_group_metadata(group).await.invalidate().await);
+    tokio::join!(
+        fixture.send_text("allowed"),
+        answer(1, "limit_sharing_enabled")
+    );
+    assert_eq!(fixture.stanza(2).await.get().tag, "message");
+    assert_eq!(fixture.member_has_sender_key().await, Some(true));
+}

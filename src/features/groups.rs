@@ -1755,7 +1755,13 @@ impl GroupMetadataRegistry {
 }
 
 impl Client {
-    pub(crate) fn suppress_group_metadata(&self, jid: &Jid) {
+    pub(crate) fn begin_restriction_update(&self, jid: &Jid) -> impl Drop + Send + 'static + use<> {
+        let pending = publication::RestrictionUpdate::begin(self, jid);
+        self.suppress_group_metadata(jid);
+        pending
+    }
+
+    fn suppress_group_metadata(&self, jid: &Jid) {
         recovery_state::blob_remember(self, jid);
         recovery_state::warm_rejected_remember(self, jid);
     }
@@ -2251,6 +2257,7 @@ mod publication {
     struct Registration {
         key: Key,
         revision: AtomicUsize,
+        restriction_updates: AtomicUsize,
         published: Mutex<Option<Arc<GroupRoutingInfo>>>,
         lock: Arc<Lane<()>>,
     }
@@ -2322,6 +2329,7 @@ mod publication {
         let lane = Arc::new(Registration {
             key: key.clone(),
             revision: AtomicUsize::new(0),
+            restriction_updates: AtomicUsize::new(0),
             published: Mutex::new(None),
             lock: Arc::new(Lane::new(())),
         });
@@ -2336,6 +2344,10 @@ mod publication {
     }
 
     impl Shared {
+        fn registrations(&self) -> impl Iterator<Item = &Arc<Registration>> {
+            std::iter::once(&self.backend).chain(&self.cache)
+        }
+
         fn new(client: &Client, jid: &Jid) -> Self {
             let stores = Stores::of(client);
             Self {
@@ -2355,6 +2367,29 @@ mod publication {
     }
 
     type Revisions = (usize, usize);
+
+    // A cold IQ holds the lane until it publishes. Its reply can clear the
+    // cache marks before the queued invalidation runs. Count overlapping
+    // notices independently until the last drain releases the lane.
+    pub(super) struct RestrictionUpdate(Shared);
+
+    impl RestrictionUpdate {
+        pub(super) fn begin(client: &Client, jid: &Jid) -> Self {
+            let stores = Shared::new(client, jid);
+            for store in stores.registrations() {
+                store.restriction_updates.fetch_add(1, Ordering::AcqRel);
+            }
+            Self(stores)
+        }
+    }
+
+    impl Drop for RestrictionUpdate {
+        fn drop(&mut self) {
+            for store in self.0.registrations() {
+                store.restriction_updates.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
 
     // Hold registrations across IQ and session waits. Only an ordinary cache
     // read can observe the publication of a new roster during the read.
@@ -2388,6 +2423,13 @@ mod publication {
         }
 
         pub(super) fn settled(&self) -> bool {
+            if self
+                .stores
+                .registrations()
+                .any(|store| store.restriction_updates.load(Ordering::Acquire) != 0)
+            {
+                return false;
+            }
             let (backend, cache) = self.stores.revisions();
             (backend | cache) & 1 == 0
         }
@@ -2491,14 +2533,16 @@ impl SendRouting {
         }
     }
 
+    pub(crate) fn is_current(&self) -> bool {
+        self.checkpoint.settled() && self.checkpoint.matches(&self.info)
+    }
+
     // A queued send must not distribute to a member removed while it
     // waited: any later publication on either store invalidates the
     // roster this routing was read from, shared cache included.
     #[inline(never)]
     pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
-        self.checkpoint.settled()
-            && self.checkpoint.matches(&self.info)
-            && (self.verified || client.groups().can_distribute(jid, &self.info))
+        self.is_current() && (self.verified || client.groups().can_distribute(jid, &self.info))
     }
 }
 
@@ -9196,43 +9240,7 @@ mod tests {
         assert!(share[0].jid.is_lid());
     }
 
-    #[test]
-    fn restricted_chat_metadata_is_independent_of_limit_sharing() {
-        use wacore::protocol::ProtocolNode;
-        use wacore_binary::builder::NodeBuilder;
-
-        let legacy = GroupRoutingInfo::new(Vec::new(), AddressingMode::Pn);
-        let bytes = serde_json::to_vec(&legacy).unwrap();
-        let cached: GroupRoutingInfo = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(cached.is_limit_companion_sharing_enabled, None);
-        assert!(!cached.is_restricted_chat());
-
-        for generic in [false, true] {
-            for companion in [false, true] {
-                let node = NodeBuilder::new("group")
-                    .attr("id", "120363000000000010@g.us")
-                    .children(
-                        [
-                            generic.then(|| NodeBuilder::new("limit_sharing_enabled").build()),
-                            companion.then(|| {
-                                NodeBuilder::new("limit_companion_sharing_enabled").build()
-                            }),
-                        ]
-                        .into_iter()
-                        .flatten(),
-                    )
-                    .build();
-                let response = GroupMetadataResponse::try_from_node(&node).unwrap();
-                let metadata = GroupMetadata::from(response.clone());
-                assert_eq!(metadata.is_limit_sharing_enabled, generic);
-                assert_eq!(metadata.is_limit_companion_sharing_enabled, companion);
-                let (routing, _) = Groups::build_routing_info(response);
-                let bytes = serde_json::to_vec(&routing).unwrap();
-                let cached: GroupRoutingInfo = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(cached.is_limit_companion_sharing_enabled, Some(companion));
-            }
-        }
-    }
+    mod restricted_chat;
 
     #[test]
     fn test_group_metadata_struct() {
