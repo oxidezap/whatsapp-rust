@@ -114,33 +114,11 @@ impl Client {
                     bootstrap_epoch,
                 )
                 .await;
-            match persisted {
+            let failure = match persisted {
                 Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    if jids.contains(jid)
-                        || jids
-                            .iter()
-                            .all(|device| wacore::types::jid::adv_account_jid(device) == *jid)
-                    {
-                        return Err(error.into());
-                    }
-                    // One unreadable account must not discard the rest of
-                    // the batch; its companions stay unkeyed this round.
-                    log::debug!(
-                        "remembering the bootstrap anchor for {} failed: {error:?}; \
-                         its companions stay unkeyed this round",
-                        jid.observe()
-                    );
-                    conflicted.push(jid.clone());
-                    outcome.bundles.retain(|device, _| {
-                        device != jid
-                            && !(cold_companions.contains(device)
-                                && wacore::types::jid::adv_account_jid(device) == *jid)
-                    });
-                    continue;
-                }
-            }
+                Ok(false) => None,
+                Err(error) => Some(error),
+            };
             // A stale alias key predating the fetch drops only this
             // implicit account in a multi-account batch; a mid-fetch
             // change, an explicit primary, or a fetch naming only this
@@ -150,24 +128,34 @@ impl Client {
                 || jids
                     .iter()
                     .all(|device| wacore::types::jid::adv_account_jid(device) == *jid);
-            // Under the caller's locks only the captured alias is read;
-            // a host cache callback here could wait on those locks.
-            let alias = match guard {
-                Some(guard) => guard.anchor_alias(jid).and_then(|alias| alias.cloned()),
-                None if explicit => None,
-                None => self.device_list_identity_alias(jid).await,
-            };
-            let users = [
-                jid.user.as_str(),
-                alias.as_ref().map_or("", |a| a.user.as_str()),
-            ];
-            if explicit
-                || !self
-                    .signal_cache
-                    .identity_continuity
-                    .unchanged_primary_for(bootstrap_epoch, users)
-            {
-                return Err(PreKeyFetchError::PrimaryIdentityChanged);
+            if let Some(error) = failure {
+                if explicit {
+                    return Err(error.into());
+                }
+                log::debug!(
+                    "remembering the bootstrap anchor for {} failed: {error:?}; \
+                     its companions stay unkeyed this round",
+                    jid.observe()
+                );
+            } else {
+                // Under the caller's locks only the captured alias is read.
+                let alias = match guard {
+                    Some(guard) => guard.anchor_alias(jid).and_then(|alias| alias.cloned()),
+                    None if explicit => None,
+                    None => self.device_list_identity_alias(jid).await,
+                };
+                let users = [
+                    jid.user.as_str(),
+                    alias.as_ref().map_or("", |a| a.user.as_str()),
+                ];
+                if explicit
+                    || !self
+                        .signal_cache
+                        .identity_continuity
+                        .unchanged_primary_for(bootstrap_epoch, users)
+                {
+                    return Err(PreKeyFetchError::PrimaryIdentityChanged);
+                }
             }
             conflicted.push(jid.clone());
             outcome.bundles.retain(|device, _| {
@@ -178,11 +166,7 @@ impl Client {
         }
         // Re-fetch only companions still lacking an own-slot anchor: an
         // omitted one must not delay the batch; unreadable drops alone.
-        let mut anchors: Vec<(Jid, [u8; 32])> = Vec::new();
-        // Anchors rescued from an alias slot, per primary: remembering one
-        // fills the LID slot, so sibling companions reuse it instead of
-        // reading the now-filled slot as a reason to skip the re-fetch.
-        let mut rescued: Vec<(Jid, [u8; 32])> = Vec::new();
+        let mut anchors = std::collections::HashMap::new();
         for companion in &cold_companions {
             if outcome.bundles.contains_key(companion) {
                 continue;
@@ -191,12 +175,7 @@ impl Client {
             if conflicted.contains(&primary) {
                 continue;
             }
-            let anchor = match recovered_identities.get(&primary).or_else(|| {
-                rescued
-                    .iter()
-                    .find(|(account, _)| *account == primary)
-                    .map(|(_, key)| key)
-            }) {
+            let anchor = match recovered_identities.get(&primary) {
                 Some(key) => Some(*key),
                 None if primary.is_lid()
                     && matches!(self.cached_adv_account_identity(companion).await, Ok(None)) =>
@@ -258,10 +237,7 @@ impl Client {
                         // own slot under the held locks; remembering the
                         // anchor in the LID slot is only needed when
                         // validation will read that slot instead.
-                        Some((key, _)) if matches!(bound, Some(Some(_))) => {
-                            rescued.push((primary.clone(), key));
-                            Some(key)
-                        }
+                        Some((key, _)) if matches!(bound, Some(Some(_))) => Some(key),
                         Some((key, alias)) => {
                             match self
                                 .persist_adv_bootstrap_identity_with_alias_in_epoch(
@@ -269,10 +245,7 @@ impl Client {
                                 )
                                 .await
                             {
-                                Ok(true) => {
-                                    rescued.push((primary.clone(), key));
-                                    Some(key)
-                                }
+                                Ok(true) => Some(key),
                                 Ok(false) => None,
                                 Err(error) => {
                                     log::debug!(
@@ -290,14 +263,15 @@ impl Client {
                 None => None,
             };
             if let Some(anchor) = anchor {
-                anchors.push((companion.clone(), anchor));
+                // A successful rescue may fill the LID slot. Keep its key
+                // in the same table so sibling companions still re-fetch.
+                recovered_identities.entry(primary).or_insert(anchor);
+                anchors.insert(companion.clone(), anchor);
             }
         }
         let mut missing_companions: Vec<Jid> = Vec::new();
         for companion in &cold_companions {
-            if anchors.iter().any(|(device, _)| device == companion)
-                && !missing_companions.contains(companion)
-            {
+            if anchors.contains_key(companion) && !missing_companions.contains(companion) {
                 missing_companions.push(companion.clone());
             }
         }
@@ -308,7 +282,7 @@ impl Client {
                 }
                 None => PreKeyFetchSpec::new(missing_companions.clone()),
             }
-            .with_account_identities(anchors.into_iter().collect())
+            .with_account_identities(anchors)
             .with_pq_support(pq_support);
             match self.execute(spec).await {
                 Ok(refetched) => {
