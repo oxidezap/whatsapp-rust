@@ -111,8 +111,8 @@ impl ContactHashEntry {
 
     fn heap_bytes(&self, include_identifiers: bool) -> usize {
         let others = self.others.as_ref().map_or(0, |others| {
-            std::mem::size_of::<Vec<ContactHashBinding>>()
-                + others.capacity() * std::mem::size_of::<ContactHashBinding>()
+            size_of::<Vec<ContactHashBinding>>()
+                + others.capacity() * size_of::<ContactHashBinding>()
         });
         if include_identifiers {
             let bindings = self

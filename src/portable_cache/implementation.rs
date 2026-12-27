@@ -204,14 +204,6 @@ where
             Storage::Managed(inner) => inner.clear(),
         }
     }
-
-    #[inline(never)]
-    fn structural_bytes(&self) -> usize {
-        match self {
-            Storage::Plain(inner) => inner.structural_bytes(),
-            Storage::Managed(inner) => inner.structural_bytes(),
-        }
-    }
 }
 
 // Keep the hashbrown growth path out of each managed insert call site.
@@ -1851,9 +1843,14 @@ where
     /// Entry count plus the bytes of the table and eviction order alone, for
     /// a cache whose payload is already charged elsewhere. No per-entry walk,
     /// so nothing is instantiated per `<K, V>` beyond the size arithmetic.
+    #[cfg(feature = "bench-harness")]
     pub async fn structural_stats(&self) -> wacore::stats::CollectionStats {
         let guard = self.inner.read().await;
-        wacore::stats::CollectionStats::new(guard.len() as u64, guard.structural_bytes() as u64)
+        let bytes = match &*guard {
+            Storage::Plain(inner) => inner.structural_bytes(),
+            Storage::Managed(inner) => inner.structural_bytes(),
+        };
+        wacore::stats::CollectionStats::new(guard.len() as u64, bytes as u64)
     }
 
     /// Entry count plus estimated retained bytes: the table and eviction
