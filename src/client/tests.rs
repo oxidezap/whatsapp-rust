@@ -6503,6 +6503,12 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
     use crate::client::{PhashWaiter, ResponseWaiter, ResponseWaiterMap};
     use futures::channel::oneshot;
 
+    use std::mem::{align_of, size_of};
+    type GroupSnapshot = crate::send::group_repair::GroupSendSnapshot;
+    assert!(
+        size_of::<ResponseWaiter>()
+            <= size_of::<(PhashWaiter, Box<GroupSnapshot>)>() + align_of::<ResponseWaiter>()
+    );
     let mut map = ResponseWaiterMap::default();
     let waiter = |registered_epoch: u64| {
         ResponseWaiter::Phash(PhashWaiter {

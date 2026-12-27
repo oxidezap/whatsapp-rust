@@ -21,6 +21,12 @@ pub(crate) enum PermitSuspension {
     Reconnected,
 }
 
+#[derive(Default)]
+struct PhashAudience {
+    group: Option<crate::send::group_repair::GroupSendSnapshot>,
+    primary: Option<Box<crate::send::DmSentPrimary>>,
+}
+
 /// Non-error exits of [`Client::read_messages_loop`] — `ServerRecycle` keeps the
 /// routine reconnect path out of `Err`, so severity consumers (logs, error
 /// trackers) only fire for genuine failures.
@@ -1016,6 +1022,7 @@ impl Client {
                     sink(StreamedResponse::Node(&node));
                 }
                 ResponseWaiter::Phash(_)
+                | ResponseWaiter::PhonePhash(_, _)
                 | ResponseWaiter::GroupPhash(_, _)
                 | ResponseWaiter::TimedAck(_)
                 | ResponseWaiter::StatusSkdm(_) => {
@@ -2916,13 +2923,36 @@ impl Client {
                 subsystem::on_response(self, node.get());
             }
             ResponseWaiter::Phash(waiter) => {
-                let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience::default(),
+                    None,
+                    None,
+                    false,
+                );
+            }
+            ResponseWaiter::PhonePhash(waiter, primary) => {
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience {
+                        primary: Some(primary),
+                        group: None,
+                    },
+                    None,
+                    None,
+                    false,
+                );
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
-                    Some(*devices),
+                    PhashAudience {
+                        group: Some(*devices),
+                        primary: None,
+                    },
                     None,
                     None,
                     false,
@@ -2961,13 +2991,36 @@ impl Client {
                 subsystem::on_response(self, node.get());
             }
             ResponseWaiter::Phash(waiter) => {
-                let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience::default(),
+                    None,
+                    None,
+                    false,
+                );
+            }
+            ResponseWaiter::PhonePhash(waiter, primary) => {
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    PhashAudience {
+                        primary: Some(primary),
+                        group: None,
+                    },
+                    None,
+                    None,
+                    false,
+                );
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
-                    Some(*devices),
+                    PhashAudience {
+                        group: Some(*devices),
+                        primary: None,
+                    },
                     None,
                     None,
                     false,
@@ -3191,6 +3244,7 @@ impl Client {
             {
                 self.spawn_scheduled_dm_repair(
                     repair.waiter,
+                    repair.dm_primary,
                     id.into_owned(),
                     phash.into_owned(),
                     scheduled,
@@ -3201,7 +3255,10 @@ impl Client {
             self.check_phash_against_ack(
                 node,
                 repair.waiter,
-                repair.group,
+                PhashAudience {
+                    group: repair.group,
+                    primary: repair.dm_primary,
+                },
                 repair.resend_payload,
                 repair.marked_devices,
                 true,
@@ -3216,11 +3273,15 @@ impl Client {
         self: &Arc<Self>,
         node: &wacore_binary::NodeRef<'_>,
         waiter: PhashWaiter,
-        group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
+        audience: PhashAudience,
         resend_payload: Option<Arc<Vec<u8>>>,
         marked_devices: Option<crate::send::MarkedDevicesRecord>,
         scheduled: bool,
     ) -> crate::send::GroupRollbackCompletion {
+        let PhashAudience {
+            group: group_devices,
+            primary,
+        } = audience;
         // Same precedence as the scheduled path's `parse_ack`.
         let rejected_group_code = node
             .get_attr("code")
@@ -3362,9 +3423,12 @@ impl Client {
                     return;
                 }
                 let resend = match (message_id.as_deref(), waiter.dm_devices) {
-                    (Some(message_id), Some(addressed)) => Some(crate::send::DmDeltaResend {
+                    (Some(message_id), Some(devices)) => Some(crate::send::DmDeltaResend {
                         message_id,
-                        addressed,
+                        addressed: crate::send::DmSentFanout {
+                            devices,
+                            primary: primary.map(|proof| *proof),
+                        },
                         unreached,
                     }),
                     _ => None,
@@ -5402,7 +5466,10 @@ mod tests {
         let _rollback = client.check_phash_against_ack(
             &ack.as_node_ref(),
             waiter,
-            Some(sent),
+            PhashAudience {
+                group: Some(sent),
+                primary: None,
+            },
             None,
             None,
             false,

@@ -1496,6 +1496,7 @@ pub(crate) struct ScheduledAckRepair {
     pub(crate) generation: u64,
     pub(crate) identity: group_repair::GroupIdentitySnapshot,
     pub(crate) waiter: crate::client::PhashWaiter,
+    pub(crate) dm_primary: Option<Box<DmSentPrimary>>,
     pub(crate) group: Option<group_repair::GroupSendSnapshot>,
     /// Encoded send payload retained by the caller-owned ack path, used only
     /// when the retry-cache row is absent (a DB-only store failure lets the
@@ -1621,11 +1622,11 @@ pub(crate) struct DmDeltaResend<'a> {
 #[derive(Clone)]
 pub(crate) struct DmSentFanout {
     pub(crate) devices: std::sync::Arc<wacore::send::ResolvedDmDevices>,
-    primary: Option<DmSentPrimary>,
+    pub(crate) primary: Option<DmSentPrimary>,
 }
 
 #[derive(Clone)]
-struct DmSentPrimary {
+pub(crate) struct DmSentPrimary {
     key: std::sync::Arc<[u8]>,
     epoch: u64,
 }
@@ -4516,12 +4517,17 @@ impl Client {
     pub(crate) fn spawn_scheduled_dm_repair(
         self: &std::sync::Arc<Self>,
         waiter: crate::client::PhashWaiter,
+        dm_primary: Option<Box<DmSentPrimary>>,
         message_id: String,
         phash: String,
         scheduled: ScheduledDmRepair,
     ) {
-        let Some(addressed) = waiter.dm_devices else {
+        let Some(devices) = waiter.dm_devices else {
             return;
+        };
+        let addressed = DmSentFanout {
+            devices,
+            primary: dm_primary.map(|value| *value),
         };
         let generation = scheduled.generation;
         let (abort, reservation) =
@@ -5546,14 +5552,19 @@ impl Client {
                         retry_payload: snapshot_payload.clone(),
                         audience_permit: audience_permit.clone(),
                     });
+                let (dm_devices, dm_primary) = covered_dm_devices
+                    .clone()
+                    .map(|send| (send.devices, send.primary.map(Box::new)))
+                    .unzip();
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
+                    dm_primary: dm_primary.flatten(),
                     identity: group_identity,
                     waiter: crate::client::PhashWaiter {
                         expected: expected.clone(),
                         jid: to.clone(),
                         invalidate_group_cache: to.is_group(),
-                        dm_devices: covered_dm_devices.clone(),
+                        dm_devices,
                         // Group rollbacks un-mark from the marked record,
                         // and group mismatch repair uses the send
                         // snapshot, so the planned list is not cloned

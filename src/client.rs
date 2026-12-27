@@ -1689,6 +1689,8 @@ pub(crate) enum ResponseWaiter {
     TimedAck(TimedAckSender),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
+    /// Only native-phone sends with repair evidence retain this extra allocation.
+    PhonePhash(PhashWaiter, Box<crate::send::DmSentPrimary>),
     /// Boxed: the snapshot sits in every bucket of the retained
     /// waiter map, so its inline size is paid per bucket even when
     /// no group send is in flight; one allocation per group send
@@ -1714,7 +1716,7 @@ pub(crate) struct PhashWaiter {
     /// the send's own memo entry rather than copied. A mismatch resends to the
     /// devices a refreshed list holds and this one does not, which is what the
     /// `excludeList` in WA Web's `resendUserMsg` job amounts to.
-    pub(crate) dm_devices: Option<crate::send::DmSentFanout>,
+    pub(crate) dm_devices: Option<Arc<wacore::send::ResolvedDmDevices>>,
     /// Devices whose state depends on how the server answers. Empty on the
     /// common send, so it stores nothing.
     ///
@@ -1875,9 +1877,9 @@ impl ResponseWaiterMap {
     pub(crate) fn drop_expired_ack_waiters(&mut self) {
         let epoch = u64::from(self.sweep_epoch);
         self.entries.retain(|_, waiter| match waiter {
-            ResponseWaiter::Phash(waiter) | ResponseWaiter::GroupPhash(waiter, _) => {
-                waiter.registered_epoch >= epoch
-            }
+            ResponseWaiter::Phash(waiter)
+            | ResponseWaiter::PhonePhash(waiter, _)
+            | ResponseWaiter::GroupPhash(waiter, _) => waiter.registered_epoch >= epoch,
             ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
             ResponseWaiter::Iq(_) | ResponseWaiter::TimedAck(_) | ResponseWaiter::Stream(_) => true,
         });

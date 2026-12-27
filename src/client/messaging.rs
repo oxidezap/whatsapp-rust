@@ -688,22 +688,27 @@ impl Client {
         dm_devices: Option<crate::send::DmSentFanout>,
         dm_unreached: Vec<Jid>,
     ) {
+        let (devices, primary) = dm_devices
+            .map(|send| (send.devices, send.primary.map(Box::new)))
+            .unzip();
         let mut waiters = self.response_waiters_guard();
         // Stamped with the sweep epoch under the lock the insert already holds:
         // a deadline derived from the instant the send started would already be
         // stale here when preparation is slow, and a wall clock can jump.
         let registered_epoch = waiters.current_epoch();
-        waiters.insert(
-            message_id.to_string(),
-            ResponseWaiter::Phash(PhashWaiter {
-                expected,
-                jid,
-                invalidate_group_cache,
-                dm_devices,
-                ack_devices: dm_unreached,
-                registered_epoch,
-            }),
-        );
+        let waiter = PhashWaiter {
+            expected,
+            jid,
+            invalidate_group_cache,
+            dm_devices: devices,
+            ack_devices: dm_unreached,
+            registered_epoch,
+        };
+        let waiter = match primary.flatten() {
+            Some(primary) => ResponseWaiter::PhonePhash(waiter, primary),
+            None => ResponseWaiter::Phash(waiter),
+        };
+        waiters.insert(message_id.to_string(), waiter);
     }
 
     /// Register the SKDM recipients of a status stanza until its ack lands.
