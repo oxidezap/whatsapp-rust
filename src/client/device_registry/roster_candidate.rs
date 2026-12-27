@@ -100,22 +100,20 @@ impl Client {
     pub(super) async fn resolve_roster_candidate(
         &self,
         candidate: RosterCandidate,
-    ) -> Option<Vec<Jid>> {
+    ) -> (Option<Vec<Jid>>, bool) {
         match candidate {
-            RosterCandidate::Ready(devices) => Some(devices),
-            RosterCandidate::Missing => None,
+            RosterCandidate::Ready(devices) => (Some(devices), true),
+            RosterCandidate::Missing => (None, true),
             RosterCandidate::Alias {
                 pn,
                 lid,
                 devices,
                 fallback,
-            } => {
-                if self.pair_verdict(&pn, &lid).await == crate::client::PairVerdict::Current {
-                    Some(devices)
-                } else {
-                    fallback
-                }
-            }
+            } => match self.pair_verdict(&pn, &lid).await {
+                crate::client::PairVerdict::Current => (Some(devices), true),
+                crate::client::PairVerdict::Unknown => (fallback, false),
+                _ => (fallback, true),
+            },
         }
     }
 
@@ -297,6 +295,14 @@ impl Client {
     /// then the backend database.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.get_devices_from_registry", level = "trace", skip_all, fields(peer = %jid.observe())))]
     pub(crate) async fn get_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
+        self.get_devices_from_registry_checked(jid).await.0
+    }
+
+    /// As above, plus verdict certainty for memo completeness.
+    pub(crate) async fn get_devices_from_registry_checked(
+        &self,
+        jid: &Jid,
+    ) -> (Option<Vec<Jid>>, bool) {
         // Use the borrowed `&str` keys directly: both the in-process cache and the
         // backend take `&str`, so going through `get_lookup_keys` (which re-owns
         // the already-cloned keys into a `Vec<String>`) just churns per member on
@@ -321,13 +327,13 @@ impl Client {
         }
         let candidate = candidate.unwrap_or_else(|| classifier.finish());
         if !matches!(candidate, RosterCandidate::Missing) {
-            let resolved = self.resolve_roster_candidate(candidate).await;
+            let (resolved, certain) = self.resolve_roster_candidate(candidate).await;
             if resolved.is_some() {
-                return resolved;
+                return (resolved, certain);
             }
             // The alias roster was rejected and no native roster is
             // cached; a native durable row may still sit behind it.
-            return self.get_native_devices_from_registry(jid).await;
+            return (self.get_native_devices_from_registry(jid).await, certain);
         }
 
         // L2: backend DB. The single read stops at the first key with
@@ -349,11 +355,11 @@ impl Client {
             Ok(records) => records,
             Err(error) => {
                 warn!("get_devices_from_registry: DB lookup failed: {error}");
-                return None;
+                return (None, false);
             }
         };
         let Some(record) = records.first() else {
-            return None;
+            return (None, true);
         };
         let mut classifier = RosterClassifier::default();
         let candidate = classifier
@@ -364,11 +370,11 @@ impl Client {
                 Some(Self::reconstruct_device_jids(jid, record)),
             )
             .unwrap_or_else(|| classifier.finish());
-        let resolved = self.resolve_roster_candidate(candidate).await;
+        let (resolved, certain) = self.resolve_roster_candidate(candidate).await;
         if resolved.is_some() {
-            return resolved;
+            return (resolved, certain);
         }
-        self.get_native_devices_from_registry(jid).await
+        (self.get_native_devices_from_registry(jid).await, certain)
     }
 
     /// Roster under the query's own key only, cache then durable:

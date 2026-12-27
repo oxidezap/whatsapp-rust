@@ -809,16 +809,17 @@ impl Client {
                 .await?;
         }
 
-        // Local registry first; network warm only on miss to avoid
-        // unnecessary LID-migration side effects from get_user_devices
-        let mut recipient_cached = self.get_devices_from_registry(recipient_bare).await;
+        // Local registry first; network warm only on miss.
+        let (mut recipient_cached, mut certain) =
+            self.get_devices_from_registry_checked(recipient_bare).await;
         if recipient_cached.is_none() {
             if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
                 // The bare-JID fallback below can drop companion devices, so
                 // leave a trace when the warmup that would prevent it fails.
                 warn!("device-list warmup for {} failed: {e:#}", to.observe());
             }
-            recipient_cached = self.get_devices_from_registry(recipient_bare).await;
+            (recipient_cached, certain) =
+                self.get_devices_from_registry_checked(recipient_bare).await;
         }
         if recipient_cached.is_none()
             && recipient_bare.server.is_lid_family()
@@ -848,27 +849,27 @@ impl Client {
 
         let is_self_dm = crate::send::is_self_dm_recipient(recipient_bare, own_jid, own_lid);
 
-        // Skip the own-device lookup only when we already have the
-        // recipient's list: that record covers every own device in a
-        // single namespace. If `recipient_cached` is `None` (cache miss
-        // + warmup failed), the PN-keyed `own_cached` is the only thing
-        // standing between us and a bare-JID fallback that would drop
-        // companion devices.
+        // Skip own lookup only with recipient list in hand; on miss
+        // the PN-keyed own roster prevents a bare-JID fallback.
         let own_lookup_skipped = is_self_dm && recipient_cached.is_some();
-        let own_cached: Option<Vec<Jid>> = if own_lookup_skipped {
-            None
+        let (own_cached, own_certain) = if own_lookup_skipped {
+            (None, true)
         } else {
-            let mut cached = self.get_devices_from_registry(own_jid).await;
+            let (mut cached, mut own_certain) =
+                self.get_devices_from_registry_checked(own_jid).await;
             if cached.is_none() {
                 if let Err(e) = self.get_user_devices(std::slice::from_ref(own_jid)).await {
                     warn!("own device-list warmup failed: {e:#}");
                 }
-                cached = self.get_devices_from_registry(own_jid).await;
+                (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await;
             }
-            cached
+            (cached, own_certain)
         };
 
-        let complete = recipient_cached.is_some() && (own_lookup_skipped || own_cached.is_some());
+        let complete = certain
+            && own_certain
+            && recipient_cached.is_some()
+            && (own_lookup_skipped || own_cached.is_some());
 
         // Build device list. In 1:1 user DMs, hosted devices (:99@hosted / :99@hosted.lid)
         // are included in the fanout for WhatsApp Business Coexistence (WA Web:
@@ -906,8 +907,7 @@ impl Client {
             }
         }
 
-        // Same-namespace dedup only; cross-namespace overlap is avoided
-        // upstream via `is_self_dm_recipient`.
+        // Same-namespace dedup only (see `is_self_dm_recipient`).
         wacore::types::jid::sort_dedup_by_device(&mut all_dm_jids);
 
         Ok((all_dm_jids, complete))
