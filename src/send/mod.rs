@@ -23896,18 +23896,37 @@ mod clock_budget_tests {
     ) {
         let (client, transport, peer) = cold_send_client().await;
         client.send_text(peer.clone(), "warm").await.expect("warm");
-        // The privacy token is issued off the send path, so wait for its frame
-        // rather than let it land inside the measured window.
-        crate::test_utils::poll_until("the privacy token to be issued", || {
-            transport.sent_count() >= 2
+        let issuance = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let iq = issuance.get();
+        assert_eq!(iq.tag, "iq");
+        assert_eq!(
+            iq.attrs().optional_string("xmlns").as_deref(),
+            Some("privacy")
+        );
+        let id = iq.attrs().optional_string("id").unwrap();
+        let reply = NodeBuilder::new("iq").attr("type", "result").build();
+        crate::test_utils::answer_iq(&client, &id, &reply).await;
+
+        let backend = client.persistence_manager.backend();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if backend
+                    .get_tc_token(PEER_LID)
+                    .await
+                    .unwrap()
+                    .is_some_and(|token| token.sender_timestamp.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         })
-        .await;
+        .await
+        .expect("the warmup issuance records its sender timestamp");
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         (client, transport, peer)
     }
 
-    /// Paused time so the unanswered IQs this harness leaves behind do not cost
-    /// their real timeouts.
     #[tokio::test(start_paused = true)]
     async fn dm_send_stays_within_its_clock_budget() {
         let (client, transport, peer) = warm_send_client().await;
