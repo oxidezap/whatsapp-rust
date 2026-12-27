@@ -14086,6 +14086,8 @@ async fn app_state_key_share_waits_outside_the_offline_message_lane() {
         .await
         .expect("store key learned during the offline drain");
 
+    let reply =
+        client.wait_for_sent_node(crate::NodeFilter::tag("message").attr("category", "peer"));
     client
         .inbound_commit_batch
         .fail_commits
@@ -14096,21 +14098,12 @@ async fn app_state_key_share_waits_outside_the_offline_message_lane() {
             .await,
         "the retried inbound commit must become durable"
     );
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let mut observed = sent_before;
-        loop {
-            let count = transport.sent_count();
-            if count != observed {
-                observed = count;
-                if has_message_to_after(&transport.sent(), sent_before, requester_str) {
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("deferred key share should send after the drain");
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), reply)
+        .await
+        .expect("deferred key share should send after the drain")
+        .expect("deferred key-share waiter must remain connected");
+    assert_eq!(reply.attrs().optional_jid("to"), Some(requester));
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
 
     let response = decrypt_peer_message_after(
         &mut peer,

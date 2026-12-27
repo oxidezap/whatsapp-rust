@@ -3056,6 +3056,7 @@ mod commit_ack_tests;
 mod tests {
     use super::*;
     use crate::test_utils::create_test_client_with_failing_http;
+    use crate::transport::mock::CapturingMockTransport;
     use crate::types::durability_hook::InboundDurabilityHook;
     use crate::types::message::{MessageInfo, MessageSource};
     use std::sync::Mutex;
@@ -3755,16 +3756,15 @@ mod tests {
         }
     }
 
-    async fn capture_pending_receipts(
-        client: &Arc<Client>,
-    ) -> Arc<crate::transport::mock::CapturingMockTransport> {
-        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    async fn capture_pending_receipts(client: &Arc<Client>) -> Arc<CapturingMockTransport> {
+        let transport = Arc::new(CapturingMockTransport::new());
         let socket = crate::socket::NoiseSocket::new(
             Arc::new(crate::runtime_impl::TokioRuntime),
             transport.clone(),
             wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
             wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
         );
+        client.reset_connection_shutdown();
         *client.noise_socket.lock().unwrap() = Some(Arc::new(socket));
         client.set_connected_for_test(true);
         super::super::tests::seed_test_pn(client).await;
