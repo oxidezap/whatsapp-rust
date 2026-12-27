@@ -458,7 +458,7 @@ mod tests {
             client
                 .ab_props
                 .apply_props(
-                    false,
+                    wacore::store::ab_props::PropsUpdate::Full,
                     [
                         (MESSAGE_EDIT_WINDOW_DURATION_SECONDS.code, raw.into()),
                         (

@@ -52,10 +52,10 @@ pub fn snapshot_record_count(snapshot: &PatchSnapshot) -> usize {
 pub fn prepare_snapshot_for_publication(
     snapshot: PatchSnapshot,
     keys: &HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>,
-    validate_macs: bool,
+    mac_validation: wacore::appstate::MacValidation,
     collection: &str,
 ) -> Result<(PatchSnapshot, HashState, ProcessedSnapshot), AppStateError> {
-    prepare_snapshot(snapshot, keys, validate_macs, collection)
+    prepare_snapshot(snapshot, keys, mac_validation, collection)
         .map(|prepared| prepared.into_parts())
 }
 
@@ -71,7 +71,7 @@ pub fn dm_stanza_request<'a>(
     message: &'a wa::Message,
     message_id: &'a str,
     devices: &'a ResolvedDmDevices,
-    pq_fanout: bool,
+    pq_fanout: wacore::send::PqFanout,
 ) -> DmStanzaRequest<'a> {
     DmStanzaRequest {
         own_jid,

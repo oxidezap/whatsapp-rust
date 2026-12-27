@@ -18,7 +18,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -425,9 +425,37 @@ pub struct PluginHostStats {
     pub event_router: Option<PluginEventRouterStats>,
 }
 
+/// Resource lifecycle: activation is prepared, then published, and close
+/// is terminal from either state. One phase word keeps "closed but never
+/// active" and "active then closed" from needing two flags to disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ResourcePhase {
+    #[default]
+    Inactive,
+    Active,
+    Closed,
+}
+
+impl ResourcePhase {
+    fn from_word(word: u8) -> Self {
+        match word {
+            1 => Self::Active,
+            2 => Self::Closed,
+            _ => Self::Inactive,
+        }
+    }
+
+    fn word(self) -> u8 {
+        match self {
+            Self::Inactive => 0,
+            Self::Active => 1,
+            Self::Closed => 2,
+        }
+    }
+}
+
 struct PluginResources {
-    active: AtomicBool,
-    closed: AtomicBool,
+    phase: AtomicU8,
     activation: ShutdownNotifier,
     shutdown: ShutdownNotifier,
     install_tasks: Arc<TaskTracker>,
@@ -639,7 +667,7 @@ impl PluginCoreEventSubscriptionInner {
             .resources
             .upgrade()
             .ok_or(PluginResourceError::ShuttingDown)?;
-        if resources.closed.load(Ordering::Acquire) {
+        if resources.is_closed() {
             return Err(PluginResourceError::ShuttingDown);
         }
 
@@ -742,8 +770,7 @@ impl Drop for PluginCoreEventSubscription {
 impl PluginResources {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            active: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            phase: AtomicU8::new(ResourcePhase::Inactive.word()),
             activation: ShutdownNotifier::new(),
             shutdown: ShutdownNotifier::new(),
             install_tasks: TaskTracker::new(),
@@ -760,26 +787,36 @@ impl PluginResources {
         self.publish_activation();
     }
 
+    fn phase(&self) -> ResourcePhase {
+        ResourcePhase::from_word(self.phase.load(Ordering::Acquire))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.phase() == ResourcePhase::Closed
+    }
+
     fn prepare_activation(&self) {
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        self.active.store(true, Ordering::Release);
+        // Only the inactive-to-active edge moves; a close that already
+        // landed stays terminal instead of being overwritten.
+        let _ = self.phase.compare_exchange(
+            ResourcePhase::Inactive.word(),
+            ResourcePhase::Active.word(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     fn publish_activation(&self) {
-        if self.active.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
+        if self.phase() == ResourcePhase::Active {
             self.activation.notify();
         }
     }
 
     fn ensure_active(&self) -> Result<(), PluginResourceError> {
-        if self.closed.load(Ordering::Acquire) {
-            Err(PluginResourceError::ShuttingDown)
-        } else if !self.active.load(Ordering::Acquire) {
-            Err(PluginResourceError::NotActive)
-        } else {
-            Ok(())
+        match self.phase() {
+            ResourcePhase::Closed => Err(PluginResourceError::ShuttingDown),
+            ResourcePhase::Inactive => Err(PluginResourceError::NotActive),
+            ResourcePhase::Active => Ok(()),
         }
     }
 
@@ -820,7 +857,7 @@ impl PluginResources {
             let mut index = index
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.closed.load(Ordering::Acquire) {
+            if self.is_closed() {
                 true
             } else {
                 index.retain(|entry| entry.upgrade().is_some_and(|entry| entry.is_active()));
@@ -939,7 +976,11 @@ impl PluginResources {
     }
 
     fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if ResourcePhase::from_word(
+            self.phase
+                .swap(ResourcePhase::Closed.word(), Ordering::AcqRel),
+        ) == ResourcePhase::Closed
+        {
             return;
         }
         self.install_tasks.close();
@@ -1056,8 +1097,7 @@ impl PluginResources {
             total.saturating_add(tracker.active())
         });
         PluginResourceStats {
-            active: self.active.load(Ordering::Acquire),
-            closed: self.closed.load(Ordering::Acquire),
+            phase: self.phase(),
             install_tasks: self.install_tasks.active(),
             connection_tasks,
             connection_generations,
@@ -1070,8 +1110,7 @@ impl PluginResources {
 
 #[derive(Default)]
 struct PluginResourceStats {
-    active: bool,
-    closed: bool,
+    phase: ResourcePhase,
     install_tasks: usize,
     connection_tasks: usize,
     connection_generations: usize,
@@ -1167,9 +1206,9 @@ impl PluginDiagnostics {
         let stanza_interception_panics = self.stanza_interception_panics.load(Ordering::Relaxed);
         let state = if self.shutdown_complete.load(Ordering::Acquire) {
             PluginState::Stopped
-        } else if resources.closed || terminal {
+        } else if resources.phase == ResourcePhase::Closed || terminal {
             PluginState::ShuttingDown
-        } else if resources.active {
+        } else if resources.phase == ResourcePhase::Active {
             PluginState::Active
         } else {
             PluginState::Installing
@@ -1250,7 +1289,7 @@ impl PluginTasks {
     where
         F: Future<Output = ()> + Spawnable,
     {
-        if self.resources.closed.load(Ordering::Acquire) {
+        if self.resources.is_closed() {
             return Err(PluginResourceError::ShuttingDown);
         }
         let lease = self.resources.install_tasks.register()?;
@@ -1467,7 +1506,7 @@ impl PluginStanzaInterception {
             .client
             .upgrade()
             .ok_or(PluginResourceError::ClientUnavailable)?;
-        if self.resources.closed.load(Ordering::Acquire) {
+        if self.resources.is_closed() {
             return Err(PluginResourceError::ShuttingDown);
         }
         let handle = client.add_stanza_interceptor(Arc::new(GuardedStanzaInterceptor {
@@ -1972,7 +2011,7 @@ fn spawn_after_activation<F>(
             ) {
                 return;
             }
-            if resources.closed.load(Ordering::Acquire) {
+            if resources.is_closed() {
                 return;
             }
             let work = Box::pin(work);

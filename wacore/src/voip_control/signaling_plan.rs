@@ -10,7 +10,7 @@ use crate::stanza::call::{
     CAPABILITY_VIDEO_OFFER, build_accept, build_preaccept_with_capability,
     standard_opus_voip_settings,
 };
-use crate::types::call::{CallAction, IncomingCall};
+use crate::types::call::{AnswerScope, CallAction, CallMedia, IncomingCall};
 use wacore_binary::{Jid, Server};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -23,13 +23,13 @@ pub enum AudioPlanError {
     },
 }
 
-pub fn offer_capability(video: bool, audio: AudioFormat) -> &'static [u8] {
+pub fn offer_capability(media: CallMedia, audio: AudioFormat) -> &'static [u8] {
     let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
-    match (video, standard_opus) {
-        (true, true) => &CAPABILITY_STANDARD_OPUS_VIDEO_OFFER,
-        (false, true) => &CAPABILITY_STANDARD_OPUS_OFFER,
-        (true, false) => &CAPABILITY_VIDEO_OFFER,
-        (false, false) => &CAPABILITY_OFFER,
+    match (media, standard_opus) {
+        (CallMedia::Video, true) => &CAPABILITY_STANDARD_OPUS_VIDEO_OFFER,
+        (CallMedia::Audio, true) => &CAPABILITY_STANDARD_OPUS_OFFER,
+        (CallMedia::Video, false) => &CAPABILITY_VIDEO_OFFER,
+        (CallMedia::Audio, false) => &CAPABILITY_OFFER,
     }
 }
 
@@ -123,21 +123,21 @@ pub fn peer_selected_codec_from_offer(
     })
 }
 
-fn answer_preaccept_capability(video: bool, audio: AudioFormat) -> &'static [u8] {
+fn answer_preaccept_capability(media: CallMedia, audio: AudioFormat) -> &'static [u8] {
     let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
-    match (video, standard_opus) {
-        (true, true) => &CAPABILITY_STANDARD_OPUS_OFFER,
-        (false, true) => &CAPABILITY_STANDARD_OPUS_PREACCEPT,
-        (true, false) => &CAPABILITY_OFFER,
-        (false, false) => &CAPABILITY_PREACCEPT,
+    match (media, standard_opus) {
+        (CallMedia::Video, true) => &CAPABILITY_STANDARD_OPUS_OFFER,
+        (CallMedia::Audio, true) => &CAPABILITY_STANDARD_OPUS_PREACCEPT,
+        (CallMedia::Video, false) => &CAPABILITY_OFFER,
+        (CallMedia::Audio, false) => &CAPABILITY_PREACCEPT,
     }
 }
 
 pub fn build_answer_signaling(
     incoming: &IncomingCall,
     audio: AudioFormat,
-    video: bool,
-    is_group: bool,
+    media: CallMedia,
+    scope: AnswerScope,
     preaccept_id: &str,
     accept_id: &str,
 ) -> Option<(wacore_binary::Node, wacore_binary::Node)> {
@@ -152,10 +152,9 @@ pub fn build_answer_signaling(
     let audio_rate = audio.signaling_rate.to_string();
     let audio_rates = [audio_rate.as_str()];
     let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
-    let target = if is_group {
-        Jid::new(call_id, Server::Call)
-    } else {
-        incoming.from.clone()
+    let target = match scope {
+        AnswerScope::Group => Jid::new(call_id, Server::Call),
+        AnswerScope::Direct => incoming.from.clone(),
     };
     let preaccept = build_preaccept_with_capability(
         call_id,
@@ -163,11 +162,15 @@ pub fn build_answer_signaling(
         call_creator,
         preaccept_id,
         &audio_rates,
-        answer_preaccept_capability(video, audio),
-        video,
+        answer_preaccept_capability(media, audio),
+        media,
     );
     // Captured video accepts mirror the offer's peer experiment metadata; audio accepts omit it.
-    let metadata = if video { incoming.media() } else { None };
+    let metadata = if media.is_video() {
+        incoming.media()
+    } else {
+        None
+    };
     let accept = build_accept(&AcceptParams {
         call_id,
         to: &target,
@@ -180,14 +183,14 @@ pub fn build_answer_signaling(
             .then(|| standard_opus_voip_settings(audio.rtp_clock_rate == 48_000)),
         // A captured from-start video accept carries no capability child; audio answers advertise
         // the selected MLOW/standard-Opus capability.
-        capability: if video {
+        capability: if media.is_video() {
             None
         } else if standard_opus {
             Some(&CAPABILITY_STANDARD_OPUS_OFFER)
         } else {
             Some(&CAPABILITY_OFFER)
         },
-        video,
+        media,
         peer_abtest_bucket: metadata.and_then(|offer| offer.peer_abtest_bucket.as_deref()),
         peer_abtest_bucket_id_list: metadata
             .and_then(|offer| offer.peer_abtest_bucket_id_list.as_deref()),

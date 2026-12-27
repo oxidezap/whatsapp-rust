@@ -226,8 +226,13 @@ pub(crate) async fn join_registration(
     let epoch = client.call_state().epoch();
     let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
     let token = normalize_call_link_token(token_or_url, media)?;
-    let capability =
-        crate::voip::facade::offer_capability(media == CallLinkMedia::Video, audio_format);
+    let capability = crate::voip::facade::offer_capability(
+        match media {
+            CallLinkMedia::Video => wacore::types::call::CallMedia::Video,
+            CallLinkMedia::Audio => wacore::types::call::CallMedia::Audio,
+        },
+        audio_format,
+    );
     let pending_join = client.call_state().begin_call_link_join_for(media);
     let mut join = execute_call_link_join_request(client, &token, media, capability, epoch).await?;
     if join.call_id.is_empty() {
@@ -274,7 +279,10 @@ pub(crate) async fn join_registration(
         join.call_creator.clone(),
     );
     session.audio_format = Some(audio_format);
-    session.is_video = media == CallLinkMedia::Video;
+    session.media = match media {
+        CallLinkMedia::Video => wacore::types::call::CallMedia::Video,
+        CallLinkMedia::Audio => wacore::types::call::CallMedia::Audio,
+    };
     session.group = join.group.clone();
     let _ = session.transition_to(CallPhase::Calling);
     let _ = session.transition_to(if join.in_waiting_room {

@@ -3476,7 +3476,7 @@ impl SqliteStore {
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
         let version = state.version;
-        let complete = state.bootstrapped && !state.mac_mismatch_fatal;
+        let complete = state.bootstrap.is_complete() && !state.mac_trust.is_mismatch_fatal();
         let write = Arc::new(AppStateWrite {
             name: name.to_owned(),
             data: crate::wire::encode_hash_state(state),
@@ -3699,7 +3699,7 @@ impl SqliteStore {
 fn upsert_prekey_batch<'a>(
     conn: &mut SqliteConnection,
     records: impl Iterator<Item = (u32, &'a [u8])>,
-    uploaded: bool,
+    uploaded: PreKeyUploadState,
     device_id: i32,
 ) -> QueryResult<()> {
     conn.transaction(|conn| {
@@ -3707,7 +3707,7 @@ fn upsert_prekey_batch<'a>(
             crate::upsert_queries::UpsertPrekey {
                 id: id as i32,
                 key,
-                uploaded,
+                uploaded: uploaded.is_uploaded(),
                 device_id,
             }
             .execute(conn)?;
@@ -4078,7 +4078,12 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn store_prekey(&self, id: u32, record: &[u8], uploaded: bool) -> Result<()> {
+    async fn store_prekey(
+        &self,
+        id: u32,
+        record: &[u8],
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         let device_id = self.device_id;
         // One copy, then refcount clones per attempt (see put_session_for_device).
         let record = Bytes::copy_from_slice(record);
@@ -4089,14 +4094,14 @@ impl SignalStore for SqliteStore {
                     .values((
                         prekeys::id.eq(id as i32),
                         prekeys::key.eq(record.as_ref()),
-                        prekeys::uploaded.eq(uploaded),
+                        prekeys::uploaded.eq(uploaded.is_uploaded()),
                         prekeys::device_id.eq(device_id),
                     ))
                     .on_conflict((prekeys::id, prekeys::device_id))
                     .do_update()
                     .set((
                         prekeys::key.eq(record.as_ref()),
-                        prekeys::uploaded.eq(uploaded),
+                        prekeys::uploaded.eq(uploaded.is_uploaded()),
                     ))
                     .execute(conn)
             })
@@ -4105,7 +4110,11 @@ impl SignalStore for SqliteStore {
         .map(|_| ())
     }
 
-    async fn store_prekeys_batch(&self, keys: &[(u32, Bytes)], uploaded: bool) -> Result<()> {
+    async fn store_prekeys_batch(
+        &self,
+        keys: &[(u32, Bytes)],
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -4124,7 +4133,11 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn store_packed_prekeys(&self, keys: PackedPreKeys, uploaded: bool) -> Result<()> {
+    async fn store_packed_prekeys(
+        &self,
+        keys: PackedPreKeys,
+        uploaded: PreKeyUploadState,
+    ) -> Result<()> {
         let device_id = self.device_id;
         let batch = Arc::new(keys);
         self.with_retry("store_prekeys_batch", || {
@@ -4420,7 +4433,7 @@ impl SignalStore for SqliteStore {
                             .values((
                                 kyber_prekeys::id.eq(key.id as i32),
                                 kyber_prekeys::record.eq(key.record.as_ref()),
-                                kyber_prekeys::last_resort.eq(key.last_resort),
+                                kyber_prekeys::last_resort.eq(key.kind.is_last_resort()),
                                 kyber_prekeys::uploaded.eq(false),
                                 kyber_prekeys::created_at.eq(key.created_at_ms),
                                 kyber_prekeys::device_id.eq(device_id),
@@ -4526,7 +4539,7 @@ impl SignalStore for SqliteStore {
 
     async fn load_latest_kyber_last_resort(
         &self,
-        uploaded: bool,
+        uploaded: PreKeyUploadState,
     ) -> Result<Option<KyberPreKeyRow>> {
         let device_id = self.device_id;
         self.read_query(move |conn| {
@@ -4540,7 +4553,7 @@ impl SignalStore for SqliteStore {
                 ))
                 .filter(kyber_prekeys::device_id.eq(device_id))
                 .filter(kyber_prekeys::last_resort)
-                .filter(kyber_prekeys::uploaded.eq(uploaded))
+                .filter(kyber_prekeys::uploaded.eq(uploaded.is_uploaded()))
                 .order((kyber_prekeys::created_at.desc(), kyber_prekeys::id.desc()))
                 .first::<(i32, Vec<u8>, bool, bool, i64)>(conn)
                 .optional()
@@ -4703,8 +4716,8 @@ fn kyber_row(
     KyberPreKeyRow {
         id: id as u32,
         record: Bytes::from(record),
-        last_resort,
-        uploaded,
+        kind: KyberKeyKind::from_last_resort(last_resort),
+        upload_state: PreKeyUploadState::from_uploaded(uploaded),
         created_at_ms,
     }
 }
@@ -7313,7 +7326,7 @@ mod tests {
                     "regular",
                     HashState {
                         version,
-                        bootstrapped: true,
+                        bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },
                     AppStateCommit::Version,
@@ -7407,7 +7420,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 AppStateCommit::Version,
@@ -7433,7 +7446,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 2,
-                    bootstrapped: true,
+                    bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
                 AppStateCommit::Version,
@@ -7465,12 +7478,12 @@ mod tests {
         );
     }
 
-    fn test_kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+    fn test_kyber_row(id: u32, kind: KyberKeyKind, created_at_ms: i64) -> KyberPreKeyRow {
         KyberPreKeyRow {
             id,
             record: Bytes::from(vec![id as u8; 4]),
-            last_resort,
-            uploaded: true,
+            kind,
+            upload_state: PreKeyUploadState::Uploaded,
             created_at_ms,
         }
     }
@@ -7543,7 +7556,7 @@ mod tests {
     async fn kyber_retirement_and_session_roll_back_together() {
         let store = create_test_store().await;
         store
-            .store_kyber_prekeys(&[test_kyber_row(7, false, 0)])
+            .store_kyber_prekeys(&[test_kyber_row(7, KyberKeyKind::OneTime, 0)])
             .await
             .unwrap();
         {
@@ -7614,35 +7627,58 @@ mod tests {
         let (_, sibling) = base.create_sibling_device_impl().await.unwrap();
         assert!(store.supports_kyber_prekeys());
         store
-            .store_kyber_prekeys(&[test_kyber_row(1, false, 10), test_kyber_row(2, false, 10)])
+            .store_kyber_prekeys(&[
+                test_kyber_row(1, KyberKeyKind::OneTime, 10),
+                test_kyber_row(2, KyberKeyKind::OneTime, 10),
+            ])
             .await
             .unwrap();
         let first = store.load_kyber_prekey(1).await.unwrap().unwrap();
-        assert!(!first.uploaded, "a fresh row waits for the server");
+        assert_eq!(
+            first.upload_state,
+            PreKeyUploadState::Pending,
+            "a fresh row waits for the server"
+        );
         assert_eq!(first.record.as_ref(), [1; 4]);
         assert!(sibling.load_kyber_prekey(1).await.unwrap().is_none());
 
         // The same record again is a no-op; a different record under a live
         // id rolls back the whole batch.
         store
-            .store_kyber_prekeys(&[test_kyber_row(1, false, 10)])
+            .store_kyber_prekeys(&[test_kyber_row(1, KyberKeyKind::OneTime, 10)])
             .await
             .unwrap();
         let conflict = KyberPreKeyRow {
             record: Bytes::from_static(b"other"),
-            ..test_kyber_row(2, false, 10)
+            ..test_kyber_row(2, KyberKeyKind::OneTime, 10)
         };
         assert!(
             store
-                .store_kyber_prekeys(&[test_kyber_row(3, false, 10), conflict])
+                .store_kyber_prekeys(&[test_kyber_row(3, KyberKeyKind::OneTime, 10), conflict])
                 .await
                 .is_err()
         );
         assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
 
         store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
-        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
-        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        assert_eq!(
+            store
+                .load_kyber_prekey(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Uploaded
+        );
+        assert_eq!(
+            store
+                .load_kyber_prekey(2)
+                .await
+                .unwrap()
+                .unwrap()
+                .upload_state,
+            PreKeyUploadState::Pending
+        );
         store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
         assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
         // Marking a removed key must not bring it back.
@@ -7655,17 +7691,17 @@ mod tests {
         let store = create_test_store().await;
         assert!(
             store
-                .load_latest_kyber_last_resort(true)
+                .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
                 .await
                 .unwrap()
                 .is_none()
         );
         store
             .store_kyber_prekeys(&[
-                test_kyber_row(900, true, 10),
-                test_kyber_row(5, true, 20),
-                test_kyber_row(7, true, 30),
-                test_kyber_row(8, false, 40),
+                test_kyber_row(900, KyberKeyKind::LastResort, 10),
+                test_kyber_row(5, KyberKeyKind::LastResort, 20),
+                test_kyber_row(7, KyberKeyKind::LastResort, 30),
+                test_kyber_row(8, KyberKeyKind::OneTime, 40),
             ])
             .await
             .unwrap();
@@ -7674,13 +7710,13 @@ mod tests {
             .await
             .unwrap();
         let latest = store
-            .load_latest_kyber_last_resort(true)
+            .load_latest_kyber_last_resort(PreKeyUploadState::Uploaded)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, 5);
         let pending = store
-            .load_latest_kyber_last_resort(false)
+            .load_latest_kyber_last_resort(PreKeyUploadState::Pending)
             .await
             .unwrap()
             .unwrap();
@@ -11020,11 +11056,11 @@ mod tests {
     async fn mark_prekeys_uploaded_never_resurrects_deleted_rows() {
         let store = create_test_store().await;
         store
-            .store_prekey(1, b"record-1", false)
+            .store_prekey(1, b"record-1", PreKeyUploadState::Pending)
             .await
             .expect("store");
         store
-            .store_prekey(2, b"record-2", false)
+            .store_prekey(2, b"record-2", PreKeyUploadState::Pending)
             .await
             .expect("store");
         store.remove_prekey(1).await.expect("consume");
@@ -11052,7 +11088,7 @@ mod tests {
             .map(|id| (id, Bytes::from(vec![id as u8; 16])))
             .collect();
         store
-            .store_prekeys_batch(&batch, false)
+            .store_prekeys_batch(&batch, PreKeyUploadState::Pending)
             .await
             .expect("store batch");
 
@@ -11089,7 +11125,7 @@ mod tests {
             .map(|id| (id, Bytes::from(vec![0xAA; 16])))
             .collect();
         store
-            .store_prekeys_batch(&updated, true)
+            .store_prekeys_batch(&updated, PreKeyUploadState::Uploaded)
             .await
             .expect("upsert batch");
         for id in 1..=4u32 {
@@ -11128,7 +11164,7 @@ mod tests {
         assert!(remaining.is_empty(), "batched remove must delete every key");
 
         store
-            .store_prekeys_batch(&[], false)
+            .store_prekeys_batch(&[], PreKeyUploadState::Pending)
             .await
             .expect("empty ok");
         store.remove_prekeys_batch(&[]).await.expect("empty ok");
@@ -11138,7 +11174,10 @@ mod tests {
     async fn packed_prekeys_persist_each_record_at_its_id() {
         let store = create_test_store().await;
         let batch = PackedPreKeys::new(8, Bytes::from_static(b"abCDEf"), vec![2, 5, 6]).unwrap();
-        store.store_packed_prekeys(batch, false).await.unwrap();
+        store
+            .store_packed_prekeys(batch, PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         assert_eq!(
             store.load_prekey(8).await.unwrap().as_deref(),
             Some(&b"ab"[..])
@@ -13167,7 +13206,10 @@ mod read_routing_tests {
             Some(b"sk-blob".to_vec())
         );
 
-        store.store_prekey(7, b"pk", false).await.unwrap();
+        store
+            .store_prekey(7, b"pk", PreKeyUploadState::Pending)
+            .await
+            .unwrap();
         assert_eq!(
             store.load_prekey(7).await.unwrap().as_deref(),
             Some(&b"pk"[..])

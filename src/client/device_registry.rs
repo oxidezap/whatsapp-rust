@@ -4097,8 +4097,13 @@ impl Client {
         pn: &str,
         lid: &str,
     ) -> bool {
-        self.migrate_device_registry_on_lid_discovery_in_hook_scoped(pn, lid, false, None)
-            .await
+        self.migrate_device_registry_on_lid_discovery_in_hook_scoped(
+            pn,
+            lid,
+            crate::client::HookContext::OutsideHook,
+            None,
+        )
+        .await
     }
 
     /// Preserve one pair's registry work as pending until its move
@@ -4131,7 +4136,7 @@ impl Client {
         &self,
         pn: &str,
         lid: &str,
-        in_hook: bool,
+        hook: crate::client::HookContext,
         scope: Option<&crate::send::ColdLidScope>,
     ) -> bool {
         // The currency check and the pending preservation run before
@@ -4176,7 +4181,7 @@ impl Client {
                 return false;
             }
             self.mark_pair_registry_pending(pn, lid).await;
-            let maintenance = match client.begin_signal_maintenance_for_migration(in_hook).await {
+            let maintenance = match client.begin_signal_maintenance_for_migration(hook).await {
                 Ok(maintenance) => maintenance,
                 Err(error) => {
                     warn!("migrate_device_registry: cannot enter Signal maintenance: {error}");

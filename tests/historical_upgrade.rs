@@ -161,7 +161,7 @@ async fn produce(dir: &Path) {
         let mut state = HashState::default();
         state.version = 9;
         state.hash = [id as u8; 128];
-        state.mac_mismatch_fatal = true;
+        state.mac_trust = wacore::appstate::hash::MacTrust::MismatchFatal;
         state
             .index_value_map
             .insert("synthetic-index".into(), vec![id as u8; 32]);
@@ -337,7 +337,7 @@ async fn consume(dir: &Path) {
             let state = peer.store.get_version("regular").await.unwrap().unwrap();
             assert_eq!(state.version, 9);
             assert_eq!(state.hash, [id as u8; 128]);
-            assert!(state.mac_mismatch_fatal);
+            assert!(state.mac_trust.is_mismatch_fatal());
             assert_eq!(state.index_value_map["synthetic-index"], vec![id as u8; 32]);
             let payload = std::fs::read(dir.join(format!("payload-{id}.bin"))).unwrap();
             assert_eq!(

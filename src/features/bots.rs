@@ -90,7 +90,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(
                     AI_HATCH_INTEGRATION_BOT_PROFILE.code,
                     r#"{"name":"Muse","profile_thumb":"https://static.whatsapp.net/avatar.png"}"#
@@ -114,7 +114,7 @@ mod tests {
         client
             .ab_props()
             .apply_props(
-                false,
+                wacore::store::ab_props::PropsUpdate::Full,
                 [(AI_HATCH_INTEGRATION_BOT_PROFILE.code, "not-json".into())].into_iter(),
             )
             .await;

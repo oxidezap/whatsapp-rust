@@ -12,7 +12,7 @@
 use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
 use wacore::appstate::schemas;
-use wacore::types::events::{Event, FavoritesUpdate};
+use wacore::types::events::{AppStateSyncOrigin, Event, FavoritesUpdate};
 use waproto::whatsapp as wa;
 
 /// Dispatch an inbound `favorites` mutation synced from a linked device,
@@ -22,21 +22,16 @@ use waproto::whatsapp as wa;
 pub(crate) fn dispatch_favorites_mutation_outcome(
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
-    dispatch_favorites_mutation_outcome_with_clock(
-        wacore::time::now_utc,
-        event_bus,
-        m,
-        event_full_sync,
-    )
+    dispatch_favorites_mutation_outcome_with_clock(wacore::time::now_utc, event_bus, m, sync_origin)
 }
 
 pub(crate) fn dispatch_favorites_mutation_outcome_with_clock(
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &Mutation,
-    event_full_sync: bool,
+    sync_origin: AppStateSyncOrigin,
 ) -> AppStateDispatchOutcome {
     if m.operation != wa::syncd_mutation::SyncdOperation::Set
         || m.index.first().map(String::as_str) != Some(schemas::FAVORITES.name)
@@ -59,7 +54,7 @@ pub(crate) fn dispatch_favorites_mutation_outcome_with_clock(
             FavoritesUpdate::builder()
                 .timestamp(wacore::time::from_millis(ts).unwrap_or_else(now))
                 .action(Box::new(act))
-                .from_full_sync(event_full_sync)
+                .sync_origin(sync_origin)
                 .build(),
         ));
         AppStateDispatchOutcome::Event("FavoritesUpdate")
@@ -93,7 +88,8 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_favorites_mutation_outcome(&bus, &m.clone(), true);
+        let outcome =
+            dispatch_favorites_mutation_outcome(&bus, &m.clone(), AppStateSyncOrigin::FullSync);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -224,7 +220,7 @@ mod tests {
         match &*events[0] {
             Event::FavoritesUpdate(u) => {
                 assert_eq!(u.timestamp.as_millis(), 1_700_000_000_000);
-                assert!(u.from_full_sync);
+                assert!(u.sync_origin.is_full_sync());
             }
             other => panic!("expected FavoritesUpdate, got {other:?}"),
         }
