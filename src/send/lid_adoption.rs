@@ -325,56 +325,61 @@ impl Client {
         encryption
     }
 
-    pub(super) async fn filter_dm_repair_addressing(
-        &self,
-        wire: &Jid,
+    #[inline(never)]
+    pub(super) fn filter_dm_repair_addressing<'a>(
+        &'a self,
+        wire: &'a Jid,
         devices: Vec<Jid>,
-        outcome: Option<&ColdLidOutcome>,
-        original_peer: Option<&DmOriginalPeer>,
-        upgrade: Option<&DmRepairUpgrade>,
-        scope: &ColdLidScopeRef<'_>,
-    ) -> Result<DmRepairAddressing, SendError> {
-        let encryption = self
-            .resolve_dm_route_encryption_jids(wire, &devices, outcome)
-            .await;
-        let native_still_current = if let Some(ColdLidOutcome::NativePhone(retired_lid)) = outcome {
-            match self.native_phone_precedence(wire, retired_lid, scope).await {
-                Ok(precedence) => matches!(precedence, NativePhonePrecedence::Stable),
-                Err(SendError::Preparation(source))
-                    if matches!(*source, SendInternalError::DmRecipientIdentityConflict) =>
-                {
-                    false
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            true
-        };
-        let upgrade = upgrade.filter(|proof| proof.identity_is_current(self));
-        let mut retained = DmRepairAddressing {
-            devices: Vec::with_capacity(devices.len()),
-            encryption: Vec::with_capacity(encryption.len()),
-            has_peer: false,
-        };
-        for (device, signal) in devices.into_iter().zip(encryption) {
-            let peer = !scope
-                .account_pn
-                .into_iter()
-                .chain(scope.account_lid)
-                .any(|own| same_dm_peer(&device, own));
-            if peer
-                && (!native_still_current
-                    || !(original_peer
-                        .is_some_and(|original| same_dm_peer(&signal, &original.address))
-                        || upgrade.is_some_and(|upgrade| upgrade.authorizes(&signal))))
+        outcome: Option<&'a ColdLidOutcome>,
+        original_peer: Option<&'a DmOriginalPeer>,
+        upgrade: Option<&'a DmRepairUpgrade>,
+        scope: &'a ColdLidScopeRef<'_>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<DmRepairAddressing, SendError>> {
+        Box::pin(async move {
+            let encryption = self
+                .resolve_dm_route_encryption_jids(wire, &devices, outcome)
+                .await;
+            let native_still_current = if let Some(ColdLidOutcome::NativePhone(retired_lid)) =
+                outcome
             {
-                continue;
+                match self.native_phone_precedence(wire, retired_lid, scope).await {
+                    Ok(precedence) => matches!(precedence, NativePhonePrecedence::Stable),
+                    Err(SendError::Preparation(source))
+                        if matches!(*source, SendInternalError::DmRecipientIdentityConflict) =>
+                    {
+                        false
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                true
+            };
+            let upgrade = upgrade.filter(|proof| proof.identity_is_current(self));
+            let mut retained = DmRepairAddressing {
+                devices: Vec::with_capacity(devices.len()),
+                encryption: Vec::with_capacity(encryption.len()),
+                has_peer: false,
+            };
+            for (device, signal) in devices.into_iter().zip(encryption) {
+                let peer = !scope
+                    .account_pn
+                    .into_iter()
+                    .chain(scope.account_lid)
+                    .any(|own| same_dm_peer(&device, own));
+                if peer
+                    && (!native_still_current
+                        || !(original_peer
+                            .is_some_and(|original| same_dm_peer(&signal, &original.address))
+                            || upgrade.is_some_and(|upgrade| upgrade.authorizes(&signal))))
+                {
+                    continue;
+                }
+                retained.has_peer |= peer;
+                retained.devices.push(device);
+                retained.encryption.push(signal);
             }
-            retained.has_peer |= peer;
-            retained.devices.push(device);
-            retained.encryption.push(signal);
-        }
-        Ok(retained)
+            Ok(retained)
+        })
     }
 
     pub(super) async fn scoped_dm_primary_identity(

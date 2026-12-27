@@ -146,7 +146,12 @@ impl Client {
                 _ => None,
             })
             .collect();
-        let mut current = self.current_pairs(&alias_pairs).await.into_iter();
+        let mut current = if alias_pairs.is_empty() {
+            Vec::new()
+        } else {
+            self.current_pairs(&alias_pairs).await
+        }
+        .into_iter();
         candidates
             .into_iter()
             .map(|candidate| match candidate {
@@ -169,15 +174,23 @@ impl Client {
     /// Whether each PN/LID pair is still current, verdicts overlapped
     /// in bounded batches: a group-scale caller must not serialize
     /// one durable precedence read per member.
-    async fn current_pairs(&self, pairs: &[(&str, &str)]) -> Vec<crate::client::PairVerdict> {
-        let mut current = Vec::with_capacity(pairs.len());
-        for batch in pairs.chunks(VERDICT_BATCH) {
-            current.extend(
-                futures::future::join_all(batch.iter().map(|(pn, lid)| self.pair_verdict(pn, lid)))
+    #[inline(never)]
+    fn current_pairs<'a>(
+        &'a self,
+        pairs: &'a [(&str, &str)],
+    ) -> wacore::runtime::BoxFuture<'a, Vec<crate::client::PairVerdict>> {
+        Box::pin(async move {
+            let mut current = Vec::with_capacity(pairs.len());
+            for batch in pairs.chunks(VERDICT_BATCH) {
+                current.extend(
+                    futures::future::join_all(
+                        batch.iter().map(|(pn, lid)| self.pair_verdict(pn, lid)),
+                    )
                     .await,
-            );
-        }
-        current
+                );
+            }
+            current
+        })
     }
 
     /// Relabel native PN devices to the LID the group snapshot maps

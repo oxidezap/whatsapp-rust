@@ -9,6 +9,14 @@ pub(super) struct StagedAccounts {
     pub(super) rejected: usize,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeviceListEvidence {
+    #[default]
+    None,
+    Stale,
+    Fresh,
+}
+
 pub(super) struct StagedAccount {
     pub(super) user: Jid,
     pub(super) identity: Option<[u8; 32]>,
@@ -16,6 +24,7 @@ pub(super) struct StagedAccount {
     pub(super) desired: Option<[u8; 32]>,
     pub(super) rejected: bool,
     pub(super) empty: bool,
+    pub(super) device_list: DeviceListEvidence,
     pub(super) requires_maintenance: bool,
     /// Maintenance owed only because a staged row changed the
     /// account type; a later row in the same batch can supersede
@@ -50,6 +59,7 @@ impl StagedAccounts {
             desired: None,
             rejected: false,
             empty: false,
+            device_list: DeviceListEvidence::None,
             requires_maintenance: false,
             type_maintenance: false,
             stored_type: None,
@@ -73,6 +83,12 @@ impl StagedAccounts {
     pub(super) fn row(&self, user: &Jid) -> Option<&StagedAccount> {
         self.index.get(user).map(|index| &self.rows[*index])
     }
+    pub(super) fn permits_mapping(&self, user: &Jid) -> bool {
+        self.row(user).is_none_or(|row| {
+            !row.rejected && !row.empty && row.device_list != DeviceListEvidence::Stale
+        })
+    }
+
     pub(super) fn proves_historical_account(
         &self,
         user: &Jid,

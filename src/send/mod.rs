@@ -4148,307 +4148,318 @@ impl Client {
     /// devices that already hold a copy. Each device is retransmitted
     /// pairwise, under the original message id, so a device that receives both
     /// copies deduplicates on it.
-    async fn resend_dm_to_uncovered_devices(
-        self: &std::sync::Arc<Self>,
-        chat: &Jid,
-        resend: DmDeltaResend<'_>,
-    ) {
-        let DmDeltaResend {
-            message_id,
-            addressed,
-            unreached,
-        } = resend;
-        let (device_snapshot, revision) = self
-            .persistence_manager
-            .get_device_snapshot_and_account_revision();
-        let Some(own_jid) = device_snapshot.pn.as_ref() else {
-            return;
-        };
-        let Some(targets) = self
-            .resolve_missing_dm_devices(
-                chat,
-                own_jid,
-                device_snapshot.lid.as_ref(),
+    #[inline(never)]
+    fn resend_dm_to_uncovered_devices<'a>(
+        self: &'a std::sync::Arc<Self>,
+        chat: &'a Jid,
+        resend: DmDeltaResend<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let DmDeltaResend {
                 message_id,
-                &addressed,
-                &unreached,
-            )
-            .await
-        else {
-            return;
-        };
-        // Read once, after the refresh: repairing the device list is worth
-        // doing even when the plaintext has aged out of the retry cache.
-        let Some(bytes) = self.recent_message_bytes(chat, message_id).await else {
-            log::debug!(
-                "phash mismatch for {}: message {message_id} is no longer held; \
-                 the device list is refreshed, so the next send reaches everyone",
-                chat.observe(),
-                message_id = ObservedId::new(message_id)
-            );
-            return;
-        };
-
-        let scope = self.cold_lid_scope_from_snapshot(&device_snapshot, revision);
-        let DmRepairTargets {
-            recipient,
-            uncovered,
-            cold_outcome,
-            original_peer,
-            upgrade,
-        } = targets;
-        let Ok(DmRepairAddressing {
-            devices,
-            encryption,
-            has_peer,
-        }) = self
-            .filter_dm_repair_addressing(
-                &recipient,
-                uncovered,
-                cold_outcome.as_ref(),
-                original_peer.as_ref(),
-                upgrade.as_ref(),
-                &scope,
-            )
-            .await
-        else {
-            return;
-        };
-        if has_peer
-            && chat.server.is_pn_family()
-            && self
-                .confirm_dm_phone_route(
+                addressed,
+                unreached,
+            } = resend;
+            let (device_snapshot, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let Some(own_jid) = device_snapshot.pn.as_ref() else {
+                return;
+            };
+            let Some(targets) = self
+                .resolve_missing_dm_devices(
                     chat,
+                    own_jid,
+                    device_snapshot.lid.as_ref(),
+                    message_id,
+                    &addressed,
+                    &unreached,
+                )
+                .await
+            else {
+                return;
+            };
+            // Read once, after the refresh: repairing the device list is worth
+            // doing even when the plaintext has aged out of the retry cache.
+            let Some(bytes) = self.recent_message_bytes(chat, message_id).await else {
+                log::debug!(
+                    "phash mismatch for {}: message {message_id} is no longer held; \
+                 the device list is refreshed, so the next send reaches everyone",
+                    chat.observe(),
+                    message_id = ObservedId::new(message_id)
+                );
+                return;
+            };
+
+            let scope = self.cold_lid_scope_from_snapshot(&device_snapshot, revision);
+            let DmRepairTargets {
+                recipient,
+                uncovered,
+                cold_outcome,
+                original_peer,
+                upgrade,
+            } = targets;
+            let Ok(DmRepairAddressing {
+                devices,
+                encryption,
+                has_peer,
+            }) = self
+                .filter_dm_repair_addressing(
                     &recipient,
+                    uncovered,
                     cold_outcome.as_ref(),
-                    &devices,
-                    &encryption,
+                    original_peer.as_ref(),
+                    upgrade.as_ref(),
                     &scope,
                 )
                 .await
-                .is_err()
-        {
-            return;
-        }
-        for (device, encryption_jid) in devices.into_iter().zip(encryption) {
-            // Decoded per device rather than cloned: a `wa::Message` clone is
-            // its own ~66 KiB of instantiated code, while the decode is code
-            // the retry cache already instantiates, and this runs only on a
-            // mismatch.
-            let owned = match waproto::codec::message_decode(bytes.as_slice()) {
-                Ok(message) => message,
-                Err(e) => {
+            else {
+                return;
+            };
+            if has_peer
+                && chat.server.is_pn_family()
+                && self
+                    .confirm_dm_phone_route(
+                        chat,
+                        &recipient,
+                        cold_outcome.as_ref(),
+                        &devices,
+                        &encryption,
+                        &scope,
+                    )
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            for (device, encryption_jid) in devices.into_iter().zip(encryption) {
+                // Decoded per device rather than cloned: a `wa::Message` clone is
+                // its own ~66 KiB of instantiated code, while the decode is code
+                // the retry cache already instantiates, and this runs only on a
+                // mismatch.
+                let owned = match waproto::codec::message_decode(bytes.as_slice()) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        log::warn!(
+                            "phash mismatch for {}: cached {message_id} does not decode: {e}",
+                            chat.observe(),
+                            message_id = ObservedId::new(message_id)
+                        );
+                        return;
+                    }
+                };
+                // Our own companion needs the chat named as the recipient, or the
+                // copy it receives has no destination to file itself under; a peer
+                // device is its own routing identity.
+                let is_own = crate::retry::is_own_account_jid(
+                    &device,
+                    Some(own_jid),
+                    device_snapshot.lid.as_ref(),
+                );
+                // Straight to the prepared form rather than through
+                // `retransmit_message`: its validation guards a caller-supplied
+                // request, and every jid here was built from our own resolved
+                // device list. The route is known to be `Direct`, so its
+                // group-metadata query would answer a question this cannot ask.
+                let fence = upgrade
+                    .as_ref()
+                    .filter(|upgrade| !is_own && upgrade.authorizes(&encryption_jid));
+                let outcome = self
+                    .retransmit_dm_repair_prepared(
+                        crate::retry::PreparedRetransmission {
+                            session_policy: crate::retry::RetrySessionPolicy::AllowPq,
+                            scheduled: None,
+                            route: crate::retry::RetransmissionRoute::Direct,
+                            chat: chat.clone(),
+                            wire_requester: device.clone(),
+                            // The session address, which is LID wherever a mapping is
+                            // known: the same rule `retransmit_message` applies for
+                            // this route, and the one the fan-out encrypted under.
+                            encryption_jid,
+                            message: std::sync::Arc::new(owned),
+                            message_id: message_id.to_string(),
+                            retry_count: 1,
+                            recipient: is_own.then(|| chat.clone()),
+                            group_info: None,
+                            pre_encoded: Some(std::sync::Arc::clone(&bytes)),
+                            audience_envelope: None,
+                        },
+                        fence,
+                    )
+                    .await;
+                if let Err(e) = outcome {
                     log::warn!(
-                        "phash mismatch for {}: cached {message_id} does not decode: {e}",
+                        "phash mismatch for {}: resend of {message_id} to {} failed: {e}",
                         chat.observe(),
+                        device.observe(),
                         message_id = ObservedId::new(message_id)
                     );
-                    return;
                 }
-            };
-            // Our own companion needs the chat named as the recipient, or the
-            // copy it receives has no destination to file itself under; a peer
-            // device is its own routing identity.
-            let is_own = crate::retry::is_own_account_jid(
-                &device,
-                Some(own_jid),
-                device_snapshot.lid.as_ref(),
-            );
-            // Straight to the prepared form rather than through
-            // `retransmit_message`: its validation guards a caller-supplied
-            // request, and every jid here was built from our own resolved
-            // device list. The route is known to be `Direct`, so its
-            // group-metadata query would answer a question this cannot ask.
-            let fence = upgrade
-                .as_ref()
-                .filter(|upgrade| !is_own && upgrade.authorizes(&encryption_jid));
-            let outcome = self
-                .retransmit_dm_repair_prepared(
-                    crate::retry::PreparedRetransmission {
-                        session_policy: crate::retry::RetrySessionPolicy::AllowPq,
-                        scheduled: None,
-                        route: crate::retry::RetransmissionRoute::Direct,
-                        chat: chat.clone(),
-                        wire_requester: device.clone(),
-                        // The session address, which is LID wherever a mapping is
-                        // known: the same rule `retransmit_message` applies for
-                        // this route, and the one the fan-out encrypted under.
-                        encryption_jid,
-                        message: std::sync::Arc::new(owned),
-                        message_id: message_id.to_string(),
-                        retry_count: 1,
-                        recipient: is_own.then(|| chat.clone()),
-                        group_info: None,
-                        pre_encoded: Some(std::sync::Arc::clone(&bytes)),
-                        audience_envelope: None,
-                    },
-                    fence,
-                )
-                .await;
-            if let Err(e) = outcome {
-                log::warn!(
-                    "phash mismatch for {}: resend of {message_id} to {} failed: {e}",
-                    chat.observe(),
-                    device.observe(),
-                    message_id = ObservedId::new(message_id)
-                );
             }
-        }
+        })
     }
 
-    async fn resolve_missing_dm_devices(
-        &self,
-        chat: &Jid,
-        own_jid: &Jid,
-        own_lid: Option<&Jid>,
-        message_id: &str,
-        addressed: &DmSentFanout,
-        unreached: &[Jid],
-    ) -> Option<DmRepairTargets> {
-        let (snapshot, revision) = self
-            .persistence_manager
-            .get_device_snapshot_and_account_revision();
-        let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
-        let mut cold_outcome = if chat.server.is_pn_family() {
-            match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
-                Ok(Some(lid)) => match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
-                    .await
-                    .ok()?
-                {
-                    Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => return None,
-                    evidence => evidence,
-                },
-                Ok(None) => None,
-                Err(_) => {
-                    return self
-                        .resolve_own_dm_repair_devices(
-                            chat, own_jid, own_lid, addressed, unreached, &scope,
-                        )
-                        .await;
-                }
-            }
-        } else {
-            None
-        };
-        let mut recipient_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
-        let mut refreshes = 0;
-        let fresh = loop {
-            refreshes += 1;
-            let devices = match self
-                .resolve_devices_for_dm_route(
-                    chat,
-                    &recipient_bare,
-                    own_jid,
-                    own_lid,
-                    crate::cache::Freshness::Refresh,
-                    cold_outcome.as_ref(),
-                )
-                .await
-            {
-                Ok(devices) => devices,
-                Err(e) => {
-                    log::warn!(
-                        "phash mismatch for {}: could not re-resolve devices: {e:?}",
-                        chat.observe()
-                    );
-                    return None;
-                }
-            };
-            let replacement = match &cold_outcome {
-                Some(ColdLidOutcome::NativePhone(retired_lid)) => self
-                    .recheck_native_phone_route(chat, retired_lid, &scope)
-                    .await
-                    .ok()?,
-                _ => None,
-            };
-            let refreshed_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
-            if replacement.is_none() && refreshed_bare == recipient_bare {
-                break devices;
-            }
-            if refreshes == 2 {
-                return None;
-            }
-            if let Some(replacement) = replacement {
-                cold_outcome = Some(replacement);
-            }
-            recipient_bare = refreshed_bare;
-        };
-        let original_peer = dm_repair_peer(addressed);
-        let upgrade = if !matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_)))
-            && let Some(original) = &original_peer
-            && original.address.server.is_pn_family()
-            && same_dm_peer(&original.address, chat)
-            && let Some((key, epoch)) = original.primary
-        {
-            self.dm_repair_lid_upgrade(chat, &recipient_bare, &key, epoch, &scope)
-                .await
-                .ok()?
-        } else {
-            None
-        };
-        let mut uncovered = devices_missed_by_send(
-            addressed.devices.devices(),
-            unreached,
-            fresh.devices(),
-            upgrade.as_ref(),
-        );
-        if matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
-            use futures::FutureExt as _;
-
-            let eligible = async {
-                let mut devices = Vec::with_capacity(uncovered.len());
-                for device in uncovered {
-                    // An empty LID reply permits existing PN sessions only.
-                    // The sender's companions still use ordinary discovery.
-                    if !device.server.is_pn_family()
-                        || device.user != chat.user
-                        || ((same_dm_peer(&device, own_jid)
-                            || original_peer
-                                .as_ref()
-                                .is_some_and(|peer| same_dm_peer(&device, &peer.address)))
-                            && matches!(
-                                self.signal_cache
-                                    .has_session(&device.to_protocol_address(), &*snapshot.backend)
-                                    .await,
-                                Ok(true)
-                            ))
+    #[inline(never)]
+    fn resolve_missing_dm_devices<'a>(
+        &'a self,
+        chat: &'a Jid,
+        own_jid: &'a Jid,
+        own_lid: Option<&'a Jid>,
+        message_id: &'a str,
+        addressed: &'a DmSentFanout,
+        unreached: &'a [Jid],
+    ) -> wacore::runtime::BoxFuture<'a, Option<DmRepairTargets>> {
+        Box::pin(async move {
+            let (snapshot, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
+            let mut cold_outcome = if chat.server.is_pn_family() {
+                match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
+                    Ok(Some(lid)) => match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
+                        .await
+                        .ok()?
                     {
-                        devices.push(device);
+                        Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => {
+                            return None;
+                        }
+                        evidence => evidence,
+                    },
+                    Ok(None) => None,
+                    Err(_) => {
+                        return self
+                            .resolve_own_dm_repair_devices(
+                                chat, own_jid, own_lid, addressed, unreached, &scope,
+                            )
+                            .await;
                     }
                 }
-                devices
-            }
-            .fuse();
-            futures::pin_mut!(eligible);
-            uncovered = futures::select_biased! {
-                _ = self.wait_cold_lid_scope_retired(&scope).fuse() => return None,
-                devices = eligible.as_mut() => devices,
+            } else {
+                None
             };
-            self.ensure_cold_lid_scope_ref_current(&scope).ok()?;
-        }
-        if uncovered.is_empty() {
-            // The set disagreed with the server's without gaining a device:
-            // the divergence was a device we sent to and the server no longer
-            // counts, which the refresh above has already fixed.
-            log::debug!(
-                "phash mismatch for {}: refreshed list holds no device the send missed",
-                chat.observe()
+            let mut recipient_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+            let mut refreshes = 0;
+            let fresh = loop {
+                refreshes += 1;
+                let devices = match self
+                    .resolve_devices_for_dm_route(
+                        chat,
+                        &recipient_bare,
+                        own_jid,
+                        own_lid,
+                        crate::cache::Freshness::Refresh,
+                        cold_outcome.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(devices) => devices,
+                    Err(e) => {
+                        log::warn!(
+                            "phash mismatch for {}: could not re-resolve devices: {e:?}",
+                            chat.observe()
+                        );
+                        return None;
+                    }
+                };
+                let replacement = match &cold_outcome {
+                    Some(ColdLidOutcome::NativePhone(retired_lid)) => self
+                        .recheck_native_phone_route(chat, retired_lid, &scope)
+                        .await
+                        .ok()?,
+                    _ => None,
+                };
+                let refreshed_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+                if replacement.is_none() && refreshed_bare == recipient_bare {
+                    break devices;
+                }
+                if refreshes == 2 {
+                    return None;
+                }
+                if let Some(replacement) = replacement {
+                    cold_outcome = Some(replacement);
+                }
+                recipient_bare = refreshed_bare;
+            };
+            let original_peer = dm_repair_peer(addressed);
+            let upgrade = if !matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_)))
+                && let Some(original) = &original_peer
+                && original.address.server.is_pn_family()
+                && same_dm_peer(&original.address, chat)
+                && let Some((key, epoch)) = original.primary
+            {
+                self.dm_repair_lid_upgrade(chat, &recipient_bare, &key, epoch, &scope)
+                    .await
+                    .ok()?
+            } else {
+                None
+            };
+            let mut uncovered = devices_missed_by_send(
+                addressed.devices.devices(),
+                unreached,
+                fresh.devices(),
+                upgrade.as_ref(),
             );
-            return None;
-        }
+            if matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
+                use futures::FutureExt as _;
 
-        log::info!(
-            "phash mismatch for {}: resending {message_id} to {} device(s) the send missed",
-            chat.observe(),
-            uncovered.len(),
-            message_id = ObservedId::new(message_id)
-        );
-        Some(DmRepairTargets {
-            recipient: recipient_bare,
-            uncovered,
-            cold_outcome,
-            original_peer,
-            upgrade,
+                let eligible = async {
+                    let mut devices = Vec::with_capacity(uncovered.len());
+                    for device in uncovered {
+                        // An empty LID reply permits existing PN sessions only.
+                        // The sender's companions still use ordinary discovery.
+                        if !device.server.is_pn_family()
+                            || device.user != chat.user
+                            || ((same_dm_peer(&device, own_jid)
+                                || original_peer
+                                    .as_ref()
+                                    .is_some_and(|peer| same_dm_peer(&device, &peer.address)))
+                                && matches!(
+                                    self.signal_cache
+                                        .has_session(
+                                            &device.to_protocol_address(),
+                                            &*snapshot.backend
+                                        )
+                                        .await,
+                                    Ok(true)
+                                ))
+                        {
+                            devices.push(device);
+                        }
+                    }
+                    devices
+                }
+                .fuse();
+                futures::pin_mut!(eligible);
+                uncovered = futures::select_biased! {
+                    _ = self.wait_cold_lid_scope_retired(&scope).fuse() => return None,
+                    devices = eligible.as_mut() => devices,
+                };
+                self.ensure_cold_lid_scope_ref_current(&scope).ok()?;
+            }
+            if uncovered.is_empty() {
+                // The set disagreed with the server's without gaining a device:
+                // the divergence was a device we sent to and the server no longer
+                // counts, which the refresh above has already fixed.
+                log::debug!(
+                    "phash mismatch for {}: refreshed list holds no device the send missed",
+                    chat.observe()
+                );
+                return None;
+            }
+
+            log::info!(
+                "phash mismatch for {}: resending {message_id} to {} device(s) the send missed",
+                chat.observe(),
+                uncovered.len(),
+                message_id = ObservedId::new(message_id)
+            );
+            Some(DmRepairTargets {
+                recipient: recipient_bare,
+                uncovered,
+                cold_outcome,
+                original_peer,
+                upgrade,
+            })
         })
     }
 

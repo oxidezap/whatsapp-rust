@@ -587,6 +587,11 @@ const DEVICE_REGISTRY_COLUMNS: (
     device_registry::raw_id,
 );
 
+enum LidPnLookupDirection {
+    Lid,
+    Phone,
+}
+
 enum LidPnMappingLookup<'a> {
     Lid(&'a str),
     Phone(&'a str),
@@ -2290,6 +2295,26 @@ impl SqliteStore {
         // through a generic body carrying Diesel's transaction machinery
         // monomorphizes per call site, and that is ~90 KiB of .text.
         self.read_erased(Box::new(f), ReadScope::Query).await
+    }
+
+    async fn get_single_lid_pn_mapping(
+        &self,
+        user: &str,
+        direction: LidPnLookupDirection,
+    ) -> Result<Option<LidPnMappingEntry>> {
+        // A single lookup still waits for pending writes before observing a miss.
+        let pool = self.pool.clone();
+        let device_id = self.device_id;
+        let user = user.to_owned();
+        self.with_semaphore(move || {
+            let mut conn = pool.get().map_err(connection_error)?;
+            let lookup = match direction {
+                LidPnLookupDirection::Lid => LidPnMappingLookup::Lid(&user),
+                LidPnLookupDirection::Phone => LidPnMappingLookup::Phone(&user),
+            };
+            read_lid_pn_mapping(&mut conn, device_id, lookup)
+        })
+        .await
     }
 
     async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>, scope: ReadScope) -> Result<T> {
@@ -5400,26 +5425,13 @@ impl ProtocolStore for SqliteStore {
     }
 
     async fn get_lid_mapping(&self, lid: &str) -> Result<Option<LidPnMappingEntry>> {
-        // Secret lookup waits for pending writes before treating a miss as final.
-        let pool = self.pool.clone();
-        let device_id = self.device_id;
-        let lid = lid.to_string();
-        self.with_semaphore(move || {
-            let mut conn = pool.get().map_err(connection_error)?;
-            read_lid_pn_mapping(&mut conn, device_id, LidPnMappingLookup::Lid(&lid))
-        })
-        .await
+        self.get_single_lid_pn_mapping(lid, LidPnLookupDirection::Lid)
+            .await
     }
 
     async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>> {
-        let pool = self.pool.clone();
-        let device_id = self.device_id;
-        let phone = phone.to_string();
-        self.with_semaphore(move || {
-            let mut conn = pool.get().map_err(connection_error)?;
-            read_lid_pn_mapping(&mut conn, device_id, LidPnMappingLookup::Phone(&phone))
-        })
-        .await
+        self.get_single_lid_pn_mapping(phone, LidPnLookupDirection::Phone)
+            .await
     }
 
     async fn get_lid_pn_mapping_snapshot(

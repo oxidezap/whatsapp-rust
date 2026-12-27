@@ -568,76 +568,84 @@ impl Client {
     /// resolved. A partial view must not be memoized: a member rejected on a
     /// transient failure writes nothing to the topology, so a memo would keep
     /// it out of the fanout until an unrelated change.
-    async fn resolve_group_devices_checked(
-        &self,
-        group_info: &wacore::client::context::GroupRoutingInfo,
-        own_sending_jid: &Jid,
+    #[inline(never)]
+    fn resolve_group_devices_checked<'a>(
+        &'a self,
+        group_info: &'a wacore::client::context::GroupRoutingInfo,
+        own_sending_jid: &'a Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
-        let is_lid_mode = group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
-        let mut lid_audience = is_lid_mode.then(LidGroupAudience::default);
-        let mut jids_to_resolve = Vec::with_capacity(group_info.participants.len() + 1);
-        for member in &group_info.participants {
-            let pinned_lid = if is_lid_mode && member.server.is_pn_family() {
-                group_info.lid_user_for_phone_user(&member.user)
-            } else {
-                None
-            };
-            if let Some(audience) = &mut lid_audience {
-                let named_lid = pinned_lid.map(|lid| lid.as_str()).or_else(|| {
-                    member
-                        .server
-                        .is_lid_family()
-                        .then_some(member.user.as_str())
-                });
-                let duplicate = if let Some(lid) = named_lid {
-                    audience.lids.insert(lid, false).is_some()
+    ) -> wacore::runtime::BoxFuture<
+        'a,
+        Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError>,
+    > {
+        Box::pin(async move {
+            let is_lid_mode =
+                group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
+            let mut lid_audience = is_lid_mode.then(LidGroupAudience::default);
+            let mut jids_to_resolve = Vec::with_capacity(group_info.participants.len() + 1);
+            for member in &group_info.participants {
+                let pinned_lid = if is_lid_mode && member.server.is_pn_family() {
+                    group_info.lid_user_for_phone_user(&member.user)
                 } else {
-                    // Unpinned phones remain subject to addressing-mode filtering.
-                    member.server.is_pn_family()
-                        && !audience.unpinned_phones.insert(member.user.as_str())
+                    None
                 };
-                if duplicate {
-                    continue;
+                if let Some(audience) = &mut lid_audience {
+                    let named_lid = pinned_lid.map(|lid| lid.as_str()).or_else(|| {
+                        member
+                            .server
+                            .is_lid_family()
+                            .then_some(member.user.as_str())
+                    });
+                    let duplicate = if let Some(lid) = named_lid {
+                        audience.lids.insert(lid, false).is_some()
+                    } else {
+                        // Unpinned phones remain subject to addressing-mode filtering.
+                        member.server.is_pn_family()
+                            && !audience.unpinned_phones.insert(member.user.as_str())
+                    };
+                    if duplicate {
+                        continue;
+                    }
                 }
+                jids_to_resolve.push(
+                    pinned_lid.map_or_else(|| member.to_non_ad(), |lid| Jid::lid(lid.clone())),
+                );
             }
-            jids_to_resolve
-                .push(pinned_lid.map_or_else(|| member.to_non_ad(), |lid| Jid::lid(lid.clone())));
-        }
-        if !crate::send::includes_sender(&jids_to_resolve, own_sending_jid) {
-            jids_to_resolve.push(own_sending_jid.to_non_ad());
-        }
-        if let Some(audience) = &mut lid_audience {
-            audience.lids.insert(own_sending_jid.user.as_str(), true);
-        }
+            if !crate::send::includes_sender(&jids_to_resolve, own_sending_jid) {
+                jids_to_resolve.push(own_sending_jid.to_non_ad());
+            }
+            if let Some(audience) = &mut lid_audience {
+                audience.lids.insert(own_sending_jid.user.as_str(), true);
+            }
 
-        let (mut devices, mut complete) = match freshness {
-            crate::cache::Freshness::CachePreferred => {
-                self.get_group_user_devices_with_routing(jids_to_resolve, group_info)
-                    .await?
-            }
-            crate::cache::Freshness::Refresh => {
-                let result = self
-                    .refresh_group_user_devices_checked(jids_to_resolve, Some(group_info))
+            let (mut devices, mut complete) = match freshness {
+                crate::cache::Freshness::CachePreferred => {
+                    self.get_group_user_devices_with_routing(jids_to_resolve, group_info)
+                        .await?
+                }
+                crate::cache::Freshness::Refresh => {
+                    let result = self
+                        .refresh_group_user_devices_checked(jids_to_resolve, Some(group_info))
+                        .await?;
+                    (result.devices, result.certain)
+                }
+            };
+            if is_lid_mode {
+                let (converted, certain, _) = self
+                    .phone_devices_into_current_group_lids(group_info, devices)
                     .await?;
-                (result.devices, result.certain)
+                devices = converted;
+                complete &= certain;
             }
-        };
-        if is_lid_mode {
-            let (converted, certain, _) = self
-                .phone_devices_into_current_group_lids(group_info, devices)
+            let (devices, certain) = self
+                .normalize_group_devices_for_addressing_mode(
+                    devices,
+                    is_lid_mode,
+                    lid_audience.as_mut(),
+                )
                 .await?;
-            devices = converted;
-            complete &= certain;
-        }
-        let (devices, certain) = self
-            .normalize_group_devices_for_addressing_mode(
-                devices,
-                is_lid_mode,
-                lid_audience.as_mut(),
-            )
-            .await?;
-        Ok((devices, complete && certain))
+            Ok((devices, complete && certain))
+        })
     }
 
     /// WA Web's pre-send guard on the group fan-out
@@ -764,30 +772,14 @@ impl Client {
         // mapping caches can be written by OTHER processes (e.g. a shared
         // Redis across pods), which this process's topology tracker cannot
         // observe, so the memo's freshness contract does not hold there.
-        if freshness == crate::cache::Freshness::Refresh || !self.device_memos_enabled {
-            let (devices, _) = self
-                .resolve_dm_devices_uncached(
-                    to,
-                    recipient_bare,
-                    own_jid,
-                    own_lid,
-                    freshness,
-                    DmRecipientRoster::MappingAware,
-                )
-                .await?;
-            return Ok(Arc::new(wacore::send::ResolvedDmDevices::new(
-                devices, own_jid, own_lid,
-            )));
-        }
+        // Sample the stamp before the registry reads so racing writes
+        // invalidate the eventual memo rather than being marked as observed.
+        let generation = (freshness == crate::cache::Freshness::CachePreferred
+            && self.device_memos_enabled)
+            .then(|| self.device_topology.current());
 
-        // Load the generation BEFORE resolving (do NOT move this after the
-        // registry reads): a write racing the resolve bumps it afterwards, so
-        // the memo we store is already stale by its own stamp and the next
-        // read revalidates. Loading after would stamp racing writes as seen
-        // and serve their effects stale.
-        let generation = self.device_topology.current();
-
-        if let Some(memo) = self.dm_devices_memo.get(recipient_bare).await
+        if generation.is_some()
+            && let Some(memo) = self.dm_devices_memo.get(recipient_bare).await
             && memo.own_pn == *own_jid
             && memo.own_lid.as_ref() == own_lid
         {
@@ -835,7 +827,7 @@ impl Client {
         // failed) falls back to the bare recipient jid or silently drops our
         // companions. Memoizing it would turn one failed warm-up into a
         // permanently degraded chat, so only a complete one is stored.
-        if complete {
+        if complete && let Some(generation) = generation {
             let members = self
                 .dm_memo_members(to, recipient_bare, own_jid, own_lid, resolved.devices())
                 .await;
@@ -884,155 +876,165 @@ impl Client {
     /// The second return value is whether this is a COMPLETE resolution, i.e.
     /// every registry lookup it needed answered. A partial one is degraded
     /// (bare-jid fallback, or missing companions) and must not be memoized.
-    async fn resolve_dm_devices_uncached(
-        &self,
-        to: &Jid,
-        recipient_bare: &Jid,
-        own_jid: &Jid,
-        own_lid: Option<&Jid>,
+    #[inline(never)]
+    fn resolve_dm_devices_uncached<'a>(
+        &'a self,
+        to: &'a Jid,
+        recipient_bare: &'a Jid,
+        own_jid: &'a Jid,
+        own_lid: Option<&'a Jid>,
         freshness: crate::cache::Freshness,
         recipient_roster: DmRecipientRoster,
-    ) -> Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError> {
-        #[cfg(test)]
-        self.dm_devices_memo_recomputes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ) -> wacore::runtime::BoxFuture<'a, Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError>>
+    {
+        Box::pin(async move {
+            #[cfg(test)]
+            self.dm_devices_memo_recomputes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let fresh_native = match (freshness, recipient_roster) {
-            (crate::cache::Freshness::Refresh, DmRecipientRoster::MappingAware) => {
-                self.refresh_user_devices(vec![recipient_bare.to_non_ad(), own_jid.to_non_ad()])
+            let fresh_native = match (freshness, recipient_roster) {
+                (crate::cache::Freshness::Refresh, DmRecipientRoster::MappingAware) => {
+                    self.refresh_user_devices(vec![
+                        recipient_bare.to_non_ad(),
+                        own_jid.to_non_ad(),
+                    ])
                     .await?;
-                None
-            }
-            (crate::cache::Freshness::Refresh, DmRecipientRoster::NativePhone) => Some(
-                self.refresh_dm_native_phone_roster(recipient_bare, own_jid)
-                    .await?,
-            ),
-            _ => None,
-        };
+                    None
+                }
+                (crate::cache::Freshness::Refresh, DmRecipientRoster::NativePhone) => Some(
+                    self.refresh_dm_native_phone_roster(recipient_bare, own_jid)
+                        .await?,
+                ),
+                _ => None,
+            };
 
-        // Local registry first; network warm only on miss.
-        let (mut recipient_cached, mut certain) = match recipient_roster {
-            DmRecipientRoster::MappingAware => {
-                self.get_devices_from_registry_checked(recipient_bare)
-                    .await?
-            }
-            DmRecipientRoster::NativePhone => {
-                let devices = if fresh_native.is_some() {
-                    fresh_native
-                } else {
-                    let scope = crate::usync::ColdFetchScope::capture(self);
-                    let devices = crate::usync::race_scope_shutdown(
-                        &scope,
-                        self.get_native_devices_from_registry(recipient_bare),
-                    )
+            // Local registry first; network warm only on miss.
+            let (mut recipient_cached, mut certain) = match recipient_roster {
+                DmRecipientRoster::MappingAware => {
+                    self.get_devices_from_registry_checked(recipient_bare)
+                        .await?
+                }
+                DmRecipientRoster::NativePhone => {
+                    let devices = if fresh_native.is_some() {
+                        fresh_native
+                    } else {
+                        let scope = crate::usync::ColdFetchScope::capture(self);
+                        let devices = crate::usync::race_scope_shutdown(
+                            &scope,
+                            self.get_native_devices_from_registry(recipient_bare),
+                        )
+                        .await?;
+                        scope.ensure_current(self)?;
+                        devices
+                    };
+                    (devices, true)
+                }
+            };
+            if recipient_cached.is_none()
+                && matches!(recipient_roster, DmRecipientRoster::MappingAware)
+            {
+                if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
+                    // The bare-JID fallback below can drop companion devices, so
+                    // leave a trace when the warmup that would prevent it fails.
+                    warn!("device-list warmup for {} failed: {e:#}", to.observe());
+                }
+                (recipient_cached, certain) = self
+                    .get_devices_from_registry_checked(recipient_bare)
                     .await?;
-                    scope.ensure_current(self)?;
+            }
+            if recipient_cached.is_none()
+                && recipient_bare.server.is_lid_family()
+                && to.server.is_pn_family()
+                && let Some(devices) = self.get_devices_from_registry(to).await
+                && devices
+                    .iter()
+                    .all(|device| device.server.is_pn_family() && device.user == to.user)
+                && self.pair_verdict(&to.user, &recipient_bare.user).await
+                    == crate::client::PairVerdict::Current
+            {
+                // Roster still keyed by PN (migration pending): align its
+                // devices to the LID wire namespace.
+                recipient_cached = Some(
                     devices
-                };
-                (devices, true)
+                        .into_iter()
+                        .map(|device| {
+                            if device.server.is_pn_family() {
+                                recipient_bare
+                                    .with_device_hosting(device.device, device.is_hosted())
+                            } else {
+                                device
+                            }
+                        })
+                        .collect(),
+                );
             }
-        };
-        if recipient_cached.is_none() && matches!(recipient_roster, DmRecipientRoster::MappingAware)
-        {
-            if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
-                // The bare-JID fallback below can drop companion devices, so
-                // leave a trace when the warmup that would prevent it fails.
-                warn!("device-list warmup for {} failed: {e:#}", to.observe());
-            }
-            (recipient_cached, certain) = self
-                .get_devices_from_registry_checked(recipient_bare)
-                .await?;
-        }
-        if recipient_cached.is_none()
-            && recipient_bare.server.is_lid_family()
-            && to.server.is_pn_family()
-            && let Some(devices) = self.get_devices_from_registry(to).await
-            && devices
-                .iter()
-                .all(|device| device.server.is_pn_family() && device.user == to.user)
-            && self.pair_verdict(&to.user, &recipient_bare.user).await
-                == crate::client::PairVerdict::Current
-        {
-            // Roster still keyed by PN (migration pending): align its
-            // devices to the LID wire namespace.
-            recipient_cached = Some(
-                devices
-                    .into_iter()
-                    .map(|device| {
-                        if device.server.is_pn_family() {
-                            recipient_bare.with_device_hosting(device.device, device.is_hosted())
-                        } else {
-                            device
-                        }
-                    })
-                    .collect(),
-            );
-        }
 
-        let is_self_dm = crate::send::is_self_dm_recipient(recipient_bare, own_jid, own_lid);
+            let is_self_dm = crate::send::is_self_dm_recipient(recipient_bare, own_jid, own_lid);
 
-        // Skip own lookup only with recipient list in hand; on miss
-        // the PN-keyed own roster prevents a bare-JID fallback.
-        let own_lookup_skipped = is_self_dm && recipient_cached.is_some();
-        let (own_cached, own_certain) = if own_lookup_skipped {
-            (None, true)
-        } else {
-            let (mut cached, mut own_certain) =
-                self.get_devices_from_registry_checked(own_jid).await?;
-            if cached.is_none() {
-                if let Err(e) = self.get_user_devices(std::slice::from_ref(own_jid)).await {
-                    warn!("own device-list warmup failed: {e:#}");
+            // Skip own lookup only with recipient list in hand; on miss
+            // the PN-keyed own roster prevents a bare-JID fallback.
+            let own_lookup_skipped = is_self_dm && recipient_cached.is_some();
+            let (own_cached, own_certain) = if own_lookup_skipped {
+                (None, true)
+            } else {
+                let (mut cached, mut own_certain) =
+                    self.get_devices_from_registry_checked(own_jid).await?;
+                if cached.is_none() {
+                    if let Err(e) = self.get_user_devices(std::slice::from_ref(own_jid)).await {
+                        warn!("own device-list warmup failed: {e:#}");
+                    }
+                    (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await?;
                 }
-                (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await?;
+                (cached, own_certain)
+            };
+
+            let complete = certain
+                && own_certain
+                && recipient_cached.is_some()
+                && (own_lookup_skipped || own_cached.is_some());
+
+            // Build device list. In 1:1 user DMs, hosted devices (:99@hosted / :99@hosted.lid)
+            // are included in the fanout for WhatsApp Business Coexistence (WA Web:
+            // WAWebSendUserMsgJob setting chatWidSetToIncludeHostedInFanoutOneToOneChatOnly
+            // and WAWebDBDeviceListFanout).
+            let mut all_dm_jids = match recipient_cached {
+                Some(devices) => devices,
+                // No record at all, so use the bare JID and let the server fan out
+                None => vec![recipient_bare.clone()],
+            };
+
+            if let Some(mut own_devices) = own_cached {
+                all_dm_jids.append(&mut own_devices);
             }
-            (cached, own_certain)
-        };
 
-        let complete = certain
-            && own_certain
-            && recipient_cached.is_some()
-            && (own_lookup_skipped || own_cached.is_some());
+            // Exclude exact sender device (WA Web: isMeDevice in getFanOutList)
+            // so ensure_e2e_sessions never creates a self-session
+            all_dm_jids.retain(|j| {
+                let is_sender = crate::retry::same_user_device(j, own_jid)
+                    || own_lid.is_some_and(|lid| crate::retry::same_user_device(j, lid));
+                !is_sender
+            });
 
-        // Build device list. In 1:1 user DMs, hosted devices (:99@hosted / :99@hosted.lid)
-        // are included in the fanout for WhatsApp Business Coexistence (WA Web:
-        // WAWebSendUserMsgJob setting chatWidSetToIncludeHostedInFanoutOneToOneChatOnly
-        // and WAWebDBDeviceListFanout).
-        let mut all_dm_jids = match recipient_cached {
-            Some(devices) => devices,
-            // No record at all, so use the bare JID and let the server fan out
-            None => vec![recipient_bare.clone()],
-        };
-
-        if let Some(mut own_devices) = own_cached {
-            all_dm_jids.append(&mut own_devices);
-        }
-
-        // Exclude exact sender device (WA Web: isMeDevice in getFanOutList)
-        // so ensure_e2e_sessions never creates a self-session
-        all_dm_jids.retain(|j| {
-            let is_sender = crate::retry::same_user_device(j, own_jid)
-                || own_lid.is_some_and(|lid| crate::retry::same_user_device(j, lid));
-            !is_sender
-        });
-
-        // own_cached is keyed by the bot's PN, so own devices come back
-        // PN-addressed (either Server::Pn or Server::Hosted). The server rejects
-        // a stanza that mixes PN and LID participants, so align own devices to LID
-        // for a LID recipient (whatsmeow switches ownID to LID before fanout;
-        // Server::Pn becomes Server::Lid, Server::Hosted becomes Server::HostedLid).
-        if recipient_bare.server.is_lid_family() {
-            let lid = own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
-            for j in all_dm_jids.iter_mut() {
-                if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
-                    *j = lid.with_device_hosting(j.device, j.is_hosted());
+            // own_cached is keyed by the bot's PN, so own devices come back
+            // PN-addressed (either Server::Pn or Server::Hosted). The server rejects
+            // a stanza that mixes PN and LID participants, so align own devices to LID
+            // for a LID recipient (whatsmeow switches ownID to LID before fanout;
+            // Server::Pn becomes Server::Lid, Server::Hosted becomes Server::HostedLid).
+            if recipient_bare.server.is_lid_family() {
+                let lid =
+                    own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
+                for j in all_dm_jids.iter_mut() {
+                    if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
+                        *j = lid.with_device_hosting(j.device, j.is_hosted());
+                    }
                 }
             }
-        }
 
-        // Same-namespace dedup only (see `is_self_dm_recipient`).
-        wacore::types::jid::sort_dedup_by_device(&mut all_dm_jids);
+            // Same-namespace dedup only (see `is_self_dm_recipient`).
+            wacore::types::jid::sort_dedup_by_device(&mut all_dm_jids);
 
-        Ok((all_dm_jids, complete))
+            Ok((all_dm_jids, complete))
+        })
     }
 
     /// Every identifier a topology change relevant to this fan-out could be
@@ -4075,9 +4077,9 @@ impl Client {
                 && let Some(record) = self.device_registry_cache.get(&jid.user).await
                 && !record.devices.is_empty()
             {
-                candidates.push(RosterCandidate::Ready(
-                    Self::device_jids(jid, &record).collect(),
-                ));
+                candidates.push(RosterCandidate::Ready(Self::reconstruct_device_jids(
+                    jid, &record,
+                )));
                 lookups.push(None);
                 continue;
             }
@@ -4101,7 +4103,7 @@ impl Client {
                         .device_registry_cache
                         .get(pn)
                         .await
-                        .map(|record| Self::device_jids(jid, &record).collect());
+                        .map(|record| Self::reconstruct_device_jids(jid, &record));
                     candidate = classifier.push(&lookup, jid, pn, devices);
                 }
             } else {
@@ -4110,7 +4112,7 @@ impl Client {
                         .device_registry_cache
                         .get(key)
                         .await
-                        .map(|record| Self::device_jids(jid, &record).collect());
+                        .map(|record| Self::reconstruct_device_jids(jid, &record));
                     candidate = classifier.push(&lookup, jid, key, devices);
                     if candidate.is_some() || classifier.has_alias() {
                         break;
@@ -4158,7 +4160,7 @@ impl Client {
                 && let Some(record) = self.device_registry_cache.get(&jids[index].user).await
                 && !record.devices.is_empty()
             {
-                *roster = Some(Self::device_jids(&jids[index], &record).collect());
+                *roster = Some(Self::reconstruct_device_jids(&jids[index], &record));
             }
         }
         let mut devices = Vec::with_capacity(jids.len() * 2);
@@ -4185,48 +4187,63 @@ impl Client {
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
         let DeviceRegistryProbe {
-            mut devices,
+            devices,
             pending,
             certain,
         } = probe;
         if pending.is_empty() {
             return (devices, Vec::new(), certain);
         }
-        let keys: Vec<&str> = pending
-            .iter()
-            .flat_map(|(_, lookup)| lookup.all_keys())
-            .collect();
-        let rows = self.fetch_registry_rows(&keys, publication).await;
-        let candidates: Vec<RosterCandidate> = pending
-            .iter()
-            .map(|(jid, lookup)| {
-                let mut classifier = RosterClassifier::default();
-                for key in lookup.all_keys() {
-                    let devices = rows
-                        .get(key)
-                        .map(|record| Self::device_jids(jid, record).collect());
-                    if let Some(candidate) = classifier.push(lookup, jid, key, devices) {
-                        return candidate;
+        self.complete_registry_misses(devices, pending, certain, publication)
+            .await
+    }
+
+    #[inline(never)]
+    fn complete_registry_misses<'a>(
+        &'a self,
+        mut devices: Vec<Jid>,
+        pending: Vec<(Jid, UserLookupKeys)>,
+        certain: bool,
+        publication: Option<&'a DeviceRegistryMutationGuard<'_>>,
+    ) -> wacore::runtime::BoxFuture<'a, (Vec<Jid>, Vec<Jid>, bool)> {
+        Box::pin(async move {
+            let keys: Vec<&str> = pending
+                .iter()
+                .flat_map(|(_, lookup)| lookup.all_keys())
+                .collect();
+            let rows = self.fetch_registry_rows(&keys, publication).await;
+            let candidates: Vec<RosterCandidate> = pending
+                .iter()
+                .map(|(jid, lookup)| {
+                    let mut classifier = RosterClassifier::default();
+                    for key in lookup.all_keys() {
+                        let devices = rows
+                            .get(key)
+                            .map(|record| Self::reconstruct_device_jids(jid, record));
+                        if let Some(candidate) = classifier.push(lookup, jid, key, devices) {
+                            return candidate;
+                        }
                     }
+                    classifier.finish()
+                })
+                .collect();
+            let resolved = self.resolve_roster_candidates(candidates).await;
+            let certain = certain && resolved.iter().all(|(_, certain)| *certain);
+            let mut missing = Vec::new();
+            for ((jid, _), (roster, _)) in pending.into_iter().zip(resolved) {
+                match roster {
+                    Some(roster) => devices.extend(roster),
+                    None => missing.push(jid),
                 }
-                classifier.finish()
-            })
-            .collect();
-        let resolved = self.resolve_roster_candidates(candidates).await;
-        let certain = certain && resolved.iter().all(|(_, certain)| *certain);
-        let mut missing = Vec::new();
-        for ((jid, _), (roster, _)) in pending.into_iter().zip(resolved) {
-            match roster {
-                Some(roster) => devices.extend(roster),
-                None => missing.push(jid),
             }
-        }
-        (devices, missing, certain)
+            (devices, missing, certain)
+        })
     }
 
     /// Reconstruct `Vec<Jid>` from a `DeviceListRecord`, using the query JID's
     /// user part and addressing family while honoring each device's hosted bit.
     /// This keeps PN/LID selection independent from the registry's storage key.
+    #[inline(never)]
     fn reconstruct_device_jids(
         query_jid: &Jid,
         record: &wacore::store::traits::DeviceListRecord,

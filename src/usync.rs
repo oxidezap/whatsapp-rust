@@ -75,7 +75,8 @@ impl Drop for RetainedCleanupRestore {
 mod account_identity;
 mod staged_accounts;
 use staged_accounts::{
-    StagedAccount, StagedAccounts, staged_identity, staged_mapping, staged_rejected,
+    DeviceListEvidence, StagedAccount, StagedAccounts, staged_identity, staged_mapping,
+    staged_rejected,
 };
 #[cfg(test)]
 #[path = "usync/hosted_recovery_tests.rs"]
@@ -2087,25 +2088,25 @@ impl Client {
         // Probed by reference so the normalized subjects stay available
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
-        let (probe, external_scope) = if self.device_memos_enabled {
-            let plan = self.plan_device_registry_probe(&jids, routing).await;
-            let scope = plan
-                .needs_verdict
-                .then(|| self.cold_scope_for_miss(generation_at_entry))
-                .transpose()?;
-            let resolve = self.resolve_device_registry_probe(&jids, plan);
-            let probe = if let Some(scope) = &scope {
-                race_scope_shutdown(scope, resolve).await?
-            } else {
-                resolve.await
-            };
-            (probe, scope)
+        let external_scope = (!self.device_memos_enabled)
+            .then(|| self.cold_scope_for_miss(generation_at_entry))
+            .transpose()?;
+        let plan = self.plan_device_registry_probe(&jids, routing);
+        let plan = if let Some(scope) = &external_scope {
+            race_scope_shutdown(scope, plan).await?
         } else {
-            let scope = self.cold_scope_for_miss(generation_at_entry)?;
-            let probe =
-                race_scope_shutdown(&scope, self.probe_device_registry_cache(&jids, routing))
-                    .await?;
-            (probe, Some(scope))
+            plan.await
+        };
+        let external_scope = match external_scope {
+            Some(scope) => Some(scope),
+            None if plan.needs_verdict => Some(self.cold_scope_for_miss(generation_at_entry)?),
+            None => None,
+        };
+        let resolve = self.resolve_device_registry_probe(&jids, plan);
+        let probe = if let Some(scope) = &external_scope {
+            race_scope_shutdown(scope, resolve).await?
+        } else {
+            resolve.await
         };
         if let Some(scope) = &external_scope {
             scope.ensure_current(self)?;
@@ -5141,26 +5142,32 @@ impl Client {
         // every accepted row for it was classified stale (its proof
         // carries a signed bound); a fresh row under either alias
         // clears the account.
-        let mut stale_only: std::collections::HashSet<Jid> = Default::default();
-        let mut fresh_users: std::collections::HashSet<Jid> = Default::default();
-        for (position, list) in response.device_lists.iter().enumerate() {
+        for (list, proof) in response.device_lists.iter().zip(&proofs) {
             let user = list.user.with_device(0);
-            if staged_rejected(&accounts, &user) {
+            let row = &mut accounts.rows[accounts.index[&user]];
+            if row.rejected {
                 continue;
             }
-            if proofs[position]
+            let evidence = if proof
                 .as_ref()
                 .is_some_and(|proof| proof.signed_bound.is_some())
             {
-                stale_only.insert(user);
-            } else if accounts.row(&user).is_none_or(|row| !row.empty) {
-                fresh_users.insert(user);
-            }
+                DeviceListEvidence::Stale
+            } else if row.empty {
+                continue;
+            } else {
+                DeviceListEvidence::Fresh
+            };
+            row.device_list = row.device_list.max(evidence);
         }
-        for user in &fresh_users {
-            stale_only.remove(user);
-            if let Some(alias) = alias_for(user) {
-                stale_only.remove(alias);
+        for index in 0..accounts.rows.len() {
+            let row = &accounts.rows[index];
+            if row.device_list == DeviceListEvidence::Fresh
+                && let Some(alias) = alias_for(&row.user)
+                && let Some(&alias_index) = accounts.index.get(alias)
+                && accounts.rows[alias_index].device_list == DeviceListEvidence::Stale
+            {
+                accounts.rows[alias_index].device_list = DeviceListEvidence::None;
             }
         }
         let mut accepted = response.clone();
@@ -5173,11 +5180,7 @@ impl Client {
                 Jid::lid(mapping.lid.as_str()),
             ]
             .iter()
-            .all(|user| {
-                !staged_rejected(&accounts, user)
-                    && !stale_only.contains(user)
-                    && accounts.row(user).is_none_or(|row| !row.empty)
-            })
+            .all(|user| accounts.permits_mapping(user))
         });
         if !proposed_only.is_empty() && accepted.lid_mappings.len() != response.lid_mappings.len() {
             let accepted_pairs: std::collections::HashSet<_> = accepted
@@ -5223,11 +5226,9 @@ impl Client {
                 // against the aliases that will actually be learned, not those
                 // discarded during trust/empty-row filtering.
                 proposed.retain(|user, alias| {
-                    [user, alias].into_iter().all(|user| {
-                        !staged_rejected(&accounts, user)
-                            && !stale_only.contains(user)
-                            && accounts.row(user).is_none_or(|row| !row.empty)
-                    })
+                    [user, alias]
+                        .into_iter()
+                        .all(|user| accounts.permits_mapping(user))
                 });
                 for row in &mut accounts.rows {
                     row.requires_maintenance = false;
