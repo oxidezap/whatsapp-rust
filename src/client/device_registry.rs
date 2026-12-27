@@ -1013,15 +1013,8 @@ impl Client {
                 && matches!(recipient_roster, DmRecipientRoster::MappingAware)
             {
                 // A bare-JID fallback can drop companion devices.
-                let _ = self
-                    .get_user_devices(std::slice::from_ref(to))
-                    .await
-                    .inspect_err(|error| {
-                        warn!("device-list warmup for {} failed: {error:#}", to.observe());
-                    });
-                (recipient_cached, certain) = self
-                    .get_devices_from_registry_checked(recipient_bare)
-                    .await?;
+                (recipient_cached, certain) =
+                    self.warm_and_read_dm_roster(to, recipient_bare).await?;
             }
             if recipient_cached.is_none()
                 && recipient_bare.server.is_lid_family()
@@ -1067,11 +1060,7 @@ impl Client {
                 let (mut cached, mut own_certain) =
                     self.get_devices_from_registry_checked(own_jid).await?;
                 if cached.is_none() {
-                    let _ = self
-                        .get_user_devices(std::slice::from_ref(own_jid))
-                        .await
-                        .inspect_err(|error| warn!("own device-list warmup failed: {error:#}"));
-                    (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await?;
+                    (cached, own_certain) = self.warm_and_read_dm_roster(own_jid, own_jid).await?;
                 }
                 (cached, own_certain)
             };
@@ -1123,6 +1112,24 @@ impl Client {
 
             Ok((all_dm_jids, complete))
         })
+    }
+
+    #[inline(never)]
+    async fn warm_and_read_dm_roster(
+        &self,
+        requested: &Jid,
+        registry_jid: &Jid,
+    ) -> Result<(Option<Vec<Jid>>, bool), crate::usync::DeviceSyncError> {
+        let _ = self
+            .get_user_devices(std::slice::from_ref(requested))
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    "device-list warmup for {} failed: {error:#}",
+                    requested.observe()
+                );
+            });
+        self.get_devices_from_registry_checked(registry_jid).await
     }
 
     /// Every identifier a topology change relevant to this fan-out could be
