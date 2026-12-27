@@ -3677,7 +3677,7 @@ impl Client {
             )
             .await;
         if let Some(record) = record {
-            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
+            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
         }
         for user in &update.stale_users {
             self.invalidate_device_cache(user).await;
