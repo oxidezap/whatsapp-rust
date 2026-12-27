@@ -2,6 +2,7 @@ use super::{CachedMapping, LidPnCache, pack_contact_hash};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use wacore::store::signal_cache::{IdentityContinuity, IdentityContinuityChange};
 
 // Keep a bound per cache key as well as the configured bound on cache keys.
 const MAX_BINDINGS_PER_HASH: usize = 4;
@@ -10,6 +11,7 @@ const MAX_BINDINGS_PER_HASH: usize = 4;
 pub(crate) struct ContactHashBinding {
     pub(crate) lid: Arc<str>,
     pub(crate) phone: Option<Arc<str>>,
+    observed_at: u64,
 }
 
 impl ContactHashBinding {
@@ -120,6 +122,7 @@ impl ContactHashEntry {
             Ok(Some(binding)) => PictureHashMatch::Candidate(PictureHashCandidate {
                 lid: Arc::clone(&binding.lid),
                 phone: binding.phone.clone(),
+                observed_at: binding.observed_at,
                 has_lid: self
                     .first
                     .iter()
@@ -163,6 +166,7 @@ pub(crate) struct PictureHashCandidate {
     pub(crate) lid: Arc<str>,
     pub(crate) phone: Option<Arc<str>>,
     pub(crate) has_lid: bool,
+    observed_at: u64,
 }
 
 #[derive(Default)]
@@ -181,6 +185,52 @@ impl Drop for DurableMappingWrite<'_> {
 }
 
 impl LidPnCache {
+    fn contact_hash_continuity(&self) -> &IdentityContinuity {
+        self.hash_continuity
+            .as_ref()
+            .unwrap_or(&self.identity_continuity)
+    }
+
+    pub(super) fn contact_mapping_changes<'a>(
+        &self,
+        users: impl IntoIterator<Item = &'a str> + Clone,
+    ) -> (
+        IdentityContinuityChange<'_>,
+        Option<IdentityContinuityChange<'_>>,
+    ) {
+        (
+            self.identity_continuity.changing(users.clone()),
+            self.hash_continuity
+                .as_ref()
+                .map(|history| history.changing(users)),
+        )
+    }
+
+    /// A phone hint can outlive both direction rows. Retain its observation
+    /// when the alias history still proves it has not been superseded.
+    pub(crate) async fn revalidate_picture_phone_hint(
+        &self,
+        hint: &PictureHashCandidate,
+        phone: &str,
+    ) -> Option<bool> {
+        let lid = hint.lid.as_ref();
+        let unchanged = self
+            .contact_hash_continuity()
+            .unchanged_for(Some(hint.observed_at), [lid, phone]);
+        if unchanged && !self.has_custom_store() {
+            return Some(true);
+        }
+        let forward = self.get_current_lid(phone).await;
+        let reverse = self.get_phone_number_compact(lid).await;
+        match (forward.as_deref(), reverse.as_deref()) {
+            (Some(other), _) if other != lid => Some(false),
+            (_, Some(other)) if other != phone => Some(false),
+            (Some(_), Some(_)) => Some(true),
+            _ if unchanged => Some(true),
+            _ => None,
+        }
+    }
+
     pub(super) fn mutation_guard<'a>(
         &'a self,
         guard: async_lock::MutexGuard<'a, ()>,
@@ -227,9 +277,15 @@ impl LidPnCache {
 
     pub(super) async fn contact_hash_stats(&self) -> wacore::stats::CollectionStats {
         let include_identifiers = !self.is_unbounded_local();
-        self.contact_hash_to_lid
+        let mut stats = self
+            .contact_hash_to_lid
             .memory_stats(|_, entry| entry.heap_bytes(include_identifiers))
-            .await
+            .await;
+        stats.bytes += self
+            .hash_continuity
+            .as_ref()
+            .map_or(0, IdentityContinuity::estimated_heap_bytes) as u64;
+        stats
     }
 
     pub(super) async fn remember_phone_hash(&self, entry: &CachedMapping) {
@@ -250,6 +306,7 @@ impl LidPnCache {
         let binding = ContactHashBinding {
             lid: Arc::clone(lid),
             phone: phone.cloned(),
+            observed_at: self.contact_hash_continuity().write_generation(),
         };
         let entry = match self.contact_hash_to_lid.get(&key).await {
             Some(mut entry) => {
@@ -319,6 +376,48 @@ impl LidPnCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn phone_hash_keeps_an_offline_observation_until_the_alias_changes() {
+        use crate::cache_config::CacheEntryConfig;
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+        let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, 1), None);
+        let lid = "111111111111111";
+        let phone = "12025550111";
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                1,
+                LearningSource::Other,
+            ))
+            .await;
+        let hash = wacore::crypto::contact_notification_hash(phone);
+        let PictureHashMatch::Candidate(hint) = cache.picture_hash_match(hash).await else {
+            panic!("the phone hash survives its sibling in the one-entry index");
+        };
+        cache.lid_to_entry.clear().await;
+        cache.pn_to_entry.clear().await;
+        assert!(cache.reciprocal_lid(phone).await.is_none());
+        assert_eq!(
+            cache.revalidate_picture_phone_hint(&hint, phone).await,
+            Some(true)
+        );
+
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                "12025550112",
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        assert_eq!(
+            cache.revalidate_picture_phone_hint(&hint, phone).await,
+            Some(false)
+        );
+    }
 
     #[tokio::test]
     async fn picture_hash_tracks_aliases_and_recovers_after_retirement() {

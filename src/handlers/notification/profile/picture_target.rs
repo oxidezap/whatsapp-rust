@@ -92,9 +92,12 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             && let Some(hint) = &candidate
             && !hint.has_lid
             && let Some(phone) = &hint.phone
-            && cache.reciprocal_lid(phone).await.as_deref() != Some(hint.lid.as_ref())
         {
-            candidate = None;
+            match cache.revalidate_picture_phone_hint(hint, phone).await {
+                Some(true) => {}
+                Some(false) => candidate = None,
+                None => continue,
+            }
         }
         if cache.mutation_generation() == generation
             && cache.durable_mapping_generation() == durable_generation

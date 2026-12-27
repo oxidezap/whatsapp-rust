@@ -293,6 +293,7 @@ pub struct LidPnCache {
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
+    hash_continuity: Option<wacore::store::signal_cache::IdentityContinuity>,
     durable_mapping_fence: DurableMappingFence,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
@@ -413,6 +414,8 @@ impl LidPnCache {
             } else {
                 wacore::store::signal_cache::IdentityContinuity::unavailable()
             };
+        let hash_continuity = (identity_continuity.write_generation() == u64::MAX)
+            .then(wacore::store::signal_cache::IdentityContinuity::default);
         match store {
             Some(s) => Self {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
@@ -427,6 +430,7 @@ impl LidPnCache {
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
+                hash_continuity,
                 durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
@@ -442,6 +446,7 @@ impl LidPnCache {
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
+                hash_continuity,
                 durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
@@ -985,20 +990,16 @@ impl LidPnCache {
                 self.invalidate_persisted(phone, owner.as_deref()).await;
             }
         }
-        let _identity_change = mapping_changed.then(|| {
-            self.identity_continuity.changing(
-                [
-                    Some(&*entry.lid),
-                    Some(&*entry.phone_number),
-                    previous_pn.as_ref().map(|previous| &*previous.lid),
-                    previous_lid
-                        .as_ref()
-                        .map(|previous| &*previous.phone_number),
-                ]
-                .into_iter()
-                .flatten(),
-            )
-        });
+        let aliases = [
+            Some(&*entry.lid),
+            Some(&*entry.phone_number),
+            previous_pn.as_ref().map(|previous| &*previous.lid),
+            previous_lid
+                .as_ref()
+                .map(|previous| &*previous.phone_number),
+        ];
+        let _identity_changes =
+            mapping_changed.then(|| self.contact_mapping_changes(aliases.into_iter().flatten()));
 
         let track_startup = record_topology && !self.startup_finished();
         // One shared copy of the entry; the keys clone the entry's own
@@ -1311,7 +1312,7 @@ impl LidPnCache {
     pub async fn clear(&self) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _identity_change = self.identity_continuity.changing([]);
+        let _identity_changes = self.contact_mapping_changes(std::iter::empty());
         self.lid_to_entry.clear().await;
         self.pn_to_entry.clear().await;
         if let Some(cache) = &self.persisted {
