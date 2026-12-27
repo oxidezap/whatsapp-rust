@@ -6,7 +6,8 @@ use wacore::types::byte_roles::IdentityKeyBytes;
 use crate::client::{Client, SignalMaintenance, UserLookupKeys};
 use crate::request::IqError;
 use log::{debug, warn};
-use wacore::iq::usync::{DeviceListResponse, DeviceListSpec};
+use wacore::iq::spec::{IqSpec, IqStreamSpec};
+use wacore::iq::usync::{CompleteDeviceListSpec, DeviceListResponse, DeviceListSpec};
 use wacore_binary::{Jid, JidExt as _};
 
 /// Spawn one follow-up offline flush. A free function so the flush
@@ -76,6 +77,62 @@ impl Drop for RetainedCleanupRestore {
 enum RefreshCleanup {
     Complete,
     Blocked(DeviceSyncError),
+}
+
+// Both roster policies share one streaming executor and keep their own
+// response validation. The policy changes neither the wire IQ nor its scope.
+enum DeviceListQuery {
+    Partial(DeviceListSpec),
+    Complete(CompleteDeviceListSpec),
+}
+
+impl DeviceListQuery {
+    fn spec(
+        &self,
+    ) -> &dyn IqStreamSpec<Response = DeviceListResponse, Error = <DeviceListSpec as IqSpec>::Error>
+    {
+        match self {
+            Self::Partial(spec) => spec,
+            Self::Complete(spec) => spec,
+        }
+    }
+}
+
+impl IqSpec for DeviceListQuery {
+    type Response = DeviceListResponse;
+    type Error = <DeviceListSpec as IqSpec>::Error;
+
+    fn build_iq(&self) -> wacore::request::InfoQuery<'static> {
+        self.spec().build_iq()
+    }
+
+    fn additional_iq_attributes(&self) -> &'static [(&'static str, &'static str)] {
+        self.spec().additional_iq_attributes()
+    }
+
+    fn encode_iq_direct(
+        &self,
+        request_id: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, wacore_binary::error::BinaryError> {
+        self.spec().encode_iq_direct(request_id, out)
+    }
+
+    fn parse_response(
+        &self,
+        response: &wacore_binary::NodeRef<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        self.spec().parse_response(response)
+    }
+}
+
+impl IqStreamSpec for DeviceListQuery {
+    fn consume_response(
+        &self,
+        stream: &mut wacore_binary::NodeStream<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        self.spec().consume_response(stream)
+    }
 }
 
 mod account_identity;
@@ -3723,13 +3780,13 @@ impl Client {
         scope: Option<&DeviceRefreshScope>,
     ) -> Result<DeviceListResponse, IqError> {
         let connection = scope.map(|scope| scope.connection_for(self));
-        if require_complete {
-            self.execute_streaming_scoped(spec.require_complete_response(), connection.as_ref())
-                .await
+        let spec = if require_complete {
+            DeviceListQuery::Complete(spec.require_complete_response())
         } else {
-            self.execute_streaming_scoped(spec, connection.as_ref())
-                .await
-        }
+            DeviceListQuery::Partial(spec)
+        };
+        self.execute_streaming_scoped(spec, connection.as_ref())
+            .await
     }
 
     /// Fetch and verify a device list without starting ADV recovery recursively.
