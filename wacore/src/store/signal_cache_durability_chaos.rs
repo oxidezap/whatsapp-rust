@@ -866,10 +866,17 @@ impl SignalStore for GatedSessionRead<'_> {
         Ok(sampled)
     }
 
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> crate::store::error::Result<()> {
+    async fn put_identity(
+        &self,
+        address: &str,
+        key: crate::types::byte_roles::IdentityKeyBytes,
+    ) -> crate::store::error::Result<()> {
         self.inner.put_identity(address, key).await
     }
-    async fn load_identity(&self, address: &str) -> crate::store::error::Result<Option<[u8; 32]>> {
+    async fn load_identity(
+        &self,
+        address: &str,
+    ) -> crate::store::error::Result<Option<crate::types::byte_roles::IdentityKeyBytes>> {
         self.inner.load_identity(address).await
     }
     async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {

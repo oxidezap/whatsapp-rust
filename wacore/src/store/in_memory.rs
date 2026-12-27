@@ -3,7 +3,7 @@
 //! Intended for testing and as a reference implementation for FFI bridges.
 //! All data lives in RAM behind a single [`async_lock::Mutex`] and is lost
 //! when the struct is dropped.
-use crate::types::byte_roles::{AppStateKeyId, GroupRetirementToken};
+use crate::types::byte_roles::{AppStateKeyId, GroupRetirementToken, IdentityKeyBytes};
 
 use hashbrown::hash_map::{Entry, EntryRef};
 use hashbrown::{Equivalent, HashMap as HbHashMap, HashSet as HbHashSet};
@@ -533,7 +533,7 @@ struct GroupMetadataEntry {
 #[derive(Default)]
 struct InMemoryState {
     // --- Signal ---
-    identities: HashMap<String, [u8; 32]>,
+    identities: HashMap<String, IdentityKeyBytes>,
     sessions: HashMap<String, Bytes>,
     prekeys: PreKeyTable,
     // A device holds one or two signed prekeys (the current one and the one
@@ -1163,7 +1163,7 @@ impl Default for InMemoryBackend {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+    async fn put_identity(&self, address: &str, key: IdentityKeyBytes) -> Result<()> {
         #[cfg(test)]
         self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
@@ -1175,7 +1175,10 @@ impl SignalStore for InMemoryBackend {
     }
 
     /// One lock acquisition for the whole batch instead of one per anchor.
-    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+    async fn put_identities_batch(
+        &self,
+        identities: &[(Arc<str>, IdentityKeyBytes)],
+    ) -> Result<()> {
         #[cfg(test)]
         self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock().await;
@@ -1185,14 +1188,14 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
+    async fn load_identity(&self, address: &str) -> Result<Option<IdentityKeyBytes>> {
         Ok(self.state.lock().await.identities.get(address).copied())
     }
 
     async fn load_identities_batch(
         &self,
         addresses: &[Arc<str>],
-    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+    ) -> Result<Option<Vec<(Arc<str>, IdentityKeyBytes)>>> {
         let state = self.state.lock().await;
         Ok(Some(
             addresses
@@ -3105,7 +3108,8 @@ impl DeviceStore for InMemoryBackend {
             }};
         }
 
-        account!(state.identities, |k: &String, _: &[u8; 32]| k.capacity());
+        account!(state.identities, |k: &String, _: &IdentityKeyBytes| k
+            .capacity());
         account!(state.sessions, |k: &String, v: &Bytes| k.capacity()
             + v.len());
         // The batch encoder hands every record a slice of one shared buffer, so

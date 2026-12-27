@@ -4313,17 +4313,19 @@ mod tests {
             code,
         )
         .unwrap();
-        let primary_identity: &[u8; 32] = registration
-            .get_optional_child("primary_identity_pub")
-            .unwrap()
-            .content_bytes()
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let primary_identity = crate::IdentityKeyBytes::from_bytes(
+            *registration
+                .get_optional_child("primary_identity_pub")
+                .unwrap()
+                .content_bytes()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
         let (bundle, secret) = PairCodeUtils::prepare_key_bundle(
             &ephemeral,
             &primary_ephemeral,
-            primary_identity,
+            &primary_identity,
             &identity,
         )
         .unwrap();
@@ -4369,7 +4371,7 @@ mod tests {
             &wacore::pair::DeviceState {
                 identity_key: identity,
                 noise_key: noise,
-                adv_secret_key: crate::AdvSecretKey::from_bytes(secret),
+                adv_secret_key: secret,
             },
             signed,
         )

@@ -2555,7 +2555,7 @@ pub(crate) enum LoadedGroupMetadata {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BlobId {
-    digest: [u8; 32],
+    digest: crate::GroupMetadataBlobDigest,
     mode: AddressingMode,
 }
 
@@ -2566,7 +2566,7 @@ impl BlobId {
     fn new(bytes: &[u8], mode: AddressingMode) -> Self {
         use sha2::Digest as _;
         Self {
-            digest: sha2::Sha256::digest(bytes).into(),
+            digest: crate::GroupMetadataBlobDigest::from_bytes(sha2::Sha256::digest(bytes).into()),
             mode,
         }
     }

@@ -54,7 +54,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) noop_group_delete: Arc<AtomicBool>,
     pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
-    pub(crate) identity_gate_key: Option<[u8; 32]>,
+    pub(crate) identity_gate_key: Option<crate::IdentityKeyBytes>,
     pub(crate) gate_once: bool,
     /// Matching calls to let through before the gate parks one, for a
     /// method an earlier step of the same flow also calls.

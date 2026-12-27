@@ -63,7 +63,7 @@ macro_rules! forward_domains {
             fn put_identity<'s, 'a, 'async_trait>(
                 &'s self,
                 address: &'a str,
-                key: [u8; 32],
+                key: crate::IdentityKeyBytes,
             ) -> BoxFuture<'async_trait, Result<()>>
             where
                 's: 'async_trait,
@@ -107,8 +107,8 @@ macro_rules! forward_domains {
                 })
             }
             forward_methods! {
-                fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, [u8; 32])]) -> Result<()>;
-                fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<[u8; 32]>>;
+                fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, crate::IdentityKeyBytes)]) -> Result<()>;
+                fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<crate::IdentityKeyBytes>>;
                 fn delete_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_identities_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
                 fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;

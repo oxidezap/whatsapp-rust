@@ -66,10 +66,10 @@ pub(crate) mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl SignalStore for MockBackend {
-        async fn put_identity(&self, _: &str, _: [u8; 32]) -> StoreResult<()> {
+        async fn put_identity(&self, _: &str, _: crate::IdentityKeyBytes) -> StoreResult<()> {
             Ok(())
         }
-        async fn load_identity(&self, _: &str) -> StoreResult<Option<[u8; 32]>> {
+        async fn load_identity(&self, _: &str) -> StoreResult<Option<crate::IdentityKeyBytes>> {
             Ok(None)
         }
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {

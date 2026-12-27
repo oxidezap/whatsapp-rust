@@ -22,9 +22,9 @@ macro_rules! forward_methods {
 
 impl SignalStore for PendingBackend {
     forward_methods! {
-        fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: [u8; 32]) -> Result<()>;
-        fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, [u8; 32])]) -> Result<()>;
-        fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<[u8; 32]>>;
+        fn put_identity<'s, 'a>(this: &'s Self, address: &'a str, key: whatsapp_rust::IdentityKeyBytes) -> Result<()>;
+        fn put_identities_batch<'s, 'a>(this: &'s Self, identities: &'a [(Arc<str>, whatsapp_rust::IdentityKeyBytes)]) -> Result<()>;
+        fn load_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<whatsapp_rust::IdentityKeyBytes>>;
         fn delete_identity<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
         fn delete_identities_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
         fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;

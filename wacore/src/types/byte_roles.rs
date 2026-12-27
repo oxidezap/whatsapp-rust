@@ -726,6 +726,22 @@ fixed_role!(
     debug
 );
 
+fixed_role!(
+    /// SHA-256 of a serialized group-metadata blob, binding a legacy
+    /// record to its stored bytes.
+    GroupMetadataBlobDigest,
+    32,
+    debug
+);
+
+fixed_role!(
+    /// Random generation marker of a pending-message journal; a new
+    /// generation cannot reuse a predecessor revision.
+    PendingJournalGeneration,
+    16,
+    debug
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

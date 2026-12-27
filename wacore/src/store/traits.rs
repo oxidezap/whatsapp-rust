@@ -7,7 +7,8 @@
 //! - [`ProtocolStore`]: WhatsApp Web protocol alignment (SKDM, LID mapping, device registry)
 //! - [`DeviceStore`]: Device persistence operations
 use crate::types::byte_roles::{
-    AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, GroupRetirementToken, TcToken,
+    AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, GroupRetirementToken, IdentityKeyBytes,
+    TcToken,
 };
 
 use crate::appstate::hash::HashState;
@@ -831,13 +832,16 @@ pub trait SignalStore: Send + Sync {
     // --- Identity Operations ---
 
     /// Store an identity key for a remote address.
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()>;
+    async fn put_identity(&self, address: &str, key: IdentityKeyBytes) -> Result<()>;
 
     /// Store multiple identity keys in a single batch operation.
     /// Default implementation falls back to individual `put_identity` calls.
     /// Addresses are `Arc<str>` so callers (the flush path) pass shared keys
     /// without allocating a `String` per entry.
-    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+    async fn put_identities_batch(
+        &self,
+        identities: &[(Arc<str>, IdentityKeyBytes)],
+    ) -> Result<()> {
         for (address, key) in identities {
             self.put_identity(address, *key).await?;
         }
@@ -845,14 +849,14 @@ pub trait SignalStore: Send + Sync {
     }
 
     /// Load an identity key for a remote address (always 32 bytes).
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>>;
+    async fn load_identity(&self, address: &str) -> Result<Option<IdentityKeyBytes>>;
 
     /// Load only the stored identities for the requested addresses.
     /// Returns `None` when the backend does not provide a batch read.
     async fn load_identities_batch(
         &self,
         _addresses: &[Arc<str>],
-    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+    ) -> Result<Option<Vec<(Arc<str>, IdentityKeyBytes)>>> {
         Ok(None)
     }
 

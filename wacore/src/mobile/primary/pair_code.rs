@@ -138,7 +138,7 @@ impl CompanionPairingCode {
             code,
         )
         .map_err(|_| PrimaryLinkError::Authentication)?;
-        let companion = PublicKey::from_djb_public_key_bytes(&companion)?;
+        let companion = PublicKey::from_djb_public_key_bytes(companion.as_bytes())?;
         let shared_ephemeral = Zeroizing::new(
             primary_ephemeral
                 .private_key

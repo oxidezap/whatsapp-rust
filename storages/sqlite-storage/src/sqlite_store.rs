@@ -3731,12 +3731,19 @@ fn upsert_prekey_batch<'a>(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for SqliteStore {
-    async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
-        self.put_identity_for_device(address, key, self.device_id)
+    async fn put_identity(
+        &self,
+        address: &str,
+        key: wacore::types::byte_roles::IdentityKeyBytes,
+    ) -> Result<()> {
+        self.put_identity_for_device(address, key.into_bytes(), self.device_id)
             .await
     }
 
-    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+    async fn put_identities_batch(
+        &self,
+        identities: &[(Arc<str>, wacore::types::byte_roles::IdentityKeyBytes)],
+    ) -> Result<()> {
         if identities.is_empty() {
             return Ok(());
         }
@@ -3752,7 +3759,7 @@ impl SignalStore for SqliteStore {
                     for (address, key) in batch.iter() {
                         crate::upsert_queries::UpsertIdentity {
                             address: address.as_ref(),
-                            key: &key[..],
+                            key: key.as_bytes(),
                             device_id,
                         }
                         .execute(conn)?;
@@ -3764,26 +3771,33 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
+    async fn load_identity(
+        &self,
+        address: &str,
+    ) -> Result<Option<wacore::types::byte_roles::IdentityKeyBytes>> {
         let blob = self
             .load_identity_for_device(address, self.device_id)
             .await?;
         match blob {
             None => Ok(None),
-            Some(v) => Ok(Some(v.try_into().map_err(|v: Vec<u8>| {
-                StoreError::Validation(format!(
-                    "identity key for '{}' has invalid length {} (expected 32)",
-                    address,
-                    v.len()
+            Some(v) => {
+                let len = v.len();
+                let bytes: [u8; 32] = v.try_into().map_err(|_| {
+                    StoreError::Validation(format!(
+                        "identity key for '{address}' has invalid length {len} (expected 32)"
+                    ))
+                })?;
+                Ok(Some(
+                    wacore::types::byte_roles::IdentityKeyBytes::from_bytes(bytes),
                 ))
-            })?)),
+            }
         }
     }
 
     async fn load_identities_batch(
         &self,
         addresses: &[Arc<str>],
-    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+    ) -> Result<Option<Vec<(Arc<str>, wacore::types::byte_roles::IdentityKeyBytes)>>> {
         if addresses.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -3803,14 +3817,16 @@ impl SignalStore for SqliteStore {
                 for row in rows {
                     let (address, key) =
                         row.map_err(|error| StoreError::Database(Box::new(error)))?;
-                    let key = key.try_into().map_err(|key: Vec<u8>| {
+                    let len = key.len();
+                    let bytes: [u8; 32] = key.try_into().map_err(|_| {
                         StoreError::Validation(format!(
-                            "identity key for '{}' has invalid length {} (expected 32)",
-                            address,
-                            key.len()
+                            "identity key for '{address}' has invalid length {len} (expected 32)"
                         ))
                     })?;
-                    out.push((address, key));
+                    out.push((
+                        address,
+                        wacore::types::byte_roles::IdentityKeyBytes::from_bytes(bytes),
+                    ));
                 }
             }
             Ok(Some(out))

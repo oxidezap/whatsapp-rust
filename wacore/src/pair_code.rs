@@ -465,7 +465,7 @@ impl PairCodeUtils {
     pub fn decrypt_primary_ephemeral_pub(
         wrapped: &[u8],
         pair_code: &str,
-    ) -> Result<[u8; 32], PairCodeError> {
+    ) -> Result<crate::types::byte_roles::MobileStaticKey, PairCodeError> {
         if wrapped.len() != 80 {
             return Err(PairCodeError::InvalidWrappedData {
                 expected: 80,
@@ -491,7 +491,9 @@ impl PairCodeUtils {
         let mut cipher = Aes256Ctr::new((&derived_key).into(), &iv.into());
         cipher.apply_keystream(&mut plaintext);
 
-        Ok(plaintext)
+        Ok(crate::types::byte_roles::MobileStaticKey::from_bytes(
+            plaintext,
+        ))
     }
 
     /// Builds the stage 1 (companion_hello) IQ node.
@@ -608,14 +610,15 @@ impl PairCodeUtils {
     /// The ADV secret should be stored to enable HMAC verification of pair-success.
     pub fn prepare_key_bundle(
         ephemeral_keypair: &KeyPair,
-        primary_ephemeral_pub: &[u8; 32],
-        primary_identity_pub: &[u8; 32],
+        primary_ephemeral_pub: &crate::types::byte_roles::MobileStaticKey,
+        primary_identity_pub: &crate::types::byte_roles::IdentityKeyBytes,
         identity_key: &KeyPair,
-    ) -> Result<(Vec<u8>, [u8; 32]), PairCodeError> {
-        let primary_eph_pub = PublicKey::from_djb_public_key_bytes(primary_ephemeral_pub)
-            .map_err(PairCodeError::InvalidPrimaryEphemeralKey)?;
+    ) -> Result<(Vec<u8>, crate::types::byte_roles::AdvSecretKey), PairCodeError> {
+        let primary_eph_pub =
+            PublicKey::from_djb_public_key_bytes(primary_ephemeral_pub.as_bytes())
+                .map_err(PairCodeError::InvalidPrimaryEphemeralKey)?;
 
-        let primary_id_pub = PublicKey::from_djb_public_key_bytes(primary_identity_pub)
+        let primary_id_pub = PublicKey::from_djb_public_key_bytes(primary_identity_pub.as_bytes())
             .map_err(PairCodeError::InvalidPrimaryIdentityKey)?;
 
         let ephemeral_shared = ephemeral_keypair
@@ -646,7 +649,7 @@ impl PairCodeUtils {
         // Prepare bundle: companion_identity_pub (32) + primary_identity_pub (32) + random_bytes (32) = 96 bytes
         let mut bundle = Vec::with_capacity(96);
         bundle.extend_from_slice(identity_key.public_key.public_key_bytes());
-        bundle.extend_from_slice(primary_identity_pub);
+        bundle.extend_from_slice(primary_identity_pub.as_bytes());
         bundle.extend_from_slice(&random_bytes);
 
         // Generate salt for HKDF
@@ -675,7 +678,10 @@ impl PairCodeUtils {
         aes_256_gcm_encrypt(&enc_key, &iv, b"", &bundle, &mut wrapped_bundle)
             .map_err(PairCodeError::BundleAead)?;
 
-        Ok((wrapped_bundle, new_adv_secret))
+        Ok((
+            wrapped_bundle,
+            crate::types::byte_roles::AdvSecretKey::from_bytes(new_adv_secret),
+        ))
     }
 
     /// Returns the pair code validity duration.
