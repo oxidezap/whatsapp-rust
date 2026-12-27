@@ -370,7 +370,7 @@ async fn repair_can_upgrade_native_phone_sessions_with_a_matching_primary_anchor
         .signal_cache
         .identity_continuity
         .changing_primary([lid.user.as_str()]);
-    assert!(!upgrade.can_encrypt(&client));
+    assert!(!upgrade.identity_is_current(&client));
 }
 
 #[tokio::test]

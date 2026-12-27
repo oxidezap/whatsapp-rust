@@ -2693,7 +2693,9 @@ impl Client {
                 .into_iter()
                 .filter(|device| {
                     device.device_id() == 0
-                        || wacore::adv::is_key_index_valid(device.key_index(), decoded)
+                        || device
+                            .key_index()
+                            .is_some_and(|index| decoded.valid_indexes.contains(&index))
                 })
                 .map(|device| phone.with_device(device.device_id()))
                 .collect(),

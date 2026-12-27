@@ -4524,7 +4524,7 @@ impl Client {
                 .await;
             (account, session, false)
         };
-        if dm_repair_upgrade.is_some_and(|proof| !proof.can_encrypt(self)) {
+        if dm_repair_upgrade.is_some_and(|proof| !proof.identity_is_current(self)) {
             return Ok(None);
         }
         let mut store_adapter = self.signal_adapter();

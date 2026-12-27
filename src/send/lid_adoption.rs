@@ -377,11 +377,11 @@ impl Client {
         Ok(retained)
     }
 
-    pub(super) async fn scoped_dm_primary_key(
+    pub(super) async fn scoped_dm_primary_identity(
         &self,
         peer: &Jid,
         scope: &ColdLidScopeRef<'_>,
-    ) -> Result<Option<[u8; 32]>, SendError> {
+    ) -> Result<Option<std::sync::Arc<[u8]>>, SendError> {
         use futures::FutureExt as _;
 
         let anchor = wacore::types::jid::adv_account_jid(peer).to_protocol_address();
@@ -396,9 +396,17 @@ impl Client {
             key = read.as_mut() => key,
         };
         self.ensure_cold_lid_scope_ref_current(scope)?;
-        Ok(key
-            .ok()
-            .flatten()
+        Ok(key.ok().flatten())
+    }
+
+    pub(super) async fn scoped_dm_primary_key(
+        &self,
+        peer: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<[u8; 32]>, SendError> {
+        Ok(self
+            .scoped_dm_primary_identity(peer, scope)
+            .await?
             .and_then(|key| key.as_ref().try_into().ok()))
     }
 
@@ -438,7 +446,6 @@ impl Client {
             phone: chat.to_non_ad(),
             lid,
             epoch,
-            key: *original_key,
         }))
     }
 

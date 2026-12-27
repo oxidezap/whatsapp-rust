@@ -1642,7 +1642,6 @@ pub(crate) struct DmRepairUpgrade {
     phone: Jid,
     lid: Jid,
     epoch: u64,
-    key: [u8; 32],
 }
 
 impl DmRepairUpgrade {
@@ -1661,16 +1660,6 @@ impl DmRepairUpgrade {
                 Some(self.epoch),
                 [self.phone.user.as_str(), self.lid.user.as_str()],
             )
-    }
-
-    pub(crate) fn can_encrypt(&self, client: &Client) -> bool {
-        let anchor = wacore::types::jid::adv_account_jid(&self.lid).to_protocol_address();
-        client
-            .signal_cache
-            .try_get_identity(&anchor)
-            .flatten()
-            .is_some_and(|key| key.as_ref() == self.key.as_slice())
-            && self.identity_is_current(client)
     }
 
     fn authorizes(&self, signal: &Jid) -> bool {
@@ -4846,7 +4835,7 @@ impl Client {
         if let Some(proof) =
             upgrade.filter(|proof| proof.authorizes(target) || same_dm_peer(target, &proof.phone))
         {
-            return proof.can_encrypt(self);
+            return proof.identity_is_current(self);
         }
         identity.unchanged_for(self, &target.user).await
     }
@@ -7029,23 +7018,26 @@ impl Client {
                     None
                 };
 
-            let native_anchor = (to.server.is_pn_family()
+            let primary = if to.server.is_pn_family()
                 && addressing
                     .encryption()
                     .first()
                     .is_some_and(|signal| same_dm_peer(signal, to))
-                && !dm_devices.recipient_devices().is_empty())
-            .then(|| wacore::types::jid::adv_account_jid(to).to_protocol_address());
-            if let Some(anchor) = &native_anchor
-                && self.signal_cache.try_get_identity(anchor).is_none()
+                && !dm_devices.recipient_devices().is_empty()
+                && let Some(epoch) = self.signal_cache.identity_continuity.primary_snapshot()
             {
-                self.scoped_dm_primary_key(to, &scope).await?;
-            }
+                // Retain the exact key while acquiring the session guards.
+                self.scoped_dm_primary_identity(to, &scope)
+                    .await?
+                    .map(|key| DmSentPrimary { key, epoch })
+            } else {
+                None
+            };
             let (mut session_guards, anchor_guard) = self.dm_session_guards(addressing).await;
-            let primary = native_anchor.and_then(|anchor| {
-                let epoch = self.signal_cache.identity_continuity.primary_snapshot()?;
-                let key = self.signal_cache.try_get_identity(&anchor)??;
-                Some(DmSentPrimary { key, epoch })
+            let primary = primary.filter(|proof| {
+                self.signal_cache
+                    .identity_continuity
+                    .unchanged_primary_for(Some(proof.epoch), [to.user.as_str()])
             });
             if pq_fanout.allows_pq() {
                 // PQ sessions are locked after every classic one; no path
