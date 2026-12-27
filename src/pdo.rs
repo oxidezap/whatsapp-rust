@@ -2670,10 +2670,10 @@ impl Client {
             remote_jid.clone()
         };
 
+        // A u64 past i64::MAX must not wrap into a valid pre-epoch timestamp.
         let timestamp = message_timestamp
-            .map(|ts| {
-                wacore::time::from_secs(ts as i64).unwrap_or_else(|| self.runtime.wall_time_utc())
-            })
+            .and_then(|ts| i64::try_from(ts).ok())
+            .and_then(wacore::time::from_secs)
             .unwrap_or_else(|| self.runtime.wall_time_utc());
 
         Ok(MessageInfo {
