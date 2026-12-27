@@ -4626,7 +4626,8 @@ impl Client {
         use std::collections::HashMap;
         let mut accounts = StagedAccounts::default();
         for list in &response.device_lists {
-            accounts.track(&list.user.with_device(0));
+            let index = accounts.track(&list.user.with_device(0));
+            accounts.rows[index].offered_signed_list |= list.key_index_bytes.is_some();
         }
         let mut proposed = HashMap::new();
         let mut edges = Vec::new();
@@ -4685,10 +4686,10 @@ impl Client {
                     let proposed_pair =
                         reverse.is_none() && staged_mapping(&proposed, &user) == Some(&alias);
                     // Eviction exempts only unsigned rows.
-                    let signed = response.device_lists.iter().any(|list| {
-                        list.key_index_bytes.is_some()
-                            && (list.user.with_device(0) == user
-                                || list.user.with_device(0) == alias)
+                    let signed = [&user, &alias].into_iter().any(|address| {
+                        accounts
+                            .row(address)
+                            .is_some_and(|row| row.offered_signed_list)
                     });
                     let evicted_reverse = !signed
                         && reverse.is_none()
@@ -4722,7 +4723,6 @@ impl Client {
                 // A hosted signature may repair/rotate this already known pair.
                 continue;
             }
-            let mut anchor = None;
             // Each account contributes its canonical key only (LID slot
             // wins; a stale PN key is fallback, never an independent
             // constraint), including a contradictory old alias.
@@ -4733,21 +4733,21 @@ impl Client {
                     partner.and_then(|partner| staged_identity(&accounts, partner)),
                 )
             };
-            let old_keys: Vec<_> = contradictory
-                .iter()
-                .filter(|(user, _, _)| user == &pn || user == &lid)
-                .map(|(_, alias, partner)| canonical(alias, partner.as_ref()))
-                .collect();
             let endpoint_keys = [
                 canonical(&pn, staged_mapping(&current, &pn)),
                 canonical(&lid, staged_mapping(&current, &lid)),
             ];
-            for key in endpoint_keys.into_iter().chain(old_keys).flatten() {
-                if anchor.is_some_and(|anchor| anchor != key) {
-                    accounts.reject(&pn);
-                    accounts.reject(&lid);
-                }
-                anchor = Some(key);
+            let old_keys = contradictory
+                .iter()
+                .filter(|(user, _, _)| user == &pn || user == &lid)
+                .map(|(_, alias, partner)| canonical(alias, partner.as_ref()));
+            let mut keys = endpoint_keys.into_iter().chain(old_keys).flatten();
+            if keys
+                .next()
+                .is_some_and(|anchor| keys.any(|key| key != anchor))
+            {
+                accounts.reject(&pn);
+                accounts.reject(&lid);
             }
         }
         // `device_list_account_identity` over the staged rows: the LID key wins

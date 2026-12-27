@@ -25,6 +25,7 @@ pub(super) struct StagedAccount {
     pub(super) rejected: bool,
     pub(super) empty: bool,
     pub(super) device_list: DeviceListEvidence,
+    pub(super) offered_signed_list: bool,
     pub(super) requires_maintenance: bool,
     /// Maintenance owed only because a staged row changed the
     /// account type; a later row in the same batch can supersede
@@ -60,6 +61,7 @@ impl StagedAccounts {
             rejected: false,
             empty: false,
             device_list: DeviceListEvidence::None,
+            offered_signed_list: false,
             requires_maintenance: false,
             type_maintenance: false,
             stored_type: None,
