@@ -1067,9 +1067,10 @@ impl Client {
                 let (mut cached, mut own_certain) =
                     self.get_devices_from_registry_checked(own_jid).await?;
                 if cached.is_none() {
-                    if let Err(e) = self.get_user_devices(std::slice::from_ref(own_jid)).await {
-                        warn!("own device-list warmup failed: {e:#}");
-                    }
+                    let _ = self
+                        .get_user_devices(std::slice::from_ref(own_jid))
+                        .await
+                        .inspect_err(|error| warn!("own device-list warmup failed: {error:#}"));
                     (cached, own_certain) = self.get_devices_from_registry_checked(own_jid).await?;
                 }
                 (cached, own_certain)

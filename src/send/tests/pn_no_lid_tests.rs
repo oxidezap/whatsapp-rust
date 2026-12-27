@@ -2524,8 +2524,8 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
 /// topology change must still be recorded even though the scope check
 /// stops the cache insert. Without the bump, memos keyed to the old
 /// generation keep serving the pre-migration registry state. The stale
-/// cached aliases must also be evicted so the next cache-first lookup
-/// reloads the durable rows instead of serving the older rosters.
+/// cached aliases must also be evicted so the next connection's
+/// cache-first lookup reloads the durable rows.
 #[tokio::test]
 async fn registry_migration_records_topology_when_retired_after_backend_update() {
     use crate::store::release::tests::ProbeBackend;
@@ -2624,6 +2624,10 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
         topology_before,
         "the admitted backend write must still record its topology change"
     );
+    let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    crate::test_utils::install_iq_test_socket(&client, replacement.clone());
+    client.reset_connection_shutdown();
+    crate::test_utils::authenticate_iq_test_client(&client);
     let lid_devices = client
         .get_devices_from_registry(&peer_lid)
         .await
@@ -2640,6 +2644,7 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
         pn_devices.contains(&peer_pn.with_device(7)),
         "next PN lookup must see the newer durable roster, got {pn_devices:?}"
     );
+    assert_eq!(replacement.sent_count(), 0);
 }
 
 /// Tc-token migration parked inside its LID store: a replacement PN
