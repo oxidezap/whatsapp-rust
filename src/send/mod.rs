@@ -4113,7 +4113,43 @@ impl Client {
         addressed: &wacore::send::ResolvedDmDevices,
         unreached: &[Jid],
     ) -> Option<(Jid, Vec<Jid>)> {
-        let recipient_bare = self.resolve_dm_wire_jid(chat).await;
+        // Refresh before the identity veto: the handler already
+        // invalidated both registries, and the refresh is what can
+        // learn a replacement mapping for a stale pair. Vetoing
+        // first would leave both lists invalidated and block that.
+        // A refresh that moves the wire identity re-resolves once
+        // against the new recipient; the veto then decides on the
+        // refreshed pair.
+        let mut recipient_bare = self.resolve_dm_wire_jid(chat).await;
+        let mut fresh = None;
+        for _ in 0..2 {
+            let resolved = match self
+                .resolve_dm_devices_memoized(
+                    chat,
+                    &recipient_bare,
+                    own_jid,
+                    own_lid,
+                    crate::cache::Freshness::Refresh,
+                )
+                .await
+            {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    log::warn!(
+                        "phash mismatch for {}: could not re-resolve devices: {e:?}",
+                        chat.observe()
+                    );
+                    return None;
+                }
+            };
+            fresh = Some(resolved);
+            let refreshed_bare = self.resolve_dm_wire_jid(chat).await;
+            if refreshed_bare == recipient_bare {
+                break;
+            }
+            recipient_bare = refreshed_bare;
+        }
+        let fresh = fresh.expect("refresh loop runs at least once");
         // A repair must not address a pair the verdict vetoes; the
         // original send's identity gate has no say here. On an
         // unmigrated account the wire stays PN while Signal still
@@ -4141,25 +4177,6 @@ impl Client {
             );
             return None;
         }
-        let fresh = match self
-            .resolve_dm_devices_memoized(
-                chat,
-                &recipient_bare,
-                own_jid,
-                own_lid,
-                crate::cache::Freshness::Refresh,
-            )
-            .await
-        {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                log::warn!(
-                    "phash mismatch for {}: could not re-resolve devices: {e:?}",
-                    chat.observe()
-                );
-                return None;
-            }
-        };
 
         let uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
         if uncovered.is_empty() {
@@ -6639,12 +6656,6 @@ impl Client {
 
             let stanza_to = dm_stanza_to(&recipient_bare, to);
 
-            let peer_recipient_pn = if !is_status_addon {
-                self.resolve_peer_recipient_pn(&stanza_to).await
-            } else {
-                None
-            };
-
             // DM fanout memoized per recipient (see
             // `resolve_dm_devices_memoized` for freshness).
             let dm_devices = self
@@ -6685,6 +6696,15 @@ impl Client {
                 Box::pin(self.ensure_dm_identity_consistent(to, &recipient_bare, outcome, &scope))
                     .await?;
             }
+
+            // Read after device resolution: roster warmup or refresh
+            // can correct the mapping, and the stanza must advertise
+            // the wire LID's current phone, not the pre-refresh one.
+            let peer_recipient_pn = if !is_status_addon {
+                self.resolve_peer_recipient_pn(&stanza_to).await
+            } else {
+                None
+            };
 
             // Resolved once per memo entry, parallel to `devices()`; a
             // memo refusal still serves this send from the local value.

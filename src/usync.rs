@@ -5035,22 +5035,28 @@ impl Client {
         // check above; if that mapping was just dropped (empty or
         // stale counterpart row), the exemption is gone and a stale
         // roster must not ride through on it.
-        let accepted_mapping_users: std::collections::HashSet<Jid> = accepted
-            .lid_mappings
-            .iter()
-            .flat_map(|mapping| {
-                [
-                    Jid::pn(mapping.phone_number.as_str()),
-                    Jid::lid(mapping.lid.as_str()),
-                ]
-            })
-            .collect();
+        // The recheck reads only mappings that survived acceptance:
+        // a dropped proposal must not count as the alias having
+        // moved on, or discarded aliases reject valid rosters.
+        let mut accepted_mapping = std::collections::HashMap::new();
+        for mapping in &accepted.lid_mappings {
+            let pn = Jid::pn(mapping.phone_number.as_str());
+            let lid = Jid::lid(mapping.lid.as_str());
+            accepted_mapping.insert(pn.clone(), lid.clone());
+            accepted_mapping.insert(lid, pn);
+        }
         let mut dropped_exemption = false;
         for list in &response.device_lists {
             let user = list.user.with_device(0);
+            let elsewhere = staged_mapping(&one_way, &user).is_some_and(|alias| {
+                staged_mapping(&accepted_mapping, alias)
+                    .or_else(|| staged_mapping(&current, alias))
+                    .or_else(|| staged_mapping(&one_way, alias))
+                    .is_some_and(|back| back != &user)
+            });
             if !staged_rejected(&accounts, &user)
-                && !accepted_mapping_users.contains(&user)
-                && historical_edge_elsewhere(&user)
+                && !accepted_mapping.contains_key(&user)
+                && elsewhere
             {
                 accounts.reject(&user);
                 dropped_exemption = true;
