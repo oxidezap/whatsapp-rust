@@ -47,9 +47,9 @@ impl Client {
                 // and a durable row naming another owner for this
                 // LID vetoes the pair.
                 let entry = cached.as_ref().expect("cache_not_older");
-                let lid_owner_ok = by_lid.as_ref().is_none_or(|owner| {
-                    owner.lid == lid && owner.phone_number == pn
-                });
+                let lid_owner_ok = by_lid
+                    .as_ref()
+                    .is_none_or(|owner| owner.lid == lid && owner.phone_number == pn);
                 return if entry.lid.as_ref() == lid
                     && reverse.as_deref() == Some(pn)
                     && lid_owner_ok
