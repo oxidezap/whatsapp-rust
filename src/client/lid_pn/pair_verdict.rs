@@ -66,31 +66,10 @@ impl Client {
         if !cache_unchanged(&[pn, lid, cached.as_ref().map_or(lid, |entry| &entry.lid)]) {
             return PairVerdict::Unknown;
         }
-        if let Some(row) = &by_pn
-            && row.lid != lid
+        let other_durable_lid = by_pn.as_ref().filter(|row| row.lid != lid);
+        if let Some(row) =
+            other_durable_lid.filter(|row| cached_precedence.is_none_or(|at| row.updated_at > at))
         {
-            // A cached pair learned no earlier than the durable row
-            // outranks it, whichever LID was asked about: the row
-            // must not supersede a newer cache that moved on to a
-            // third LID after the caller captured this one.
-            let cache_outranks =
-                cached_precedence.is_some_and(|updated_at| row.updated_at <= updated_at);
-            if cache_outranks {
-                // Current only for the cached pair itself, proven
-                // both ways; a durable owner naming another phone
-                // for this LID vetoes it like any conflicting owner.
-                let cached_is_asked = cached
-                    .as_ref()
-                    .is_some_and(|entry| entry.lid.as_ref() == lid);
-                let owner_veto = by_lid
-                    .as_ref()
-                    .is_some_and(|owner| owner.lid != lid || owner.phone_number != pn);
-                return if cached_is_asked && reverse.as_deref() == Some(pn) && !owner_veto {
-                    PairVerdict::Current
-                } else {
-                    PairVerdict::Conflict
-                };
-            }
             // The replacement must not overwrite another phone's
             // pair, in either tier, before it can supersede. This
             // also covers the old LID having been reassigned: a
@@ -172,10 +151,9 @@ impl Client {
             .as_ref()
             .is_some_and(|entry| entry.lid.as_ref() == lid)
             && reverse.as_deref() == Some(pn);
-        let durable_current = by_pn
-            .as_ref()
-            .is_some_and(|row| row.lid == lid && row.phone_number == pn)
-            || by_lid.is_some();
+        // An outranked PN row cannot supply ownership proof for this LID.
+        let durable_current = other_durable_lid.is_none()
+            && (by_pn.as_ref().is_some_and(|row| row.phone_number == pn) || by_lid.is_some());
         if cache_current || durable_current {
             PairVerdict::Current
         } else if cached.is_none() && reverse.is_none() && by_pn.is_none() {
@@ -341,6 +319,53 @@ mod tests {
             PairVerdict::Conflict
         );
     }
+    #[tokio::test]
+    async fn older_durable_phone_row_does_not_veto_a_proven_retired_alias() {
+        let client = create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let retired = "15555550181";
+        let current = "15555550182";
+        let lid = "100000000000181";
+        let alternative = "100000000000182";
+
+        for (phone, learned_at) in [(retired, 100), (current, 200)] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    learned_at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        backend
+            .put_lid_mapping(&durable_row(lid, current, 200))
+            .await
+            .unwrap();
+        backend
+            .put_lid_mapping(&durable_row(alternative, retired, 50))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::RetiredPhone {
+                current: current.into()
+            }
+        );
+
+        backend
+            .put_lid_mapping(&durable_row(alternative, retired, 150))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(retired, lid).await,
+            PairVerdict::Superseded {
+                lid: alternative.into()
+            }
+        );
+    }
+
     #[tokio::test]
     async fn a_tied_durable_row_cannot_displace_the_cached_pair() {
         let client = create_test_client().await;
