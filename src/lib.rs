@@ -593,6 +593,7 @@ pub use wacore::{
     time::{Clock, ClockError, ClockReading, VirtualClock},
 };
 pub mod send;
+pub(crate) mod send_observer;
 pub use retry::RetryPrepareError;
 pub use send::{
     EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendInternalError, SendOptions,

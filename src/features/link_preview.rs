@@ -906,7 +906,7 @@ struct PendingGuard<'a> {
 /// settles the ask empty so attached waiters wake at once instead of
 /// waiting out their timeouts on a request that never reached the
 /// phone.
-struct SentMarkingObserver {
+pub(crate) struct SentMarkingObserver {
     entry: Arc<PendingLinkPreview>,
     client: std::sync::Weak<Client>,
 }
@@ -1533,10 +1533,14 @@ impl Client {
                     crate::send::SendPipelineOptions {
                         request_id: Some(&stanza_id),
                         peer: true,
-                        send_observer: Some(Box::new(SentMarkingObserver {
-                            entry: Arc::clone(&entry),
-                            client: Arc::downgrade(self),
-                        })),
+                        send_observer: Some(Box::new(
+                            crate::send_observer::InternalSendObserver::LinkPreview(
+                                SentMarkingObserver {
+                                    entry: Arc::clone(&entry),
+                                    client: Arc::downgrade(self),
+                                },
+                            ),
+                        )),
                         ..Default::default()
                     },
                 )

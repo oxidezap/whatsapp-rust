@@ -3507,7 +3507,7 @@ mod udp_relay_e2e {
     use super::*;
     use std::time::Duration;
 
-    use wacore::voip::engine::{CallConfig, CallEvent, SequentialTxIds};
+    use wacore::voip::engine::{CallConfig, CallEvent, TxIdSource};
     use wacore::voip::session::{MediaPipeline, MediaPipelineParams};
     use wacore::voip::{CallChannels, CallEngine, video_control_channel};
     use wacore::voip_control::CallDirection;
@@ -3650,8 +3650,7 @@ mod udp_relay_e2e {
             let (spk_tx, spk_rx) = async_channel::unbounded::<Vec<i16>>();
             let (ev_tx, ev_rx) = async_channel::unbounded::<CallEvent>();
 
-            let eng =
-                CallEngine::new(config(server_addr), Box::new(SequentialTxIds::new())).unwrap();
+            let eng = CallEngine::new(config(server_addr), TxIdSource::sequential()).unwrap();
             let driver = tokio::spawn(run_call_tokio(
                 transport,
                 relay_events,
