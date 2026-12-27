@@ -220,7 +220,7 @@ pub(crate) fn attr_parser(
                     }
                 } else if info.strict {
                     if info.default.is_some() {
-                        quote! { #strict_read.map(|value| value.or(Some(#default))) }
+                        quote! { #strict_read.or(Some(#default)) }
                     } else {
                         strict_read
                     }
@@ -239,7 +239,7 @@ pub(crate) fn attr_parser(
                     quote! { #node.attrs().optional_bool_value(#attr_name) }
                 }
             } else if info.literal_true {
-                quote! { #raw.is_some_and(|s| s == "true") }
+                quote! { #raw.map(|s| s == "true").unwrap_or(#default) }
             } else if info.strict {
                 quote! { #strict_read.unwrap_or(#default) }
             } else if info.alias.is_some() {
@@ -277,7 +277,7 @@ pub(crate) fn attr_parser(
                 ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
                     #raw, #attr_name,
                 )#map
-                .map(|value| value.or(Some(#numeric_default)))
+                .or(Some(#numeric_default))
             },
             (true, Some(_), false) => quote! {
                 match #raw {
@@ -301,7 +301,7 @@ pub(crate) fn attr_parser(
                 };
                 return match (info.optional, &info.default) {
                     (true, Some(_)) => quote! {
-                        #bounded_read.map(|value| value.or(Some(#numeric_default as u32)))
+                        #bounded_read.or(Some(#numeric_default as u32))
                     },
                     (true, None) => bounded_read,
                     (false, Some(_)) => {
@@ -351,7 +351,7 @@ pub(crate) fn attr_parser(
                     ::wacore::protocol::derive_support::optional_strict_numeric_value::<u32>(
                         #raw, #attr_name,
                     )#map
-                    .map(|value| value.or(Some(#numeric_default as u32)))
+                    .or(Some(#numeric_default as u32))
                 },
                 (true, Some(_), _, false) => quote! {
                     match #raw {
@@ -398,7 +398,7 @@ pub(crate) fn attr_parser(
                 ::wacore::protocol::derive_support::optional_strict_numeric_value::<i32>(
                     #raw, #attr_name,
                 )#map
-                .map(|value| value.or(Some(#numeric_default)))
+                .or(Some(#numeric_default))
             },
             (true, Some(_), false) => quote! {
                 match #raw {
@@ -425,7 +425,7 @@ pub(crate) fn attr_parser(
                 ::wacore::protocol::derive_support::optional_strict_numeric_value::<u64>(
                     #raw, #attr_name,
                 )#map
-                .map(|value| value.map(|v| i64::try_from(v).map_err(|_| v)).transpose())
+                .map(|v| i64::try_from(v).map_err(|_| v))
                 .transpose()
                 #overflow
             };
@@ -439,7 +439,7 @@ pub(crate) fn attr_parser(
                 (false, None, true) => quote! { #strict_narrowed #missing },
                 (false, None, false) => quote! { #narrowed #missing },
                 (true, Some(_), true) => quote! {
-                    #strict_narrowed.map(|value| value.or(Some(#numeric_default)))
+                    #strict_narrowed.or(Some(#numeric_default))
                 },
                 (true, Some(_), false) => quote! {
                     if #raw.is_none() {

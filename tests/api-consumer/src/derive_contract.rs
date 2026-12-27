@@ -470,3 +470,35 @@ fn expansion_honors_aliases_defaults_and_wrapper_options() {
         }
     );
 }
+
+#[derive(Debug, PartialEq, wacore::ProtocolNode)]
+#[protocol(attrs)]
+pub struct SyntheticNestedDetails {
+    #[attr(flatten)]
+    pub details: Option<Box<SyntheticDetails>>,
+}
+
+#[test]
+fn expansion_honors_nested_flatten_and_const_child_order() {
+    use wacore::protocol::ProtocolAttrs;
+    use wacore_binary::builder::NodeBuilder;
+
+    let node = NodeBuilder::new("synthetic-root")
+        .attr("label", "synthetic")
+        .attr("enabled", "false")
+        .build();
+    let parsed =
+        SyntheticNestedDetails::from_node_ref(&node.as_node_ref()).unwrap();
+    assert_eq!(
+        parsed.details.as_deref(),
+        Some(&SyntheticDetails {
+            label: Some("synthetic".into()),
+            enabled: false,
+        })
+    );
+
+    // An unpositioned constant child emits last, after the payload.
+    let unit = SyntheticUnit.into_node();
+    let children = unit.children().expect("const child");
+    assert_eq!(children[0].tag, "marker");
+}

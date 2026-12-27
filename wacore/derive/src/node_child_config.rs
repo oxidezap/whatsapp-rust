@@ -273,6 +273,21 @@ pub(crate) fn extract_child_info(field: &syn::Field) -> Result<Option<ChildField
                 "presence_pair tag must differ from the child name",
             ));
         }
+        if equals.is_some()
+            && let Some(info) = &child_attr
+            && (info.attr_type != AttrType::String
+                || info.optional
+                || info.default.is_some()
+                || info.strict
+                || info.lenient
+                || info.skip_default
+                || info.bounded.is_some())
+        {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "equals takes no type, optional, default, strict, lenient, skip_default or bounded option",
+            ));
+        }
         if let Some(value) = &equals
             && let Some(info) = &mut child_attr
         {

@@ -167,7 +167,7 @@ fn expand_struct(
     }
 
     if config.attrs_only {
-        return expand_attrs_only(name, config, &field_infos);
+        return expand_attrs_only(name, config, fields, &field_infos);
     }
     let tag = match config.require_tag(name) {
         Ok(tag) => tag,
@@ -258,27 +258,7 @@ fn expand_struct(
         .map(|field| {
             let field_ident = field.ident();
             let parser = match field {
-                FieldInfo::Attr(info) if info.flatten => {
-                    let Some(group_ty) = fields
-                        .iter()
-                        .find(|candidate| candidate.ident.as_ref() == Some(field_ident))
-                        .and_then(|candidate| boxed_inner_type(&candidate.ty))
-                    else {
-                        return syn::Error::new_spanned(
-                            field_ident,
-                            "#[attr(flatten)] requires an Option<Box<Group>> field",
-                        )
-                        .to_compile_error();
-                    };
-                    quote! {
-                        {
-                            let group = <#group_ty as ::wacore::protocol::ProtocolAttrs>::from_node_ref(node)
-                                .map_err(<#error_ty as ::core::convert::From<<#group_ty as ::wacore::protocol::ProtocolAttrs>::Error>>::from)?;
-                            (group != ::core::default::Default::default())
-                                .then(|| ::std::boxed::Box::new(group))
-                        }
-                    }
-                }
+                FieldInfo::Attr(info) if info.flatten => flatten_parser(info, fields, error_ty),
                 FieldInfo::Attr(info) => {
                     attr_parser(info, &quote!(node), &tag, error_ty, config.custom_error)
                 }
@@ -532,9 +512,39 @@ fn expand_transparent(
     }
 }
 
+/// A flattened attribute group, present exactly when it differs
+/// from its `Default` — the same rule in a node and in a group.
+fn flatten_parser(
+    info: &AttrFieldInfo,
+    fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
+    error_ty: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let field_ident = &info.field_ident;
+    let Some(group_ty) = fields
+        .iter()
+        .find(|candidate| candidate.ident.as_ref() == Some(field_ident))
+        .and_then(|candidate| boxed_inner_type(&candidate.ty))
+    else {
+        return syn::Error::new_spanned(
+            field_ident,
+            "#[attr(flatten)] requires an Option<Box<Group>> field",
+        )
+        .to_compile_error();
+    };
+    quote! {
+        {
+            let group = <#group_ty as ::wacore::protocol::ProtocolAttrs>::from_node_ref(node)
+                .map_err(<#error_ty as ::core::convert::From<<#group_ty as ::wacore::protocol::ProtocolAttrs>::Error>>::from)?;
+            (group != ::core::default::Default::default())
+                .then(|| ::std::boxed::Box::new(group))
+        }
+    }
+}
+
 fn expand_attrs_only(
     name: &syn::Ident,
     config: &ProtocolConfig,
+    fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
     field_infos: &[FieldInfo],
 ) -> proc_macro2::TokenStream {
     let error_ty = &config.error_ty;
@@ -553,7 +563,11 @@ fn expand_attrs_only(
         let field_ident = &info.field_ident;
         // The factory tag is empty: a group has no tag of its own, and
         // its error type records the attribute from the payload.
-        let parser = attr_parser(info, &quote!(node), "", error_ty, config.custom_error);
+        let parser = if info.flatten {
+            flatten_parser(info, fields, error_ty)
+        } else {
+            attr_parser(info, &quote!(node), "", error_ty, config.custom_error)
+        };
         parsers.push(quote! { #field_ident: #parser });
     }
     let default_impl = default_impl(name, config, field_infos);
@@ -588,6 +602,17 @@ fn generate_empty_impl(
     config: &ProtocolConfig,
 ) -> proc_macro2::TokenStream {
     let error_ty = &config.error_ty;
+    if config
+        .const_children
+        .iter()
+        .any(|child| child.after.is_some())
+    {
+        return syn::Error::new_spanned(
+            name,
+            "const_child after requires a named child field, which unit structs do not have",
+        )
+        .to_compile_error();
+    }
     let attr_setters: Vec<_> = config.const_attrs.iter().map(const_attr_setter).collect();
     let child_setters: Vec<_> = config
         .const_children

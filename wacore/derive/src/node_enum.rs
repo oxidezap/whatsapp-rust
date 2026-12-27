@@ -138,6 +138,17 @@ pub(crate) fn expand_enum(
         )
         .to_compile_error();
     }
+    if config
+        .const_children
+        .iter()
+        .any(|child| child.after.is_some())
+    {
+        return syn::Error::new_spanned(
+            name,
+            "const_child after requires a named child field, which enums do not have",
+        )
+        .to_compile_error();
+    }
     let validate_call = match &config.validate_method {
         Some(method) => quote! { value.#method()?; },
         None => quote! {},
@@ -151,9 +162,8 @@ pub(crate) fn expand_enum(
                     let mut builder = ::wacore_binary::builder::NodeBuilder::new(#tag);
                     #(#const_attr_setters)*
                     let mut children: ::std::vec::Vec<::wacore_binary::node::Node> =
-                        ::std::vec::Vec::new();
+                        ::std::vec![::wacore::protocol::ProtocolNode::into_node(value)];
                     #(#const_children)*
-                    children.push(::wacore::protocol::ProtocolNode::into_node(value));
                     builder.children(children).build()
                 }
             }

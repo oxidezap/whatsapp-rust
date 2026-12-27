@@ -51,6 +51,9 @@ pub(crate) fn validate_attr_info(info: &AttrFieldInfo, child_attr: bool) -> Resu
         }
         return Ok(());
     }
+    if info.strict && info.lenient {
+        return reject("strict and lenient are mutually exclusive");
+    }
     if info.bounded.is_some() && (info.attr_type != AttrType::U32 || info.lenient) {
         return reject("bounded requires a u32 field without lenient");
     }
