@@ -15,6 +15,9 @@ enum SenderRosterReply {
     Omitted,
     OmittedPhone,
     CachedOnlyNewer,
+    EmptyCanonical,
+    EqualBound,
+    StorageFailure,
     ConflictingAlias,
     Retired,
     Refused,
@@ -50,6 +53,33 @@ async fn omitted_sender_keeps_a_visible_roster_that_is_newer_than_storage() {
     assert_group_sender_phone_query(
         crate::cache::Freshness::Refresh,
         SenderRosterReply::CachedOnlyNewer,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_ignores_an_empty_canonical_roster() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::EmptyCanonical,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_prefers_the_durable_roster_when_the_bound_ties() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::EqualBound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_without_a_saved_roster_surfaces_storage_failure() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::StorageFailure,
     )
     .await;
 }
@@ -94,7 +124,17 @@ async fn assert_group_sender_phone_query(
     use wacore::store::traits::LidPnMappingEntry;
     use wacore::types::message::AddressingMode;
 
-    let (client, transport) = create_iq_test_client().await;
+    let fail_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (client, transport) = if matches!(reply, SenderRosterReply::StorageFailure) {
+        let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+        backend.fail_before_method = Some(("get_devices_batch", fail_read.clone()));
+        let fixture =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&fixture.0).await;
+        fixture
+    } else {
+        create_iq_test_client().await
+    };
     let phone = Jid::pn("15550103188");
     let lid = Jid::lid("100000000000188");
     for command in [
@@ -166,12 +206,30 @@ async fn assert_group_sender_phone_query(
             ))
             .await;
     }
-    if matches!(reply, SenderRosterReply::CachedOnlyNewer) {
-        let mut older = registry_record_with_device(&lid, 7);
-        older.timestamp = 1_600_000_000;
-        older.phash = Some(mark_signed_phash(None));
-        backend.update_device_lists(vec![older]).await.unwrap();
-        let mut visible = registry_record_with_device(&lid, 8);
+    if matches!(reply, SenderRosterReply::EmptyCanonical) {
+        let mut empty = registry_record_with_device(&lid, 7);
+        empty.devices = Box::default();
+        empty.timestamp = 1_800_000_000;
+        empty.phash = Some(mark_signed_phash(None));
+        backend
+            .update_device_lists(vec![empty, registry_record_with_device(&phone, 8)])
+            .await
+            .unwrap();
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::CachedOnlyNewer | SenderRosterReply::EqualBound
+    ) {
+        let cache_ahead = matches!(reply, SenderRosterReply::CachedOnlyNewer);
+        let mut durable = registry_record_with_device(&lid, if cache_ahead { 7 } else { 8 });
+        durable.timestamp = if cache_ahead {
+            1_600_000_000
+        } else {
+            1_800_000_000
+        };
+        durable.phash = Some(mark_signed_phash(None));
+        backend.update_device_lists(vec![durable]).await.unwrap();
+        let mut visible = registry_record_with_device(&lid, if cache_ahead { 8 } else { 7 });
         visible.timestamp = 1_800_000_000;
         visible.phash = Some(mark_signed_phash(None));
         let guard = client.device_topology.lock_registry().await;
@@ -271,7 +329,10 @@ async fn assert_group_sender_phone_query(
         }
         SenderRosterReply::Omitted
         | SenderRosterReply::OmittedPhone
-        | SenderRosterReply::CachedOnlyNewer => NodeBuilder::new("iq")
+        | SenderRosterReply::CachedOnlyNewer
+        | SenderRosterReply::EmptyCanonical
+        | SenderRosterReply::EqualBound
+        | SenderRosterReply::StorageFailure => NodeBuilder::new("iq")
             .attr("type", "result")
             .children([NodeBuilder::new("usync")
                 .children([NodeBuilder::new("list").build()])
@@ -289,6 +350,9 @@ async fn assert_group_sender_phone_query(
             .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000190"))))
             .await;
     }
+    if matches!(reply, SenderRosterReply::StorageFailure) {
+        fail_read.store(true, std::sync::atomic::Ordering::Release);
+    }
     answer_iq(&client, &request_id, &response).await;
 
     let result = tokio::time::timeout(Duration::from_secs(5), operation)
@@ -299,7 +363,14 @@ async fn assert_group_sender_phone_query(
         SenderRosterReply::Current | SenderRosterReply::ConflictingAlias => 2,
         SenderRosterReply::Older
         | SenderRosterReply::OmittedPhone
-        | SenderRosterReply::CachedOnlyNewer => 8,
+        | SenderRosterReply::CachedOnlyNewer
+        | SenderRosterReply::EmptyCanonical
+        | SenderRosterReply::EqualBound => 8,
+        SenderRosterReply::StorageFailure => {
+            let error = result.expect_err("missing sender roster cannot mask a storage failure");
+            assert!(error.to_string().contains("get_devices_batch"));
+            return;
+        }
         SenderRosterReply::Omitted => 7,
         SenderRosterReply::Retired => {
             assert!(result.is_err());

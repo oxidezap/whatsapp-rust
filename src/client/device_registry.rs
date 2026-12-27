@@ -175,6 +175,12 @@ enum RegistryReadKind {
     Batch,
 }
 
+#[derive(Clone, Copy)]
+enum PairedRosterRead {
+    AllRecords,
+    UsableRoster,
+}
+
 impl Client {
     /// Order the durable read itself with publication, not only its cache fill:
     /// a cache-first writer can publish topology before its durable write ACK.
@@ -1077,6 +1083,7 @@ impl Client {
         &self,
         lookup: &UserLookupKeys,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
+        read_kind: PairedRosterRead,
     ) -> (
         Option<wacore::store::traits::DeviceListRecord>,
         Result<(), wacore::store::error::StoreError>,
@@ -1100,11 +1107,16 @@ impl Client {
         };
         let stored = durable.as_deref().unwrap_or_default();
         let ordered = keys.into_iter().flat_map(|key| {
-            cached
+            // A same-key tie belongs to the durable row. A cached row
+            // can still win with a strictly newer ordering bound.
+            stored
                 .iter()
-                .map(Arc::as_ref)
-                .chain(stored)
-                .filter(move |record| record.user.as_ref() == key)
+                .chain(cached.iter().map(Arc::as_ref))
+                .filter(move |record| {
+                    record.user.as_ref() == key
+                        && (matches!(read_kind, PairedRosterRead::AllRecords)
+                            || !record.devices.is_empty())
+                })
         });
         let roster = newest_paired_roster(ordered).cloned();
         (roster, durable.map(|_| ()))
@@ -3869,7 +3881,9 @@ impl Client {
     ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
     {
         if self.registry_lookup_is_paired(lookup) {
-            let (roster, read) = self.load_visible_paired_roster(lookup, patch).await;
+            let (roster, read) = self
+                .load_visible_paired_roster(lookup, patch, PairedRosterRead::AllRecords)
+                .await;
             if roster.is_none() {
                 read?;
             }
@@ -4064,7 +4078,9 @@ impl Client {
                 canonicals.push(lookup.canonical_key().into());
             }
             if needs_paired_selection {
-                let (roster, read) = self.load_visible_paired_roster(&lookup, publication).await;
+                let (roster, read) = self
+                    .load_visible_paired_roster(&lookup, publication, PairedRosterRead::AllRecords)
+                    .await;
                 if paired_read.is_ok() {
                     paired_read = read;
                 }
@@ -4180,7 +4196,9 @@ impl Client {
             if paired.is_some_and(|(pn, lid)| jid.is_same_chat_as(pn) || jid.is_same_chat_as(lid))
                 && let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server))
             {
-                let (record, read) = self.load_visible_paired_roster(&keys, publication).await;
+                let (record, read) = self
+                    .load_visible_paired_roster(&keys, publication, PairedRosterRead::UsableRoster)
+                    .await;
                 if let Some(record) = record.filter(|row| !row.devices.is_empty()) {
                     let devices = Self::reconstruct_device_jids(jid, &record);
                     let candidate = if read.is_ok() {

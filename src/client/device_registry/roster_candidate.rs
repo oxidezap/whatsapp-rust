@@ -464,8 +464,11 @@ impl Client {
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         if let Some(lookup) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
             let scope = ColdFetchScope::capture(self);
-            let (record, read) =
-                race_scope_shutdown(&scope, self.load_visible_paired_roster(&lookup, None)).await?;
+            let (record, read) = race_scope_shutdown(
+                &scope,
+                self.load_visible_paired_roster(&lookup, None, PairedRosterRead::UsableRoster),
+            )
+            .await?;
             scope.ensure_current(self)?;
             let devices = record
                 .filter(|record| !record.devices.is_empty())
@@ -570,16 +573,21 @@ impl Client {
         lid: &Jid,
         phone: &Jid,
         guard: &DeviceRegistryMutationGuard<'_>,
-    ) -> (Option<Vec<Jid>>, bool) {
+    ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         let lookup = UserLookupKeys::LidWithPn {
             lid: lid.user.clone(),
             pn: phone.user.clone(),
         };
-        let (record, read) = self.load_visible_paired_roster(&lookup, Some(guard)).await;
-        let devices = record
-            .filter(|record| !record.devices.is_empty())
-            .map(|record| Self::reconstruct_device_jids(lid, &record));
-        (devices, read.is_ok())
+        let (record, read) = self
+            .load_visible_paired_roster(&lookup, Some(guard), PairedRosterRead::UsableRoster)
+            .await;
+        match (record, read) {
+            (None, Err(error)) => Err(error.into()),
+            (record, read) => Ok((
+                record.map(|record| Self::reconstruct_device_jids(lid, &record)),
+                read.is_ok(),
+            )),
+        }
     }
 }
 

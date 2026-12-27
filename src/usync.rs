@@ -4678,7 +4678,7 @@ impl Client {
                                 &registry_guard,
                             ),
                         )
-                        .await?;
+                        .await??;
                         if !refresh.is_live(self) {
                             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
                         }
