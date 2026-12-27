@@ -163,11 +163,12 @@ async fn produce(dir: &Path) {
             .unwrap();
         let mut state = HashState::default();
         state.version = 9;
-        state.hash = [id as u8; 128];
+        state.hash = wacore::appstate::hash::AppStateLtHash::from_bytes([id as u8; 128]);
         state.mac_trust = wacore::appstate::hash::MacTrust::MismatchFatal;
-        state
-            .index_value_map
-            .insert("synthetic-index".into(), vec![id as u8; 32]);
+        state.index_value_map.insert(
+            "synthetic-index".into(),
+            wacore::appstate::processor::AppStateValueMac::from_vec(vec![id as u8; 32]),
+        );
         peer.store.set_version("regular", state).await.unwrap();
         let mut message = waproto::whatsapp::Message::default();
         message.conversation = Some(format!("synthetic-payload-{id}"));
@@ -346,7 +347,10 @@ async fn consume(dir: &Path) {
             assert_eq!(state.version, 9);
             assert_eq!(state.hash, [id as u8; 128]);
             assert!(state.mac_trust.is_mismatch_fatal());
-            assert_eq!(state.index_value_map["synthetic-index"], vec![id as u8; 32]);
+            assert_eq!(
+                state.index_value_map["synthetic-index"].as_slice(),
+                &[id as u8; 32]
+            );
             let payload = std::fs::read(dir.join(format!("payload-{id}.bin"))).unwrap();
             assert_eq!(
                 peer.store

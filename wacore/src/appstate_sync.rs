@@ -1763,13 +1763,12 @@ impl AppStateProcessor {
                 collection: name.to_string(),
             }
         })?;
-        let hash: [u8; 128] =
-            lthash
-                .try_into()
-                .map_err(|_| SnapshotRecoveryError::InvalidLtHashLength {
-                    collection: name.to_string(),
-                    actual: lthash.len(),
-                })?;
+        let hash: crate::appstate::hash::AppStateLtHash = lthash
+            .try_into()
+            .map_err(|_| SnapshotRecoveryError::InvalidLtHashLength {
+                collection: name.to_string(),
+                actual: lthash.len(),
+            })?;
 
         // The keys first, because looking one up may reach the store and the
         // work below may not. Distinct ids only: a collection is usually keyed
@@ -2376,7 +2375,7 @@ impl AppStateProcessor {
         // the version so the next sync no longer requests a snapshot. Mark the
         // collection retryable instead; the version stays 0, so the refetch re-requests
         // a snapshot. (whatsmeow/WA Web force a snapshot re-sync here.)
-        let starts_at_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
+        let starts_at_genesis = progress.state.version == 0 && progress.state.hash.is_zero();
         if starts_at_genesis {
             let first_version = pl
                 .patches
@@ -2504,7 +2503,7 @@ impl AppStateProcessor {
             //
             // A collection already marked is skipped: every sync of a quiet one
             // ends here, and has nothing to record.
-            let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
+            let empty_genesis = progress.state.version == 0 && progress.state.hash.is_zero();
             progress.state.bootstrap = crate::appstate::hash::CollectionBootstrap::Complete;
             let directory = if empty_genesis {
                 self.persist_mutation_effects(
@@ -2770,7 +2769,7 @@ impl AppStateProcessor {
             Vec::new()
         };
         // A patch over the empty state starts a new baseline, as a snapshot does.
-        let genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
+        let genesis = progress.state.version == 0 && progress.state.hash.is_zero();
         let directory = self
             .persist_mutation_effects(
                 genesis,

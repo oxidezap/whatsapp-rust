@@ -251,6 +251,10 @@ macro_rules! mac_role {
             pub fn is_empty(&self) -> bool {
                 self.0.is_empty()
             }
+
+            pub fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
         }
 
         impl From<Vec<u8>> for $name {
@@ -548,7 +552,7 @@ fn process_folded_snapshot(
         collection_name,
         version,
         count,
-        hex::encode(&initial_state.hash[120..])
+        hex::encode(&initial_state.hash.as_slice()[120..])
     );
 
     // Validate snapshot MAC if requested. A snapshot that omits `mac`/`key_id` is
@@ -638,7 +642,7 @@ fn process_folded_snapshot(
                 version,
                 hex::encode(&computed),
                 hex::encode(mac_expected),
-                hex::encode(&initial_state.hash[120..]),
+                hex::encode(&initial_state.hash.as_slice()[120..]),
                 fold.folded,
                 count,
                 fold.unkeyed,
@@ -678,8 +682,8 @@ fn process_folded_snapshot(
         )?;
 
         mutation_macs.push(AppStateMutationMAC {
-            index_mac: AppStateIndexMac::from_vec(macs.index_mac),
-            value_mac: AppStateValueMac::from_vec(macs.value_mac.to_vec()),
+            index_mac: macs.index_mac,
+            value_mac: macs.value_mac.into(),
         });
 
         mutations.push(mutation);
@@ -738,7 +742,7 @@ where
     // snapshotMac because we don't have the baseline state the patch was built against.
     // This matches WhatsApp Web behavior which throws a retryable error in this case.
     let original_version = state.version;
-    let original_hash_is_empty = state.hash == [0u8; 128];
+    let original_hash_is_empty = state.hash.is_zero();
     let had_no_prior_state = original_version == 0 && original_hash_is_empty;
 
     let patch_version = patch.version.version.unwrap_or(0);
@@ -832,7 +836,7 @@ where
         collection_name,
         state.version,
         patch.mutations.len(),
-        hex::encode(&state.hash[120..]),
+        hex::encode(&state.hash.as_slice()[120..]),
         hash_update_result.has_missing_remove
     );
 
@@ -897,12 +901,12 @@ where
             match op {
                 wa::syncd_mutation::SyncdOperation::SET => {
                     added_macs.push(AppStateMutationMAC {
-                        index_mac: AppStateIndexMac::from_vec(macs.index_mac),
-                        value_mac: AppStateValueMac::from_vec(macs.value_mac.to_vec()),
+                        index_mac: macs.index_mac,
+                        value_mac: macs.value_mac.into(),
                     });
                 }
                 wa::syncd_mutation::SyncdOperation::REMOVE => {
-                    removed_index_macs.push(AppStateIndexMac::from_vec(macs.index_mac));
+                    removed_index_macs.push(macs.index_mac);
                 }
                 _ => return Err(AppStateError::UnsupportedSyncdOperation(op as i32)),
             }
@@ -1061,7 +1065,7 @@ pub fn validate_patch_macs(
                 "Patch {} v{} snapshotMAC MISMATCH! ltHash=...{}",
                 collection_name,
                 state.version,
-                hex::encode(&state.hash[120..])
+                hex::encode(&state.hash.as_slice()[120..])
             );
             return Ok(PatchMacVerdict {
                 snapshot_mac_diverged: true,
@@ -1147,7 +1151,7 @@ fn fold_snapshot_winners<R: SnapshotRecord>(
     let operands = winners
         .iter()
         .filter_map(|record| record.parts().value_blob.map(value_mac_tail));
-    let folded = WAPATCH_INTEGRITY.add_from_iter(&mut state.hash, operands);
+    let folded = WAPATCH_INTEGRITY.add_from_iter(state.hash.as_mut_slice(), operands);
     FoldReport {
         folded,
         unkeyed,
@@ -1867,7 +1871,7 @@ mod tests {
     fn state_at(version: u64, hash: u8) -> HashState {
         HashState {
             version,
-            hash: [hash; 128],
+            hash: crate::hash::AppStateLtHash::from_bytes([hash; 128]),
             index_value_map: HashMap::new(),
             mac_trust: crate::hash::MacTrust::Trusted,
             bootstrap: crate::hash::CollectionBootstrap::Pending,
@@ -2475,7 +2479,7 @@ mod tests {
         let new_value_mac = new_value_blob[new_value_blob.len() - 32..].to_vec();
 
         let expected_hash = WAPATCH_INTEGRITY.subtract_then_add(
-            &snapshot_result.state.hash,
+            snapshot_result.state.hash.as_slice(),
             &[initial_value_mac],
             &[new_value_mac],
         );

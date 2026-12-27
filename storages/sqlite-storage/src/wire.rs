@@ -133,11 +133,11 @@ pub(crate) fn decode_app_state_sync_key(bytes: &[u8]) -> Result<AppStateSyncKey,
 pub(crate) fn encode_hash_state(s: &HashState) -> Vec<u8> {
     HashStateWire {
         version: s.version,
-        hash: s.hash.to_vec(),
+        hash: s.hash.as_slice().to_vec(),
         index_value_map: s
             .index_value_map
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.as_slice().to_vec()))
             .collect(),
         mac_mismatch_fatal: s.mac_trust.is_mismatch_fatal(),
         bootstrapped: s.bootstrap.is_complete(),
@@ -154,8 +154,17 @@ pub(crate) fn decode_hash_state(bytes: &[u8]) -> Result<HashState, StoreError> {
         .map_err(|_| bad_len("hash_state.hash", HASH_STATE_LEN, got))?;
     Ok(HashState {
         version: w.version,
-        hash,
-        index_value_map: w.index_value_map.into_iter().collect(),
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
+        index_value_map: w
+            .index_value_map
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    wacore::appstate::processor::AppStateValueMac::from_vec(v),
+                )
+            })
+            .collect(),
         mac_trust: if w.mac_mismatch_fatal {
             wacore::appstate::hash::MacTrust::MismatchFatal
         } else {
@@ -245,14 +254,20 @@ mod tests {
     #[test]
     fn hash_state_roundtrips() {
         let mut index_value_map = HashMap::new();
-        index_value_map.insert("idx-a".to_string(), vec![1, 2, 3]);
-        index_value_map.insert("idx-b".to_string(), vec![]);
+        index_value_map.insert(
+            "idx-a".to_string(),
+            wacore::appstate::processor::AppStateValueMac::from_vec(vec![1, 2, 3]),
+        );
+        index_value_map.insert(
+            "idx-b".to_string(),
+            wacore::appstate::processor::AppStateValueMac::from_vec(vec![]),
+        );
         let mut hash = [0u8; 128];
         hash[0] = 0xFF;
         hash[127] = 0x11;
         let state = HashState {
             version: 42,
-            hash,
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes(hash),
             index_value_map: index_value_map.clone(),
             mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,

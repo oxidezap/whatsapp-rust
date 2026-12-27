@@ -3223,7 +3223,7 @@ mod tests {
         ] {
             let state = wacore::appstate::hash::HashState {
                 version: 1,
-                hash: [1; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             };
@@ -6979,7 +6979,7 @@ mod tests {
                 true,
                 &wacore::appstate::hash::HashState {
                     version: 999,
-                    hash: [7u8; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7u8; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -7033,7 +7033,7 @@ mod tests {
                     true,
                     &wacore::appstate::hash::HashState {
                         version: 2,
-                        hash: [9u8; 128],
+                        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([9u8; 128]),
                         bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         ..Default::default()
                     },

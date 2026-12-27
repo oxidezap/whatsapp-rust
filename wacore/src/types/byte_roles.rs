@@ -209,14 +209,6 @@ macro_rules! vec_role {
             }
         }
 
-        impl TryFrom<Vec<u8>> for $name {
-            type Error = core::convert::Infallible;
-
-            fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
-                Ok(Self(bytes))
-            }
-        }
-
         impl From<Vec<u8>> for $name {
             fn from(bytes: Vec<u8>) -> Self {
                 Self(bytes)

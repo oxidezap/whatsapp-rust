@@ -24809,7 +24809,7 @@ mod sync_outcome_tests {
         let peer = "peer@s.whatsapp.net";
         let state1 = HashState {
             version: 1,
-            hash: [7; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
@@ -25031,7 +25031,7 @@ mod sync_outcome_tests {
             None,
             Some(HashState {
                 version: 42,
-                hash: [7; 128],
+                hash: wacore::appstate::hash::AppStateLtHash::from_bytes([7; 128]),
                 bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                 ..Default::default()
             }),

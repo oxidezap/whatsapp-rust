@@ -367,19 +367,28 @@ impl<'de> Deserialize<'de> for StickerPackItem {
             accessibility_text: Option<String>,
         }
 
+        fn take<T>(field: B64Media<T>, malformed: &mut bool) -> Option<T> {
+            match field {
+                B64Media::Present(value) => Some(value),
+                B64Media::Absent => None,
+                B64Media::Malformed => {
+                    *malformed = true;
+                    None
+                }
+            }
+        }
+
         let raw = Raw::deserialize(deserializer)?;
         let mut malformed = false;
-        let mut take = |field| match field {
-            B64Media::Present(value) => Some(value),
-            B64Media::Absent => None,
-            B64Media::Malformed => {
-                malformed = true;
-                None
-            }
-        };
-        let media_key = take(decode_b64_media(raw.media_key));
-        let file_hash = take(decode_b64_media(raw.file_hash));
-        let enc_file_hash = take(decode_b64_media(raw.enc_file_hash));
+        let media_key = take(decode_b64_media::<MediaKey>(raw.media_key), &mut malformed);
+        let file_hash = take(
+            decode_b64_media::<FileSha256>(raw.file_hash),
+            &mut malformed,
+        );
+        let enc_file_hash = take(
+            decode_b64_media::<FileEncSha256>(raw.enc_file_hash),
+            &mut malformed,
+        );
         Ok(Self {
             media_key,
             file_hash,

@@ -973,7 +973,7 @@ fn apply_sqlite_label_commit(
         let prev_state = prev_row.as_ref().and_then(VersionDataRow::hash_state);
         if prev_state
             .as_ref()
-            .is_none_or(|prev| prev.version == 0 && prev.hash == [0; 128])
+            .is_none_or(|prev| prev.version == 0 && prev.hash.is_zero())
         {
             (
                 LabelStorage::Empty,

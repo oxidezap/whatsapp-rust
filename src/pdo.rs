@@ -5707,7 +5707,7 @@ mod tests {
                     collection,
                     wacore::appstate::hash::HashState {
                         version,
-                        hash: [0x11; 128],
+                        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x11; 128]),
                         bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                         mac_trust: wacore::appstate::hash::MacTrust::MismatchFatal,
                         ..Default::default()

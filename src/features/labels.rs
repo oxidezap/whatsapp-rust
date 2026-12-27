@@ -1840,7 +1840,7 @@ mod tests {
                 "regular",
                 wacore::appstate::hash::HashState {
                     version: 3,
-                    hash: [1; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },

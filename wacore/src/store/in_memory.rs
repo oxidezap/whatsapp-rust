@@ -1687,8 +1687,7 @@ fn apply_in_memory_label_commit(
     if name != crate::appstate::schemas::WAPatchName::Regular.as_str() {
         return;
     }
-    let fresh_genesis =
-        prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
+    let fresh_genesis = prev_version.is_none_or(|prev| prev.version == 0 && prev.hash.is_zero());
     if commit.replace || fresh_genesis {
         if let Some(proj) = s.regular.as_deref_mut() {
             proj.chat_labels.clear();
@@ -6031,7 +6030,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
+                    hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -6063,7 +6062,7 @@ mod tests {
         let backend = InMemoryBackend::new();
         let state = || HashState {
             version: 1,
-            hash: [1; 128],
+            hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
             bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };
@@ -6153,7 +6152,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
+                    hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -6654,7 +6653,7 @@ mod tests {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
+                    hash: crate::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: crate::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },

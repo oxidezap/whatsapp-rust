@@ -1269,7 +1269,7 @@ pub(crate) mod tests {
     fn recovery_of(
         collection: &str,
         version: u64,
-        lthash: [u8; 128],
+        lthash: wacore::appstate::hash::AppStateLtHash,
         key_id: &[u8],
         records: &[(&str, [u8; 32])],
     ) -> wa::SyncdSnapshotRecovery {
@@ -1281,7 +1281,7 @@ pub(crate) mod tests {
                 proto
             });
             proto.collection_name = Some(collection.to_string());
-            proto.collection_lthash = Some(lthash.to_vec());
+            proto.collection_lthash = Some(lthash.as_slice().to_vec());
             proto.mutation_records = records
                 .iter()
                 .map(|(index_json, value_mac)| {
@@ -1441,7 +1441,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let lthash = [0x5Au8; 128];
+        let lthash = wacore::appstate::hash::AppStateLtHash::from_bytes([0x5Au8; 128]);
         let recovery = recovery_of(
             "regular_low",
             253,
@@ -1528,7 +1528,7 @@ pub(crate) mod tests {
         // A later sync got through while the phone was answering.
         let current = HashState {
             version: 260,
-            hash: [0x77; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x77; 128]),
             ..Default::default()
         };
         backend
@@ -3174,7 +3174,7 @@ pub(crate) mod tests {
         keys: &ExpandedAppStateKeys,
         collection: &str,
         version: u64,
-        foreign_hash: [u8; 128],
+        foreign_hash: wacore::appstate::hash::AppStateLtHash,
     ) {
         let foreign = HashState {
             version,
@@ -3253,7 +3253,7 @@ pub(crate) mod tests {
                 name.as_str(),
                 HashState {
                     version: 5,
-                    hash: [0x11; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x11; 128]),
                     ..Default::default()
                 },
             )
@@ -3261,8 +3261,8 @@ pub(crate) mod tests {
             .expect("test backend should accept version");
 
         for (version, index_mac, foreign_hash) in [
-            (6u64, [0x21u8; 32], [0x99u8; 128]),
-            (7, [0x22; 32], [0x9A; 128]),
+            (6u64, [0x21u8; 32], wacore::appstate::hash::AppStateLtHash::from_bytes([0x99u8; 128])),
+            (7, [0x22; 32], wacore::appstate::hash::AppStateLtHash::from_bytes([0x9A; 128])),
         ] {
             let mut patch = {
                 let mut proto = wa::SyncdPatch::default();
@@ -3460,7 +3460,7 @@ pub(crate) mod tests {
                 name.as_str(),
                 HashState {
                     version: 10,
-                    hash: [10; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([10; 128]),
                     ..Default::default()
                 },
                 &[],

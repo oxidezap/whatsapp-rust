@@ -37,7 +37,7 @@ fn downstream_consumer_commits_patch_as_one_operation() {
                 "regular",
                 HashState {
                     version: 2,
-                    hash: [2; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
                     ..Default::default()
                 },
                 &[old.index_mac.clone(), removed.index_mac.clone()],
@@ -120,7 +120,7 @@ fn downstream_consumer_commits_and_reads_chat_labels() {
                 "regular",
                 HashState {
                     version: 1,
-                    hash: [1; 128],
+                    hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
                     bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
                     ..Default::default()
                 },
@@ -138,7 +138,7 @@ fn downstream_consumer_commits_and_reads_chat_labels() {
 
         let replacement = HashState {
             version: 1,
-            hash: [2; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
             bootstrap: wacore::appstate::hash::CollectionBootstrap::Complete,
             ..Default::default()
         };

@@ -265,7 +265,7 @@ fn test_validate_patch_macs_reports_divergence_regardless_of_has_missing_remove(
 
     let state = HashState {
         version: 1,
-        hash: [42u8; 128], // arbitrary non-zero hash
+        hash: crate::appstate::hash::AppStateLtHash::from_bytes([42u8; 128]), // arbitrary non-zero hash
         ..Default::default()
     };
 

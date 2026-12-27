@@ -168,7 +168,7 @@ fn macs(n: usize, seed: u8) -> Vec<AppStateMutationMAC> {
 fn state(version: u64) -> HashState {
     HashState {
         version,
-        hash: [0x11; 128],
+        hash: wacore::appstate::hash::AppStateLtHash::from_bytes([0x11; 128]),
         ..Default::default()
     }
 }

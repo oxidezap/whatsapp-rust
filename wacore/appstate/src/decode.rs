@@ -3,6 +3,7 @@ use crate::hash::{
     content_mac_with, generate_content_mac, validate_index_mac, validate_index_mac_with,
 };
 use crate::keys::ExpandedAppStateKeys;
+use crate::processor::{AppStateIndexMac, AppStateValueMac};
 use hmac::{Hmac, KeyInit as _};
 use sha2::{Sha256, Sha512};
 use std::sync::Arc;
@@ -41,15 +42,48 @@ pub struct Mutation {
 /// Index/value MACs extracted from a record, returned alongside the decoded
 /// [`Mutation`]. Kept out of `Mutation` so the MACs live only in the persisted
 /// MAC list rather than being duplicated on every returned mutation.
+/// The value blob's trailing MAC, fixed-size because decode already
+/// guarantees the length. Distinct from the stored [`AppStateValueMac`],
+/// whose persisted form is variable-length; converting allocates only when
+/// a caller actually persists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct AppStateRecordValueMac([u8; 32]);
+
+impl AppStateRecordValueMac {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+impl AsRef<[u8]> for AppStateRecordValueMac {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<AppStateRecordValueMac> for AppStateValueMac {
+    fn from(mac: AppStateRecordValueMac) -> Self {
+        Self::from_vec(mac.0.to_vec())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordMacs {
-    pub index_mac: Vec<u8>,
-    /// The value blob's trailing MAC. Fixed-size because the length is already
-    /// guaranteed: a blob shorter than `iv(16) + mac(32)` is rejected above, and
-    /// the MAC is exactly the last 32 bytes of what is left. A `Vec` here meant a
-    /// 32-byte heap allocation per decoded record, including for the REMOVE
-    /// mutations that discard the value MAC without ever reading it.
-    pub value_mac: [u8; 32],
+    pub index_mac: AppStateIndexMac,
+    pub value_mac: AppStateRecordValueMac,
 }
 
 #[derive(Clone, Copy)]
@@ -242,10 +276,12 @@ fn decode_record_into(
 
     // A record without an index MAC is malformed; never persist an empty MAC
     // (previously unwrap_or_default() let this through when mac validation disabled).
-    let index_mac = record
-        .index_mac
-        .ok_or(AppStateError::MissingIndexMAC)?
-        .to_vec();
+    let index_mac = AppStateIndexMac::from_vec(
+        record
+            .index_mac
+            .ok_or(AppStateError::MissingIndexMAC)?
+            .to_vec(),
+    );
     Ok((
         Mutation {
             action_value: action.value.into_option(),
@@ -254,9 +290,11 @@ fn decode_record_into(
         },
         RecordMacs {
             index_mac,
-            value_mac: value_mac
-                .try_into()
-                .expect("split_at leaves exactly the trailing 32 bytes"),
+            value_mac: AppStateRecordValueMac::from_bytes(
+                value_mac
+                    .try_into()
+                    .expect("split_at leaves exactly the trailing 32 bytes"),
+            ),
         },
     ))
 }
@@ -445,7 +483,7 @@ mod tests {
             if component == "second" {
                 let mut tampered = record;
                 let mut index = wa::SyncdIndex::default();
-                let mut mac = actual_macs.index_mac;
+                let mut mac = actual_macs.index_mac.into_vec();
                 mac[0] ^= 1;
                 index.blob = Some(mac);
                 tampered.index = index.into();
@@ -523,11 +561,14 @@ mod tests {
         // MACs are returned separately and must carry the real bytes, not empty
         // or swapped values: index_mac is the HMAC of the (absent here) index.
         assert_eq!(
-            macs.index_mac,
-            generate_index_mac(&[], keys.index.as_bytes())
+            macs.index_mac.as_slice(),
+            generate_index_mac(&[], keys.index.as_bytes()).as_slice()
         );
         assert!(!macs.value_mac.is_empty());
-        assert_ne!(macs.index_mac, macs.value_mac);
+        assert_ne!(
+            macs.index_mac.as_slice(),
+            macs.value_mac.as_bytes().as_slice()
+        );
     }
 
     #[test]

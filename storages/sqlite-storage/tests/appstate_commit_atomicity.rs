@@ -69,12 +69,12 @@ async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
         let other = db.create_device().await.unwrap();
         let before = HashState {
             version: 1,
-            hash: [1; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([1; 128]),
             ..Default::default()
         };
         let after = HashState {
             version: 2,
-            hash: [2; 128],
+            hash: wacore::appstate::hash::AppStateLtHash::from_bytes([2; 128]),
             ..Default::default()
         };
         let old = AppStateMutationMAC {
