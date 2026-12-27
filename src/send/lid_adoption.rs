@@ -82,6 +82,7 @@ impl Client {
         // cache store can stall either read on external I/O, so
         // race the complete confirmation against retirement
         // like every other wait here.
+        let newer = newer.clone();
         let cache_adopted = async move {
             self.lid_pn_cache
                 .get_current_lid(&to.user)
