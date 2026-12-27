@@ -515,11 +515,23 @@ async fn cold_status_sender_roster_uses_committed_devices_after_cache_failure() 
     assert_status_sender_phone_query(StatusSenderChange::CacheWrite).await;
 }
 
+#[tokio::test]
+async fn cold_status_sender_roster_cannot_publish_after_linked_device_changes() {
+    assert_status_sender_phone_query(StatusSenderChange::Device).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_rereads_saved_devices_after_omitted_retry() {
+    assert_status_sender_phone_query(StatusSenderChange::OmittedRetry).await;
+}
+
 #[derive(Clone, Copy)]
 enum StatusSenderChange {
     None,
     Repaired,
+    Device,
     Registry,
+    OmittedRetry,
     CacheWrite,
 }
 
@@ -543,7 +555,7 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
     };
     crate::test_utils::authenticate_iq_test_client(&client);
     let phone = Jid::pn(OWN_PN).with_device(1);
-    let lid = Jid::lid(OWN_LID);
+    let lid = Jid::lid(OWN_LID).with_device(1);
     for command in [
         DeviceCommand::SetId(Some(phone.clone())),
         DeviceCommand::SetLid(Some(lid.clone())),
@@ -583,6 +595,26 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
                 .device_topology
                 .record_registry(&guard, [phone.user.as_str()]);
         }
+        StatusSenderChange::Device => {
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetLid(Some(lid.with_device(4))))
+                .await;
+        }
+        StatusSenderChange::OmittedRetry => {
+            use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+            client
+                .update_device_list(DeviceListRecord {
+                    user: lid.user.as_str().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(2, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                })
+                .await
+                .unwrap();
+        }
         StatusSenderChange::CacheWrite => failing_cache
             .as_ref()
             .unwrap()
@@ -592,15 +624,31 @@ async fn assert_status_sender_phone_query(change: StatusSenderChange) {
     }
     let answer = dm_device_list_answer(&wire_phone, Some(2));
     crate::test_utils::answer_iq(&client, &id, &answer).await;
-    if matches!(change, StatusSenderChange::Registry) {
-        let retry = request_id_of(&transport, 1).await;
-        crate::test_utils::answer_iq(&client, &retry, &answer).await;
+    match change {
+        StatusSenderChange::Registry => {
+            let retry = request_id_of(&transport, 1).await;
+            crate::test_utils::answer_iq(&client, &retry, &answer).await;
+        }
+        StatusSenderChange::OmittedRetry => {
+            let retry = request_id_of(&transport, 1).await;
+            let missing_roster = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list").build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &retry, &missing_roster).await;
+        }
+        _ => {}
     }
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), result)
         .await
         .expect("the PN query resolves the sender's status roster")
         .unwrap();
-    if matches!(change, StatusSenderChange::Repaired) {
+    if matches!(
+        change,
+        StatusSenderChange::Repaired | StatusSenderChange::Device
+    ) {
         assert!(result.is_err());
         for address in [&phone, &lid, &new_lid] {
             assert!(

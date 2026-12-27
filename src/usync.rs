@@ -1832,12 +1832,8 @@ impl DeviceRefreshScope {
             let published = client.persistence_manager.lock_published_snapshot();
             let device = published.device();
             return published.account_revision() == self.account_revision
-                && crate::store::persistence_manager::paired_identity_matches(
-                    Some(&sender.phone),
-                    Some(&sender.lid),
-                    device.pn.as_ref(),
-                    device.lid.as_ref(),
-                );
+                && device.pn.as_ref() == Some(&sender.phone)
+                && device.lid.as_ref() == Some(&sender.lid);
         }
         client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
     }
@@ -2916,22 +2912,23 @@ impl Client {
                 }
                 return Ok(result);
             }
-            if freshness == crate::cache::Freshness::CachePreferred {
-                // After a topology conflict only a new response can settle the
-                // translated sender. Other members can use the current registry.
-                let (devices, mut missing, certain) = self
-                    .get_devices_from_registry_batch_with_certainty(jids, None)
-                    .await;
-                if let Some(sender) = sender
-                    && !missing.iter().any(|jid| jid.is_same_chat_as(&sender.lid))
-                {
-                    missing.push(sender.lid.to_non_ad());
-                }
-                if missing.is_empty() {
-                    return Ok(DeviceListPublication { devices, certain });
-                }
-                pending = Some(missing);
+            if freshness != crate::cache::Freshness::CachePreferred {
+                continue;
             }
+            // After a topology conflict only a new response can settle the
+            // translated sender. Other members can use the current registry.
+            let (devices, mut missing, certain) = self
+                .get_devices_from_registry_batch_with_certainty(jids, None)
+                .await;
+            if let Some(sender) = sender
+                && !missing.iter().any(|jid| jid.is_same_chat_as(&sender.lid))
+            {
+                missing.push(sender.lid.to_non_ad());
+            }
+            if missing.is_empty() {
+                return Ok(DeviceListPublication { devices, certain });
+            }
+            pending = Some(missing);
         }
         Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
     }
@@ -2943,20 +2940,46 @@ impl Client {
         users: Vec<Jid>,
         freshness: crate::cache::Freshness,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        let (_, revision) = self
+        let (own, revision) = self
             .persistence_manager
             .get_device_snapshot_and_account_revision();
-        let scope = self.capture_paired_sender_scope(lid, phone, revision)?;
+        let Some(paired_phone) = own
+            .pn
+            .as_ref()
+            .filter(|paired| paired.is_same_chat_as(phone))
+        else {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        };
+        let scope = self.capture_paired_sender_scope(lid, paired_phone, revision)?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
         let mut users: Vec<_> = users.into_iter().map(Jid::into_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
-        let devices = self
+        let mut devices = self
             .fetch_user_devices_with_freshness(users.into(), freshness, None, Some(&scope))
             .await?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        if !devices
+            .iter()
+            .any(|device| device.is_same_chat_as(lid) || device.is_same_chat_as(paired_phone))
+        {
+            let captured = ColdFetchScope {
+                generation: scope.generation,
+                shutdown: scope.shutdown.clone(),
+            };
+            let (saved, _) = race_scope_shutdown(&captured, async {
+                let guard = self.device_topology.lock_registry().await;
+                self.get_saved_paired_roster(lid, paired_phone, &guard)
+                    .await
+            })
+            .await??;
+            if !scope.is_live(self) {
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
+            devices.extend(saved.into_iter().flatten());
         }
         Ok(devices)
     }
