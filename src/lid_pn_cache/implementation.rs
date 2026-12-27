@@ -969,13 +969,13 @@ impl LidPnCache {
             self.invalidate_persisted(&entry.phone_number, previous_pn.as_deref())
                 .await;
         }
-        if reverse_changed
-            && let Some(previous) = &previous_lid
-            && self.is_persisted(&previous.phone_number, &entry.lid).await
-        {
-            let phone = &previous.phone_number;
-            let owner = self.pn_to_entry.get(&**phone).await;
-            self.invalidate_persisted(phone, owner.as_deref()).await;
+        if reverse_changed && let Some(previous) = &previous_lid {
+            self.retire_contact_phone_hash(previous).await;
+            if self.is_persisted(&previous.phone_number, &entry.lid).await {
+                let phone = &previous.phone_number;
+                let owner = self.pn_to_entry.get(&**phone).await;
+                self.invalidate_persisted(phone, owner.as_deref()).await;
+            }
         }
         let _identity_change = mapping_changed.then(|| {
             self.identity_continuity.changing(

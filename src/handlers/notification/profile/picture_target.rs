@@ -96,13 +96,18 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
         if cache.mutation_generation() == generation {
             let target = match result? {
                 DurableHashMatch::Ambiguous => None,
-                DurableHashMatch::Missing => candidate.as_deref().map(Jid::lid),
-                DurableHashMatch::Unique(lid)
-                    if candidate.as_deref().is_none_or(|hint| hint == lid) =>
+                DurableHashMatch::Missing => {
+                    candidate.map(|binding| Jid::lid(binding.lid.as_ref()))
+                }
+                DurableHashMatch::Unique { lid, phone }
+                    if candidate.as_ref().is_none_or(|hint| {
+                        hint.lid.as_ref() == lid
+                            || (phone.is_some() && hint.phone.as_deref() == phone.as_deref())
+                    }) =>
                 {
                     Some(Jid::lid(lid))
                 }
-                DurableHashMatch::Unique(_) => None,
+                DurableHashMatch::Unique { .. } => None,
             };
             if let Some(target) = &target {
                 cache
@@ -117,7 +122,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
 
 enum DurableHashMatch {
     Missing,
-    Unique(String),
+    Unique { lid: String, phone: Option<String> },
     Ambiguous,
 }
 
@@ -140,9 +145,9 @@ async fn read_durable_picture_target(
     }
     // Several durable LID rows can name one phone. Use the backend's current
     // reverse owner rather than the unspecified order of the warm-up rows.
-    let phone_lid = if let Some(phone) = phone {
+    let phone_lid = if let Some(phone) = &phone {
         backend
-            .get_pn_mapping(&phone)
+            .get_pn_mapping(phone)
             .await?
             .map(|mapping| mapping.lid)
     } else {
@@ -150,7 +155,8 @@ async fn read_durable_picture_target(
     };
     Ok(match (lid, phone_lid) {
         (Some(lid), Some(other)) if lid != other => DurableHashMatch::Ambiguous,
-        (Some(lid), _) | (_, Some(lid)) => DurableHashMatch::Unique(lid),
+        (_, Some(lid)) => DurableHashMatch::Unique { lid, phone },
+        (Some(lid), None) => DurableHashMatch::Unique { lid, phone: None },
         (None, None) => DurableHashMatch::Missing,
     })
 }
@@ -158,6 +164,51 @@ async fn read_durable_picture_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn picture_hash_uses_durable_owner_when_the_same_phone_has_a_cached_owner() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use std::sync::atomic::Ordering;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let phone = "12025550111";
+        let cached_lid = "111111111111111";
+        let durable_lid = "111111111111112";
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mappings(&[(cached_lid, 10, 10), (durable_lid, 5, 20)].map(
+                |(lid, created_at, updated_at)| LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: phone.into(),
+                    created_at,
+                    updated_at,
+                    learning_source: "usync".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                cached_lid,
+                phone,
+                10,
+                LearningSource::Usync,
+            ))
+            .await;
+        let shutdown = client.connection_shutdown_signal();
+        let scope = NotificationScope::new(
+            client.connection_generation.load(Ordering::Acquire),
+            &shutdown,
+        );
+        assert_eq!(
+            resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
+            Ok(Some(Jid::lid(durable_lid))),
+        );
+    }
 
     #[tokio::test]
     async fn cold_picture_lookup_waits_for_published_mapping_to_become_durable() {
