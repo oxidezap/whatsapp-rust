@@ -585,7 +585,9 @@ async fn paired_sender_cleanup_debt_cannot_retire_the_replacement_companion() {
                 )
                 .unwrap()
         };
-        let users = [phone].into_iter().collect();
+        let users = client
+            .cleanup_users_with_aliases(&[phone, new_lid], scope.group_sender.as_deref())
+            .await;
         assert!(matches!(
             client.drain_refresh_cleanup(users, &scope).await.unwrap(),
             RefreshCleanup::Complete
