@@ -906,10 +906,16 @@ impl Client {
                 self.get_devices_from_registry_checked(recipient_bare)
                     .await?
             }
-            DmRecipientRoster::NativePhone => (
-                self.get_native_devices_from_registry(recipient_bare).await,
-                true,
-            ),
+            DmRecipientRoster::NativePhone => {
+                let scope = crate::usync::ColdFetchScope::capture(self);
+                let devices = crate::usync::race_scope_shutdown(
+                    &scope,
+                    self.get_native_devices_from_registry(recipient_bare),
+                )
+                .await?;
+                scope.ensure_current(self)?;
+                (devices, true)
+            }
         };
         if recipient_cached.is_none() && matches!(recipient_roster, DmRecipientRoster::MappingAware)
         {

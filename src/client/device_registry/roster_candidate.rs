@@ -100,6 +100,7 @@ impl Client {
     /// pair still being current.
     pub(super) async fn resolve_roster_candidate(
         &self,
+        jid: &Jid,
         candidate: RosterCandidate,
     ) -> Result<(Option<Vec<Jid>>, bool), DeviceSyncError> {
         match candidate {
@@ -112,13 +113,20 @@ impl Client {
                 fallback,
             } => {
                 let scope = ColdFetchScope::capture(self);
-                let verdict = race_scope_shutdown(&scope, self.pair_verdict(&pn, &lid)).await?;
+                let roster = race_scope_shutdown(&scope, async {
+                    let verdict = self.pair_verdict(&pn, &lid).await;
+                    scope.ensure_current(self)?;
+                    let roster = if verdict == crate::client::PairVerdict::Current {
+                        Some(devices)
+                    } else if fallback.is_some() {
+                        fallback
+                    } else {
+                        self.get_native_devices_from_registry(jid).await
+                    };
+                    Ok::<_, DeviceSyncError>(roster)
+                })
+                .await??;
                 scope.ensure_current(self)?;
-                let roster = if verdict == crate::client::PairVerdict::Current {
-                    Some(devices)
-                } else {
-                    fallback
-                };
                 Ok((roster, false))
             }
         }
@@ -340,13 +348,7 @@ impl Client {
         }
         let candidate = candidate.unwrap_or_else(|| classifier.finish());
         if !matches!(candidate, RosterCandidate::Missing) {
-            let (resolved, certain) = self.resolve_roster_candidate(candidate).await?;
-            if resolved.is_some() {
-                return Ok((resolved, certain));
-            }
-            // The alias roster was rejected and no native roster is
-            // cached; a native durable row may still sit behind it.
-            return Ok((self.get_native_devices_from_registry(jid).await, certain));
+            return self.resolve_roster_candidate(jid, candidate).await;
         }
 
         // L2: backend DB. The single read stops at the first key with
@@ -383,11 +385,7 @@ impl Client {
                 Some(Self::reconstruct_device_jids(jid, record)),
             )
             .unwrap_or_else(|| classifier.finish());
-        let (resolved, certain) = self.resolve_roster_candidate(candidate).await?;
-        if resolved.is_some() {
-            return Ok((resolved, certain));
-        }
-        Ok((self.get_native_devices_from_registry(jid).await, certain))
+        self.resolve_roster_candidate(jid, candidate).await
     }
 
     /// Roster under the query's own key only, cache then durable:

@@ -356,3 +356,74 @@ async fn alias_cache_hit_stops_while_the_durable_verdict_is_parked() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn native_fallback_stops_while_the_registry_read_is_parked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wacore::store::traits::LidPnMappingEntry;
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::unbounded();
+    let (entered, parked) = async_channel::unbounded();
+    backend.gate_method = "get_devices";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, _) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    let phone = "15555550164";
+    let lid = "100000000000164";
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+    setup_device_record(&client, lid, &[0, 7]).await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: "100000000000165".into(),
+            phone_number: phone.into(),
+            created_at: 200,
+            updated_at: 200,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+
+    enabled.store(true, Ordering::Release);
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .get_devices_from_registry_checked(&Jid::pn(phone))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .expect("the superseded roster reaches the native read")
+        .unwrap();
+    client.notify_connection_shutdown();
+    let error = tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .expect("the native read stops before the backend resumes")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("not connected"));
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.device_topology.lock_registry(),
+        )
+        .await
+        .expect("the cancelled native read releases the registry guard"),
+    );
+}
