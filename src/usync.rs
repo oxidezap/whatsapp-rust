@@ -1570,35 +1570,26 @@ impl PlannedDeviceRecord {
     }
 }
 
-/// Order planned-roster positions by user, batch position breaking
-/// ties so a user's last record sorts last among its duplicates and
-/// wins, as a map insert did.
-///
-/// In-place heapsort, deliberately not `sort_unstable_by`: a fresh
-/// pdqsort instantiation cost 15.6 KiB of `.text` when #1353 added
-/// one, and the Binary Size gate measured this failure-path index
-/// at roughly +18 KiB built that way — more than this series saves
-/// elsewhere. This is a few hundred bytes, monomorphic, and still
-/// O(n log n) on the cold backend-failure path.
-fn sort_planned_order(order: &mut [usize], planned: &[(String, PlannedDeviceRecord)]) {
-    fn before(planned: &[(String, PlannedDeviceRecord)], a: usize, b: usize) -> bool {
-        planned[a].0 < planned[b].0 || (planned[a].0 == planned[b].0 && a < b)
+type RosterPositionKey<'a> = dyn Fn(usize) -> (&'a str, u16) + 'a;
+
+/// One in-place heapsort for roster indices keeps separate standard sort
+/// instantiations out of the binary. Batch position breaks ties so the last
+/// accepted record wins when rows share a key.
+#[inline(never)]
+fn sort_roster_positions(order: &mut [usize], key: &RosterPositionKey<'_>) {
+    fn before(key: &RosterPositionKey<'_>, a: usize, b: usize) -> bool {
+        key(a).cmp(&key(b)).then(a.cmp(&b)).is_lt()
     }
-    fn sift_down(
-        order: &mut [usize],
-        planned: &[(String, PlannedDeviceRecord)],
-        mut root: usize,
-        end: usize,
-    ) {
+    fn sift_down(order: &mut [usize], key: &RosterPositionKey<'_>, mut root: usize, end: usize) {
         loop {
             let mut child = 2 * root + 1;
             if child >= end {
                 return;
             }
-            if child + 1 < end && before(planned, order[child], order[child + 1]) {
+            if child + 1 < end && before(key, order[child], order[child + 1]) {
                 child += 1;
             }
-            if !before(planned, order[root], order[child]) {
+            if !before(key, order[root], order[child]) {
                 return;
             }
             order.swap(root, child);
@@ -1610,11 +1601,11 @@ fn sort_planned_order(order: &mut [usize], planned: &[(String, PlannedDeviceReco
         return;
     }
     for root in (0..len / 2).rev() {
-        sift_down(order, planned, root, len);
+        sift_down(order, key, root, len);
     }
     for end in (1..len).rev() {
         order.swap(0, end);
-        sift_down(order, planned, 0, end);
+        sift_down(order, key, 0, end);
     }
 }
 
@@ -7500,13 +7491,8 @@ impl Client {
                 record_keys.push(self.canonical_device_record_key(&record.user).await);
             }
             let mut order: Vec<usize> = (0..device_records.len()).collect();
-            order.sort_unstable_by(|a, b| {
-                record_keys[*a]
-                    .as_str()
-                    .cmp(record_keys[*b].as_str())
-                    .then(a.cmp(b))
-            });
-            let mut last_by_account: Vec<(wacore_binary::CompactString, usize)> = Vec::new();
+            sort_roster_positions(&mut order, &|index| (record_keys[index].as_str(), 0));
+            let mut last_by_account = Vec::with_capacity(order.len());
             let mut duplicate = false;
             for group in order.chunk_by(|a, b| record_keys[*a] == record_keys[*b]) {
                 let (&last, earlier) = group.split_last().expect("non-empty group");
@@ -7518,13 +7504,13 @@ impl Client {
                         }
                     }
                 }
-                last_by_account.push((record_keys[last].clone(), last));
+                last_by_account.push(last);
             }
             let last_position = |key: &wacore_binary::CompactString| {
                 last_by_account
-                    .binary_search_by(|(account, _)| account.as_str().cmp(key.as_str()))
+                    .binary_search_by(|position| record_keys[*position].as_str().cmp(key.as_str()))
                     .ok()
-                    .map(|index| last_by_account[index].1)
+                    .map(|index| last_by_account[index])
             };
             if duplicate {
                 pending_identity_resets.retain(|reset| {
@@ -7617,8 +7603,9 @@ impl Client {
                 // the same domain as last_by_account, so a removal's
                 // canonical key is the one already resolved for its
                 // source record; no memo map is needed.
-                covered.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.1.cmp(&b.1)));
-                covered.dedup();
+                let mut covered_order: Vec<_> = (0..covered.len()).collect();
+                let covered_key = |index: usize| (covered[index].0.as_str(), covered[index].1);
+                sort_roster_positions(&mut covered_order, &covered_key);
                 let mut kept_removals = Vec::with_capacity(pending_removals.len());
                 for (source_position, user, device_id, key_index) in pending_removals.drain(..) {
                     let key = match source_position {
@@ -7627,12 +7614,9 @@ impl Client {
                     };
                     let source_wins = source_position
                         .is_none_or(|position| !duplicate || last_position(&key) == Some(position));
-                    let is_covered = covered
-                        .binary_search_by(|(account, device)| {
-                            account
-                                .as_str()
-                                .cmp(key.as_str())
-                                .then(device.cmp(&device_id))
+                    let is_covered = covered_order
+                        .binary_search_by(|index| {
+                            covered_key(*index).cmp(&(key.as_str(), device_id))
                         })
                         .is_ok();
                     if source_wins && !is_covered {
@@ -8162,7 +8146,9 @@ impl Client {
         // breaks key ties, so a user's last record sorts last among
         // its duplicates and wins, as a map insert did.
         let mut planned_order: Vec<usize> = (0..planned_rosters.len()).collect();
-        sort_planned_order(&mut planned_order, planned_rosters);
+        sort_roster_positions(&mut planned_order, &|index| {
+            (planned_rosters[index].0.as_str(), 0)
+        });
         let mut committed = std::collections::HashSet::new();
         let backend = self.persistence_manager.backend();
         for user in &cleanup_users {
@@ -19805,12 +19791,13 @@ mod tests {
                 })
                 .collect();
         let mut order: Vec<usize> = (0..planned.len()).collect();
-        sort_planned_order(&mut order, &planned);
+        let key = |index: usize| (planned[index].0.as_str(), 0);
+        sort_roster_positions(&mut order, &key);
         assert_eq!(order, [1, 3, 5, 9, 0, 4, 8, 2, 7, 6]);
         let mut empty: Vec<usize> = Vec::new();
-        sort_planned_order(&mut empty, &[]);
+        sort_roster_positions(&mut empty, &key);
         let mut single = vec![0];
-        sort_planned_order(&mut single, &planned[..1]);
+        sort_roster_positions(&mut single, &key);
         assert_eq!(single, [0]);
     }
 
