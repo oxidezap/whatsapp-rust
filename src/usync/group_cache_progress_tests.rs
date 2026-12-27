@@ -450,6 +450,81 @@ async fn group_refresh_guards_a_known_mapping_the_reply_did_not_echo() {
     client.signal_shutdown_sync();
 }
 
+#[tokio::test]
+async fn group_refresh_recovers_snapshot_alias_roster_after_omission() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::store::traits::LidPnMappingEntry;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550164");
+    let lid = Jid::lid("100000000000164");
+    let own = Jid::lid("100000000000165");
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            phone_number: phone.user.to_string(),
+            lid: lid.user.to_string(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .update_device_list(registry_record_with_device(&phone, 9))
+        .await
+        .unwrap();
+    assert!(
+        client
+            .lid_pn_cache
+            .get_phone_number(&lid.user)
+            .await
+            .is_none()
+    );
+
+    let subject = lid.clone();
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let routing = GroupRoutingInfo::with_lid_to_pn_map(
+                vec![phone.clone(), subject.clone()],
+                AddressingMode::Lid,
+                std::collections::HashMap::from([(subject.user.clone(), phone)]),
+            );
+            client
+                .resolve_group_devices_uncached(&routing, &own, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    let query = decode_sent_iq(&transport, 0).await;
+    let id = query
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &id,
+        &NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").build()])
+                .build()])
+            .build(),
+    )
+    .await;
+
+    let devices = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("refresh must finish")
+        .expect("refresh task")
+        .expect("omission keeps a proven saved roster");
+    assert!(devices.devices().contains(&lid.with_device(9)));
+}
+
 /// Server omissions and staging refusals are not dropped units: both keep
 /// the member's previous record and never fail the refresh attempt.
 #[tokio::test]

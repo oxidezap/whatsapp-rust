@@ -329,8 +329,8 @@ async fn alias_cache_hit_stops_while_the_durable_verdict_is_parked() {
     client
         .lid_pn_cache
         .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
-            &lid.user,
-            &phone.user,
+            lid.user.as_str(),
+            phone.user.as_str(),
             100,
             LearningSource::Usync,
         ))

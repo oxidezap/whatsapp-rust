@@ -35,14 +35,6 @@ impl Client {
         use crate::client::PairVerdict;
         use futures::FutureExt as _;
 
-        let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
-        futures::pin_mut!(read);
-        let forward = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
-            forward = read.as_mut() => forward,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
-
         let conflict = SendInternalError::DmRecipientIdentityConflict;
         let mut recipient_signals =
             devices
@@ -58,6 +50,26 @@ impl Client {
                         && device.server.is_lid_family() == wire.server.is_lid_family();
                     (belongs_to_chat || !self_device).then_some(signal)
                 });
+        if matches!(outcome, Some(ColdLidOutcome::NativePhone)) {
+            self.ensure_cold_lid_scope_ref_current(scope)?;
+            if !wire.server.is_pn_family()
+                || wire.user != to.user
+                || recipient_signals
+                    .any(|signal| !signal.server.is_pn_family() || signal.user != to.user)
+            {
+                return Err(conflict.into());
+            }
+            return Ok(None);
+        }
+
+        let read = self.lid_pn_cache.get_current_lid(&to.user).fuse();
+        futures::pin_mut!(read);
+        let forward = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(scope).fuse() => return Err(error),
+            forward = read.as_mut() => forward,
+        };
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+
         let proved_lid = match outcome {
             Some(ColdLidOutcome::Resolved(lid) | ColdLidOutcome::RetiredAlias(lid)) => {
                 Some(lid.as_str())
@@ -104,7 +116,8 @@ impl Client {
         use crate::client::PairVerdict;
         use futures::FutureExt as _;
 
-        match self.scoped_pair_verdict(&to.user, lid, scope).await? {
+        let verdict = self.scoped_pair_verdict(&to.user, lid, scope).await?;
+        match &verdict {
             PairVerdict::Current => return Ok(None),
             PairVerdict::RetiredPhone { .. } => {
                 // This alias proves a LID route. A phone-addressed send must
@@ -121,18 +134,36 @@ impl Client {
                 }
             }
             PairVerdict::Superseded { lid: newer } => {
-                if self
-                    .adopt_superseded_durable_pair(to, &newer, scope)
-                    .await?
-                {
+                if self.adopt_superseded_durable_pair(to, newer, scope).await? {
                     return Ok(None);
                 }
             }
             PairVerdict::Conflict | PairVerdict::Absent | PairVerdict::Unknown => {}
         }
-        Box::pin(self.cold_query_lid_for_pn(to, scope))
-            .await
-            .map(Some)
+        let outcome = Box::pin(self.cold_query_lid_for_pn(to, scope)).await?;
+        Ok(Some(match (verdict, outcome) {
+            (PairVerdict::RetiredPhone { .. }, ColdLidOutcome::AnsweredNoLid) => {
+                ColdLidOutcome::NativePhone
+            }
+            (_, outcome) => outcome,
+        }))
+    }
+
+    pub(super) async fn resolve_native_phone_dm_encryption_jids(
+        &self,
+        phone: &Jid,
+        devices: &[Jid],
+    ) -> Vec<Jid> {
+        let mut encryption = Vec::with_capacity(devices.len());
+        for device in devices {
+            let signal = if device.server.is_pn_family() && device.user == phone.user {
+                device.clone()
+            } else {
+                self.resolve_encryption_jid(device).await
+            };
+            encryption.push(signal);
+        }
+        encryption
     }
 
     #[inline(never)]

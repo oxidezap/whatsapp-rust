@@ -272,6 +272,12 @@ impl wacore::stats::HeapSize for GroupDevicesMemo {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DmRecipientRoster {
+    MappingAware,
+    NativePhone,
+}
+
 /// Per-recipient DM fan-out snapshot for `resolve_dm_devices_memoized`.
 /// Valid while the sending identity is unchanged AND the device-topology
 /// generation is unchanged (or every change since it provably missed
@@ -612,7 +618,7 @@ impl Client {
             }
             crate::cache::Freshness::Refresh => {
                 let result = self
-                    .refresh_group_user_devices_checked(jids_to_resolve)
+                    .refresh_group_user_devices_checked(jids_to_resolve, Some(group_info))
                     .await?;
                 (result.devices, result.certain)
             }
@@ -758,7 +764,14 @@ impl Client {
         // observe, so the memo's freshness contract does not hold there.
         if freshness == crate::cache::Freshness::Refresh || !self.device_memos_enabled {
             let (devices, _) = self
-                .resolve_dm_devices_uncached(to, recipient_bare, own_jid, own_lid, freshness)
+                .resolve_dm_devices_uncached(
+                    to,
+                    recipient_bare,
+                    own_jid,
+                    own_lid,
+                    freshness,
+                    DmRecipientRoster::MappingAware,
+                )
                 .await?;
             return Ok(Arc::new(wacore::send::ResolvedDmDevices::new(
                 devices, own_jid, own_lid,
@@ -804,7 +817,14 @@ impl Client {
         }
 
         let (devices, complete) = self
-            .resolve_dm_devices_uncached(to, recipient_bare, own_jid, own_lid, freshness)
+            .resolve_dm_devices_uncached(
+                to,
+                recipient_bare,
+                own_jid,
+                own_lid,
+                freshness,
+                DmRecipientRoster::MappingAware,
+            )
             .await?;
         let resolved = Arc::new(wacore::send::ResolvedDmDevices::new(
             devices, own_jid, own_lid,
@@ -833,6 +853,28 @@ impl Client {
         Ok(resolved)
     }
 
+    pub(crate) async fn resolve_dm_native_phone_devices(
+        &self,
+        phone: &Jid,
+        own_jid: &Jid,
+        own_lid: Option<&Jid>,
+        freshness: crate::cache::Freshness,
+    ) -> Result<Arc<wacore::send::ResolvedDmDevices>, crate::usync::DeviceSyncError> {
+        let (devices, _) = self
+            .resolve_dm_devices_uncached(
+                phone,
+                phone,
+                own_jid,
+                own_lid,
+                freshness,
+                DmRecipientRoster::NativePhone,
+            )
+            .await?;
+        Ok(Arc::new(wacore::send::ResolvedDmDevices::new(
+            devices, own_jid, own_lid,
+        )))
+    }
+
     /// The DM memo's recompute body: all known recipient devices plus our own
     /// companions. WAWebSendUserMsgJob reads the local device table only on
     /// the send path; WAWebDBDeviceListFanout excludes hosted devices.
@@ -847,6 +889,7 @@ impl Client {
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         freshness: crate::cache::Freshness,
+        recipient_roster: DmRecipientRoster,
     ) -> Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError> {
         #[cfg(test)]
         self.dm_devices_memo_recomputes
@@ -858,10 +901,18 @@ impl Client {
         }
 
         // Local registry first; network warm only on miss.
-        let (mut recipient_cached, mut certain) = self
-            .get_devices_from_registry_checked(recipient_bare)
-            .await?;
-        if recipient_cached.is_none() {
+        let (mut recipient_cached, mut certain) = match recipient_roster {
+            DmRecipientRoster::MappingAware => {
+                self.get_devices_from_registry_checked(recipient_bare)
+                    .await?
+            }
+            DmRecipientRoster::NativePhone => (
+                self.get_native_devices_from_registry(recipient_bare).await,
+                true,
+            ),
+        };
+        if recipient_cached.is_none() && matches!(recipient_roster, DmRecipientRoster::MappingAware)
+        {
             if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
                 // The bare-JID fallback below can drop companion devices, so
                 // leave a trace when the warmup that would prevent it fails.

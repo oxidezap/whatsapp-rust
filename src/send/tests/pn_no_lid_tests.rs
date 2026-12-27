@@ -59,6 +59,33 @@ async fn pn_recipient_client(
 }
 
 #[tokio::test]
+async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup() {
+    let (client, transport, retired_phone) = pn_recipient_client(false).await;
+    for phone in [retired_phone.user.as_str(), "13025550109"] {
+        client
+            .add_lid_pn_mapping(PEER_LID, phone, crate::lid_pn_cache::LearningSource::Usync)
+            .await
+            .unwrap();
+    }
+    crate::test_utils::seed_peer_session(&client, &retired_phone).await;
+    let send = spawn_send(&client, retired_phone.clone(), "RETIRED_ALIAS_NATIVE_PHONE");
+    let request = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request,
+        &lid_answer(&request, &retired_phone, None),
+    )
+    .await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), send)
+        .await
+        .expect("send must finish with the native session")
+        .expect("send task")
+        .expect("the retired alias cannot block the native PN session");
+    assert_eq!(transport.sent_count(), 2);
+}
+
+#[tokio::test]
 async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
     let (client, transport, retired_phone) = pn_recipient_client(false).await;
     let current_phone = "13025550109";
@@ -93,7 +120,7 @@ async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
     .await;
     assert_eq!(
         route.await.unwrap().unwrap(),
-        Some(ColdLidOutcome::AnsweredNoLid)
+        Some(ColdLidOutcome::NativePhone)
     );
 
     client

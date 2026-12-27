@@ -2108,6 +2108,8 @@ enum ColdLidOutcome {
     RetiredAlias(wacore_binary::CompactString),
     /// The server answered and returned no LID for the queried number.
     AnsweredNoLid,
+    /// An empty server reply for a retired alias permits only native PN sessions.
+    NativePhone,
     /// The query itself failed, so nothing is known.
     Failed,
 }
@@ -4205,7 +4207,11 @@ impl Client {
                 .await
                 .ok()?
             {
-                Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => return None,
+                Some(
+                    ColdLidOutcome::AnsweredNoLid
+                    | ColdLidOutcome::NativePhone
+                    | ColdLidOutcome::Failed,
+                ) => return None,
                 evidence => evidence,
             }
         } else {
@@ -6570,17 +6576,28 @@ impl Client {
 
             let stanza_to = dm_stanza_to(&recipient_bare, to);
 
-            // DM fanout memoized per recipient (see
-            // `resolve_dm_devices_memoized` for freshness).
-            let dm_devices = self
-                .resolve_dm_devices_memoized(
+            let native_phone = cold_lid_outcome == Some(ColdLidOutcome::NativePhone);
+            let dm_devices = if native_phone {
+                if !recipient_bare.server.is_pn_family() || recipient_bare.user != to.user {
+                    return Err(SendInternalError::DmRecipientIdentityConflict.into());
+                }
+                self.resolve_dm_native_phone_devices(
+                    &recipient_bare,
+                    own_jid,
+                    device_snapshot.lid.as_ref(),
+                    device_freshness,
+                )
+                .await?
+            } else {
+                self.resolve_dm_devices_memoized(
                     to,
                     &recipient_bare,
                     own_jid,
                     device_snapshot.lid.as_ref(),
                     device_freshness,
                 )
-                .await?;
+                .await?
+            };
 
             // Status addons borrow this branch; WA Web excludes hosted
             // devices from status contexts.
@@ -6607,7 +6624,15 @@ impl Client {
             let addressing = match dm_devices.signal_addressing() {
                 Some(addressing) => addressing,
                 None => {
-                    let encryption = self.resolve_encryption_jids(dm_devices.devices()).await;
+                    let encryption = if native_phone {
+                        self.resolve_native_phone_dm_encryption_jids(
+                            &recipient_bare,
+                            dm_devices.devices(),
+                        )
+                        .await
+                    } else {
+                        self.resolve_encryption_jids(dm_devices.devices()).await
+                    };
                     let built = self.dm_signal_addressing(encryption).await;
                     match dm_devices.signal_addressing_or_init(built) {
                         Ok(memoized) => memoized,
@@ -6646,8 +6671,9 @@ impl Client {
             // Recheck the cache (a mapping may have been learned since) and
             // count only recipient devices: own companions resolving to LID
             // say nothing about the recipient namespace.
-            if cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
-                && self.lid_pn_cache.get_current_lid(&to.user).await.is_none()
+            if native_phone
+                || (cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
+                    && self.lid_pn_cache.get_current_lid(&to.user).await.is_none())
             {
                 let mut needs_session = false;
                 for device in addressing.encryption() {

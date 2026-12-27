@@ -2617,7 +2617,7 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        self.refresh_group_user_devices_checked(jids)
+        self.refresh_group_user_devices_checked(jids, None)
             .await
             .map(|result| result.devices)
     }
@@ -2625,16 +2625,40 @@ impl Client {
     pub(crate) async fn refresh_group_user_devices_checked(
         &self,
         jids: Vec<Jid>,
+        routing: Option<&wacore::client::context::GroupRoutingInfo>,
     ) -> Result<DeviceListPublication, DeviceSyncError> {
+        let scope = routing.map(|_| ColdFetchScope::capture(self));
         let mut users: Vec<_> = jids.iter().map(Jid::to_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
         let mut result = self
             .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None)
             .await?;
-        let candidates = Self::group_primary_fallback_candidates(&jids, &result.devices);
+        let mut candidates = Self::group_primary_fallback_candidates(&jids, &result.devices);
+        if let Some((routing, scope)) = routing.zip(scope.as_ref())
+            && candidates.iter().any(|user| {
+                user.server.is_lid_family() && routing.phone_jid_for_lid_user(&user.user).is_some()
+            })
+        {
+            // Only unresolved users may recover a saved roster. Freshly
+            // published lists keep their precedence over saved aliases.
+            scope.ensure_current(self)?;
+            let recover = async {
+                let probe = self
+                    .probe_device_registry_cache(&candidates, Some(routing))
+                    .await;
+                self.complete_device_registry_probe(probe, None).await
+            };
+            let (devices, missing, certain) = race_scope_shutdown(scope, recover).await?;
+            result.devices.extend(devices);
+            result.certain &= certain;
+            candidates = missing;
+        }
         let fallbacks = self.group_primary_fallback_devices(candidates).await;
         result.certain &= fallbacks.is_empty();
         result.devices.extend(fallbacks);
+        if let Some(scope) = &scope {
+            scope.ensure_current(self)?;
+        }
         Ok(result)
     }
 
