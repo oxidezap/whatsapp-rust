@@ -3,8 +3,7 @@ use super::*;
 #[test]
 fn encoded_opus_round_trips_without_a_core_codec() {
     let cfg = config();
-    let mut engine =
-        CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(cfg.clone(), TxIdSource::sequential()).expect("engine");
     engine.start(0, 1_700_000_000_000);
     let _ = drain(&mut engine);
 
@@ -59,8 +58,7 @@ fn encoded_opus_round_trips_without_a_core_codec() {
 fn an_encoded_escape_source_is_translated_after_a_downgrade_to_native_opus() {
     let mut cfg = config();
     cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_MLOW_16KHZ_60MS);
-    let mut engine =
-        CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(cfg.clone(), TxIdSource::sequential()).expect("engine");
     engine.start(0, 1_700_000_000_000);
     let _ = drain(&mut engine);
 

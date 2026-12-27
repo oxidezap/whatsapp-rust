@@ -1394,7 +1394,7 @@ where
         .set_sync_key(
             &key_id,
             crate::store::traits::AppStateSyncKey {
-                key_data: vec![5u8; 32],
+                key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                 ..Default::default()
             },
         )

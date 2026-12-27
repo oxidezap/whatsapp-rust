@@ -89,7 +89,7 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
-pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
+pub(crate) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
 
 impl wacore::socket::noise_socket::SendObserver for RepairPublication {
     fn should_discard(&self) -> bool {
@@ -610,8 +610,9 @@ impl Client {
         // Pin publication to the socket that owned the ack, even if reconnect races this poll.
         let plaintext = self.marshal_node_for_send(node.children(children).build())?;
         let observer = scheduled.and(reservation).map(|reservation| {
-            Box::new(RepairPublication(Arc::clone(reservation)))
-                as Box<dyn wacore::socket::noise_socket::SendObserver>
+            Box::new(crate::send_observer::InternalSendObserver::Repair(
+                RepairPublication(Arc::clone(reservation)),
+            )) as Box<dyn wacore::socket::noise_socket::SendObserver>
         });
         let receiver = socket
             .enqueue_send_observed(bytes::Bytes::from(plaintext), observer)

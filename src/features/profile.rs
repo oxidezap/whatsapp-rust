@@ -382,7 +382,7 @@ mod tests {
             .set_sync_key(
                 &crate::AppStateKeyId::from_vec(b"profile-key".to_vec()),
                 crate::store::traits::AppStateSyncKey {
-                    key_data: vec![5u8; 32],
+                    key_data: crate::AppStateKeyData::from_vec(vec![5u8; 32]),
                     ..Default::default()
                 },
             )

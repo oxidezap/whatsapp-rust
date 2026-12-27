@@ -566,11 +566,15 @@ impl<'a> Scheduled<'a> {
                     stanza_type: Some(stanza_type),
                     send_scope: Some(send_scope),
                     caller_ack: Some(&mut ack_context),
-                    send_observer: Some(Box::new(ScheduledWriteObserver {
-                        handoff: Arc::clone(&handoff),
-                        runtime: Arc::clone(&client.runtime),
-                        cancel,
-                    })),
+                    send_observer: Some(Box::new(
+                        crate::send_observer::InternalSendObserver::Scheduled(
+                            ScheduledWriteObserver {
+                                handoff: Arc::clone(&handoff),
+                                runtime: Arc::clone(&client.runtime),
+                                cancel,
+                            },
+                        ),
+                    )),
                     creation_sender: capture_author.then_some(&mut author),
                     ..Default::default()
                 },
@@ -1077,7 +1081,7 @@ struct CancelRepair {
     target: MessageId,
 }
 
-struct ScheduledWriteObserver {
+pub(crate) struct ScheduledWriteObserver {
     handoff: Arc<ScheduledAckHandoff>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
     cancel: Option<CancelRepair>,

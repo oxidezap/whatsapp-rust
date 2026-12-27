@@ -1694,7 +1694,7 @@ mod tests {
     };
     use crate::voip::AudioCodec;
     use crate::voip::demux::{RelayPacketKind, classify_relay_packet};
-    use crate::voip::engine::{CallConfig, GroupEngineConfig, SequentialTxIds};
+    use crate::voip::engine::{CallConfig, GroupEngineConfig, TxIdSource};
     use crate::voip::mlow::MlowEncoder;
     use crate::voip::session::{CallDirection, MediaPipeline, MediaPipelineParams};
     use crate::voip::{RelayDisconnectReason, stun};
@@ -2511,8 +2511,7 @@ mod tests {
         )
         .expect("group config");
         config.audio = crate::voip::AudioConfig::MLOW_PCM;
-        let mut engine =
-            CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("group engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("group engine");
         engine
             .configure_group(GroupEngineConfig {
                 call_creator: update.call_creator.clone(),
@@ -2709,8 +2708,7 @@ mod tests {
             .unwrap();
         let mut channels = test_channels(mic_rx, spk_tx, ev_tx);
         channels.group_ctl = Some(group_rx);
-        let engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+        let engine = CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
 
         futures::executor::block_on(run_call(
             rt,
@@ -2767,8 +2765,8 @@ mod tests {
         channels.group_ctl = Some(group_rx);
         let mut direct_config = config();
         direct_config.enable_media = false;
-        let mut engine = CallEngine::new(direct_config, Box::new(SequentialTxIds::new()))
-            .expect("control-only engine");
+        let mut engine =
+            CallEngine::new(direct_config, TxIdSource::sequential()).expect("control-only engine");
         assert!(matches!(
             engine.apply_group_update(0, &update),
             Err(engine::EngineError::GroupMedia(GroupMediaError::Pipeline))
@@ -2867,7 +2865,7 @@ mod tests {
             ))
             .unwrap();
 
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -2951,7 +2949,7 @@ mod tests {
         let (spk_tx, _spk_rx) = async_channel::unbounded();
         let (ev_tx, _ev_rx) = async_channel::unbounded();
 
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3004,7 +3002,7 @@ mod tests {
         // Each clock read jumps a full second, so the 1s keepalive and 20ms playout are always overdue.
         let clock = Arc::new(AtomicU64::new(0));
         let clk = clock.clone();
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call_with_clock(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3074,7 +3072,7 @@ mod tests {
         // Each clock read jumps a full second, so the 1s keepalive and 20ms playout are always overdue.
         let clock = Arc::new(AtomicU64::new(0));
         let clk = clock.clone();
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         futures::executor::block_on(run_call_with_clock(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3104,7 +3102,7 @@ mod tests {
         let (spk_tx, _spk_rx) = async_channel::unbounded();
         let (ev_tx, ev_rx) = async_channel::unbounded();
 
-        let mut eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let allocation = match eng.poll_output() {
             Output::Transmit(packet) => packet,
@@ -3282,7 +3280,7 @@ mod tests {
         let (spk_tx, spk_rx) = async_channel::unbounded();
         let (ev_tx, ev_rx) = async_channel::unbounded();
 
-        let eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         let clk = clock.clone();
         futures::executor::block_on(run_call_with_clock(
             rt,
@@ -3431,7 +3429,7 @@ mod tests {
         let (ev_tx, _ev_rx) = async_channel::unbounded();
 
         let clk = clock.clone();
-        let eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         // Run on a worker thread with a wall-clock bound: the OLD inline-send loop DEADLOCKS here (the
         // wedged allocate send freezes the loop forever), so without a bound a regression would hang the
         // whole test binary instead of failing. The fixed loop terminates in microseconds.
@@ -3555,7 +3553,7 @@ mod tests {
                 .unwrap();
         }
 
-        let eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         let drive = run_call_with_clock(
             rt,
             transport.clone() as Arc<dyn RelayTransport>,
@@ -3648,7 +3646,7 @@ mod tests {
     fn a_video_disable_retires_carried_fec_without_reusing_its_stream() {
         let mut cfg = config();
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let allocation = loop {
             if let Output::Transmit(packet) = eng.poll_output() {
@@ -3837,7 +3835,7 @@ mod tests {
             });
             let mut cfg = config();
             cfg.enable_video = true;
-            let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
             eng.start(0, 0);
             let allocation = loop {
                 if let Output::Transmit(packet) = eng.poll_output() {
@@ -3939,7 +3937,7 @@ mod tests {
         assert!(vctl_tx.send(VideoControl::DisableKeepLegacy));
         assert!(vctl_tx.send(VideoControl::SetInputGeneration(1)));
         assert!(vctl_tx.send(VideoControl::Enable));
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         // Departure stamps apply only to video outside FEC, whose repair packets cover the
         // headers as built.
         eng.set_video_fec(crate::voip_control::VideoFecConfig::disabled());
@@ -4299,7 +4297,7 @@ mod tests {
         const FRAGMENTS: usize = 32;
         let mut au = vec![0, 0, 0, 1, 0x65];
         au.extend(vec![0x55; 30_000]);
-        let engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let engine = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         let clock = rt.clock.clone();
         let mut drive = std::pin::pin!(run_call_with_clock(
             rt.clone(),
@@ -5042,7 +5040,7 @@ mod tests {
         channels.video_out = vout_tx;
         let media_stats = channels.media_stats.clone();
 
-        let eng = CallEngine::new(config(), Box::new(SequentialTxIds::new())).unwrap();
+        let eng = CallEngine::new(config(), TxIdSource::sequential()).unwrap();
         let drive_relay = relay.clone();
         let drive_clock = clock.clone();
         drive_bounded(move || {

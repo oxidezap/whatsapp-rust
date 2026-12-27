@@ -615,8 +615,8 @@ impl TestClient {
         .map_err(|_| {
             anyhow::anyhow!(
                 "Timed out after {}s waiting for app-state sync key {:02x?}",
-                key_id.as_slice(),
                 timeout_secs,
+                key_id.as_slice(),
             )
         })?
     }

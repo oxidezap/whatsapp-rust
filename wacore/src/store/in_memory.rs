@@ -4974,7 +4974,7 @@ mod tests {
             .get_msg_secret("12345@s.whatsapp.net", "9999@lid", "MID1")
             .await
             .unwrap();
-        assert_eq!(got, Some(secret.as_bytes().to_vec()));
+        assert_eq!(got, Some(secret));
     }
 
     #[tokio::test]
@@ -5039,7 +5039,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![1u8; 32]
+            MessageSecret::from_bytes([1u8; 32])
         );
         assert_eq!(
             backend
@@ -5047,7 +5047,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![2u8; 32]
+            MessageSecret::from_bytes([2u8; 32])
         );
         assert_eq!(
             backend
@@ -5055,7 +5055,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![3u8; 32]
+            MessageSecret::from_bytes([3u8; 32])
         );
         assert_eq!(
             backend
@@ -5063,7 +5063,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![4u8; 32]
+            MessageSecret::from_bytes([4u8; 32])
         );
     }
 
@@ -5113,7 +5113,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![9u8; 32]
+            MessageSecret::from_bytes([9u8; 32])
         );
         assert_eq!(
             backend
@@ -5121,7 +5121,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![2u8; 32]
+            MessageSecret::from_bytes([2u8; 32])
         );
     }
 
@@ -5614,7 +5614,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            vec![9u8; 32],
+            MessageSecret::from_bytes([9u8; 32]),
             "last write wins for the same composite key"
         );
     }

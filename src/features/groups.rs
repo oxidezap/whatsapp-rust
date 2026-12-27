@@ -8932,6 +8932,7 @@ fn extract_code_param(input: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::test_utils::{pending_group_query, routing_full_result};
+    use wacore::socket::noise_socket::SendObserver as _;
 
     #[test]
     fn group_history_upload_reference_uses_receiver_validated_mime_and_lengths() {

@@ -385,7 +385,7 @@ impl From<GroupError> for SendError {
 pub(crate) struct HistoryDeadlineObserver {
     pub(crate) runtime: std::sync::Arc<dyn wacore::runtime::Runtime>,
     pub(crate) deadline: u64,
-    pub(crate) inner: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+    pub(crate) inner: Option<Box<crate::send_observer::InternalSendObserver>>,
 }
 
 impl wacore::socket::noise_socket::SendObserver for HistoryDeadlineObserver {
@@ -401,6 +401,15 @@ impl wacore::socket::noise_socket::SendObserver for HistoryDeadlineObserver {
         self.inner
             .as_ref()
             .is_some_and(|observer| observer.flush_after())
+    }
+
+    fn queued(&self) {
+        // The deadline wrapper is transparent: an inner observer that marks
+        // the frame at enqueue time must still see the enqueue, or wrapping
+        // it would silently change its settlement timing.
+        if let Some(observer) = &self.inner {
+            observer.queued();
+        }
     }
 
     fn sending(&self) {
@@ -1551,7 +1560,7 @@ pub(crate) struct SendPipelineOptions<'a> {
     pub(crate) expected_peer_identity: Option<IdentityKeyBytes>,
     /// A peer recovery must use the socket its request generation names.
     pub(crate) send_scope: Option<SendScope>,
-    pub(crate) send_observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+    pub(crate) send_observer: Option<Box<crate::send_observer::InternalSendObserver>>,
     pub(crate) edit: Option<EditAttribute>,
     pub(crate) extra_stanza_nodes: Vec<Node>,
     pub(crate) stanza_type: Option<StanzaType>,
@@ -4372,7 +4381,11 @@ impl Client {
         }
         self.send_node_observed_in_scope(
             pending.confirm(confirmation).into_payload(),
-            Some(Box::new(group_repair::RepairPublication(reservation))),
+            Some(Box::new(
+                crate::send_observer::InternalSendObserver::Repair(
+                    group_repair::RepairPublication(reservation),
+                ),
+            )),
             scheduled.generation,
             socket,
         )
@@ -4967,11 +4980,15 @@ impl Client {
             && let Some(deadline) =
                 (history.authorize_publication)(self, &to, message, history).await?
         {
-            send_observer = Some(Box::new(HistoryDeadlineObserver {
-                runtime: self.runtime.clone(),
-                deadline,
-                inner: send_observer,
-            }));
+            send_observer = Some(Box::new(
+                crate::send_observer::InternalSendObserver::HistoryDeadline(
+                    HistoryDeadlineObserver {
+                        runtime: self.runtime.clone(),
+                        deadline,
+                        inner: send_observer,
+                    },
+                ),
+            ));
         }
         if (group_devices.is_some() || requires_connection_generation_check)
             && self

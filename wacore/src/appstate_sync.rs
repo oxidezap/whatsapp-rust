@@ -308,6 +308,21 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     }
 }
 
+/// The mutation-persistence hook that persists nothing: the default
+/// [`AppStateProcessor`] parameter, for processors built without a hook.
+pub struct NoAppStateMutationPersistence;
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl AppStateMutationPersistence for NoAppStateMutationPersistence {
+    async fn persist_status_privacy(
+        &self,
+        _action: &wa::sync_action_value::StatusPrivacyAction,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct WasaRootMutation {
     pub bot: wacore_binary::Jid,
     pub revision: WasaAppStateRevision,
@@ -1179,11 +1194,14 @@ pub enum RecoveryClaim {
     Unrequested,
 }
 
-#[derive(Clone)]
-pub struct AppStateProcessor {
+/// App-state sync processor. Generic over the mutation-persistence hook so
+/// the hook is statically dispatched: the set of hooks in a binary is finite
+/// and known at compile time, unlike `backend`/`runtime`, which are the host
+/// boundary and stay trait objects.
+pub struct AppStateProcessor<P = NoAppStateMutationPersistence> {
     pub backend: Arc<dyn Backend>,
     pub runtime: Arc<dyn crate::runtime::Runtime>,
-    mutation_persistence: Option<Arc<dyn AppStateMutationPersistence>>,
+    mutation_persistence: Option<Arc<P>>,
     /// Expanded app-state keys, keyed by the raw key id: the lookup runs once
     /// per mutation, and a base64 key meant encoding (and allocating) the id for
     /// every one of them.
@@ -1195,6 +1213,18 @@ pub struct AppStateProcessor {
     /// the run that asked is long over. What each entry carries, and why, is on
     /// [`RecoveryRequest`].
     recovery_requested: Arc<Mutex<HashMap<String, RecoveryRequest>>>,
+}
+
+impl<P> Clone for AppStateProcessor<P> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            runtime: self.runtime.clone(),
+            mutation_persistence: self.mutation_persistence.clone(),
+            key_cache: self.key_cache.clone(),
+            recovery_requested: self.recovery_requested.clone(),
+        }
+    }
 }
 
 /// Expanded app-state keys, bounded and keyed by raw key id.
@@ -1255,18 +1285,42 @@ impl AppStateProcessor {
             recovery_requested: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+}
 
-    /// Install durable storage for mutation-derived state.
+impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
+    /// Install durable storage for mutation-derived state, replacing any
+    /// hook this processor already carries.
     ///
     /// Hook failures stop the affected cursor from advancing. Earlier work may
     /// still be returned through [`CommittedMutationsError`] or
     /// [`CommittedPatchListsError`].
-    pub fn with_mutation_persistence(
-        mut self,
-        persistence: Arc<dyn AppStateMutationPersistence>,
-    ) -> Self {
-        self.mutation_persistence = Some(persistence);
-        self
+    pub fn with_mutation_persistence<Q: AppStateMutationPersistence>(
+        self,
+        persistence: Arc<Q>,
+    ) -> AppStateProcessor<Q> {
+        AppStateProcessor {
+            backend: self.backend,
+            runtime: self.runtime,
+            mutation_persistence: Some(persistence),
+            key_cache: self.key_cache,
+            recovery_requested: self.recovery_requested,
+        }
+    }
+
+    /// Like [`Self::with_mutation_persistence`], for a hook whose presence
+    /// is decided at runtime: `None` leaves the processor hookless while
+    /// keeping one concrete processor type for both branches.
+    pub fn with_optional_mutation_persistence<Q: AppStateMutationPersistence>(
+        self,
+        persistence: Option<Arc<Q>>,
+    ) -> AppStateProcessor<Q> {
+        AppStateProcessor {
+            backend: self.backend,
+            runtime: self.runtime,
+            mutation_persistence: persistence,
+            key_cache: self.key_cache,
+            recovery_requested: self.recovery_requested,
+        }
     }
 
     async fn persist_mutation_effects(

@@ -1819,7 +1819,7 @@ impl HistoryRetryPublication {
     }
 }
 
-struct HistoryRetryObserver {
+pub(crate) struct HistoryRetryObserver {
     registry: Arc<std::sync::Mutex<HistoryPayloadRegistry>>,
     persistence: Arc<crate::store::persistence_manager::PersistenceManager>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
@@ -2542,7 +2542,7 @@ impl Client {
         mode: crate::features::GroupHistoryShareKind,
     ) -> Result<
         (
-            Box<dyn wacore::socket::noise_socket::SendObserver>,
+            Box<crate::send_observer::InternalSendObserver>,
             Arc<async_lock::Mutex<()>>,
             Option<HistoryRetryPublication>,
         ),
@@ -2593,16 +2593,18 @@ impl Client {
             result,
         };
         Ok((
-            Box::new(HistoryRetryObserver {
-                registry: Arc::clone(self.history_payload_registry()),
-                persistence: Arc::clone(&self.persistence_manager),
-                runtime: Arc::clone(&self.runtime),
-                cache: self
-                    .cache_config
-                    .recent_messages_enabled
-                    .then(|| self.recent_messages.clone()),
-                pending: std::sync::Mutex::new(Some(write)),
-            }),
+            Box::new(crate::send_observer::InternalSendObserver::HistoryRetry(
+                Box::new(HistoryRetryObserver {
+                    registry: Arc::clone(self.history_payload_registry()),
+                    persistence: Arc::clone(&self.persistence_manager),
+                    runtime: Arc::clone(&self.runtime),
+                    cache: self
+                        .cache_config
+                        .recent_messages_enabled
+                        .then(|| self.recent_messages.clone()),
+                    pending: std::sync::Mutex::new(Some(write)),
+                }),
+            )),
             gate,
             publication,
         ))
@@ -4619,11 +4621,13 @@ impl Client {
                 return Err(RetryPrepareError::HistoryConnectionChanged.into());
             }
             authorization.deadline.map(|deadline| {
-                Box::new(crate::send::HistoryDeadlineObserver {
-                    runtime: self.runtime.clone(),
-                    deadline: deadline.min(history_deadline.unwrap_or(u64::MAX)),
-                    inner: None,
-                }) as Box<dyn wacore::socket::noise_socket::SendObserver>
+                Box::new(crate::send_observer::InternalSendObserver::HistoryDeadline(
+                    crate::send::HistoryDeadlineObserver {
+                        runtime: self.runtime.clone(),
+                        deadline: deadline.min(history_deadline.unwrap_or(u64::MAX)),
+                        inner: None,
+                    },
+                ))
             })
         } else {
             None
@@ -5709,6 +5713,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use wacore::libsignal::protocol::{IdentityKeyPair, KeyPair};
     use wacore::proto_helpers::MessageBuilderExt;
+    use wacore::socket::noise_socket::SendObserver as _;
     use wacore::types::jid::JidExt as _;
     use wacore_binary::{Jid, JidExt};
     use waproto::whatsapp as wa;

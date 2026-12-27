@@ -182,32 +182,43 @@ const MIC_FRAME_SAMPLES: usize = 960;
 const MLOW_ENCODED_CAPACITY: usize = 513;
 const MAX_INVALID_AUDIO_WARNINGS: u8 = 3;
 
-/// Supplies STUN transaction ids. Injected so the core stays RNG-free and deterministically
-/// testable. Production shells MUST back this with a real RNG (the ids gate consent freshness);
-/// [`SequentialTxIds`] is for tests and deterministic drives only.
-pub trait TxIdSource: crate::sync_marker::MaybeSendSync {
-    fn next_tx_id(&mut self) -> [u8; 12];
+/// Supplies STUN transaction ids. A closed enum, not a trait object: the set
+/// of sources is finite (a host RNG function, or the deterministic counter),
+/// so the engine pays no allocation or vtable for it. Injected so the core
+/// stays RNG-free and deterministically testable. Production shells MUST use
+/// [`Self::random`] backed by a real RNG (the ids gate consent freshness);
+/// [`Self::sequential`] is for tests and deterministic drives only.
+pub enum TxIdSource {
+    /// Host-supplied randomness: one fresh id per call.
+    Random(fn() -> [u8; 12]),
+    /// Deterministic counter ids. NOT for production: predictable transaction
+    /// ids weaken consent freshness.
+    #[doc(hidden)]
+    Sequential(u64),
 }
 
-/// Deterministic counter ids for tests / deterministic drives. NOT for production: predictable
-/// transaction ids weaken consent freshness. Doc-hidden and kept off the `voip` facade so a
-/// consumer never reaches for it; production shells default to an OS-RNG `TxIdSource` (`RandTxIds`).
-#[doc(hidden)]
-#[derive(Default)]
-pub struct SequentialTxIds(u64);
-
-impl SequentialTxIds {
-    pub fn new() -> Self {
-        Self::default()
+impl TxIdSource {
+    /// Production source: `next` must return unpredictable ids from a real RNG.
+    pub fn random(next: fn() -> [u8; 12]) -> Self {
+        Self::Random(next)
     }
-}
 
-impl TxIdSource for SequentialTxIds {
-    fn next_tx_id(&mut self) -> [u8; 12] {
-        self.0 = self.0.wrapping_add(1);
-        let mut id = [0u8; 12];
-        id[..8].copy_from_slice(&self.0.to_be_bytes());
-        id
+    /// Deterministic counter ids for tests / deterministic drives.
+    #[doc(hidden)]
+    pub fn sequential() -> Self {
+        Self::Sequential(0)
+    }
+
+    pub fn next_tx_id(&mut self) -> [u8; 12] {
+        match self {
+            Self::Random(next) => next(),
+            Self::Sequential(counter) => {
+                *counter = counter.wrapping_add(1);
+                let mut id = [0u8; 12];
+                id[..8].copy_from_slice(&counter.to_be_bytes());
+                id
+            }
+        }
     }
 }
 
@@ -1254,7 +1265,7 @@ pub struct CallEngine {
     integrity_key: VoipIntegrityKey,
     allocate: Bytes,
     allocate_transaction_id: Option<[u8; 12]>,
-    tx_ids: Box<dyn TxIdSource>,
+    tx_ids: TxIdSource,
     keepalive_deadline: Millis,
     /// Next RTCP Sender-Report tick (NEVER until the relay allocates).
     rtcp_deadline: Millis,
@@ -1318,7 +1329,7 @@ impl CallEngine {
             err(Debug)
         )
     )]
-    pub fn new(config: CallConfig, mut tx_ids: Box<dyn TxIdSource>) -> Result<Self, EngineError> {
+    pub fn new(config: CallConfig, mut tx_ids: TxIdSource) -> Result<Self, EngineError> {
         if config.enable_media && !config.audio.format.is_valid() {
             return Err(EngineError::BadAudioFormat);
         }
@@ -5361,8 +5372,7 @@ mod encoded_tests {
         .expect("group config");
         config.audio = AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS);
         config.enable_video = true;
-        let mut engine =
-            CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("group engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("group engine");
         engine
             .configure_group(GroupEngineConfig {
                 call_creator: update.call_creator.clone(),
@@ -5418,7 +5428,7 @@ mod encoded_tests {
         )
         .expect("group config");
         cfg.audio = AudioConfig::OPUS_PCM;
-        let mut engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+        let mut engine = CallEngine::new(cfg, TxIdSource::sequential())
             .expect("standard Opus PCM does not need the MLOW codec")
             .with_foreign_audio_codec_factory(Box::new(DecodeToConstantFactory(4321)));
         engine
@@ -5487,7 +5497,7 @@ mod encoded_tests {
     #[test]
     fn initial_group_roster_requires_the_local_device() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         let mut update = group_update();
         update.participants.remove(0);
 
@@ -5526,7 +5536,7 @@ mod encoded_tests {
         .expect("group config");
         let mut config = config;
         config.audio = AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS);
-        let mut engine = CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("engine");
 
         engine
             .configure_group(GroupEngineConfig {
@@ -5609,7 +5619,7 @@ mod encoded_tests {
     #[test]
     fn configure_group_rejects_a_started_engine() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         engine.start(1, 1_700_000_000_000);
         let mut update = group_update();
         update.relay = Some(group_relay());
@@ -5776,7 +5786,7 @@ mod encoded_tests {
     #[test]
     fn direct_engine_promotes_when_group_roster_arrives() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         assert!(!engine.is_group());
 
         assert_eq!(
@@ -5797,7 +5807,7 @@ mod encoded_tests {
     #[test]
     fn live_direct_engine_rejects_group_promotion_that_changes_sender_ssrc() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         let original_participant_id = engine.self_participant_id.clone();
         let original_ssrc = engine
             .media
@@ -5831,8 +5841,7 @@ mod encoded_tests {
         let participant_id = ssrc::format_e2e_srtp_participant_id(&config.self_lid);
         config.ssrc = ssrc::derive_wasm_participant_ssrc(&config.call_id, &participant_id, 0);
         let original_ssrc = config.ssrc;
-        let mut engine =
-            CallEngine::new(config, Box::new(SequentialTxIds::new())).expect("direct engine");
+        let mut engine = CallEngine::new(config, TxIdSource::sequential()).expect("direct engine");
         engine.start(1, 1_700_000_000_000);
         let _ = drain(&mut engine);
 
@@ -6259,7 +6268,7 @@ mod encoded_tests {
     #[test]
     fn invalid_initial_relay_does_not_commit_direct_promotion() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         let mut update = group_update();
         let mut relay = group_relay();
         relay.tokens.clear();
@@ -6598,7 +6607,7 @@ mod encoded_tests {
     #[test]
     fn roster_only_group_update_rebuilds_cached_relay_subscriptions() {
         let mut engine =
-            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+            CallEngine::new(config(), TxIdSource::sequential()).expect("direct engine");
         engine
             .apply_group_update(0, &group_update())
             .expect("promote to group");
@@ -7187,7 +7196,7 @@ mod encoded_tests {
     fn standard_opus_pcm_works_without_the_built_in_codec() {
         let mut cfg = config();
         cfg.audio = AudioConfig::OPUS_PCM;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
             .expect("standard Opus PCM does not need the MLOW codec")
             .with_foreign_audio_codec(Box::new(EncodeOnlyCodec));
         eng.start(0, 0);
@@ -7215,7 +7224,7 @@ mod encoded_tests {
     fn decoded_opus_reaches_playout_without_the_built_in_codec() {
         let mut cfg = config();
         cfg.audio = AudioConfig::OPUS_PCM;
-        let mut eng = CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(cfg.clone(), TxIdSource::sequential())
             .expect("standard Opus PCM does not need the MLOW codec")
             .with_foreign_audio_codec(Box::new(DecodeToConstant(4321)));
         eng.start(0, 0);
@@ -7260,8 +7269,7 @@ mod encoded_tests {
     fn opus_mlow_escape_uses_pt120_and_rejects_ambiguous_toc() {
         let mut cfg = config();
         cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_MLOW_16KHZ_60MS);
-        let mut engine =
-            CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new())).expect("engine");
+        let mut engine = CallEngine::new(cfg.clone(), TxIdSource::sequential()).expect("engine");
         engine.start(0, 1_700_000_000_000);
         let _ = drain(&mut engine);
 
@@ -7390,7 +7398,7 @@ mod tests {
     }
 
     fn engine(enable_media: bool) -> CallEngine {
-        CallEngine::new(config(enable_media), Box::new(SequentialTxIds::new())).unwrap()
+        CallEngine::new(config(enable_media), TxIdSource::sequential()).unwrap()
     }
 
     fn group_update(media: &str) -> GroupCallUpdate {
@@ -7445,8 +7453,7 @@ mod tests {
     fn group_engine(video: bool) -> (CallEngine, crate::types::byte_roles::GroupEpochKey) {
         let mut cfg = config(true);
         cfg.enable_video = video;
-        let mut engine =
-            CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("group engine");
+        let mut engine = CallEngine::new(cfg, TxIdSource::sequential()).expect("group engine");
         let update = group_update(if video { "video" } else { "audio" });
         engine
             .configure_group(GroupEngineConfig {
@@ -7968,7 +7975,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.relay_ip = "not-an-ip".into();
         assert!(matches!(
-            CallEngine::new(cfg, Box::new(SequentialTxIds::new())),
+            CallEngine::new(cfg, TxIdSource::sequential()),
             Err(EngineError::BadEndpoint)
         ));
     }
@@ -7978,7 +7985,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.call_key = CallKey::from_vec(vec![0u8; 16]);
         assert!(matches!(
-            CallEngine::new(cfg, Box::new(SequentialTxIds::new())),
+            CallEngine::new(cfg, TxIdSource::sequential()),
             Err(EngineError::BadCallKey)
         ));
     }
@@ -8125,7 +8132,7 @@ mod tests {
         for accept_first in [false, true] {
             let mut cfg = config(true);
             cfg.direction = CallDirection::Outgoing;
-            let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
             eng.start(0, 0);
             let _ = drain(&mut eng);
             if accept_first {
@@ -8164,7 +8171,7 @@ mod tests {
         for answer_first in [false, true] {
             let mut cfg = config(true);
             cfg.direction = CallDirection::Outgoing;
-            let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
             eng.start(0, 0);
             let _ = drain(&mut eng);
             let success = allocate_success(&eng);
@@ -8189,7 +8196,7 @@ mod tests {
     fn answered_without_a_successful_rekey_never_announces_readiness() {
         let mut cfg = config(true);
         cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.peer_answered(1);
@@ -8216,7 +8223,7 @@ mod tests {
     fn failed_receive_rekey_never_connects_an_outgoing_call() {
         let mut cfg = config(true);
         cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -8487,7 +8494,7 @@ mod tests {
     fn a_peer_that_does_not_sframe_wrap_is_not_an_authentication_failure() {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -8904,7 +8911,7 @@ mod tests {
     fn a_ringing_outgoing_call_is_not_a_stalled_reception() {
         let mut cfg = config(true);
         cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -8946,7 +8953,7 @@ mod tests {
     // lost reception, and the alarm arrives before `RelayAllocated` does.
     #[test]
     fn an_accept_before_allocation_does_not_start_the_stall_clock() {
-        let mut eng = CallEngine::new(config(true), Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(config(true), TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         assert!(!eng.is_allocated(), "the relay has not answered yet");
@@ -9093,7 +9100,7 @@ mod tests {
     fn a_switch_that_would_change_the_rtp_timing_is_refused() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_RFC7587_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         assert_eq!(
@@ -9108,7 +9115,7 @@ mod tests {
     fn after_switching_to_opus_inbound_packets_are_classified_as_opus() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
@@ -9141,7 +9148,7 @@ mod tests {
     fn a_fixed_encoded_source_stops_sending_rather_than_mislabelling_its_bytes() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
@@ -9194,7 +9201,7 @@ mod tests {
     fn a_redundancy_payload_type_is_refused_after_switching_away_from_mlow() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let mut peer_tx = peer_pipeline();
@@ -9237,7 +9244,7 @@ mod tests {
     fn the_frame_that_triggers_the_content_switch_is_labelled_with_its_own_format() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9283,7 +9290,7 @@ mod tests {
     fn an_encoded_call_labels_native_celt_natively_before_the_verdict() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9320,7 +9327,7 @@ mod tests {
     // so the queue holds the corroboration window of real speech and purging loses all of it.
     #[test]
     fn the_corroboration_window_of_decoded_celt_survives_the_switch() {
-        let mut eng = CallEngine::new(config(true), Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(config(true), TxIdSource::sequential())
             .unwrap()
             .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
         eng.start(0, 0);
@@ -9366,7 +9373,7 @@ mod tests {
     // that branch returns, and its verdict applied there too.
     #[test]
     fn native_celt_on_the_pcm_path_moves_the_call_so_the_outbound_half_follows() {
-        let mut eng = CallEngine::new(config(true), Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(config(true), TxIdSource::sequential())
             .unwrap()
             .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
         eng.start(0, 0);
@@ -9408,7 +9415,7 @@ mod tests {
     fn an_encoded_call_probes_the_content_and_relabels_what_it_delivers() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -9451,7 +9458,7 @@ mod tests {
     fn negotiated_opus_payload_routes_to_encoded_output() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::OPUS_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let call_key = CallKey::from_vec((0u8..32).collect());
@@ -9671,7 +9678,7 @@ mod tests {
     fn an_encoded_group_call_probes_each_participant_and_relabels_what_it_delivers() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -9835,7 +9842,7 @@ mod tests {
     fn a_group_participant_latched_by_native_celt_keeps_its_grammar_through_silk() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -9894,7 +9901,7 @@ mod tests {
     fn native_celt_from_an_unpromoted_participant_is_not_read_as_an_escape() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -9962,7 +9969,7 @@ mod tests {
     fn a_promoted_participant_sending_native_celt_is_not_read_as_an_escape() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -10070,7 +10077,7 @@ mod tests {
     fn a_valid_group_escape_is_never_promoted_to_native_opus() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         let update = group_update("audio");
         eng.configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -10610,7 +10617,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.enable_video = true;
         let call_key = cfg.call_key.clone();
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -11216,7 +11223,7 @@ mod tests {
     fn sframe_wrapped_inbound_decrypts_and_plays() {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let call_key = CallKey::from_vec((0u8..32).collect());
@@ -11266,7 +11273,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -11347,7 +11354,7 @@ mod tests {
         // A decoder is installed so the ciphertext that happens to classify as Opus cannot raise
         // `NoDecoderForNegotiatedCodec`, which outranks every other reason and would answer a
         // different question than this test asks.
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
             .unwrap()
             .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
         eng.start(0, 0);
@@ -11425,7 +11432,7 @@ mod tests {
     fn a_failed_tag_counts_only_once_the_peer_is_known_to_wrap() {
         let mut cfg = config(true);
         cfg.enable_sframe = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -11512,7 +11519,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
 
@@ -11603,7 +11610,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.peer_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -11742,7 +11749,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         )[0];
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -11828,7 +11835,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.peer_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -12476,7 +12483,7 @@ mod tests {
         let peer_keys = derive_srtcp_keys(&call_key, PEER_LID).unwrap();
         let protected = protect_srtcp(&peer_keys, peer_ssrc, 0, &rr);
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -12580,7 +12587,7 @@ mod tests {
                 .collect()
         };
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -12664,7 +12671,7 @@ mod tests {
                 .partition(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
         };
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -12823,7 +12830,7 @@ mod tests {
         let peer_keys = derive_srtcp_keys(&call_key, PEER_LID).unwrap();
         let protected = protect_srtcp(&peer_keys, peer_ssrc, 3, &malformed);
 
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.handle_input(1, Input::RelayPacket(&protected));
@@ -12906,7 +12913,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -13169,7 +13176,7 @@ mod tests {
     fn video_queued_before_the_relay_allocates_is_dropped_for_a_fresh_keyframe() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         eng.handle_input(1, Input::VideoFrame(&video_au(3000)));
@@ -13199,7 +13206,7 @@ mod tests {
     fn allocation_rearms_the_keyframe_request_without_prior_video() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);
@@ -13225,7 +13232,7 @@ mod tests {
     fn video_from_start_transmits_pt97_packets() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         assert!(eng.is_video_enabled());
         eng.start(0, 0);
         let _ = drain(&mut eng);
@@ -13259,7 +13266,7 @@ mod tests {
     fn source_role_change_rearms_the_outbound_keyframe_gate() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         allocate(&mut eng);
@@ -13489,7 +13496,7 @@ mod tests {
             &cfg.call_id,
             &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
         );
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 1_700_000_000_000);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
@@ -14139,7 +14146,7 @@ mod tests {
     fn a_video_plane_that_starts_ungated_asks_for_its_first_keyframe() {
         let mut cfg = config(true);
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
         assert!(
             drain(&mut eng)
                 .0
@@ -15008,7 +15015,7 @@ mod tests {
         let mut cfg = config(true);
         cfg.direction = direction;
         cfg.enable_video = true;
-        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let success = allocate_success(&eng);

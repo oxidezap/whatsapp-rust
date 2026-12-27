@@ -17,7 +17,7 @@ use wacore::voip::{
 // their source-module paths.
 use wacore::types::byte_roles::{CallKey, RelayToken, VoipAuthToken, VoipIntegrityKey};
 use wacore::voip::e2e_srtp::{SrtpKeyMaterial, crypt_payload, derive_e2e_keys};
-use wacore::voip::engine::SequentialTxIds;
+use wacore::voip::engine::TxIdSource;
 use wacore::voip::h264::{H264Depacketizer, PacketizedAu, packetize_au};
 use wacore::voip::sframe::SframeSession;
 
@@ -138,7 +138,7 @@ fn started_engine() -> CallEngine {
 }
 
 fn started_engine_from(cfg: CallConfig) -> CallEngine {
-    let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+    let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
     eng.start(0, 0);
     drain(&mut eng);
     eng

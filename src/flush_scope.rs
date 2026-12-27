@@ -149,8 +149,7 @@ impl FlushScope {
             .is_err()
         {
             #[cfg(test)]
-            self.track_rejections
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.track_rejections.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         Some(FlushGuard {
@@ -245,8 +244,7 @@ impl FlushScope {
 
     #[cfg(test)]
     pub fn track_rejections(&self) -> usize {
-        self.track_rejections
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.track_rejections.load(Ordering::Relaxed)
     }
 }
 
@@ -482,25 +480,23 @@ mod tests {
     /// A drain outlived by `reopen` must not seal the replacement
     /// connection's scope: its verdict names the old generation, even if
     /// the replacement has already closed for its own teardown.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stale_drain_verdict_cannot_seal_replacement_scope() {
         let scope = Arc::new(FlushScope::new());
         let runtime = rt();
         let _parent = scope.try_track().unwrap();
         scope.close();
-        let flush_scope = Arc::clone(&scope);
-        let flush_runtime = Arc::clone(&runtime);
-        let drain = tokio::spawn(async move {
-            flush_scope
-                .flush(&*flush_runtime, Duration::from_millis(50))
-                .await
-        });
-        crate::test_utils::poll_until("the old drain to park", || scope.flush_waiters() >= 1).await;
+        let mut drain = Box::pin(scope.flush(&*runtime, Duration::from_millis(50)));
+        assert!(
+            futures::poll!(drain.as_mut()).is_pending(),
+            "drain parks on the tracked parent"
+        );
         // Replacement connection installs and later closes for its own
         // teardown, all before the old drain renders its verdict.
         scope.reopen();
         scope.close();
-        assert_eq!(drain.await.unwrap(), DrainOutcome::TimedOut);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert_eq!(drain.await, DrainOutcome::TimedOut);
         let _children = scope.allow_children();
         assert!(
             scope.try_track().is_some(),

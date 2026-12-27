@@ -8,7 +8,7 @@ fn direct_reaction_uses_pt119_retransmits_receives_and_deduplicates() {
     let peer_jid: Jid = peer_lid.parse().expect("peer jid");
     let call_key = cfg.call_key.clone();
     let call_id = cfg.call_id.clone();
-    let mut engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
     engine.start(0, 1_700_000_000_000);
     let _ = drain(&mut engine);
 
@@ -165,7 +165,7 @@ fn direct_reaction_state_carries_across_group_promotion() {
     update.participants[1].devices[0].jid = peer_jid.clone();
     update.participants[1].devices[0].pid = Some(2);
 
-    let mut engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(cfg, TxIdSource::sequential()).expect("engine");
     engine.start(0, 1_700_000_000_000);
     let _ = drain(&mut engine);
 
@@ -229,7 +229,7 @@ fn group_reaction_uses_pt119_retransmits_and_deduplicates_per_sender() {
     let update = group_update();
     let self_jid = update.participants[0].devices[0].jid.clone();
     let peer_jid = update.participants[1].devices[0].jid.clone();
-    let mut engine = CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(config(), TxIdSource::sequential()).expect("engine");
     engine
         .configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -371,7 +371,7 @@ fn pending_group_reaction_retransmissions_are_bounded() {
     let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let update = group_update();
     let self_jid = update.participants[0].devices[0].jid.clone();
-    let mut engine = CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(config(), TxIdSource::sequential()).expect("engine");
     engine
         .configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),
@@ -405,7 +405,7 @@ fn group_rekey_discards_reaction_retries_protected_with_the_old_epoch() {
     let epoch = crate::types::byte_roles::GroupEpochKey::from_vec(vec![0x42; 32]);
     let update = group_update();
     let self_jid = update.participants[0].devices[0].jid.clone();
-    let mut engine = CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("engine");
+    let mut engine = CallEngine::new(config(), TxIdSource::sequential()).expect("engine");
     engine
         .configure_group(GroupEngineConfig {
             call_creator: update.call_creator.clone(),

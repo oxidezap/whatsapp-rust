@@ -325,15 +325,14 @@ mod tests {
             );
             #[cfg(feature = "voip")]
             {
-                use crate::voip::engine::{CallEngine, Output, SequentialTxIds};
+                use crate::voip::engine::{CallEngine, Output, TxIdSource};
                 use crate::voip::stun::parse_stun_attributes;
                 let mut parts =
                     crate::voip_control::engine_bridge::into_engine_parts(spec).unwrap();
                 // Allocate is control-plane traffic: credential binding must also be
                 // checked with `voip` alone, without requiring a PCM/MLOW decoder.
                 parts.config.enable_media = false;
-                let mut engine =
-                    CallEngine::new(parts.config, Box::new(SequentialTxIds::new())).unwrap();
+                let mut engine = CallEngine::new(parts.config, TxIdSource::sequential()).unwrap();
                 engine.start(0, 0);
                 let Output::Transmit(packet) = engine.poll_output() else {
                     panic!("missing Allocate")
@@ -427,12 +426,11 @@ mod tests {
             assert_eq!(spec.relay_port, 3478);
             #[cfg(feature = "voip")]
             {
-                use crate::voip::engine::{CallEngine, Output, SequentialTxIds};
+                use crate::voip::engine::{CallEngine, Output, TxIdSource};
                 let mut parts =
                     crate::voip_control::engine_bridge::into_engine_parts(spec).unwrap();
                 parts.config.enable_media = false;
-                let mut engine =
-                    CallEngine::new(parts.config, Box::new(SequentialTxIds::new())).unwrap();
+                let mut engine = CallEngine::new(parts.config, TxIdSource::sequential()).unwrap();
                 engine.start(0, 0);
                 let Output::Transmit(packet) = engine.poll_output() else {
                     panic!("missing Allocate")

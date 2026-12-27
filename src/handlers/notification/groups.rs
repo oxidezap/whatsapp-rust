@@ -1990,7 +1990,7 @@ mod tests {
             .set_sync_key(
                 &key_id,
                 wacore::store::traits::AppStateSyncKey {
-                    key_data: master.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master.to_vec()),
                     ..Default::default()
                 },
             )

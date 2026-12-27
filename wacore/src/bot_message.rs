@@ -266,22 +266,14 @@ mod tests {
         assert_eq!(k1, k2, "HKDF must be deterministic");
         assert_ne!(
             k1[..],
-            secret[..],
+            secret.as_slice(),
             "base key must differ from raw messageSecret"
         );
     }
 
     #[test]
-    fn derive_base_bot_key_rejects_wrong_secret_size() {
-        let small = [0u8; 16];
-        assert!(derive_base_bot_key(&small).is_err());
-        let big = [0u8; 64];
-        assert!(derive_base_bot_key(&big).is_err());
-    }
-
-    #[test]
     fn per_message_key_is_sensitive_to_each_input() {
-        let base = vec_secret(0x22);
+        let base = [0x22u8; 32];
         let ctx = sample_ctx();
         let baseline = derive_per_message_key(&base, &ctx);
 
@@ -397,11 +389,11 @@ mod tests {
     /// the HKDF info concatenation order or the AAD layout would fail this.
     #[test]
     fn vector_round_trip_known_inputs() {
-        let secret = [
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
             0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
             0x1d, 0x1e, 0x1f, 0x20,
-        ];
+        ]);
         let ctx = BotMessageContext {
             msg_id: "3EB0FAB0BAE1234567",
             target_sender_user_jid: "5511999998888@s.whatsapp.net",
@@ -431,7 +423,7 @@ mod tests {
 
     #[test]
     fn encrypt_wasa_message_roundtrips_with_own_lid_aad() {
-        let root_secret = [0x42u8; 32];
+        let root_secret = crate::types::message_secret::MessageSecret::from_bytes([0x42u8; 32]);
         let msg_id = "3EB0WASA123456";
         let own_lid = "123456789012345@lid";
         let bot_jid = "1807055946647697@bot";
@@ -463,11 +455,11 @@ mod tests {
     /// HKDF-SHA256 + AES-256-GCM matching `whatsmeow`'s `encryptWASAMessage`.
     #[test]
     fn encrypt_wasa_message_known_answer_vector() {
-        let root_secret: [u8; 32] = [
+        let root_secret = crate::types::message_secret::MessageSecret::from_bytes([
             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
             0x1c, 0x1d, 0x1e, 0x1f,
-        ];
+        ]);
         let msg_id = "3EB0WASA00000001";
         let own_lid = "100000010@lid";
         let bot_jid = "1807055946647697@bot";

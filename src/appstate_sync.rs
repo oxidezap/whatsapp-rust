@@ -537,18 +537,15 @@ pub(crate) mod tests {
         install_persistence: bool,
     ) -> (
         Arc<MockBackend>,
-        AppStateProcessor,
+        AppStateProcessor<MockBackend>,
         PatchList,
         wa::sync_action_value::StatusPrivacyAction,
     ) {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let processor = if install_persistence {
-            processor.with_mutation_persistence(backend.clone())
-        } else {
-            processor
-        };
+        let processor = processor
+            .with_optional_mutation_persistence(install_persistence.then(|| backend.clone()));
         let key_id = crate::AppStateKeyId::from_vec(b"status_privacy_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
@@ -556,7 +553,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -653,18 +650,15 @@ pub(crate) mod tests {
         install_persistence: bool,
     ) -> (
         Arc<MockBackend>,
-        AppStateProcessor,
+        AppStateProcessor<MockBackend>,
         PatchList,
         wa::SyncActionValue,
     ) {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
-        let processor = if install_persistence {
-            processor.with_mutation_persistence(backend.clone())
-        } else {
-            processor
-        };
+        let processor = processor
+            .with_optional_mutation_persistence(install_persistence.then(|| backend.clone()));
         let key_id = crate::AppStateKeyId::from_vec(b"pn_for_lid_chat_key".to_vec());
         let master_key = [21u8; 32];
         let keys = expand_app_state_keys(&master_key);
@@ -672,7 +666,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -868,7 +862,7 @@ pub(crate) mod tests {
 
     async fn committed_before_status_privacy_scenario(
         snapshot_first: bool,
-    ) -> (Arc<MockBackend>, AppStateProcessor, PatchList) {
+    ) -> (Arc<MockBackend>, AppStateProcessor<MockBackend>, PatchList) {
         let backend = Arc::new(MockBackend::default());
         let processor =
             AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime))
@@ -880,7 +874,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1421,7 +1415,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1599,7 +1593,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1614,7 +1608,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &other_key_id,
                 AppStateSyncKey {
-                    key_data: other_master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(other_master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -1729,7 +1723,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2025,7 +2019,7 @@ pub(crate) mod tests {
         let keys = expand_app_state_keys(&master_key);
 
         let sync_key = AppStateSyncKey {
-            key_data: master_key.to_vec(),
+            key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
             ..Default::default()
         };
         backend
@@ -2185,7 +2179,7 @@ pub(crate) mod tests {
                 .set_sync_key(
                     &key_id,
                     AppStateSyncKey {
-                        key_data: master_key.to_vec(),
+                        key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                         ..Default::default()
                     },
                 )
@@ -2265,7 +2259,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id_bytes,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2475,7 +2469,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id_bytes,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -2902,7 +2896,11 @@ pub(crate) mod tests {
     /// active their commits still confirm the combined prefix.
     async fn delivery_scenario(
         snapshot_first: bool,
-    ) -> (AppStateProcessor, Arc<DeliveryCalls>, PatchList) {
+    ) -> (
+        AppStateProcessor<DeliveryCalls>,
+        Arc<DeliveryCalls>,
+        PatchList,
+    ) {
         let backend = Arc::new(MockBackend::default());
         let calls = Arc::new(DeliveryCalls::default());
         let processor =
@@ -2915,7 +2913,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -3240,7 +3238,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )
@@ -3353,7 +3351,7 @@ pub(crate) mod tests {
             .set_sync_key(
                 &key_id,
                 AppStateSyncKey {
-                    key_data: master_key.to_vec(),
+                    key_data: crate::AppStateKeyData::from_vec(master_key.to_vec()),
                     ..Default::default()
                 },
             )

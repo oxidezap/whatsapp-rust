@@ -272,6 +272,12 @@ pub enum SessionCheckoutStoreResult {
     Unhandled(SessionRecord),
 }
 
+/// Host hook: persist authenticated-plaintext effects before the ratchet
+/// advances. Deliberately a trait object at this boundary: an associated
+/// type on [`SessionStore`] would force every erased store
+/// (`dyn CloneableSessionStore` in the send fan-out) to name the commit type,
+/// monomorphizing the encrypt tree per host commit for a hook only the
+/// receive path calls. Hosts hold their concrete commit and erase it here.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait ReceivePlaintextCommit: Send + Sync {
