@@ -1210,6 +1210,8 @@ pub struct GroupMetadata {
     pub participant_label_enabled: bool,
     /// Whether limit sharing is enabled.
     pub is_limit_sharing_enabled: bool,
+    /// Restricted chat prevents linked devices from using this group.
+    pub is_limit_companion_sharing_enabled: bool,
     pub limit_sharing_trigger: Option<u32>,
 }
 
@@ -1293,6 +1295,7 @@ impl GroupMetadata {
             has_group_safety_check: false,
             participant_label_enabled: false,
             is_limit_sharing_enabled: false,
+            is_limit_companion_sharing_enabled: false,
             limit_sharing_trigger: None,
         }
     }
@@ -1436,6 +1439,7 @@ impl From<GroupMetadataResponse> for GroupMetadata {
             has_group_safety_check: group.has_group_safety_check,
             participant_label_enabled: group.participant_label_enabled,
             is_limit_sharing_enabled: group.is_limit_sharing_enabled,
+            is_limit_companion_sharing_enabled: group.is_limit_companion_sharing_enabled,
             limit_sharing_trigger: group.limit_sharing_trigger,
         }
     }
@@ -1751,6 +1755,20 @@ impl GroupMetadataRegistry {
 }
 
 impl Client {
+    pub(crate) fn begin_restriction_update(
+        &self,
+        jid: &Jid,
+    ) -> (u64, impl Drop + Send + 'static + use<>) {
+        let update = publication::RestrictionUpdate::begin(self, jid, || self.note_groups_dirty());
+        self.suppress_group_metadata(jid);
+        update
+    }
+
+    fn suppress_group_metadata(&self, jid: &Jid) {
+        recovery_state::blob_remember(self, jid);
+        recovery_state::warm_rejected_remember(self, jid);
+    }
+
     /// Record a `groups_dirty` notice at receipt and return its sequence.
     /// The handler calls this before spawning the detached drain, so the
     /// sequence exists even while the drain is still queued behind other
@@ -2242,6 +2260,8 @@ mod publication {
     struct Registration {
         key: Key,
         revision: AtomicUsize,
+        registering: AtomicUsize,
+        restriction_notice: portable_atomic::AtomicU64,
         published: Mutex<Option<Arc<GroupRoutingInfo>>>,
         lock: Arc<Lane<()>>,
     }
@@ -2313,6 +2333,8 @@ mod publication {
         let lane = Arc::new(Registration {
             key: key.clone(),
             revision: AtomicUsize::new(0),
+            registering: AtomicUsize::new(0),
+            restriction_notice: portable_atomic::AtomicU64::new(0),
             published: Mutex::new(None),
             lock: Arc::new(Lane::new(())),
         });
@@ -2327,6 +2349,24 @@ mod publication {
     }
 
     impl Shared {
+        fn registrations(&self) -> impl Iterator<Item = &Arc<Registration>> {
+            std::iter::once(&self.backend).chain(&self.cache)
+        }
+
+        fn clear_restrictions_through(&self, capture: u64) {
+            for store in self.registrations() {
+                let seq = store.restriction_notice.load(Ordering::Acquire);
+                if seq != 0 && seq <= capture {
+                    let _ = store.restriction_notice.compare_exchange(
+                        seq,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+        }
+
         fn new(client: &Client, jid: &Jid) -> Self {
             let stores = Stores::of(client);
             Self {
@@ -2346,6 +2386,38 @@ mod publication {
     }
 
     type Revisions = (usize, usize);
+
+    // A cold IQ holds the lane until it publishes. Its reply can clear the
+    // cache marks before the queued invalidation runs. Only the latest
+    // notice's drain or a full reply covering it can clear the veto.
+    pub(super) struct RestrictionUpdate(Shared, u64);
+
+    impl RestrictionUpdate {
+        pub(super) fn begin(
+            client: &Client,
+            jid: &Jid,
+            register: impl FnOnce() -> u64,
+        ) -> (u64, Self) {
+            let stores = Shared::new(client, jid);
+            // Sequence assignment waits on the registry. Keep the veto visible
+            // through that wait, even if an older notice finishes meanwhile.
+            for store in stores.registrations() {
+                store.registering.fetch_add(1, Ordering::AcqRel);
+            }
+            let seq = register();
+            for store in stores.registrations() {
+                store.restriction_notice.fetch_max(seq, Ordering::AcqRel);
+                store.registering.fetch_sub(1, Ordering::Release);
+            }
+            (seq, Self(stores, seq))
+        }
+    }
+
+    impl Drop for RestrictionUpdate {
+        fn drop(&mut self) {
+            self.0.clear_restrictions_through(self.1);
+        }
+    }
 
     // Hold registrations across IQ and session waits. Only an ordinary cache
     // read can observe the publication of a new roster during the read.
@@ -2378,9 +2450,32 @@ mod publication {
             self.before == self.stores.revisions()
         }
 
-        pub(super) fn settled(&self) -> bool {
-            let (backend, cache) = self.stores.revisions();
-            (backend | cache) & 1 == 0
+        pub(super) fn stable_during(&self, check: impl FnOnce() -> bool) -> bool {
+            // A slow comparison can race a notice or see the previous
+            // publication between the odd revision and the writer clearing it.
+            let before = self.stores.revisions();
+            (before.0 | before.1) & 1 == 0
+                && check()
+                && self.stores.registrations().all(|store| {
+                    store.registering.load(Ordering::Acquire) == 0
+                        && store.restriction_notice.load(Ordering::Acquire) == 0
+                })
+                && self.stores.revisions() == before
+        }
+
+        pub(super) fn same_roster(&self, info: &GroupRoutingInfo) -> bool {
+            self.stores
+                .registrations()
+                .zip([self.before.0, self.before.1])
+                .all(|(store, before)| {
+                    store.revision.load(Ordering::Relaxed) == before
+                        || store
+                            .published
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .is_some_and(|current| current.same_roster(info))
+                })
         }
 
         pub(super) fn matches(&self, info: &Arc<GroupRoutingInfo>) -> bool {
@@ -2403,6 +2498,10 @@ mod publication {
     }
 
     impl Guards {
+        pub(super) fn confirm_restriction(&self, capture: u64) {
+            self.stores.clear_restrictions_through(capture);
+        }
+
         fn finish_changes(&self) {
             self.stores.backend.finish_change();
             if let Some(cache) = &self.stores.cache {
@@ -2482,14 +2581,20 @@ impl SendRouting {
         }
     }
 
+    pub(crate) fn roster_is_current(&self) -> bool {
+        self.checkpoint
+            .stable_during(|| self.checkpoint.same_roster(&self.info))
+    }
+
     // A queued send must not distribute to a member removed while it
     // waited: any later publication on either store invalidates the
     // roster this routing was read from, shared cache included.
     #[inline(never)]
     pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
-        self.checkpoint.settled()
-            && self.checkpoint.matches(&self.info)
-            && (self.verified || client.groups().can_distribute(jid, &self.info))
+        self.checkpoint.stable_during(|| {
+            self.checkpoint.matches(&self.info)
+                && (self.verified || client.groups().can_distribute(jid, &self.info))
+        })
     }
 }
 
@@ -3293,8 +3398,7 @@ impl GroupMetadataGuard<'_> {
     /// `mark_blob_unusable` for failed writes behind a newer warm roster.
     #[inline(never)]
     fn reject_marks(&self) {
-        recovery_state::blob_remember(self.client, self.jid);
-        recovery_state::warm_rejected_remember(self.client, self.jid);
+        self.client.suppress_group_metadata(self.jid);
     }
 
     async fn read_group_metadata_logged(
@@ -4164,6 +4268,7 @@ mod recovery_state {
             roster: Weak<super::GroupRoutingInfo>,
             routing: BlobId,
             announcement: Option<bool>,
+            restricted_chat: bool,
         },
     }
 
@@ -4221,6 +4326,7 @@ mod recovery_state {
                         members
                     },
                     announcement: info.is_community_announce,
+                    restricted_chat: info.is_restricted_chat(),
                 })
             })
         } else {
@@ -4256,8 +4362,13 @@ mod recovery_state {
                 Self::Full {
                     routing: digest,
                     announcement,
+                    restricted_chat,
                     ..
-                } => info.is_community_announce == *announcement && routing(info) == Some(*digest),
+                } => {
+                    info.is_community_announce == *announcement
+                        && info.is_restricted_chat() == *restricted_chat
+                        && routing(info) == Some(*digest)
+                }
             }
         }
     }
@@ -4372,12 +4483,14 @@ mod recovery_state {
                         PeerProof::Full {
                             routing: digest,
                             announcement,
+                            restricted_chat,
                             ..
                         },
                     ) => {
                         let next = reply.unwrap_or(prior);
                         next.is_community_announce
                             .is_none_or(|flag| Some(flag) == *announcement)
+                            && next.is_restricted_chat() == *restricted_chat
                             && routing(prior) == Some(*digest)
                             && reply.is_none_or(|info| routing(info) == Some(*digest))
                     }
@@ -5764,6 +5877,7 @@ impl<'a> Groups<'a> {
                     && id == expected
                     && saved.addressing_mode == info.addressing_mode
                     && saved.participants == info.participants
+                    && saved.is_restricted_chat() == info.is_restricted_chat()
                     && saved
                         .is_community_announce
                         .is_none_or(|flag| Some(flag) == info.is_community_announce)
@@ -5784,6 +5898,7 @@ impl<'a> Groups<'a> {
                         query_notice_seq,
                         Arc::downgrade(&info),
                     );
+                    metadata._guard.confirm_restriction(query_notice_seq);
                 }
                 return Ok(SendRouting::verified(info, metadata._guard.checkpoint()));
             }
@@ -5836,6 +5951,7 @@ impl<'a> Groups<'a> {
 
         let mut info = GroupRoutingInfo::new(participants, group.addressing_mode);
         info.is_community_announce = Some(group.is_default_sub_group);
+        info.is_limit_companion_sharing_enabled = Some(group.is_limit_companion_sharing_enabled);
         (info, lid_to_pn_map)
     }
 
@@ -6294,6 +6410,7 @@ impl<'a> Groups<'a> {
             self.client
                 .group_metadata_inflight
                 .record_group_server_refresh(&jid, seq, snapshot);
+            metadata._guard.confirm_restriction(seq);
         }
         Ok(())
     }
@@ -9176,6 +9293,8 @@ mod tests {
         assert_eq!(share[0].jid.user.as_str(), "111111111111");
         assert!(share[0].jid.is_lid());
     }
+
+    mod restricted_chat;
 
     #[test]
     fn test_group_metadata_struct() {

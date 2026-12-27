@@ -1513,6 +1513,8 @@ async fn failed_key_delete_preserves_remove_retry_admission() {
     );
 }
 
+mod restricted_chat;
+
 #[tokio::test]
 async fn test_membership_approval_mode_does_not_invalidate_cached_group() {
     use wacore::client::context::GroupRoutingInfo;

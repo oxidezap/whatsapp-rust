@@ -18,7 +18,7 @@ use wacore::types::events::{
 };
 use wacore::types::message::AddressingMode;
 use wacore_binary::NodeContentRef;
-use wacore_binary::{NodeRef, OwnedNodeRef};
+use wacore_binary::{JidExt, NodeRef, OwnedNodeRef};
 
 #[inline]
 fn clone_or_take_last<T: Clone>(value: &mut Option<T>, is_last: bool) -> Option<T> {
@@ -832,7 +832,7 @@ pub(crate) async fn handle_group_notification(
     // notification would name the server as the group in every event it
     // produced, so it is routed out before that can happen.
     if let Some(groups) = wacore::stanza::groups::parse_groups_dirty(node.get()) {
-        handle_groups_dirty(client, groups);
+        handle_groups_dirty(client, DirtyGroups::Roster(groups));
         client
             .core
             .event_bus
@@ -1262,6 +1262,11 @@ impl Drop for GroupsDirtyDrainGuard {
     }
 }
 
+enum DirtyGroups {
+    Roster(Vec<wacore_binary::Jid>),
+    RestrictedChat(wacore_binary::Jid),
+}
+
 /// The server named these groups' cached metadata stale.
 ///
 /// Dropping the group's snapshot is what every other staleness signal in this
@@ -1312,7 +1317,7 @@ impl Drop for GroupsDirtyDrainGuard {
 /// !is_running`, true between connections as well as at the end of one, so the
 /// work would throw itself away exactly when a reconnect is about to make the
 /// stale metadata reachable again.
-fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
+fn handle_groups_dirty(client: &Arc<Client>, dirty: DirtyGroups) {
     use futures::StreamExt;
 
     // Each group's work sits behind its own per-JID lane, so entries never
@@ -1327,7 +1332,13 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
     // query that begins after this point captures a sequence at or above
     // `notice_seq` and its full answer proves the snapshot against the
     // notice. The detached drain below only spares that one case.
-    let notice_seq = client.note_groups_dirty();
+    let (groups, notice_seq, restriction) = match dirty {
+        DirtyGroups::Roster(groups) => (groups, client.note_groups_dirty(), None),
+        DirtyGroups::RestrictedChat(group) => {
+            let (seq, pending) = client.begin_restriction_update(&group);
+            (vec![group], seq, Some(pending))
+        }
+    };
     let drain_guard = GroupsDirtyDrainGuard {
         registry: Arc::clone(&client.group_metadata_inflight),
         seq: notice_seq,
@@ -1337,6 +1348,7 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
         .runtime
         .spawn(Box::pin(async move {
             let _drain_guard = drain_guard;
+            let _restriction = restriction;
             futures::stream::iter(groups)
                 .map(|jid| {
                     let client = Arc::clone(&drain_client);
@@ -1490,6 +1502,24 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
     let stanza_id = attrs.optional_string("id").map(|s| s.into_owned());
     let offline = attrs.optional_string("offline").map(|s| s.into_owned());
     let op_name = op_name.into_owned();
+
+    // A replay can predate the cached settings. Suppress both copies before
+    // dispatch, then let the next full group reply settle the current value.
+    if op_name == "NotificationGroupLimitSharingPropertyUpdate"
+        && let Some(group) = from.as_ref()
+        && group.is_group()
+        && !group.user.is_empty()
+        && group.device == 0
+        && payload
+            .get("data")
+            .and_then(|data| data.get("xwa2_notify_group_on_prop_change"))
+            .and_then(|change| change.get("properties"))
+            .and_then(|properties| properties.get("limit_sharing"))
+            .and_then(|settings| settings.get("limit_companion_sharing_enabled"))
+            .is_some_and(serde_json::Value::is_boolean)
+    {
+        handle_groups_dirty(client, DirtyGroups::RestrictedChat(group.clone()));
+    }
 
     debug!(
         target: "Client/Mex",
