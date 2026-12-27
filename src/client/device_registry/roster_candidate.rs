@@ -5,6 +5,18 @@ use super::*;
 /// Bounded overlap for pair-verdict batches.
 const VERDICT_BATCH: usize = 64;
 
+pub(crate) struct DeviceRegistryProbe {
+    pub(crate) devices: Vec<Jid>,
+    pub(super) pending: Vec<(Jid, UserLookupKeys)>,
+    pub(crate) certain: bool,
+}
+
+impl DeviceRegistryProbe {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
 /// One registry roster candidate, classified by provenance. A roster
 /// stored under the query's own key is the account's by construction.
 /// A roster stored under the alias key is relabeled into the query's
@@ -113,7 +125,7 @@ impl Client {
     pub(super) async fn resolve_roster_candidates(
         &self,
         candidates: Vec<RosterCandidate>,
-    ) -> Vec<Option<Vec<Jid>>> {
+    ) -> Vec<(Option<Vec<Jid>>, bool)> {
         let alias_pairs: Vec<(&str, &str)> = candidates
             .iter()
             .filter_map(|candidate| match candidate {
@@ -125,15 +137,16 @@ impl Client {
         candidates
             .into_iter()
             .map(|candidate| match candidate {
-                RosterCandidate::Ready(devices) => Some(devices),
-                RosterCandidate::Missing => None,
+                RosterCandidate::Ready(devices) => (Some(devices), true),
+                RosterCandidate::Missing => (None, true),
                 RosterCandidate::Alias {
                     devices, fallback, ..
                 } => {
-                    if current.next() == Some(crate::client::PairVerdict::Current) {
-                        Some(devices)
-                    } else {
-                        fallback
+                    match current.next() {
+                        Some(crate::client::PairVerdict::Current) => (Some(devices), true),
+                        // Unknown must not memoize the smaller fallback.
+                        Some(crate::client::PairVerdict::Unknown) => (fallback, false),
+                        _ => (fallback, true),
                     }
                 }
             })
@@ -162,13 +175,14 @@ impl Client {
     /// so addressing-mode normalization can still convert them
     /// through the current mapping or drop them. One verdict per
     /// distinct user; devices the group map cannot convert pay none.
-    /// The bool is certainty: an `Unknown` verdict (transient
-    /// backend error) must not be memoized as a reduced fan-out.
+    /// Certainty plus the PN users whose verdict was `Unknown`
+    /// (transient backend error): memoized callers must not cache
+    /// the reduced fan-out, one-shot callers may retry/refresh.
     pub(crate) async fn phone_devices_into_current_group_lids(
         &self,
         group_info: &wacore::client::context::GroupRoutingInfo,
         mut devices: Vec<Jid>,
-    ) -> (Vec<Jid>, bool) {
+    ) -> (Vec<Jid>, bool, Vec<wacore_binary::CompactString>) {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         let mut pair_index: HashMap<&str, usize> = HashMap::new();
         for device in &devices {
@@ -183,10 +197,16 @@ impl Client {
             }
         }
         if pairs.is_empty() {
-            return (devices, true);
+            return (devices, true, Vec::new());
         }
         let verdicts = self.current_pairs(&pairs).await;
-        let certain = !verdicts.contains(&crate::client::PairVerdict::Unknown);
+        let unknown: Vec<_> = pairs
+            .iter()
+            .zip(&verdicts)
+            .filter(|(_, verdict)| **verdict == crate::client::PairVerdict::Unknown)
+            .map(|((pn, _), _)| (*pn).into())
+            .collect();
+        let certain = unknown.is_empty();
         for device in &mut devices {
             if device.is_pn()
                 && pair_index
@@ -196,7 +216,7 @@ impl Client {
                 *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
             }
         }
-        (devices, certain)
+        (devices, certain, unknown)
     }
 
     /// Reciprocal addressing conversions for devices resolved in the
@@ -378,5 +398,50 @@ impl Client {
                 None
             }
         }
+    }
+}
+
+impl Client {
+    /// One-shot status conversion for `Unknown` verdicts: refresh
+    /// those members once, then snapshot-convert only still-unknown
+    /// pairs so the sender key reaches them in LID form. Rejected
+    /// pairs are untouched here and dropped by the caller.
+    pub(crate) async fn convert_unknown_status_devices(
+        &self,
+        group_info: &wacore::client::context::GroupRoutingInfo,
+        mut devices: Vec<Jid>,
+        unknown: Vec<wacore_binary::CompactString>,
+    ) -> Vec<Jid> {
+        if unknown.is_empty() {
+            return devices;
+        }
+        let is_unknown = |device: &Jid| {
+            device.is_pn() && unknown.iter().any(|pn| pn.as_str() == device.user.as_str())
+        };
+        let retry: Vec<Jid> = unknown.iter().map(|pn| Jid::pn(pn.as_str())).collect();
+        if let Ok(refreshed) = self.refresh_user_devices(retry).await {
+            let (converted, _, still_unknown) = self
+                .phone_devices_into_current_group_lids(group_info, refreshed)
+                .await;
+            devices.retain(|device| !is_unknown(device));
+            devices.extend(converted.into_iter().map(|device| {
+                if device.is_pn()
+                    && still_unknown
+                        .iter()
+                        .any(|pn| pn.as_str() == device.user.as_str())
+                {
+                    group_info.phone_device_jid_into_lid(device)
+                } else {
+                    device
+                }
+            }));
+        } else {
+            for device in &mut devices {
+                if is_unknown(device) {
+                    *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
+                }
+            }
+        }
+        devices
     }
 }

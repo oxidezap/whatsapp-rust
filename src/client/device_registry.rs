@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wacore_binary::{Jid, JidExt as _, Server};
 mod roster_candidate;
+pub(crate) use roster_candidate::DeviceRegistryProbe;
 #[cfg(test)]
 mod roster_verdict_tests;
 use roster_candidate::{RosterCandidate, RosterClassifier};
@@ -285,17 +286,6 @@ impl wacore::stats::HeapSize for DmDevicesMemo {
             + self.own_lid.as_ref().map_or(0, |lid| lid.heap_bytes())
             + self.members.heap_bytes()
             + self.devices.heap_bytes()
-    }
-}
-
-pub(crate) struct DeviceRegistryProbe {
-    pub(crate) devices: Vec<Jid>,
-    pending: Vec<(Jid, UserLookupKeys)>,
-}
-
-impl DeviceRegistryProbe {
-    pub(crate) fn is_complete(&self) -> bool {
-        self.pending.is_empty()
     }
 }
 
@@ -602,7 +592,7 @@ impl Client {
             ),
         };
         if is_lid_mode {
-            let (converted, certain) = self
+            let (converted, certain, _) = self
                 .phone_devices_into_current_group_lids(group_info, devices)
                 .await;
             devices = converted;
@@ -3930,8 +3920,10 @@ impl Client {
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>) {
         let probe = self.probe_device_registry_cache(jids).await;
-        self.complete_device_registry_probe(probe, publication)
-            .await
+        let (devices, missing, _) = self
+            .complete_device_registry_probe(probe, publication)
+            .await;
+        (devices, missing)
     }
 
     pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {
@@ -3992,7 +3984,9 @@ impl Client {
             .iter()
             .map(|candidate| matches!(candidate, RosterCandidate::Alias { .. }))
             .collect();
-        let mut resolved = self.resolve_roster_candidates(candidates).await;
+        let resolved = self.resolve_roster_candidates(candidates).await;
+        let certain = resolved.iter().all(|(_, certain)| *certain);
+        let mut resolved: Vec<_> = resolved.into_iter().map(|(roster, _)| roster).collect();
         for (index, roster) in resolved.iter_mut().enumerate() {
             if roster.is_none()
                 && was_alias[index]
@@ -4013,20 +4007,25 @@ impl Client {
                 )),
             }
         }
-        DeviceRegistryProbe { devices, pending }
+        DeviceRegistryProbe {
+            devices,
+            pending,
+            certain,
+        }
     }
 
     pub(crate) async fn complete_device_registry_probe(
         &self,
         probe: DeviceRegistryProbe,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
-    ) -> (Vec<Jid>, Vec<Jid>) {
+    ) -> (Vec<Jid>, Vec<Jid>, bool) {
         let DeviceRegistryProbe {
             mut devices,
             pending,
+            certain,
         } = probe;
         if pending.is_empty() {
-            return (devices, Vec::new());
+            return (devices, Vec::new(), certain);
         }
         let keys: Vec<&str> = pending
             .iter()
@@ -4049,14 +4048,15 @@ impl Client {
             })
             .collect();
         let resolved = self.resolve_roster_candidates(candidates).await;
+        let certain = certain && resolved.iter().all(|(_, certain)| *certain);
         let mut missing = Vec::new();
-        for ((jid, _), roster) in pending.into_iter().zip(resolved) {
+        for ((jid, _), (roster, _)) in pending.into_iter().zip(resolved) {
             match roster {
                 Some(roster) => devices.extend(roster),
                 None => missing.push(jid),
             }
         }
-        (devices, missing)
+        (devices, missing, certain)
     }
 
     /// Reconstruct `Vec<Jid>` from a `DeviceListRecord`, using the query JID's

@@ -2080,7 +2080,7 @@ impl Client {
             self.probe_device_registry_cache(&jids).await
         };
         if probe.is_complete() {
-            return Ok((probe.devices, true));
+            return Ok((probe.devices, probe.certain));
         }
         // Registry may stay locked through a storage ACK. Subscribe before
         // joining its queue, while keeping cache-only hits subscription-free.
@@ -2119,11 +2119,11 @@ impl Client {
         mut probe_seq: u64,
         group: bool,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        let (mut all_devices, mut pending) =
+        let (mut all_devices, mut pending, certain) =
             race_scope_shutdown(&scope, self.complete_device_registry_probe(probe, None)).await?;
         scope.ensure_current(self)?;
         if pending.is_empty() {
-            return Ok((all_devices, true));
+            return Ok((all_devices, certain));
         }
         wacore::types::jid::sort_dedup_by_user(&mut pending);
         let mut unresolved: Vec<Jid> = Vec::new();
@@ -2173,7 +2173,10 @@ impl Client {
                 }
                 // Neither primary fallback can be memoized as a complete list.
                 all_devices.extend(pending);
-                return Ok((all_devices, !confirmed_absent && unresolved.is_empty()));
+                return Ok((
+                    all_devices,
+                    certain && !confirmed_absent && unresolved.is_empty(),
+                ));
             }
             // A check that lost a generation race falls through to the
             // fetch under the live connection, as long as nothing has been
@@ -4452,9 +4455,8 @@ impl Client {
             }
         }
         let mut current = HashMap::new();
-        // One-way edges neither reciprocal nor hosted sibling:
-        // `(user, old alias, old alias's current partner)`, out of
-        // `current`; only same-account identity proof clears them.
+        // One-way edges neither reciprocal nor hosted sibling,
+        // out of `current`; only identity proof clears them.
         let mut contradictory: Vec<(Jid, Jid, Option<Jid>)> = Vec::new();
         let initial_users: Vec<_> = accounts.rows.iter().map(|row| row.user.clone()).collect();
         for user in initial_users {
@@ -4470,16 +4472,14 @@ impl Client {
                     current.insert(user.clone(), alias.clone());
                 } else {
                     let plain = wacore::types::jid::adv_account_jid(&user);
-                    // Hosted sibling exempt only while reverse agrees
-                    // or is missing with that pair proposed.
+                    // Hosted sibling exempt only while reverse agrees.
                     let hosted_sibling = plain != user
                         && (reverse.as_ref() == Some(&plain)
                             || (reverse.is_none()
                                 && staged_mapping(&proposed, &plain) == Some(&alias)));
                     let proposed_pair =
                         reverse.is_none() && staged_mapping(&proposed, &user) == Some(&alias);
-                    // Eviction exempts only unsigned rows: a signed
-                    // key must prove it is the old account's.
+                    // Eviction exempts only unsigned rows.
                     let signed = response.device_lists.iter().any(|list| {
                         list.key_index_bytes.is_some()
                             && (list.user.with_device(0) == user
@@ -4910,12 +4910,12 @@ impl Client {
         // old account's own rows are peers, not accomplices, so group
         // staging drops only the contradiction.
         for (user, old_alias, partner) in &contradictory {
+            // Partner missing: user's stored identity anchors, so
+            // a signed list matching the trusted key proves it.
             let old_key = account_identity::lid_slot_first(
                 old_alias,
                 staged_identity(&accounts, old_alias),
-                partner
-                    .as_ref()
-                    .and_then(|partner| staged_identity(&accounts, partner)),
+                staged_identity(&accounts, partner.as_ref().unwrap_or(user)),
             );
             let mut candidates = Vec::new();
             for address in std::iter::once(user).chain(staged_mapping(&proposed, user)) {

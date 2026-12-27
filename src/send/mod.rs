@@ -2932,13 +2932,13 @@ impl Client {
         match resolved {
             Ok(mut devices) => {
                 if is_lid_mode {
-                    devices = self
+                    let (converted, _, unknown) = self
                         .phone_devices_into_current_group_lids(group_info, devices)
-                        .await
-                        .0;
-                    // No normalization pass follows here: a rejected
-                    // or unknown pair must not emit PN targets into
-                    // a LID-addressed status stanza.
+                        .await;
+                    devices = self
+                        .convert_unknown_status_devices(group_info, converted, unknown)
+                        .await;
+                    // Rejected pairs must not emit PN targets here.
                     devices.retain(|device| device.server.is_lid_family());
                 }
                 if force_distribution {
