@@ -3677,7 +3677,7 @@ impl Client {
             )
             .await;
         if let Some(record) = record {
-            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
         }
         for user in &update.stale_users {
             self.invalidate_device_cache(user).await;
@@ -6405,7 +6405,7 @@ impl Client {
                         .flight
                         .result
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
                     return Ok(outcome);
                 }
                 ColdLidClaim::Joined(flight) => {
