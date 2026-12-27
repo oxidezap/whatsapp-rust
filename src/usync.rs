@@ -2689,8 +2689,12 @@ impl Client {
             return None;
         }
         Some(
-            project_adv_devices(list, Some(decoded), None)
+            project_adv_devices(list, Some(decoded), prior.as_ref())
                 .into_iter()
+                .filter(|device| {
+                    device.device_id() == 0
+                        || wacore::adv::is_key_index_valid(device.key_index(), decoded)
+                })
                 .map(|device| phone.with_device(device.device_id()))
                 .collect(),
         )

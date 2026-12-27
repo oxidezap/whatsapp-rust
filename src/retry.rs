@@ -4128,7 +4128,7 @@ impl Client {
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let Some(mut pending) = self
-            .retransmit_message_prepared_inner(request, generation)
+            .retransmit_message_prepared_inner(request, generation, None)
             .await?
         else {
             return Ok(());
@@ -4159,7 +4159,7 @@ impl Client {
                     == generation
             {
                 match client
-                    .retransmit_message_prepared_inner(*pending, generation)
+                    .retransmit_message_prepared_inner(*pending, generation, None)
                     .await
                 {
                     Ok(Some(next)) => pending = next,
@@ -4179,6 +4179,21 @@ impl Client {
         Ok(())
     }
 
+    pub(crate) async fn retransmit_dm_repair_prepared(
+        &self,
+        request: PreparedRetransmission,
+        upgrade: Option<&crate::send::DmRepairUpgrade>,
+    ) -> Result<(), SendError> {
+        let generation = self
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let deferred = self
+            .retransmit_message_prepared_inner(request, generation, upgrade)
+            .await?;
+        debug_assert!(deferred.is_none());
+        Ok(())
+    }
+
     /// Only automatic receipts can defer a history routing timeout. Public
     /// callers need the error so they can decide whether to retry.
     #[inline(never)]
@@ -4186,6 +4201,7 @@ impl Client {
         &self,
         request: PreparedRetransmission,
         retry_generation: u64,
+        dm_repair_upgrade: Option<&crate::send::DmRepairUpgrade>,
     ) -> Result<Option<Box<PreparedRetransmission>>, SendError> {
         let mut group_info = None;
         let mut admission_snapshot = None;
@@ -4427,7 +4443,7 @@ impl Client {
             && requester_is_own_device
             && let Some(chat) = recipient.as_ref()
         {
-            self.resolve_peer_recipient_pn(chat).await
+            self.resolve_current_peer_recipient_pn(chat).await
         } else {
             None
         };
@@ -4508,6 +4524,9 @@ impl Client {
                 .await;
             (account, session, false)
         };
+        if dm_repair_upgrade.is_some_and(|proof| !proof.can_encrypt(self)) {
+            return Ok(None);
+        }
         let mut store_adapter = self.signal_adapter();
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
@@ -4590,6 +4609,9 @@ impl Client {
         drop(session_guard);
         drop(account_guard);
         let confirmation = self.confirm_signal_state_pre_wire(None).await?;
+        if dm_repair_upgrade.is_some_and(|proof| !proof.identity_is_current(self)) {
+            return Ok(None);
+        }
         let observer = if let Some(provenance) = history_provenance {
             let recipients = history_recipients
                 .as_ref()

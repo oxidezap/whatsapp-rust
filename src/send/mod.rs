@@ -671,7 +671,7 @@ struct SendBranchOutput {
     recipient_fanout: Option<RecipientFanout>,
     /// DM branch only: the device set the stanza covered, shared with the memo
     /// entry it came from. Handed to the phash waiter as its exclude list.
-    dm_devices: Option<std::sync::Arc<wacore::send::ResolvedDmDevices>>,
+    dm_devices: Option<DmSentFanout>,
     group_devices: Option<std::sync::Arc<wacore::send::ResolvedGroupDevices>>,
     /// Pairwise group-direct sends refresh the group/device topology too, so
     /// they must not cross a connection generation while preparing encryption.
@@ -1588,12 +1588,23 @@ pub(crate) struct SendPipelineOptions<'a> {
 /// The other direction is deliberately not reported: a device the send covered
 /// and the refresh dropped has already received its copy, and the refresh is
 /// the whole repair it needs.
-fn devices_missed_by_send(addressed: &[Jid], unreached: &[Jid], fresh: &[Jid]) -> Vec<Jid> {
+fn devices_missed_by_send(
+    addressed: &[Jid],
+    unreached: &[Jid],
+    fresh: &[Jid],
+    upgrade: Option<&DmRepairUpgrade>,
+) -> Vec<Jid> {
     // Linear scans rather than sets: both sides are one user's devices plus our
     // own, which is single digits, and this runs only on a mismatch.
+    let has_device = |list: &[Jid], device: &Jid| {
+        list.iter().any(|previous| {
+            previous == device
+                || upgrade.is_some_and(|upgrade| upgrade.same_device(previous, device))
+        })
+    };
     fresh
         .iter()
-        .filter(|device| !addressed.contains(device) || unreached.contains(device))
+        .filter(|device| !has_device(addressed, device) || has_device(unreached, device))
         .cloned()
         .collect()
 }
@@ -1602,9 +1613,21 @@ fn devices_missed_by_send(addressed: &[Jid], unreached: &[Jid], fresh: &[Jid]) -
 /// stanza missed: the id to resend under, and the set it already covered.
 pub(crate) struct DmDeltaResend<'a> {
     pub(crate) message_id: &'a str,
-    pub(crate) addressed: std::sync::Arc<wacore::send::ResolvedDmDevices>,
+    pub(crate) addressed: DmSentFanout,
     /// The subset of `addressed` that produced no `<enc>`, so holds no copy.
     pub(crate) unreached: Vec<Jid>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DmSentFanout {
+    pub(crate) devices: std::sync::Arc<wacore::send::ResolvedDmDevices>,
+    primary: Option<DmSentPrimary>,
+}
+
+#[derive(Clone)]
+struct DmSentPrimary {
+    key: std::sync::Arc<[u8]>,
+    epoch: u64,
 }
 
 struct DmRepairTargets {
@@ -1612,6 +1635,47 @@ struct DmRepairTargets {
     uncovered: Vec<Jid>,
     cold_outcome: Option<ColdLidOutcome>,
     original_peer: Option<DmOriginalPeer>,
+    upgrade: Option<DmRepairUpgrade>,
+}
+
+pub(crate) struct DmRepairUpgrade {
+    phone: Jid,
+    lid: Jid,
+    epoch: u64,
+    key: [u8; 32],
+}
+
+impl DmRepairUpgrade {
+    fn same_device(&self, previous: &Jid, current: &Jid) -> bool {
+        same_dm_peer(previous, &self.phone)
+            && same_dm_peer(current, &self.lid)
+            && previous.device == current.device
+            && previous.is_hosted() == current.is_hosted()
+    }
+
+    pub(crate) fn identity_is_current(&self, client: &Client) -> bool {
+        client
+            .signal_cache
+            .identity_continuity
+            .unchanged_primary_for(
+                Some(self.epoch),
+                [self.phone.user.as_str(), self.lid.user.as_str()],
+            )
+    }
+
+    pub(crate) fn can_encrypt(&self, client: &Client) -> bool {
+        let anchor = wacore::types::jid::adv_account_jid(&self.lid).to_protocol_address();
+        client
+            .signal_cache
+            .try_get_identity(&anchor)
+            .flatten()
+            .is_some_and(|key| key.as_ref() == self.key.as_slice())
+            && self.identity_is_current(client)
+    }
+
+    fn authorizes(&self, signal: &Jid) -> bool {
+        same_dm_peer(signal, &self.lid)
+    }
 }
 
 struct DmOriginalPeer {
@@ -1625,17 +1689,19 @@ struct DmRepairAddressing {
     has_peer: bool,
 }
 
-fn dm_repair_peer(addressed: &wacore::send::ResolvedDmDevices) -> Option<DmOriginalPeer> {
-    let addressing = addressed.signal_addressing()?;
+fn dm_repair_peer(addressed: &DmSentFanout) -> Option<DmOriginalPeer> {
+    let addressing = addressed.devices.signal_addressing()?;
     let signals = addressing
         .encryption()
-        .get(..addressed.recipient_devices().len())?;
+        .get(..addressed.devices.recipient_devices().len())?;
     let (first, rest) = signals.split_first()?;
     rest.iter()
         .all(|signal| same_dm_peer(signal, first))
         .then(|| DmOriginalPeer {
             address: first.to_non_ad(),
-            primary: addressing.peer_primary(),
+            primary: addressed.primary.as_ref().and_then(|identity| {
+                Some((identity.key.as_ref().try_into().ok()?, identity.epoch))
+            }),
         })
 }
 
@@ -4140,6 +4206,7 @@ impl Client {
             uncovered,
             cold_outcome,
             original_peer,
+            upgrade,
         } = targets;
         let Ok(DmRepairAddressing {
             devices,
@@ -4147,11 +4214,11 @@ impl Client {
             has_peer,
         }) = self
             .filter_dm_repair_addressing(
-                chat,
                 &recipient,
                 uncovered,
                 cold_outcome.as_ref(),
                 original_peer.as_ref(),
+                upgrade.as_ref(),
                 &scope,
             )
             .await
@@ -4203,25 +4270,31 @@ impl Client {
             // request, and every jid here was built from our own resolved
             // device list. The route is known to be `Direct`, so its
             // group-metadata query would answer a question this cannot ask.
+            let fence = upgrade
+                .as_ref()
+                .filter(|upgrade| !is_own && upgrade.authorizes(&encryption_jid));
             let outcome = self
-                .retransmit_message_prepared(crate::retry::PreparedRetransmission {
-                    session_policy: crate::retry::RetrySessionPolicy::AllowPq,
-                    scheduled: None,
-                    route: crate::retry::RetransmissionRoute::Direct,
-                    chat: chat.clone(),
-                    wire_requester: device.clone(),
-                    // The session address, which is LID wherever a mapping is
-                    // known: the same rule `retransmit_message` applies for
-                    // this route, and the one the fan-out encrypted under.
-                    encryption_jid,
-                    message: std::sync::Arc::new(owned),
-                    message_id: message_id.to_string(),
-                    retry_count: 1,
-                    recipient: is_own.then(|| chat.clone()),
-                    group_info: None,
-                    pre_encoded: Some(std::sync::Arc::clone(&bytes)),
-                    audience_envelope: None,
-                })
+                .retransmit_dm_repair_prepared(
+                    crate::retry::PreparedRetransmission {
+                        session_policy: crate::retry::RetrySessionPolicy::AllowPq,
+                        scheduled: None,
+                        route: crate::retry::RetransmissionRoute::Direct,
+                        chat: chat.clone(),
+                        wire_requester: device.clone(),
+                        // The session address, which is LID wherever a mapping is
+                        // known: the same rule `retransmit_message` applies for
+                        // this route, and the one the fan-out encrypted under.
+                        encryption_jid,
+                        message: std::sync::Arc::new(owned),
+                        message_id: message_id.to_string(),
+                        retry_count: 1,
+                        recipient: is_own.then(|| chat.clone()),
+                        group_info: None,
+                        pre_encoded: Some(std::sync::Arc::clone(&bytes)),
+                        audience_envelope: None,
+                    },
+                    fence,
+                )
                 .await;
             if let Err(e) = outcome {
                 log::warn!(
@@ -4240,7 +4313,7 @@ impl Client {
         own_jid: &Jid,
         own_lid: Option<&Jid>,
         message_id: &str,
-        addressed: &wacore::send::ResolvedDmDevices,
+        addressed: &DmSentFanout,
         unreached: &[Jid],
     ) -> Option<DmRepairTargets> {
         let (snapshot, revision) = self
@@ -4304,7 +4377,24 @@ impl Client {
             recipient_bare = refreshed_bare;
         };
         let original_peer = dm_repair_peer(addressed);
-        let mut uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
+        let upgrade = if !matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_)))
+            && let Some(original) = &original_peer
+            && original.address.server.is_pn_family()
+            && same_dm_peer(&original.address, chat)
+            && let Some((key, epoch)) = original.primary
+        {
+            self.dm_repair_lid_upgrade(chat, &recipient_bare, &key, epoch, &scope)
+                .await
+                .ok()?
+        } else {
+            None
+        };
+        let mut uncovered = devices_missed_by_send(
+            addressed.devices.devices(),
+            unreached,
+            fresh.devices(),
+            upgrade.as_ref(),
+        );
         if matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
             use futures::FutureExt as _;
 
@@ -4361,6 +4451,7 @@ impl Client {
             uncovered,
             cold_outcome,
             original_peer,
+            upgrade,
         })
     }
 
@@ -4506,11 +4597,16 @@ impl Client {
             uncovered,
             cold_outcome,
             original_peer,
+            upgrade,
         } = targets;
         let to = dm_stanza_to(&recipient, chat);
         let mut eligible = Vec::with_capacity(uncovered.len());
         for target in uncovered {
-            if scheduled.identity.unchanged_for(self, &target.user).await {
+            let proved_upgrade = upgrade.as_ref().is_some_and(|proof| {
+                (proof.authorizes(&target) || same_dm_peer(&target, &proof.phone))
+                    && proof.identity_is_current(self)
+            });
+            if proved_upgrade || scheduled.identity.unchanged_for(self, &target.user).await {
                 eligible.push(target);
             }
         }
@@ -4525,11 +4621,11 @@ impl Client {
             has_peer,
         } = self
             .filter_dm_repair_addressing(
-                chat,
                 &recipient,
                 resolved.devices().to_vec(),
                 cold_outcome.as_ref(),
                 original_peer.as_ref(),
+                upgrade.as_ref(),
                 &scope,
             )
             .await?;
@@ -4559,7 +4655,7 @@ impl Client {
                 Err(error) => return Err(error),
             }
         } else {
-            self.resolve_peer_recipient_pn(&to).await
+            self.resolve_current_peer_recipient_pn(&to).await
         };
         // The repair reaches devices the original fan-out missed, so it
         // decides PQ the same way a fresh 1:1 send does.
@@ -4599,7 +4695,15 @@ impl Client {
                 guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
             }
             for target in devices.devices().iter().chain(addressing.encryption()) {
-                if !scheduled.identity.unchanged_for(self, &target.user).await {
+                let allowed = if let Some(proof) = upgrade
+                    .as_ref()
+                    .filter(|proof| proof.authorizes(target) || same_dm_peer(target, &proof.phone))
+                {
+                    proof.can_encrypt(self)
+                } else {
+                    scheduled.identity.unchanged_for(self, &target.user).await
+                };
+                if !allowed {
                     return Ok(());
                 }
             }
@@ -5212,7 +5316,10 @@ impl Client {
         // flushes synchronously, and a persistence failure must abort the send
         // rather than transmit an advance we couldn't save.
         let pending_stanza = stanza_to_send.begin_commit();
-        let confirmation = if let Some(devices) = covered_dm_devices.as_deref() {
+        let confirmation = if let Some(devices) = covered_dm_devices
+            .as_ref()
+            .map(|fanout| fanout.devices.as_ref())
+        {
             self.confirm_signal_state_pre_wire(Some(devices)).await?
         } else if let Some(group_sender) = outbound_group_sender_identity.as_ref() {
             self.confirm_signal_state_pre_wire_for_group(&to, group_sender)
@@ -6709,9 +6816,6 @@ impl Client {
                     devices
                 };
                 let local = if devices.signal_addressing().is_none() {
-                    let primary_epoch = (to.server.is_pn_family() && wire.server.is_pn_family())
-                        .then(|| self.signal_cache.identity_continuity.primary_snapshot())
-                        .flatten();
                     let encryption = self
                         .resolve_dm_route_encryption_jids(
                             &wire,
@@ -6719,12 +6823,7 @@ impl Client {
                             cold_lid_outcome.as_ref(),
                         )
                         .await;
-                    let mut built = self.dm_signal_addressing(encryption).await;
-                    if let Some(epoch) = primary_epoch
-                        && let Some(key) = self.scoped_dm_primary_key(to, &scope).await?
-                    {
-                        built = built.with_peer_primary(key, epoch);
-                    }
+                    let built = self.dm_signal_addressing(encryption).await;
                     devices.signal_addressing_or_init(built).err()
                 } else {
                     None
@@ -6839,7 +6938,24 @@ impl Client {
                     None
                 };
 
+            let native_anchor = (to.server.is_pn_family()
+                && addressing
+                    .encryption()
+                    .first()
+                    .is_some_and(|signal| same_dm_peer(signal, to))
+                && !dm_devices.recipient_devices().is_empty())
+            .then(|| wacore::types::jid::adv_account_jid(to).to_protocol_address());
+            if let Some(anchor) = &native_anchor
+                && self.signal_cache.try_get_identity(anchor).is_none()
+            {
+                self.scoped_dm_primary_key(to, &scope).await?;
+            }
             let (mut session_guards, anchor_guard) = self.dm_session_guards(addressing).await;
+            let primary = native_anchor.and_then(|anchor| {
+                let epoch = self.signal_cache.identity_continuity.primary_snapshot()?;
+                let key = self.signal_cache.try_get_identity(&anchor)??;
+                Some(DmSentPrimary { key, epoch })
+            });
             if pq_fanout.allows_pq() {
                 // PQ sessions are locked after every classic one; no path
                 // holds a PQ lock while it waits for a classic lock.
@@ -6874,7 +6990,13 @@ impl Client {
             ))
             .await
             .map_err(SendError::from)?;
-            (prepared, dm_devices)
+            (
+                prepared,
+                DmSentFanout {
+                    devices: dm_devices,
+                    primary,
+                },
+            )
         };
         Ok(SendBranchOutput {
             node: wacore::session_engine::publication::PreparedSignal::new(prepared.node),
@@ -7391,6 +7513,21 @@ impl Client {
                 None
             }
         }
+    }
+
+    pub(crate) async fn resolve_current_peer_recipient_pn(&self, chat: &Jid) -> Option<Jid> {
+        let phone = self.resolve_peer_recipient_pn(chat).await?;
+        let own = self.persistence_manager.get_device_snapshot();
+        if own
+            .lid
+            .as_ref()
+            .is_some_and(|lid| lid.is_same_chat_as(chat))
+            && own.pn.as_ref().is_some_and(|pn| pn.is_same_chat_as(&phone))
+        {
+            return Some(phone);
+        }
+        (self.pair_verdict(&phone.user, &chat.user).await == crate::client::PairVerdict::Current)
+            .then_some(phone)
     }
 
     /// [`Self::resolve_encryption_jid`] over a device list, in order.
@@ -17678,16 +17815,16 @@ mod tests {
         ];
 
         assert_eq!(
-            devices_missed_by_send(&addressed, &[], &fresh),
+            devices_missed_by_send(&addressed, &[], &fresh, None),
             vec![peer_new, own_companion],
             "a device the send reached stays out, and one it lost is not chased"
         );
         assert!(
-            devices_missed_by_send(&addressed, &[], &addressed).is_empty(),
+            devices_missed_by_send(&addressed, &[], &addressed, None).is_empty(),
             "an unchanged list resends nothing"
         );
         assert!(
-            devices_missed_by_send(&fresh, &[], &[]).is_empty(),
+            devices_missed_by_send(&fresh, &[], &[], None).is_empty(),
             "a refresh that found nothing resends nothing"
         );
     }
@@ -17705,12 +17842,12 @@ mod tests {
         let unreached = [peer_primary.clone()];
 
         assert_eq!(
-            devices_missed_by_send(&addressed, &unreached, &addressed),
+            devices_missed_by_send(&addressed, &unreached, &addressed, None),
             vec![peer_primary],
             "the device that never got ciphertext is the one to resend to"
         );
         assert!(
-            devices_missed_by_send(&addressed, &[], &addressed).is_empty(),
+            devices_missed_by_send(&addressed, &[], &addressed, None).is_empty(),
             "and it is excluded again once it has encrypted"
         );
     }
@@ -18017,6 +18154,7 @@ mod tests {
                             address: peer_lid.clone(),
                             primary: None,
                         }),
+                        upgrade: None,
                     },
                     repair,
                     Arc::new(futures::future::AbortHandle::new_pair().0),
@@ -18105,6 +18243,7 @@ mod tests {
                         address: peer_lid.clone(),
                         primary: None,
                     }),
+                    upgrade: None,
                 },
                 repair,
                 Arc::new(futures::future::AbortHandle::new_pair().0),

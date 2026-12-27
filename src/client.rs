@@ -1714,7 +1714,7 @@ pub(crate) struct PhashWaiter {
     /// the send's own memo entry rather than copied. A mismatch resends to the
     /// devices a refreshed list holds and this one does not, which is what the
     /// `excludeList` in WA Web's `resendUserMsg` job amounts to.
-    pub(crate) dm_devices: Option<Arc<wacore::send::ResolvedDmDevices>>,
+    pub(crate) dm_devices: Option<crate::send::DmSentFanout>,
     /// Devices whose state depends on how the server answers. Empty on the
     /// common send, so it stores nothing.
     ///

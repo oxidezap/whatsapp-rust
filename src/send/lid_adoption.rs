@@ -304,11 +304,11 @@ impl Client {
 
     pub(super) async fn filter_dm_repair_addressing(
         &self,
-        chat: &Jid,
         wire: &Jid,
         devices: Vec<Jid>,
         outcome: Option<&ColdLidOutcome>,
         original_peer: Option<&DmOriginalPeer>,
+        upgrade: Option<&DmRepairUpgrade>,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<DmRepairAddressing, SendError> {
         let encryption = self
@@ -327,17 +327,7 @@ impl Client {
         } else {
             true
         };
-        let upgraded_peer = if !matches!(outcome, Some(ColdLidOutcome::NativePhone(_)))
-            && let Some(original) = original_peer
-            && original.address.server.is_pn_family()
-            && same_dm_peer(&original.address, chat)
-            && let Some((key, epoch)) = original.primary
-        {
-            self.dm_repair_lid_upgrade(chat, wire, &key, epoch, scope)
-                .await?
-        } else {
-            None
-        };
+        let upgrade = upgrade.filter(|proof| proof.identity_is_current(self));
         let mut retained = DmRepairAddressing {
             devices: Vec::with_capacity(devices.len()),
             encryption: Vec::with_capacity(encryption.len()),
@@ -353,9 +343,7 @@ impl Client {
                 && (!native_still_current
                     || !(original_peer
                         .is_some_and(|original| same_dm_peer(&signal, &original.address))
-                        || upgraded_peer
-                            .as_ref()
-                            .is_some_and(|lid| same_dm_peer(&signal, lid))))
+                        || upgrade.is_some_and(|upgrade| upgrade.authorizes(&signal))))
             {
                 continue;
             }
@@ -391,14 +379,14 @@ impl Client {
             .and_then(|key| key.as_ref().try_into().ok()))
     }
 
-    async fn dm_repair_lid_upgrade(
+    pub(super) async fn dm_repair_lid_upgrade(
         &self,
         chat: &Jid,
         wire: &Jid,
         original_key: &[u8; 32],
         epoch: u64,
         scope: &ColdLidScopeRef<'_>,
-    ) -> Result<Option<Jid>, SendError> {
+    ) -> Result<Option<DmRepairUpgrade>, SendError> {
         let Some(lid) = self.scoped_dm_forward_lid(chat, scope).await? else {
             return Ok(None);
         };
@@ -423,7 +411,12 @@ impl Client {
         {
             return Ok(None);
         }
-        Ok(Some(lid))
+        Ok(Some(DmRepairUpgrade {
+            phone: chat.to_non_ad(),
+            lid,
+            epoch,
+            key: *original_key,
+        }))
     }
 
     #[inline(never)]

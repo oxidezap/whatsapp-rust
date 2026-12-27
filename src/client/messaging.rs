@@ -685,7 +685,7 @@ impl Client {
         expected: wacore_binary::CompactString,
         jid: Jid,
         invalidate_group_cache: bool,
-        dm_devices: Option<Arc<wacore::send::ResolvedDmDevices>>,
+        dm_devices: Option<crate::send::DmSentFanout>,
         dm_unreached: Vec<Jid>,
     ) {
         let mut waiters = self.response_waiters_guard();

@@ -183,8 +183,14 @@ async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply(
         let peer = peer.clone();
         async move {
             let own_lid = Jid::lid(OWN_LID);
-            let addressed =
-                wacore::send::ResolvedDmDevices::new(vec![peer.clone()], &own, Some(&own_lid));
+            let addressed = DmSentFanout {
+                devices: Arc::new(wacore::send::ResolvedDmDevices::new(
+                    vec![peer.clone()],
+                    &own,
+                    Some(&own_lid),
+                )),
+                primary: None,
+            };
             client
                 .resolve_missing_dm_devices(
                     &peer,
@@ -263,10 +269,10 @@ async fn native_phone_repair_does_not_replace_the_original_peer_session() {
     let eligible = client
         .filter_dm_repair_addressing(
             &peer,
-            &peer,
             vec![peer_companion, own_companion.clone()],
             Some(&route),
             Some(&original),
+            None,
             &scope,
         )
         .await
@@ -307,33 +313,47 @@ async fn repair_can_upgrade_native_phone_sessions_with_a_matching_primary_anchor
         ))
         .await;
     let wire = peer.with_device(2);
-    let without_anchor = client
-        .filter_dm_repair_addressing(
-            &peer,
-            &peer,
-            vec![wire.clone()],
-            None,
-            Some(&original),
-            &scope,
-        )
-        .await
-        .unwrap();
-    assert!(!without_anchor.has_peer);
+    assert!(
+        client
+            .dm_repair_lid_upgrade(&peer, &peer, &pn_key, epoch, &scope)
+            .await
+            .unwrap()
+            .is_none()
+    );
     crate::test_utils::seed_adv_primary(&client, &lid).await;
+    let upgrade = client
+        .dm_repair_lid_upgrade(&peer, &peer, &pn_key, epoch, &scope)
+        .await
+        .unwrap()
+        .expect("same primary identity authorizes a new address");
     let with_anchor = client
         .filter_dm_repair_addressing(
             &peer,
-            &peer,
             vec![wire.clone()],
             None,
             Some(&original),
+            Some(&upgrade),
             &scope,
         )
         .await
         .unwrap();
     assert!(with_anchor.has_peer);
-    assert_eq!(with_anchor.devices, vec![wire]);
+    assert_eq!(with_anchor.devices, vec![wire.clone()]);
     assert_eq!(with_anchor.encryption, vec![lid.with_device(2)]);
+    assert_eq!(
+        devices_missed_by_send(
+            &[wire.clone(), peer.with_device(3)],
+            &[wire],
+            &[lid.with_device(2), lid.with_device(3), lid.with_device(4)],
+            Some(&upgrade),
+        ),
+        [lid.with_device(2), lid.with_device(4)],
+    );
+    let _retired = client
+        .signal_cache
+        .identity_continuity
+        .changing_primary([lid.user.as_str()]);
+    assert!(!upgrade.can_encrypt(&client));
 }
 
 #[tokio::test]
