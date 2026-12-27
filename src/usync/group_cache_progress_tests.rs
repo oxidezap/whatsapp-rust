@@ -2011,7 +2011,9 @@ async fn retired_paired_sender_cannot_admit_a_device_query() {
     ] {
         client.persistence_manager.process_command(command).await;
     }
-    let revision = client.persistence_manager.account_revision();
+    let (_, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
     let scope = client
         .capture_paired_sender_scope(&lid, &phone, revision)
         .unwrap();
@@ -2024,7 +2026,10 @@ async fn retired_paired_sender_cannot_admit_a_device_query() {
         .persistence_manager
         .process_command(DeviceCommand::SetLid(Some(lid)))
         .await;
-    assert_eq!(client.persistence_manager.account_revision(), revision);
+    let (_, current_revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    assert_eq!(current_revision, revision);
     let request = DeviceListSpec::new(vec![phone], client.generate_request_id());
     let outcome = tokio::time::timeout(
         Duration::from_secs(1),

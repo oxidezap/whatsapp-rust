@@ -12315,6 +12315,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(devices)),
             sender_revision: 0,
             sender_projection: None,
+            aliases: Box::default(),
         }
         // `group_info` drops here on purpose: the memo retains only the
         // allocation header behind its `Weak`, which is the point of the Weak
