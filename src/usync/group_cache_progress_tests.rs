@@ -11,7 +11,9 @@ use wacore_binary::builder::NodeBuilder;
 
 enum SenderRosterReply {
     Current,
+    Older,
     Omitted,
+    Retired,
     Refused,
 }
 
@@ -40,6 +42,18 @@ async fn refused_sender_phone_query_names_the_lid_flight_subject() {
     .await;
 }
 
+#[tokio::test]
+async fn older_sender_reply_keeps_the_newer_phone_roster() {
+    assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Older)
+        .await;
+}
+
+#[tokio::test]
+async fn retired_sender_query_does_not_publish_a_roster() {
+    assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Retired)
+        .await;
+}
+
 async fn assert_group_sender_phone_query(
     freshness: crate::cache::Freshness,
     reply: SenderRosterReply,
@@ -59,8 +73,16 @@ async fn assert_group_sender_phone_query(
     ] {
         client.persistence_manager.process_command(command).await;
     }
-    seed_adv_primary(&client, &lid).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
     seed_adv_primary(&client, &phone).await;
+    if matches!(reply, SenderRosterReply::Current | SenderRosterReply::Older) {
+        let mut prior = registry_record_with_device(&phone, 8);
+        if matches!(reply, SenderRosterReply::Older) {
+            prior.timestamp = 1_800_000_000;
+            prior.phash = Some(mark_signed_phash(None));
+        }
+        client.update_device_list(prior).await.unwrap();
+    }
     if matches!(reply, SenderRosterReply::Omitted) {
         let foreign_lid = Jid::lid("100000000000189");
         client
@@ -121,7 +143,7 @@ async fn assert_group_sender_phone_query(
     assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
     let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
     let response = match reply {
-        SenderRosterReply::Current => {
+        SenderRosterReply::Current | SenderRosterReply::Older | SenderRosterReply::Retired => {
             adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2)
         }
         SenderRosterReply::Omitted => NodeBuilder::new("iq")
@@ -136,6 +158,12 @@ async fn assert_group_sender_phone_query(
             .children([NodeBuilder::new("error").attr("code", "400").build()])
             .build(),
     };
+    if matches!(reply, SenderRosterReply::Retired) {
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000190"))))
+            .await;
+    }
     answer_iq(&client, &request_id, &response).await;
 
     let result = tokio::time::timeout(Duration::from_secs(5), operation)
@@ -144,7 +172,20 @@ async fn assert_group_sender_phone_query(
         .unwrap();
     let expected = match reply {
         SenderRosterReply::Current => 2,
+        SenderRosterReply::Older => 8,
         SenderRosterReply::Omitted => 7,
+        SenderRosterReply::Retired => {
+            assert!(result.is_err());
+            for address in [&phone, &lid] {
+                assert!(
+                    client
+                        .get_native_devices_from_registry(address)
+                        .await
+                        .is_none()
+                );
+            }
+            return;
+        }
         SenderRosterReply::Refused => {
             let error = result.expect_err("the IQ was refused");
             let refusal = server_refusal(&error).expect("the group refusal has flight subjects");
@@ -161,6 +202,19 @@ async fn assert_group_sender_phone_query(
             .all(|device| device.is_same_chat_as(&lid))
     );
     assert!(!devices.devices().contains(&lid.with_device(9)));
+    if matches!(reply, SenderRosterReply::Current | SenderRosterReply::Older) {
+        let saved = client
+            .get_native_devices_from_registry(&phone)
+            .await
+            .unwrap();
+        assert!(saved.contains(&phone.with_device(expected)));
+        assert!(
+            client
+                .get_native_devices_from_registry(&lid)
+                .await
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

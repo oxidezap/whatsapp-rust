@@ -839,11 +839,13 @@ impl Client {
             if recipient_cached.is_none()
                 && matches!(recipient_roster, DmRecipientRoster::MappingAware)
             {
-                if let Err(e) = self.get_user_devices(std::slice::from_ref(to)).await {
-                    // The bare-JID fallback below can drop companion devices, so
-                    // leave a trace when the warmup that would prevent it fails.
-                    warn!("device-list warmup for {} failed: {e:#}", to.observe());
-                }
+                // A bare-JID fallback can drop companion devices.
+                let _ = self
+                    .get_user_devices(std::slice::from_ref(to))
+                    .await
+                    .inspect_err(|error| {
+                        warn!("device-list warmup for {} failed: {error:#}", to.observe());
+                    });
                 (recipient_cached, certain) = self
                     .get_devices_from_registry_checked(recipient_bare)
                     .await?;
@@ -1809,6 +1811,13 @@ impl Client {
             let original_user = Arc::clone(&record.user);
             let lookup = self.resolve_lookup_keys(&original_user).await;
             let canonical_key: Arc<str> = Arc::from(lookup.canonical_key());
+            if scope.is_some_and(|scope| {
+                !scope.permits_sender_registry_key(&original_user, &canonical_key)
+            }) {
+                return Err(wacore::store::error::StoreError::Validation(
+                    "sender roster publication selected a key outside the bound account".into(),
+                ));
+            }
             record.user = Arc::clone(&canonical_key);
             if canonical_key != original_user
                 && updates

@@ -526,7 +526,16 @@ impl Client {
     /// Roster under the query's own key only, cache then durable:
     /// the fallback a rejected alias roster must not shadow.
     pub(crate) async fn get_native_devices_from_registry(&self, jid: &Jid) -> Option<Vec<Jid>> {
-        if let Some(record) = self.device_registry_cache.get(&jid.user).await
+        self.get_native_devices_from_registry_under(jid, None).await
+    }
+
+    pub(crate) async fn get_native_devices_from_registry_under(
+        &self,
+        jid: &Jid,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> Option<Vec<Jid>> {
+        if (publication.is_none() || !self.device_registry_cache.is_custom())
+            && let Some(record) = self.device_registry_cache.get(&jid.user).await
             && !record.devices.is_empty()
         {
             return Some(Self::reconstruct_device_jids(jid, &record));
@@ -538,7 +547,7 @@ impl Client {
                     include_empty: false,
                     checked: false,
                 },
-                None,
+                publication,
             )
             .await
         {

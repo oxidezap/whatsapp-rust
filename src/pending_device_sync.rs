@@ -300,6 +300,15 @@ impl PendingDeviceSync {
         }
     }
 
+    pub(crate) fn bound_epoch(&self, account: &Jid, revision: u64) -> u64 {
+        self.lock()
+            .as_deref()
+            .filter(|state| {
+                state.account.as_ref() == Some(account) && state.account_revision == revision
+            })
+            .map_or(0, |state| state.epoch)
+    }
+
     /// The queued account and epoch, without allocating state. `None`
     /// when no state exists or the queue is empty. Lets a flush bind
     /// its scope before taking, against the binding the entries were

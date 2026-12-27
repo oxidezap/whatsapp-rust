@@ -1787,6 +1787,21 @@ pub use wacore::iq::usync::{
     UsyncValidationError,
 };
 
+struct GroupSenderRoster {
+    lid: Jid,
+    phone: Jid,
+}
+
+impl GroupSenderRoster {
+    fn contains_key(&self, user: &str) -> bool {
+        user == self.phone.user.as_str() || user == self.lid.user.as_str()
+    }
+
+    fn contains_address(&self, jid: &Jid) -> bool {
+        jid.is_same_chat_as(&self.phone) || jid.is_same_chat_as(&self.lid)
+    }
+}
+
 /// One consistent origin for a device refresh: the connection captured
 /// before any registry lookup, plus the account binding the work was
 /// claimed or taken under. Refresh tasks carry it through the registry
@@ -1802,14 +1817,31 @@ pub(crate) struct DeviceRefreshScope {
     account: Option<Jid>,
     epoch: u64,
     account_revision: u64,
+    group_sender: Option<std::sync::Arc<GroupSenderRoster>>,
 }
 
 impl DeviceRefreshScope {
     #[inline(never)]
     pub(crate) fn is_live(&self, client: &Client) -> bool {
-        std::ptr::eq(self.client.as_ptr(), client)
-            && self.connection_for(client).ensure_current().is_ok()
-            && client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
+        if !std::ptr::eq(self.client.as_ptr(), client)
+            || self.connection_for(client).ensure_current().is_err()
+        {
+            return false;
+        }
+        if let Some(sender) = &self.group_sender {
+            let published = client.persistence_manager.lock_published_snapshot();
+            let device = published.device();
+            return published.account_revision() == self.account_revision
+                && device.lid.as_ref() == Some(&sender.lid)
+                && device.pn.as_ref() == Some(&sender.phone);
+        }
+        client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
+    }
+
+    pub(crate) fn permits_sender_registry_key(&self, source: &str, target: &str) -> bool {
+        self.group_sender
+            .as_ref()
+            .is_none_or(|sender| !sender.contains_key(source) || sender.contains_key(target))
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -1829,11 +1861,14 @@ impl DeviceRefreshScope {
             generation: self.generation,
             socket: self.socket.clone(),
             shutdown: self.shutdown.clone(),
-            account_binding: Some(crate::client::AccountBinding {
-                account: self.account.clone(),
-                epoch: self.epoch,
-                account_revision: self.account_revision,
-            }),
+            account_binding: self
+                .group_sender
+                .is_none()
+                .then(|| crate::client::AccountBinding {
+                    account: self.account.clone(),
+                    epoch: self.epoch,
+                    account_revision: self.account_revision,
+                }),
         }
     }
 }
@@ -2780,25 +2815,21 @@ impl Client {
         let (own, account_revision) = self
             .persistence_manager
             .get_device_snapshot_and_account_revision();
-        let own_route = own
+        let sender_scope = own
             .lid
             .as_ref()
             .zip(own.pn.as_ref())
             .filter(|(lid, phone)| {
                 jids.iter().any(|jid| jid.is_same_chat_as(lid))
                     && !jids.iter().any(|jid| jid.is_same_chat_as(phone))
-            });
-        let ensure_sender_route_current = || {
-            if let Some((lid, phone)) = own_route {
-                let published = self.persistence_manager.lock_published_snapshot();
-                if published.account_revision() != account_revision
-                    || published.device().lid.as_ref() != Some(lid)
-                    || published.device().pn.as_ref() != Some(phone)
-                {
-                    return Err(not_connected_error());
-                }
-            }
-            Ok(())
+            })
+            .map(|(lid, phone)| self.capture_group_sender_scope(lid, phone, account_revision))
+            .transpose()?;
+        let sender_scope = sender_scope.as_ref();
+        let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
+        let mode = match freshness {
+            crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
+            crate::cache::Freshness::Refresh => DeviceListApplyMode::StrictGroupRefresh,
         };
         let mut recovery_budget = GroupAdvRecoveryBudget {
             remaining: GROUP_ADV_RECOVERY_LIMIT,
@@ -2806,22 +2837,27 @@ impl Client {
         };
         let mut pending: Option<Vec<Jid>> = None;
         for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
+            if sender_scope.is_some_and(|scope| !scope.is_live(self)) {
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
             let generation = self.device_topology.current();
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
             let attempt = pending.as_deref().unwrap_or(jids);
-            // LID USync can omit the sender. Use its bound PN on the wire,
-            // keeping the LID as the flight, publication and fallback subject.
+            // The sender's phone selects the wire query, but the decoded reply
+            // keeps that identity for authentication, topology CAS and storage.
             let mut wire_users = attempt.to_vec();
-            let sender_route = own_route.and_then(|(lid, phone)| {
-                let sender = wire_users.iter_mut().find(|jid| jid.is_same_chat_as(lid))?;
-                *sender = phone.to_non_ad();
-                Some((lid, phone))
-            });
+            if let Some(sender) = sender
+                && let Some(user) = wire_users
+                    .iter_mut()
+                    .find(|jid| jid.is_same_chat_as(&sender.lid))
+            {
+                *user = sender.phone.to_non_ad();
+            }
             let mut response = match self
                 .execute_device_list_query(
                     DeviceListSpec::new(wire_users, self.generate_request_id()),
                     false,
-                    None,
+                    sender_scope,
                 )
                 .await
             {
@@ -2830,13 +2866,11 @@ impl Client {
                     return Err(wrap_server_refusal(error.into(), attempt, false));
                 }
             };
-            if let Some((lid, phone)) = sender_route {
-                ensure_sender_route_current()?;
-                for list in &mut response.device_lists {
-                    if list.user.is_same_chat_as(phone) {
-                        list.user = lid.to_non_ad();
-                    }
-                }
+            if let Some(sender) = sender {
+                response.lid_mappings.retain(|pair| {
+                    (pair.phone_number != sender.phone.user && pair.lid != sender.lid.user)
+                        || (pair.phone_number == sender.phone.user && pair.lid == sender.lid.user)
+                });
             }
             self.recover_group_adv_identities(
                 &response,
@@ -2846,33 +2880,73 @@ impl Client {
             )
             .await;
             if let Some(result) = self
-                .try_process_group_device_list_response_in_epoch(
+                .apply_device_list_response_in_epoch(
                     &response,
-                    jids,
-                    generation,
+                    mode,
+                    Some(generation),
+                    Some(jids),
                     authentication_epoch,
-                    freshness,
                     lease.clone(),
+                    sender_scope,
                 )
                 .await?
             {
-                ensure_sender_route_current()?;
+                if sender_scope.is_some_and(|scope| !scope.is_live(self)) {
+                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
                 return Ok(result);
             }
             if freshness == crate::cache::Freshness::CachePreferred {
-                // A concurrent publication can satisfy the original cache miss.
-                // Keep its current records and query only the unresolved accounts.
-                let (devices, missing, certain) = self
+                // After a topology conflict only a new response can settle the
+                // translated sender. Other members can use the current registry.
+                let (devices, mut missing, certain) = self
                     .get_devices_from_registry_batch_with_certainty(jids, None)
                     .await;
+                if let Some(sender) = sender
+                    && !missing.iter().any(|jid| jid.is_same_chat_as(&sender.lid))
+                {
+                    missing.push(sender.lid.to_non_ad());
+                }
                 if missing.is_empty() {
-                    ensure_sender_route_current()?;
                     return Ok(DeviceListPublication { devices, certain });
                 }
                 pending = Some(missing);
             }
         }
         Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
+    }
+
+    fn capture_group_sender_scope(
+        &self,
+        lid: &Jid,
+        phone: &Jid,
+        account_revision: u64,
+    ) -> Result<DeviceRefreshScope, DeviceSyncError> {
+        let connection = self
+            .capture_connection_scope()
+            .map_err(|_| not_connected_error())?;
+        let client = self
+            .self_weak
+            .get()
+            .ok_or_else(not_connected_error)?
+            .clone();
+        let account = phone.to_non_ad();
+        let epoch = self
+            .pending_device_sync
+            .bound_epoch(&account, account_revision);
+        Ok(DeviceRefreshScope {
+            client,
+            generation: connection.generation,
+            shutdown: connection.shutdown,
+            socket: connection.socket,
+            account: Some(account),
+            epoch,
+            account_revision,
+            group_sender: Some(std::sync::Arc::new(GroupSenderRoster {
+                lid: lid.clone(),
+                phone: phone.clone(),
+            })),
+        })
     }
 
     /// Recover rotated contacts individually before the group topology CAS.
@@ -2953,41 +3027,17 @@ impl Client {
         users: &[Jid],
         topology_generation: u64,
     ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
-        self.try_process_group_device_list_response_in_epoch(
+        self.apply_device_list_response_in_epoch(
             response,
-            users,
-            topology_generation,
+            DeviceListApplyMode::GroupRefresh,
+            Some(topology_generation),
+            Some(users),
             self.signal_cache.identity_continuity.primary_snapshot(),
-            crate::cache::Freshness::CachePreferred,
+            None,
             None,
         )
         .await
         .map(|result| result.map(|result| result.devices))
-    }
-
-    async fn try_process_group_device_list_response_in_epoch(
-        &self,
-        response: &DeviceListResponse,
-        users: &[Jid],
-        topology_generation: u64,
-        authentication_epoch: Option<u64>,
-        freshness: crate::cache::Freshness,
-        lease: Option<FlightLeaseShare>,
-    ) -> Result<Option<DeviceListPublication>, DeviceSyncError> {
-        let mode = match freshness {
-            crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
-            crate::cache::Freshness::Refresh => DeviceListApplyMode::StrictGroupRefresh,
-        };
-        self.apply_device_list_response_in_epoch(
-            response,
-            mode,
-            Some(topology_generation),
-            Some(users),
-            authentication_epoch,
-            lease,
-            None,
-        )
-        .await
     }
 
     async fn fetch_user_devices_with_lease(
@@ -4103,6 +4153,9 @@ impl Client {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
             let recovered_identity = identities.recovered;
+            let group_sender = identities
+                .refresh_scope
+                .and_then(|scope| scope.group_sender.as_deref());
             let mut owned_maintenance = if identities.reactions.is_some() {
                 if borrowed_maintenance.is_some() {
                     return Err(DeviceSyncErrorKind::AdvPublicationMustOwnMaintenanceScope.into());
@@ -4250,7 +4303,14 @@ impl Client {
                                 if let Some(users) = group_users {
                                     dropped_group_users = users
                                         .iter()
-                                        .filter(|user| dropped.contains(user.user.as_str()))
+                                        .filter(|user| {
+                                            dropped.contains(user.user.as_str())
+                                                || group_sender.is_some_and(|sender| {
+                                                    user.is_same_chat_as(&sender.lid)
+                                                        && dropped
+                                                            .contains(sender.phone.user.as_str())
+                                                })
+                                        })
                                         .cloned()
                                         .collect();
                                 }
@@ -4567,9 +4627,37 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
-                let (devices, missing, certain) = self
-                    .get_devices_from_registry_batch_with_certainty(users, Some(&registry_guard))
+                let mut requested = std::borrow::Cow::Borrowed(users);
+                if let Some(sender) = group_sender {
+                    requested
+                        .to_mut()
+                        .retain(|user| !user.is_same_chat_as(&sender.lid));
+                }
+                let (mut roster, mut missing, mut certain) = self
+                    .get_devices_from_registry_batch_with_certainty(
+                        &requested,
+                        Some(&registry_guard),
+                    )
                     .await;
+                if let Some(sender) = group_sender {
+                    if devices.is_empty() {
+                        // Omission cannot be satisfied by a mapping-aware PN read.
+                        if let Some(native) = self
+                            .get_native_devices_from_registry_under(
+                                &sender.lid,
+                                Some(&registry_guard),
+                            )
+                            .await
+                        {
+                            roster.extend(native);
+                        } else {
+                            certain = false;
+                            missing.push(sender.lid.to_non_ad());
+                        }
+                    } else {
+                        roster.extend(devices);
+                    }
+                }
                 // For cache-preferred calls, retry only accounts whose
                 // response we dropped and whose cache cannot answer.
                 if dropped_group_users.iter().any(|dropped| {
@@ -4582,7 +4670,10 @@ impl Client {
                     );
                     return Ok(None);
                 }
-                Ok(Some(DeviceListPublication { devices, certain }))
+                Ok(Some(DeviceListPublication {
+                    devices: roster,
+                    certain,
+                }))
             } else {
                 Ok(Some(DeviceListPublication {
                     devices,
@@ -5160,17 +5251,18 @@ impl Client {
         // old account's own rows are peers, not accomplices, so group
         // staging drops only the contradiction.
         for (user, old_alias, partner) in &contradictory {
-            if !accounts.proves_historical_account(
+            if accounts.proves_historical_account(
                 user,
                 old_alias,
                 partner.as_ref(),
                 staged_mapping(&proposed, user),
             ) {
-                accounts.reject(user);
-                if let Some(counterpart) = staged_mapping(&proposed, user) {
-                    let counterpart = counterpart.clone();
-                    accounts.reject(&counterpart);
-                }
+                continue;
+            }
+            accounts.reject(user);
+            if let Some(counterpart) = staged_mapping(&proposed, user) {
+                let counterpart = counterpart.clone();
+                accounts.reject(&counterpart);
             }
         }
         loop {
@@ -6371,7 +6463,10 @@ impl Client {
             Jid,
             wacore::store::traits::DeviceListRecord,
         )> = Vec::new();
-        let track_subjects = response.device_lists.len() > 1;
+        let group_sender = context
+            .refresh_scope
+            .and_then(|scope| scope.group_sender.as_deref());
+        let track_subjects = response.device_lists.len() > 1 || group_sender.is_some();
         let mut accepted_subjects = Vec::new();
         let mut accepted_stored_types: Vec<Option<waproto::whatsapp::ADVEncryptionType>> =
             Vec::with_capacity(response.device_lists.len());
@@ -6664,9 +6759,12 @@ impl Client {
                     (None, Some((address, prior))) => (address.clone(), Some(prior.clone())),
                     (None, None) => (user_list.user.clone(), None),
                 };
-                if !mode.is_group()
+                let saved_sender =
+                    group_sender.filter(|sender| sender.contains_address(&user_list.user));
+                if (!mode.is_group() || saved_sender.is_some())
                     && let Some(prior) = prior
                     && !prior.devices.is_empty()
+                    && saved_sender.is_none_or(|sender| sender.contains_key(&prior.user))
                 {
                     stale_fallbacks.push((batch_canonical_keys[position].clone(), subject, prior));
                 }
@@ -7332,9 +7430,7 @@ impl Client {
             }
             if duplicate && !mode.is_group() {
                 fetched_devices.clear();
-                for (subject, record) in
-                    accepted_subjects.into_iter().flatten().zip(&device_records)
-                {
+                for (subject, record) in accepted_subjects.iter().flatten().zip(&device_records) {
                     fetched_devices.extend(record.devices.iter().map(|device| {
                         subject.with_device_hosting(device.device_id(), device.is_hosted())
                     }));
@@ -7368,10 +7464,27 @@ impl Client {
             }
         }
 
+        if let Some(sender) = group_sender
+            && let Some((_, record)) = accepted_subjects
+                .iter()
+                .flatten()
+                .zip(&device_records)
+                .filter(|(subject, record)| {
+                    sender.contains_address(subject) && sender.contains_key(&record.user)
+                })
+                .max_by_key(|(_, record)| signed_timestamp_bound(record))
+        {
+            fetched_devices.extend(record.devices.iter().map(|device| {
+                sender
+                    .lid
+                    .with_device_hosting(device.device_id(), device.is_hosted())
+            }));
+        }
+
         // Return each stale fallback only when no current row for
         // its account won the batch; the accepted row's devices are
         // already in `fetched_devices`.
-        if !stale_fallbacks.is_empty() {
+        if !stale_fallbacks.is_empty() && (!mode.is_group() || fetched_devices.is_empty()) {
             let mut returned: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for (canonical, subject, prior) in &stale_fallbacks {
                 if batch_accounts
@@ -7381,6 +7494,7 @@ impl Client {
                 {
                     continue;
                 }
+                let subject = group_sender.map_or(subject, |sender| &sender.lid);
                 fetched_devices.extend(prior.devices.iter().map(|device| {
                     subject.with_device_hosting(device.device_id(), device.is_hosted())
                 }));
@@ -8387,6 +8501,7 @@ impl Client {
             account: account.clone(),
             epoch,
             account_revision,
+            group_sender: None,
         })
     }
 
