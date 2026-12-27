@@ -4220,18 +4220,21 @@ impl Client {
                 let (record, read) = self
                     .load_visible_paired_roster(&keys, publication, PairedRosterRead::UsableRoster)
                     .await;
-                if let Some(record) = record.filter(|row| !row.devices.is_empty()) {
-                    let devices = Self::reconstruct_device_jids(jid, &record);
-                    let candidate = if read.is_ok() {
-                        RosterCandidate::Ready(devices)
-                    } else {
-                        RosterCandidate::Uncertain(devices)
-                    };
-                    candidates.push(candidate);
-                    lookups.push(None);
-                } else {
-                    candidates.push(RosterCandidate::Missing);
-                    lookups.push(Some(keys));
+                match record {
+                    Some(record) if !record.devices.is_empty() => {
+                        let devices = Self::reconstruct_device_jids(jid, &record);
+                        let candidate = if read.is_ok() {
+                            RosterCandidate::Ready(devices)
+                        } else {
+                            RosterCandidate::Uncertain(devices)
+                        };
+                        candidates.push(candidate);
+                        lookups.push(None);
+                    }
+                    _ => {
+                        candidates.push(RosterCandidate::Missing);
+                        lookups.push(Some(keys));
+                    }
                 }
                 continue;
             }

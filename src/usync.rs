@@ -1832,10 +1832,18 @@ impl DeviceRefreshScope {
             let published = client.persistence_manager.lock_published_snapshot();
             let device = published.device();
             return published.account_revision() == self.account_revision
-                && device.lid.as_ref() == Some(&sender.lid)
-                && device.pn.as_ref() == Some(&sender.phone);
+                && crate::store::persistence_manager::paired_identity_matches(
+                    Some(&sender.phone),
+                    Some(&sender.lid),
+                    device.pn.as_ref(),
+                    device.lid.as_ref(),
+                );
         }
         client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
+    }
+
+    fn requires_flush_ack(&self) -> bool {
+        self.group_sender.is_none()
     }
 
     pub(crate) fn sender_registry_pair(&self, source: &str) -> Option<(&str, &str)> {
@@ -3598,10 +3606,10 @@ impl Client {
                 if let Some(devices) = processed? {
                     return Ok(devices);
                 }
-                if scope.is_some() {
+                if scope.is_some_and(|scope| scope.requires_flush_ack() || !scope.is_live(self)) {
                     return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
                 }
-                if !complete {
+                if !complete && scope.is_none() {
                     let mut epoch_users: Vec<String> = Vec::new();
                     for mapping in &response.lid_mappings {
                         epoch_users.push(mapping.phone_number.to_string());
@@ -3726,6 +3734,11 @@ impl Client {
                 }
                 if attempt + 1 == DEVICE_REFRESH_MAX_ATTEMPTS {
                     return Err(DeviceSyncErrorKind::AuthoritativeRefreshConflict.into());
+                }
+                if scope.is_some() {
+                    // Retry a live sender scope with its original wire subjects.
+                    subjects = original_subjects.clone();
+                    continue;
                 }
                 retry_mappings.extend(response.lid_mappings.iter().cloned());
                 subjects = if complete {
@@ -7923,37 +7936,20 @@ impl Client {
         deferred_cache_error: Option<(wacore::store::error::StoreError, bool)>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         if let Some((error, aliases_evicted)) = deferred_cache_error {
-            if context.refresh_scope.is_none() && aliases_evicted {
-                // Unscoped resolution: the durable write and the
-                // cleanup above succeeded and every stale alias was
-                // confirmed evicted, so only cache repopulation is
-                // still owed and later reads fall through to the
-                // durable roster. Failing here would block a live
-                // send (for example a history send) on a cache-only
-                // fault; requeue the planned users for the offline
-                // device sync instead, which repopulates the cache on
-                // the next flush. With an eviction unconfirmed a
-                // stale cache entry may still shadow the durable row
-                // and a group reread could return the old device
-                // list, so the error propagates below exactly as it
-                // does for scoped callers, whose ACK stays withheld
-                // for a scoped retry. Backend or cleanup failures
-                // above still propagate for everyone.
-                let (account, revision) = origin.expect("unscoped branch captured its origin");
-                self.requeue_planned_for_cache_repair(&planned_users, &account, revision, &error);
-                return Ok(fetched_devices);
-            }
-            // Scoped refreshes and unconfirmed evictions still
-            // return the error, but the cache repair is queued
-            // under the originating binding first: releasing the
-            // claim without it would leave the stale cache row
-            // shadowing the durable roster with no retry owed.
             let (account, revision) = match context.refresh_scope {
                 Some(scope) => (scope.account.clone(), scope.account_revision),
                 None => origin.expect("unscoped commit captured its origin"),
             };
             self.requeue_planned_for_cache_repair(&planned_users, &account, revision, &error);
-            return Err(error.into());
+            // A live send can use the committed roster once every stale
+            // alias is evicted. A queued flush still owes cache repair.
+            if !aliases_evicted
+                || context
+                    .refresh_scope
+                    .is_some_and(DeviceRefreshScope::requires_flush_ack)
+            {
+                return Err(error.into());
+            }
         }
 
         // Publication recheck: retained cleanup another drain still

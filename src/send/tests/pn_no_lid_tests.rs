@@ -497,18 +497,52 @@ async fn failed_phone_cache_read_keeps_own_companion_repair() {
 
 #[tokio::test]
 async fn cold_status_sender_roster_queries_the_paired_phone() {
-    assert_status_sender_phone_query(false).await;
+    assert_status_sender_phone_query(StatusSenderChange::None).await;
 }
 
 #[tokio::test]
 async fn cold_status_sender_roster_cannot_publish_after_repairing() {
-    assert_status_sender_phone_query(true).await;
+    assert_status_sender_phone_query(StatusSenderChange::Repaired).await;
 }
 
-async fn assert_status_sender_phone_query(repair: bool) {
-    let (client, transport) = crate::test_utils::create_iq_test_client().await;
+#[tokio::test]
+async fn cold_status_sender_roster_retries_after_registry_change() {
+    assert_status_sender_phone_query(StatusSenderChange::Registry).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_uses_committed_devices_after_cache_failure() {
+    assert_status_sender_phone_query(StatusSenderChange::CacheWrite).await;
+}
+
+#[derive(Clone, Copy)]
+enum StatusSenderChange {
+    None,
+    Repaired,
+    Registry,
+    CacheWrite,
+}
+
+async fn assert_status_sender_phone_query(change: StatusSenderChange) {
+    let failing_cache = matches!(change, StatusSenderChange::CacheWrite)
+        .then(|| Arc::new(crate::test_utils::FailingCacheStore::default()));
+    let (client, transport) = match &failing_cache {
+        Some(cache) => {
+            let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+                crate::cache_config::CacheStores::default()
+                    .with_device_registry_cache(cache.clone()),
+            );
+            crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                crate::test_utils::create_test_backend().await,
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                config,
+            )
+            .await
+        }
+        None => crate::test_utils::create_iq_test_client().await,
+    };
     crate::test_utils::authenticate_iq_test_client(&client);
-    let phone = Jid::pn(OWN_PN);
+    let phone = Jid::pn(OWN_PN).with_device(1);
     let lid = Jid::lid(OWN_LID);
     for command in [
         DeviceCommand::SetId(Some(phone.clone())),
@@ -517,9 +551,10 @@ async fn assert_status_sender_phone_query(repair: bool) {
         client.persistence_manager.process_command(command).await;
     }
     crate::test_utils::seed_adv_primary(&client, &phone).await;
+    let wire_phone = phone.to_non_ad();
     let result = tokio::spawn({
         let client = client.clone();
-        let phone = phone.clone();
+        let phone = wire_phone.clone();
         let lid = lid.clone();
         async move { client.resolve_status_sender_devices(&lid, &phone).await }
     });
@@ -532,21 +567,40 @@ async fn assert_status_sender_phone_query(repair: bool) {
         .iter()
         .map(|user| user.attrs().optional_jid("jid").unwrap())
         .collect();
-    assert_eq!(requested.as_slice(), std::slice::from_ref(&phone));
+    assert_eq!(requested.as_slice(), std::slice::from_ref(&wire_phone));
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
     let new_lid = Jid::lid("100000000000197");
-    if repair {
-        client
-            .persistence_manager
-            .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
-            .await;
+    match change {
+        StatusSenderChange::Repaired => {
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+                .await;
+        }
+        StatusSenderChange::Registry => {
+            let guard = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&guard, [phone.user.as_str()]);
+        }
+        StatusSenderChange::CacheWrite => failing_cache
+            .as_ref()
+            .unwrap()
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::Release),
+        StatusSenderChange::None => {}
     }
-    crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&phone, Some(2))).await;
+    let answer = dm_device_list_answer(&wire_phone, Some(2));
+    crate::test_utils::answer_iq(&client, &id, &answer).await;
+    if matches!(change, StatusSenderChange::Registry) {
+        let retry = request_id_of(&transport, 1).await;
+        crate::test_utils::answer_iq(&client, &retry, &answer).await;
+    }
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), result)
         .await
         .expect("the PN query resolves the sender's status roster")
         .unwrap();
-    if repair {
+    if matches!(change, StatusSenderChange::Repaired) {
         assert!(result.is_err());
         for address in [&phone, &lid, &new_lid] {
             assert!(
