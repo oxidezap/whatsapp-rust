@@ -4265,16 +4265,7 @@ impl Client {
             }
             let mut classifier = RosterClassifier::default();
             let mut candidate = None;
-            if lid_first {
-                if let UserLookupKeys::LidWithPn { pn, .. } = &lookup {
-                    let devices = self
-                        .device_registry_cache
-                        .get(pn)
-                        .await
-                        .map(|record| Self::reconstruct_device_jids(jid, &record));
-                    candidate = classifier.push(&lookup, jid, pn, devices);
-                }
-            } else {
+            if !lid_first {
                 for key in lookup.all_keys() {
                     let devices = self
                         .device_registry_cache
@@ -4286,6 +4277,13 @@ impl Client {
                         break;
                     }
                 }
+            } else if let UserLookupKeys::LidWithPn { pn, .. } = &lookup {
+                let devices = self
+                    .device_registry_cache
+                    .get(pn)
+                    .await
+                    .map(|record| Self::reconstruct_device_jids(jid, &record));
+                candidate = classifier.push(&lookup, jid, pn, devices);
             }
             let candidate = candidate.unwrap_or_else(|| classifier.finish());
             lookups.push(match candidate {
