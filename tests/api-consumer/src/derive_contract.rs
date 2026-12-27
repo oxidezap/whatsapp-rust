@@ -257,10 +257,15 @@ fn expansion_covers_grouped_children_aliases_and_lenient_lists() {
     assert_eq!(parsed.tags, vec!["alpha".to_string()]);
     let emitted = parsed.into_node();
     assert_eq!(emitted.tag, "synthetic-root");
-    assert_eq!(emitted.attrs().optional_string("version").as_deref(), Some("1"));
+    assert_eq!(
+        emitted.attrs().optional_string("version").as_deref(),
+        Some("1")
+    );
 
     // A bounded attribute rejects above the bound with both numbers.
-    let over = NodeBuilder::new("synthetic-root").attr("count", "11").build();
+    let over = NodeBuilder::new("synthetic-root")
+        .attr("count", "11")
+        .build();
     assert!(matches!(
         SyntheticRoot::try_from_node(&over),
         Err(wacore::protocol::ProtocolNodeError::AttributeOverflow {
@@ -287,7 +292,9 @@ fn expansion_covers_grouped_children_aliases_and_lenient_lists() {
         .children([NodeBuilder::new("list")
             .children([
                 NodeBuilder::new("synthetic-entry").attr("id", "1").build(),
-                NodeBuilder::new("synthetic-entry").attr("id", "bogus").build(),
+                NodeBuilder::new("synthetic-entry")
+                    .attr("id", "bogus")
+                    .build(),
             ])
             .build()])
         .build();
@@ -335,7 +342,13 @@ pub struct SyntheticAliased {
     pub enabled: Option<bool>,
     #[attr(name = "peer", alias = "legacy_peer", jid)]
     pub peer: Option<wacore_binary::Jid>,
-    #[attr(name = "limit", alias = "legacy_limit", u32, bounded = "SYNTHETIC_MAX", default = "3")]
+    #[attr(
+        name = "limit",
+        alias = "legacy_limit",
+        u32,
+        bounded = "SYNTHETIC_MAX",
+        default = "3"
+    )]
     pub limit: Option<u32>,
     #[attr(name = "flag", bool, default = "true")]
     pub flag: Option<bool>,
@@ -371,9 +384,9 @@ pub enum SyntheticValidatedChoice {
 impl SyntheticValidatedChoice {
     fn validate(&self) -> Result<(), wacore::protocol::ProtocolNodeError> {
         match self {
-            Self::Entry(entry) if entry.id == 0 => Err(
-                wacore::protocol::ProtocolNodeError::MissingAttribute { name: "id" },
-            ),
+            Self::Entry(entry) if entry.id == 0 => {
+                Err(wacore::protocol::ProtocolNodeError::MissingAttribute { name: "id" })
+            }
             _ => Ok(()),
         }
     }
@@ -400,7 +413,10 @@ fn expansion_honors_aliases_defaults_and_wrapper_options() {
     let parsed = SyntheticAliased::try_from_node(&aliased).unwrap();
     assert_eq!(parsed.count, Some(7));
     assert_eq!(parsed.enabled, Some(true));
-    assert_eq!(parsed.peer.map(|jid| jid.user.to_string()), Some("12345".to_string()));
+    assert_eq!(
+        parsed.peer.map(|jid| jid.user.to_string()),
+        Some("12345".to_string())
+    );
     // Defaults cover absence for optional and bounded fields alike.
     assert_eq!(parsed.limit, Some(3));
     assert_eq!(parsed.flag, Some(true));
@@ -430,7 +446,10 @@ fn expansion_honors_aliases_defaults_and_wrapper_options() {
 
     // Unit structs emit their constants and parse their alias.
     let unit = SyntheticUnit.into_node();
-    assert_eq!(unit.attrs().optional_string("version").as_deref(), Some("1"));
+    assert_eq!(
+        unit.attrs().optional_string("version").as_deref(),
+        Some("1")
+    );
     assert_eq!(unit.children().map(|c| c.len()), Some(1));
     let legacy_unit = NodeBuilder::new("synthetic-unit-legacy").build();
     assert_eq!(
@@ -441,7 +460,10 @@ fn expansion_honors_aliases_defaults_and_wrapper_options() {
     // Child-tag enums honor the wrapper tag policy, constants and
     // the validator.
     let choice = SyntheticValidatedChoice::Entry(SyntheticEntry { id: 2 }).into_node();
-    assert_eq!(choice.attrs().optional_string("version").as_deref(), Some("1"));
+    assert_eq!(
+        choice.attrs().optional_string("version").as_deref(),
+        Some("1")
+    );
     let legacy_choice = NodeBuilder::new("synthetic-validated-legacy")
         .children([NodeBuilder::new("synthetic-entry").attr("id", "2").build()])
         .build();
@@ -487,8 +509,7 @@ fn expansion_honors_nested_flatten_and_const_child_order() {
         .attr("label", "synthetic")
         .attr("enabled", "false")
         .build();
-    let parsed =
-        SyntheticNestedDetails::from_node_ref(&node.as_node_ref()).unwrap();
+    let parsed = SyntheticNestedDetails::from_node_ref(&node.as_node_ref()).unwrap();
     assert_eq!(
         parsed.details.as_deref(),
         Some(&SyntheticDetails {
