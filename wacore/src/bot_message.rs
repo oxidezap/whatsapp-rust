@@ -265,7 +265,7 @@ mod tests {
         let k2 = derive_base_bot_key(&secret).unwrap();
         assert_eq!(k1, k2, "HKDF must be deterministic");
         assert_ne!(
-            k1[..],
+            &k1[..],
             secret.as_slice(),
             "base key must differ from raw messageSecret"
         );
