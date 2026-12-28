@@ -250,9 +250,8 @@ async fn read_durable_phone_candidates(
                     LearningSource::parse(&row.learning_source),
                     row.updated_at,
                 ) && client
-                    .lid_pn_cache
                     .confirmed_phone_entry(&row.lid, &phone)
-                    .await
+                    .await?
                     .is_none_or(|entry| entry.created_at < row.updated_at)
                 {
                     // A surviving reverse alias can answer routing lookups but

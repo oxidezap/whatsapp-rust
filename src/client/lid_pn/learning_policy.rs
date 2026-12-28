@@ -477,9 +477,13 @@ impl Client {
         let reverse_mismatch = durable_reverse
             .as_ref()
             .is_some_and(|row| row.phone_number != phone);
-        let retry = self
+        let retry = match self
             .newer_confirmed_phone_entry(lid, phone, durable_reverse.as_ref())
-            .await;
+            .await
+        {
+            Ok(entry) => entry,
+            Err(error) => return RecordOutcome::Failed(error),
+        };
         if reverse_mismatch && retry.is_none() {
             return RecordOutcome::Skipped;
         }

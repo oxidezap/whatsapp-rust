@@ -1,4 +1,5 @@
 use super::*;
+use std::future::Future;
 use wacore::store::error::{Result as StoreResult, StoreError};
 
 enum ReversePhoneEvidence {
@@ -52,7 +53,7 @@ impl LidPnCache {
         self.reverse_phone_evidence(&durable.lid, &durable.phone_number, durable.updated_at)
             .await
             .map(|evidence| matches!(evidence, ReversePhoneEvidence::Retired))
-            .map_err(|_| StoreError::Io(std::io::Error::other("contact alias cache read failed")))
+            .map_err(alias_cache_read_error)
     }
 
     async fn confirmed_phone_observation(
@@ -79,19 +80,33 @@ impl LidPnCache {
             .max_by_key(|(_, observation)| observation.at))
     }
 
-    pub(crate) async fn confirmed_phone_entry(&self, lid: &str, phone: &str) -> Option<LidPnEntry> {
-        let (owner, observation) = self
+    pub(crate) async fn confirmed_phone_entry(
+        &self,
+        lid: &str,
+        phone: &str,
+        durable_reverse: impl Future<Output = StoreResult<Option<LidPnMappingEntry>>>,
+    ) -> StoreResult<Option<LidPnEntry>> {
+        let Some((owner, observation)) = self
             .confirmed_phone_observation(phone, i64::MIN)
             .await
-            .ok()??;
-        (owner.as_ref() == lid
-            && matches!(
-                self.reverse_phone_evidence(lid, phone, observation.at)
-                    .await
-                    .ok()?,
-                ReversePhoneEvidence::Matching
-            ))
-        .then(|| LidPnEntry::with_timestamp(owner, phone, observation.at, observation.source))
+            .map_err(alias_cache_read_error)?
+            .filter(|(owner, _)| owner.as_ref() == lid)
+        else {
+            return Ok(None);
+        };
+        let matches = match self
+            .reverse_phone_evidence(lid, phone, observation.at)
+            .await
+            .map_err(alias_cache_read_error)?
+        {
+            ReversePhoneEvidence::Matching => true,
+            ReversePhoneEvidence::Retired | ReversePhoneEvidence::Conflicting => false,
+            ReversePhoneEvidence::Missing => durable_reverse.await?.is_some_and(|row| {
+                row.lid == lid && row.phone_number == phone && row.updated_at <= observation.at
+            }),
+        };
+        Ok(matches
+            .then(|| LidPnEntry::with_timestamp(owner, phone, observation.at, observation.source)))
     }
 
     pub(crate) async fn picture_phone_owner(
@@ -122,4 +137,8 @@ impl LidPnCache {
             },
         )
     }
+}
+
+fn alias_cache_read_error(_: crate::cache_store::CacheError) -> StoreError {
+    StoreError::Io(std::io::Error::other("contact alias cache read failed"))
 }

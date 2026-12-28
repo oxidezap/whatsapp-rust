@@ -31,8 +31,20 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
     }
     cache.evict_reverse_for_tests(lid).await;
     assert!(cache.get_entry_by_phone(old_phone).await.is_some());
-    assert!(cache.confirmed_phone_entry(lid, old_phone).await.is_none());
-    assert!(cache.confirmed_phone_entry(lid, new_phone).await.is_some());
+    assert!(
+        client
+            .confirmed_phone_entry(lid, old_phone)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .confirmed_phone_entry(lid, new_phone)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let guard = cache.lock_mutation().await;
     assert!(matches!(
@@ -76,6 +88,9 @@ async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
             LearningSource::Usync,
         ))
         .await;
+    cache.evict_reverse_for_tests(lid).await;
+    cache.evict_contact_hash_for_tests(lid).await;
+    cache.evict_contact_hash_for_tests(phone).await;
     let guard = cache.lock_mutation().await;
     let retry = client
         .record_lid_pn_in_memory_guarded(
@@ -141,9 +156,9 @@ async fn fresh_learning_confirms_a_persisted_historical_phone_owner() {
                 .await;
             assert!(
                 client
-                    .lid_pn_cache
                     .confirmed_phone_entry(lid, phone)
                     .await
+                    .unwrap()
                     .is_some()
             );
         }
@@ -155,6 +170,33 @@ async fn fresh_learning_confirms_a_persisted_historical_phone_owner() {
         assert_eq!(row.learning_source, LearningSource::Usync.as_str());
         assert!(row.updated_at > -1);
     }
+}
+
+#[tokio::test]
+async fn a_confirmation_cache_read_error_remains_a_retryable_error() {
+    let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        Arc::new(InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    store.fail_get.store(true, Ordering::Relaxed);
+    assert!(client.confirmed_phone_entry(lid, phone).await.is_err());
+    store.fail_get.store(false, Ordering::Relaxed);
+    assert!(
+        client
+            .confirmed_phone_entry(lid, phone)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

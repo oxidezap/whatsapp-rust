@@ -674,6 +674,14 @@ impl LidPnCache {
             .and_then(|entry| entry.device().map(|route| Arc::clone(route.lid())))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn evict_contact_hash_for_tests(&self, user: &str) {
+        let _guard = self.lock_mutation().await;
+        self.contact_hash_to_lid
+            .invalidate(&contact_hash_key(user))
+            .await;
+    }
+
     pub(crate) async fn picture_hash_match(&self, hash: [u8; 3]) -> PictureHashMatch {
         self.contact_hash_to_lid
             .get(&pack_contact_hash(hash))

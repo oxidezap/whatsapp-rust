@@ -269,10 +269,14 @@ impl Client {
             Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
             Ok(false) => {}
         }
-        let (entry, work) = if let Some(live) = self
+        let retry = match self
             .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
             .await
         {
+            Ok(entry) => entry,
+            Err(error) => return RecordOutcome::Failed(error),
+        };
+        let (entry, work) = if let Some(live) = retry {
             self.lid_pn_cache.add_guarded(&live, guard).await;
             (live, MigrationWork::Full)
         } else {
@@ -292,10 +296,11 @@ impl Client {
         lid: &str,
         phone: &str,
         stored: Option<&LidPnMappingEntry>,
-    ) -> Option<LidPnEntry> {
-        self.lid_pn_cache
+    ) -> Result<Option<LidPnEntry>, super::MappingLearningError> {
+        Ok(self
             .confirmed_phone_entry(lid, phone)
             .await
+            .map_err(mapping_read_error)?
             .filter(|entry| {
                 stored.is_none_or(|row| {
                     entry.created_at > row.updated_at
@@ -303,7 +308,22 @@ impl Client {
                             && row.phone_number == phone
                             && entry.learning_source.as_str() != row.learning_source)
                 })
+            }))
+    }
+
+    pub(crate) async fn confirmed_phone_entry(
+        &self,
+        lid: &str,
+        phone: &str,
+    ) -> StoreResult<Option<LidPnEntry>> {
+        self.lid_pn_cache
+            .confirmed_phone_entry(lid, phone, async {
+                self.persistence_manager
+                    .backend()
+                    .get_lid_mapping(lid)
+                    .await
             })
+            .await
     }
 
     pub(crate) async fn get_lid_pn_entry_by_user(
