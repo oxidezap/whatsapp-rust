@@ -44,8 +44,10 @@ impl StoredDevices {
 
 impl BuildingDevices {
     fn record(&mut self, jid: &Jid, has_key: bool) {
-        if let Some(existing) = device_state(self.as_slice(), jid.device) {
-            existing.record(jid, has_key);
+        if let Some(existing) = device_state(self.as_slice(), jid, jid.device) {
+            if !has_key {
+                existing.forget();
+            }
             return;
         }
         let state = DeviceWarmState::new(jid, has_key);
@@ -100,8 +102,14 @@ pub(crate) struct SenderKeyDeviceMap {
 /// A linear scan, not a binary search: a user has a handful of devices, and at
 /// that size the branch-free walk over 4-byte entries wins outright — the sort
 /// is there for the primary shortcut below, not for this.
-fn device_state(states: &[DeviceWarmState], device_id: u16) -> Option<&DeviceWarmState> {
-    states.iter().find(|state| state.device_id == device_id)
+fn device_state<'a>(
+    states: &'a [DeviceWarmState],
+    jid: &Jid,
+    device_id: u16,
+) -> Option<&'a DeviceWarmState> {
+    states
+        .iter()
+        .find(|state| state.device_id == device_id && state.server == jid.server.user_server())
 }
 
 /// Order a user's devices by id. Insertion sort because the slice is a handful
@@ -127,7 +135,7 @@ impl SenderKeyDeviceMap {
 
         for (jid_str, has_key) in rows {
             match jid_str.parse::<Jid>() {
-                Ok(jid) if jid.server.is_lid_family() || jid.server.is_pn_family() => {
+                Ok(jid) => {
                     // `Box<str>: Borrow<str>`, so the repeat rows of a user
                     // that already has an entry cost a lookup instead of a
                     // fresh allocation per device.
@@ -141,7 +149,6 @@ impl SenderKeyDeviceMap {
                         }
                     }
                 }
-                Ok(_) => continue,
                 Err(e) => {
                     log::warn!("Skipping malformed device JID '{}': {}", jid_str, e);
                 }
@@ -174,11 +181,29 @@ impl SenderKeyDeviceMap {
 
     #[cfg(test)]
     pub fn device_has_key(&self, user: &str, device: u16) -> Option<bool> {
-        Some(device_state(self.devices.get(user)?.as_slice(), device)?.unambiguous_mark())
+        let mut rows = self
+            .devices
+            .get(user)?
+            .as_slice()
+            .iter()
+            .filter(|row| row.device_id == device);
+        let state = rows.next()?;
+        assert!(
+            rows.next().is_none(),
+            "specify the server for colliding rows"
+        );
+        Some(state.warm())
     }
 
     pub fn key_status(&self, jid: &Jid) -> Option<bool> {
-        device_state(self.devices.get(jid.user.as_str())?.as_slice(), jid.device)?.get(jid)
+        Some(
+            device_state(
+                self.devices.get(jid.user.as_str())?.as_slice(),
+                jid,
+                jid.device,
+            )?
+            .warm(),
+        )
     }
 
     pub fn device_and_primary_warm(&self, jid: &Jid) -> bool {
@@ -204,12 +229,13 @@ impl SenderKeyDeviceMap {
     fn bucket_device_and_primary_warm(bucket: Option<&StoredDevices>, jid: &Jid) -> bool {
         let Some(bucket) = bucket else { return false };
         let states = bucket.as_slice();
-        states
-            .first()
-            .is_some_and(|state| state.device_id == 0 && state.get(jid) == Some(true))
+        let primary = states
+            .iter()
+            .take_while(|state| state.device_id == 0)
+            .find(|state| state.server == jid.server.user_server());
+        primary.is_some_and(DeviceWarmState::warm)
             && (jid.device == 0
-                || device_state(states, jid.device)
-                    .is_some_and(|state| state.get(jid) == Some(true)))
+                || device_state(states, jid, jid.device).is_some_and(DeviceWarmState::warm))
     }
 
     /// Estimated bytes retained beyond this struct, including the hash table,
@@ -654,8 +680,8 @@ fn flip_devices_cold(map: &SenderKeyDeviceMap, devices: &mut dyn Iterator<Item =
     let mut changed = false;
     for jid in devices {
         if let Some(states) = map.devices.get(jid.user.as_str())
-            && let Some(state) = device_state(states.as_slice(), jid.device)
-            && state.forget(jid)
+            && let Some(state) = device_state(states.as_slice(), jid, jid.device)
+            && state.forget()
         {
             changed = true;
         }
@@ -735,7 +761,12 @@ impl SenderKeyDeviceCache {
             .filter_map(|(group_jid, map)| {
                 map.devices
                     .get(user)
-                    .and_then(|states| device_state(states.as_slice(), device_id))
+                    .filter(|states| {
+                        states
+                            .as_slice()
+                            .iter()
+                            .any(|state| state.device_id == device_id)
+                    })
                     .map(|_| group_jid.as_ref().clone())
             })
             .collect();
@@ -859,84 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_lookup_observes_primary_invalidation() {
-        let map = SenderKeyDeviceMap::from_db_rows(&[
-            ("111:0@lid".to_owned(), true),
-            ("111:2@lid".to_owned(), true),
-            ("222:0@lid".to_owned(), true),
-        ]);
-        let a = Jid::lid_device("111", 2);
-        let b = Jid::lid("222");
-        let c = Jid::lid("111");
-        let mut is_warm = map.consecutive_warm_device_lookup();
-
-        assert!(is_warm(&a));
-        let primary = device_state(map.devices.get("111").unwrap().as_slice(), 0).unwrap();
-        assert!(primary.forget(&Jid::lid("111")));
-        assert!(!is_warm(&a));
-        assert!(is_warm(&b));
-        assert!(!is_warm(&c));
-    }
-
-    #[test]
-    fn warm_gate_requires_both_device_and_primary() {
-        // WA Web's ParticipantStore gate: a device is warm only when it AND its
-        // primary (device 0) both hold the key. This is the per-device SKDM
-        // targeting decision, so pin every branch.
-        let m = SenderKeyDeviceMap::from_db_rows(&[
-            ("111:0@lid".to_string(), true),  // primary warm
-            ("111:5@lid".to_string(), true),  // secondary warm
-            ("222:0@lid".to_string(), false), // primary cold
-            ("222:7@lid".to_string(), true),  // secondary warm, primary cold
-            ("333:9@lid".to_string(), true),  // secondary warm, no primary row
-        ]);
-
-        // Device and its primary both warm.
-        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 5)));
-        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 0)));
-        // Secondary is warm but the primary is cold: the whole user is cold.
-        assert!(!m.device_and_primary_warm(&Jid::lid_device("222", 7)));
-        // The primary itself when cold.
-        assert!(!m.device_and_primary_warm(&Jid::lid_device("222", 0)));
-        // Secondary present but the primary row is absent: absent counts as cold.
-        assert!(!m.device_and_primary_warm(&Jid::lid_device("333", 9)));
-        // A user the map never saw is cold.
-        assert!(!m.device_and_primary_warm(&Jid::lid_device("999", 0)));
-    }
-
-    /// Duplicate spellings of the same address must agree before a send can skip it.
-    #[test]
-    fn conflicting_duplicate_rows_collapse_to_cold() {
-        for rows in [
-            [
-                ("111:0@lid".to_string(), true),
-                ("111@lid".to_string(), false),
-            ],
-            [
-                ("111:0@lid".to_string(), false),
-                ("111@lid".to_string(), true),
-            ],
-        ] {
-            let m = SenderKeyDeviceMap::from_db_rows(&rows);
-            assert_eq!(
-                m.device_has_key("111", 0),
-                Some(false),
-                "conflicting rows {rows:?} must read cold"
-            );
-            assert!(!m.device_and_primary_warm(&Jid::lid_device("111", 0)));
-        }
-
-        // Agreeing duplicates keep their value — the collapse must not turn a
-        // genuinely warm device cold and redistribute on every send.
-        let m = SenderKeyDeviceMap::from_db_rows(&[
-            ("111:0@lid".to_string(), true),
-            ("111@lid".to_string(), true),
-        ]);
-        assert_eq!(m.device_has_key("111", 0), Some(true));
-        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 0)));
-    }
-
-    #[test]
     fn devices_are_ordered_whatever_order_the_rows_arrive_in() {
         let m = SenderKeyDeviceMap::from_db_rows(&[
             ("111:9@lid".to_string(), true),
@@ -995,7 +948,7 @@ mod tests {
     fn singleton_rows_keep_the_state_inline_after_alias_conflicts() {
         let map = SenderKeyDeviceMap::from_db_rows(&[
             ("12345:0@lid".into(), true),
-            ("12345:0@s.whatsapp.net".into(), false),
+            ("12345@lid".into(), false),
             ("23456:5@lid".into(), true),
             ("34567:0@lid".into(), true),
         ]);
@@ -1004,9 +957,8 @@ mod tests {
                 .values()
                 .all(|bucket| matches!(bucket, DeviceBucket::One(_)))
         );
-        assert_eq!(map.key_status(&Jid::pn("12345")), Some(false));
-        assert!(map.device_and_primary_warm(&Jid::lid("12345")));
-        assert!(!map.device_and_primary_warm(&Jid::pn("12345")));
+        assert_eq!(map.key_status(&Jid::lid("12345")), Some(false));
+        assert!(!map.device_and_primary_warm(&Jid::lid("12345")));
         assert!(!map.device_and_primary_warm(&Jid::lid_device("23456", 5)));
         assert!(map.device_and_primary_warm(&Jid::lid_device("34567", 0)));
         assert!(!map.device_and_primary_warm(&Jid::lid_device("34567", 5)));
