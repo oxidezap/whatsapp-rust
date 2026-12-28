@@ -11,6 +11,17 @@ pub(crate) use implementation::{
 
 pub use wacore::types::{LearningSource, LidPnEntry};
 
+pub(crate) fn is_stale_source(source: LearningSource) -> bool {
+    matches!(
+        source,
+        LearningSource::MigrationSyncOld | LearningSource::BlocklistInactive
+    )
+}
+
+pub(crate) fn is_ranked_historical_alias(entry: &LidPnEntry) -> bool {
+    entry.created_at < 0 && is_stale_source(entry.learning_source)
+}
+
 pub(crate) fn is_live_phone_authority(source: LearningSource) -> bool {
     matches!(
         source,

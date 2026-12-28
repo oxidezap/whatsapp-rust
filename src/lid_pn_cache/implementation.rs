@@ -913,8 +913,14 @@ impl LidPnCache {
         } else {
             Cow::Borrowed(entry)
         };
-        let should_update_pn = !matches!(write, MappingWrite::Restore { reverse_only: true })
-            && (entry.created_at != 0
+        let ranked_alias = super::is_ranked_historical_alias(&entry);
+        let reverse_only = match write {
+            MappingWrite::Restore { reverse_only } => reverse_only,
+            MappingWrite::WarmUp { .. } => ranked_alias,
+            MappingWrite::Live | MappingWrite::Replay => false,
+        };
+        let should_update_pn = !reverse_only
+            && ((entry.created_at != 0 && !ranked_alias)
                 || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
             && match &previous_pn {
                 Some(existing) => {
@@ -1248,7 +1254,9 @@ impl LidPnCache {
             // Local, non-evicting storage just installed this LID under the
             // mutation guard. mark_persisted checks the PN winner itself.
             // Protected LIDs and other stores still need both directions checked.
-            if (!preserve_lid && self.is_unbounded_local())
+            if (!preserve_lid
+                && !super::is_ranked_historical_alias(&entry)
+                && self.is_unbounded_local())
                 || (self
                     .pn_to_entry
                     .get(&*entry.phone_number)

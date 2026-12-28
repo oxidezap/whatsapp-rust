@@ -50,18 +50,6 @@ pub(super) fn lid_pn_write_policy(
     }
 }
 
-/// WA Web `S`: sources carrying known-stale data get `created_at = 0` so any
-/// later live mapping for the same phone outranks them in the cache's
-/// most-recent-wins (PN→LID) resolution. Only the forward direction is
-/// timestamp-ordered; the LID→PN reverse map always takes the latest write (as
-/// in WA Web), so this does not guard the reverse lookup.
-pub(super) fn is_stale_source(source: LearningSource) -> bool {
-    matches!(
-        source,
-        LearningSource::MigrationSyncOld | LearningSource::BlocklistInactive
-    )
-}
-
 impl Client {
     pub(super) async fn record_historical_phone_mapping(
         &self,
@@ -122,24 +110,24 @@ impl Client {
             || stored_owner.is_some()
             || cache.retained_phone_owner_conflicts(lid, phone);
         let already_saved = durable_reverse.is_some();
-        let historical = || LidPnEntry::with_timestamp(lid, phone, 0, source);
         if contested {
-            // The store indexes every LID row by phone, so a historical row
-            // can only be reverse-only below an established durable owner.
-            if stored_owner.is_none_or(|row| row.updated_at <= 0) {
+            // Every stored LID row can win a phone lookup. Rank a reverse
+            // alias below the durable owner in both storage and cache order.
+            let Some(rank) = stored_owner
+                .and_then(|row| row.created_at.min(row.updated_at).min(0).checked_sub(1))
+            else {
                 return RecordOutcome::NeedsUsync;
-            }
-            // A reverse-only historical alias can be saved without adopting
-            // it as the current phone owner or rewriting a resident LID row.
+            };
+            let alias = || LidPnEntry::with_timestamp(lid, phone, rank, source);
             if reverse.is_none() {
-                let entry = durable_reverse.map_or_else(historical, mapping_to_entry);
+                let entry = durable_reverse.map_or_else(alias, mapping_to_entry);
                 cache.restore_reverse_guarded(&entry, guard).await;
             }
             return if already_saved {
                 RecordOutcome::Skipped
             } else {
                 RecordOutcome::Written {
-                    entry: historical(),
+                    entry: alias(),
                     work: MigrationWork::ReverseOnly,
                 }
             };
@@ -149,7 +137,7 @@ impl Client {
             .filter(|entry| entry.lid.as_ref() == lid)
             .or(reverse)
             .or_else(|| durable_reverse.map(mapping_to_entry))
-            .unwrap_or_else(historical);
+            .unwrap_or_else(|| LidPnEntry::with_timestamp(lid, phone, 0, source));
         cache.restore_guarded(&entry, guard).await;
         if already_saved {
             return RecordOutcome::Skipped;

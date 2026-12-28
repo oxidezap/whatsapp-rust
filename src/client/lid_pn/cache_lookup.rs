@@ -1,5 +1,5 @@
 use super::{Client, LidPnEntry, MigrationWork, RecordOutcome, mapping_to_entry};
-use crate::lid_pn_cache::LidPnMutationGuard;
+use crate::lid_pn_cache::{LidPnMutationGuard, is_ranked_historical_alias};
 
 impl Client {
     pub(super) async fn record_durable_adoption(
@@ -68,7 +68,13 @@ impl Client {
             });
         }
         let entry = mapping_to_entry(mapping);
-        self.lid_pn_cache.restore_guarded(&entry, &guard).await;
+        if is_lid && is_ranked_historical_alias(&entry) {
+            self.lid_pn_cache
+                .restore_reverse_guarded(&entry, &guard)
+                .await;
+        } else {
+            self.lid_pn_cache.restore_guarded(&entry, &guard).await;
+        }
         // Hydration leaves migration pending and preserves a newer PN winner.
         let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))

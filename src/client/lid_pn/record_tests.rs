@@ -123,13 +123,13 @@ async fn historical_replay_cannot_replace_a_durable_phone_owner_after_eviction()
                 .unwrap()
                 .unwrap()
                 .updated_at,
-            0
+            -1
         );
     }
 }
 
 #[tokio::test]
-async fn competing_durable_historical_claims_need_live_resolution() {
+async fn historical_alias_keeps_the_incumbent_phone_owner_after_restart() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
     let source = LearningSource::MigrationSyncOld;
@@ -141,18 +141,40 @@ async fn competing_durable_historical_claims_need_live_resolution() {
         .await
         .unwrap();
 
-    let result = client.record_lid_pn_in_memory(second, phone, source).await;
-    assert!(matches!(result, RecordOutcome::NeedsUsync));
-    assert_eq!(
-        client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
-        Some(first)
-    );
+    client
+        .add_lid_pn_mapping(second, phone, source)
+        .await
+        .unwrap();
     let backend = client.persistence_manager.backend();
-    assert!(backend.get_lid_mapping(second).await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .get_lid_mapping(second)
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        -1
+    );
     assert_eq!(
         backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
         first
     );
+
+    let cache = &client.lid_pn_cache;
+    cache.clear().await;
+    let alias = client
+        .get_lid_pn_entry_by_user(second, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alias.phone_number.as_ref(), phone);
+    assert!(cache.get_current_lid(phone).await.is_none());
+
+    cache.clear().await;
+    client.warm_up_lid_pn_cache().await.unwrap();
+    assert!(!cache.is_persisted(phone, second).await);
+    assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(first));
+    assert_eq!(cache.get_phone_number(second).await.as_deref(), Some(phone));
 }
 
 #[tokio::test]

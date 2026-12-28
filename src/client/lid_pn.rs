@@ -18,11 +18,11 @@ use wacore::store::traits::{LidPnMappingEntry, SignalStore};
 use wacore_binary::Jid;
 
 use super::Client;
-use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+use crate::lid_pn_cache::{LearningSource, LidPnEntry, is_stale_source};
 
 mod cache_lookup;
 mod learning_policy;
-use learning_policy::{is_stale_source, lid_pn_write_policy};
+use learning_policy::lid_pn_write_policy;
 mod pair_verdict;
 #[cfg(test)]
 mod record_tests;
