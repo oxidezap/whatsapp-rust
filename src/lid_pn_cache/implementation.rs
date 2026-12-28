@@ -374,7 +374,9 @@ fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
 
 enum MappingWrite {
     Live,
-    Restore,
+    Restore {
+        reverse_only: bool,
+    },
     Replay,
     WarmUp {
         preserve_lid: bool,
@@ -879,9 +881,11 @@ impl LidPnCache {
     ) {
         let live = matches!(write, MappingWrite::Live);
         let replay = matches!(write, MappingWrite::Replay);
-        let hydration = matches!(write, MappingWrite::Restore);
+        let hydration = matches!(write, MappingWrite::Restore { .. });
         let (write_lid, live_pn_created_at, record_topology) = match write {
-            MappingWrite::Live | MappingWrite::Restore | MappingWrite::Replay => (true, None, true),
+            MappingWrite::Live | MappingWrite::Restore { .. } | MappingWrite::Replay => {
+                (true, None, true)
+            }
             MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at,
@@ -909,8 +913,9 @@ impl LidPnCache {
         } else {
             Cow::Borrowed(entry)
         };
-        let should_update_pn = (entry.created_at != 0
-            || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
+        let should_update_pn = !matches!(write, MappingWrite::Restore { reverse_only: true })
+            && (entry.created_at != 0
+                || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
             && match &previous_pn {
                 Some(existing) => {
                     existing.created_at < entry.created_at

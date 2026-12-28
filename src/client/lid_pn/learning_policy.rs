@@ -1,6 +1,6 @@
 use super::{
     Client, LearningSource, LidPnEntry, MappingLearningError, MappingStoreError, MigrationWork,
-    RecordOutcome,
+    RecordOutcome, mapping_to_entry,
 };
 use crate::lid_pn_cache::LidPnMutationGuard;
 
@@ -79,48 +79,62 @@ impl Client {
         {
             return RecordOutcome::Skipped;
         }
-        let durable = match self
-            .persistence_manager
-            .backend()
-            .get_lid_mapping(lid)
-            .await
-        {
-            Ok(row) => row,
+        let backend = self.persistence_manager.backend();
+        let (durable_reverse, durable_forward) = match futures::try_join!(
+            backend.get_lid_mapping(lid),
+            backend.get_pn_mapping(phone),
+        ) {
+            Ok(rows) => rows,
             Err(error) => {
                 return RecordOutcome::Failed(MappingLearningError::StoreRead(
                     MappingStoreError::new(error),
                 ));
             }
         };
-        if durable
+        if durable_reverse
             .as_ref()
             .is_some_and(|row| row.phone_number != phone)
         {
             return RecordOutcome::Skipped;
         }
         let forward = cache.get_entry_by_phone(phone).await;
-        let has_owner = forward
+        let protect_owner = forward
             .as_ref()
-            .is_some_and(|entry| entry.lid.as_ref() != lid)
+            .is_some_and(|entry| entry.lid.as_ref() != lid && entry.created_at != 0)
+            || durable_forward.is_some_and(|row| row.lid != lid && row.updated_at != 0)
             || cache.retained_phone_owner_conflicts(lid, phone);
-        let entry = if has_owner {
-            None
-        } else {
-            forward
-                .filter(|entry| entry.lid.as_ref() == lid)
-                .or(reverse)
+        let already_saved = durable_reverse.is_some();
+        let historical = || LidPnEntry::with_timestamp(lid, phone, 0, source);
+        if protect_owner {
+            // A reverse-only historical alias can be saved without adopting
+            // it as the current phone owner or rewriting a resident LID row.
+            if reverse.is_none() {
+                let entry = durable_reverse.map_or_else(historical, mapping_to_entry);
+                cache.restore_reverse_guarded(&entry, guard).await;
+            }
+            return if already_saved {
+                RecordOutcome::Skipped
+            } else {
+                RecordOutcome::Written {
+                    entry: historical(),
+                    work: MigrationWork::ReverseOnly,
+                }
+            };
         }
-        .unwrap_or_else(|| LidPnEntry::with_timestamp(lid, phone, 0, source));
+
+        let entry = forward
+            .filter(|entry| entry.lid.as_ref() == lid)
+            .or(reverse)
+            .or_else(|| durable_reverse.map(mapping_to_entry))
+            .unwrap_or_else(historical);
         cache.restore_guarded(&entry, guard).await;
-        if durable.is_some() {
+        if already_saved {
             return RecordOutcome::Skipped;
         }
-        let work = if !has_owner {
-            cache.set_migration_pending(phone, lid, true).await;
-            MigrationWork::Full
-        } else {
-            MigrationWork::None
-        };
-        RecordOutcome::Written { entry, work }
+        cache.set_migration_pending(phone, lid, true).await;
+        RecordOutcome::Written {
+            entry,
+            work: MigrationWork::Full,
+        }
     }
 }

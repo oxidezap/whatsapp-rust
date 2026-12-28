@@ -322,7 +322,22 @@ impl LidPnCache {
     }
 
     pub(crate) async fn restore_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
-        self.add_guarded_impl(entry, guard, MappingWrite::Restore)
+        self.add_guarded_impl(
+            entry,
+            guard,
+            MappingWrite::Restore {
+                reverse_only: false,
+            },
+        )
+        .await;
+    }
+
+    pub(crate) async fn restore_reverse_guarded(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        self.add_guarded_impl(entry, guard, MappingWrite::Restore { reverse_only: true })
             .await;
     }
 

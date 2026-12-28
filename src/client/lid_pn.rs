@@ -133,6 +133,8 @@ enum RecordOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MigrationWork {
     None,
+    /// Save a historical LID row without confirming current phone ownership.
+    ReverseOnly,
     RegistryOnly,
     /// Already durable; only the migration is owed, no storage rewrite.
     MigrationOnly,
@@ -1465,7 +1467,10 @@ impl Client {
                 .map_err(|error| MappingLearningError::StoreBatch(MappingStoreError::new(error)))?;
         }
 
-        for entry in &entries {
+        for (entry, work) in entries.iter().zip(migration_work) {
+            if *work == MigrationWork::ReverseOnly {
+                continue;
+            }
             self.lid_pn_cache
                 .mark_persisted(&entry.phone_number, &entry.lid)
                 .await;
@@ -1491,7 +1496,7 @@ impl Client {
     ) -> Vec<bool> {
         let mut completed = Vec::with_capacity(storage.len());
         for (entry, work) in storage.iter().zip(migration_work.iter()) {
-            if *work == MigrationWork::None {
+            if matches!(work, MigrationWork::None | MigrationWork::ReverseOnly) {
                 completed.push(false);
                 continue;
             }
