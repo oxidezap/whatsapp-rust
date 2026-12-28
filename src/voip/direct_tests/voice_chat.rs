@@ -413,7 +413,7 @@ async fn invitation_during_lobby_leave_retries_after_the_write() {
         .unwrap();
     assert!(result.call.is_none());
     assert!(matches!(result.ack, direct::AckOwnership::Engine));
-    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
     tokio::task::yield_now().await;
     let blocked = direct::ingest_call(host.clone(), &offer.as_node_ref())
         .await
@@ -432,6 +432,29 @@ async fn invitation_during_lobby_leave_retries_after_the_write() {
         .unwrap();
     assert!(result.call.is_some());
     assert!(matches!(result.ack, direct::AckOwnership::Host));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_leave_without_a_queued_frame_releases_the_lobby() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let creator = peer();
+    let join = || direct::join_voice_chat(host.clone(), "GROUP-CALL", &creator, None, pcm());
+    let mut first = Box::pin(join());
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let (release, gate) = oneshot::channel();
+    *host.next_write.lock().unwrap() = Some(gate);
+    drop(first);
+    wait_for("leave", || {
+        host.next_write.lock().unwrap().is_none().then_some(())
+    })
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    let mut retry = std::pin::pin!(join());
+    assert!(futures::poll!(retry.as_mut()).is_pending());
+    assert_eq!(sent_actions(&host), ["lobby", "lobby"]);
+    assert!(release.send(()).is_err());
 }
 
 #[tokio::test]

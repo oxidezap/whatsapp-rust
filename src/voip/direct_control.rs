@@ -224,21 +224,51 @@ impl Drop for TerminalSendGuard<'_> {
     }
 }
 
+pub(super) fn answer_terminate(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    creator: &Jid,
+) -> wacore_binary::Node {
+    build_terminate(&TerminateParams {
+        call_id,
+        to: peer,
+        id: Some(&host.generate_request_id()),
+        call_creator: creator,
+        reason: None,
+    })
+}
+
 pub(super) async fn terminate_abandoned(
     host: &dyn DirectCallHost,
     call_id: &str,
     peer: &Jid,
     creator: &Jid,
 ) {
-    let leave = super::facade::send_answer_terminate(host, call_id, peer, creator);
     if peer.server != wacore_binary::Server::Call {
-        return leave.await;
+        return super::facade::send_answer_terminate(host, call_id, peer, creator).await;
     }
-    let Some(token) = host.call_registry().reserve_group_leave(call_id) else {
+    let registry = host.call_registry();
+    let Some(token) = registry.reserve_group_leave(call_id) else {
         return;
     };
-    let _terminal = TerminalSendGuard::new(host, call_id, token);
-    leave.await;
+    let reservation = super::direct::GroupLeave {
+        registry,
+        id: call_id.to_owned(),
+        token,
+    };
+    let node = answer_terminate(host, call_id, peer, creator);
+    match wacore::runtime::timeout(
+        &*host.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        host.send_group_leave(node, reservation),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!("group leave failed: {error}"),
+        Err(_) => log::warn!("group leave timed out"),
+    }
 }
 
 async fn finish_direct_offer(

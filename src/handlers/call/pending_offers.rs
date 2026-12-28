@@ -126,6 +126,7 @@ enum Dispatch {
     Open,
 
     Dispatching,
+    Ending,
     Retained(u64),
     Closed,
 }
@@ -234,9 +235,13 @@ impl PendingOffers {
             // Keep its claim until dispatch or the retained drain records delivery.
             slots.retain(|_, delivery| {
                 let mut state = delivery.state.lock().unwrap_or_else(|p| p.into_inner());
-                if *state == Dispatch::Open {
-                    *state = Dispatch::Closed;
-                    return false;
+                match *state {
+                    Dispatch::Open => {
+                        *state = Dispatch::Closed;
+                        return false;
+                    }
+                    Dispatch::Dispatching => *state = Dispatch::Ending,
+                    _ => {}
                 }
                 true
             });
@@ -308,6 +313,15 @@ impl PendingOffer<'_> {
         Ok(())
     }
 
+    fn finish_dispatch(&self, next: Dispatch) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        *state = match (*state, next) {
+            (Dispatch::Ending, Dispatch::Open) => Dispatch::Closed,
+            (Dispatch::Dispatching | Dispatch::Ending, _) => next,
+            (current, _) => current,
+        };
+    }
+
     /// Whether this copy may proceed to the router's generic ACK gate.
     pub(crate) fn dispatch_announcement(
         &self,
@@ -333,12 +347,7 @@ impl PendingOffer<'_> {
             }
             GuaranteedDispatch::Retained(seq) => Dispatch::Retained(seq),
         };
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if *state == Dispatch::Dispatching {
-                *state = next;
-            }
-        }
+        self.finish_dispatch(next);
         if let Dispatch::Retained(seq) = next {
             client.spawn_detached_retained_drain();
             if !bus.captured_contains(seq) {
@@ -382,6 +391,20 @@ mod tests {
     fn announcement(reason: &str) -> Slot {
         let sender = Jid::lid("100000000000001");
         Slot::announcement("CALL", &sender, &sender, "STANZA", Some(reason))
+    }
+
+    #[test]
+    fn termination_during_dispatch_cannot_reopen_an_overflowed_wave() {
+        let pending = PendingOffers::default();
+        let wave = || pending.register_delivery("CALL", announcement("vc_wave"));
+        let first = wave();
+        let waiting = wave();
+        assert!(first.claim_dispatch().is_ok());
+        pending.terminate("CALL");
+        first.finish_dispatch(Dispatch::Open);
+        assert!(waiting.claim_dispatch().is_err());
+        drop((first, waiting));
+        assert!(wave().claim_dispatch().is_err());
     }
 
     #[test]

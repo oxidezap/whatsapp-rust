@@ -149,7 +149,8 @@ pub(in crate::voip) async fn join_voice_chat_direct(
     if host.as_group_host().is_none() {
         return Err(CallError::Media("group host required"));
     }
-    if host.call_registry().generation_of(call_id).is_some() {
+    let registry = host.call_registry();
+    if registry.generation_of(call_id).is_some() || registry.group_leave_pending(call_id) {
         return Err(CallError::CallEndedDuringSetup);
     }
     let mut pending = announcement.reserve(&host)?;

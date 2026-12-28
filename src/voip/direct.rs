@@ -84,6 +84,13 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError>;
     async fn issue_token(&self, peer: &Jid);
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
+    /// Hosts that queue frames beyond the lifetime of the send future must move
+    /// the reservation into the writer and release it after writing or discarding the frame.
+    async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
+        let result = self.send_node(node).await;
+        drop(reservation);
+        result
+    }
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError>;
     /// The group-call capabilities of this host, when it has them. A host that returns `None`
@@ -145,6 +152,21 @@ pub trait GroupCallHost: DirectCallHost {
         plaintext: &[u8],
         policy: DeviceKeyPolicy,
     ) -> Result<DirectCallKeys, CallError>;
+}
+
+/// Exclusive ownership of the call ID until the group leave settles.
+#[must_use]
+pub struct GroupLeave {
+    pub(super) registry: Arc<CallRegistry>,
+    pub(super) id: String,
+    pub(super) token: u64,
+}
+
+impl Drop for GroupLeave {
+    fn drop(&mut self) {
+        self.registry
+            .settle_terminal_ringing_offer(&self.id, self.token);
+    }
 }
 
 pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;

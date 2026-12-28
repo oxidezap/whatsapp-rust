@@ -19,9 +19,7 @@ use wacore::stanza::call::{
     CAPABILITY_OFFER, CAPABILITY_PREACCEPT, CAPABILITY_STANDARD_OPUS_OFFER,
     CAPABILITY_STANDARD_OPUS_VIDEO_OFFER, CAPABILITY_VIDEO_OFFER, standard_opus_voip_settings,
 };
-use wacore::stanza::call::{
-    OfferParams, TerminateParams, VideoStateParams, build_offer, build_terminate, build_video_state,
-};
+use wacore::stanza::call::{OfferParams, VideoStateParams, build_offer, build_video_state};
 use wacore::stanza::group_call::{
     GroupInviteOfferParams, InitialGroupOfferParams, VoiceChatOffer, build_group_invite_offer,
     build_initial_group_offer, build_lobby, build_voice_chat_offer, build_voice_chat_wave,
@@ -3698,18 +3696,22 @@ impl AnswerTeardown {
         if !self.armed {
             return;
         }
+        if self.local_only_on_cancel {
+            let _lane = client.lock_answer_transition(&self.call_id).await;
+            if client.call_state().epoch() == self.epoch
+                && self
+                    .registry
+                    .remove_if_current(&self.call_id, self.generation)
+            {
+                terminate_abandoned(client, &self.call_id, &self.peer_jid, &self.call_creator)
+                    .await;
+            }
+            self.disarm();
+            return;
+        }
         let (done, wait) = futures::channel::oneshot::channel();
         self.start_cleanup(Some(done));
-        if self.peer_jid.server == Server::Call {
-            let _ = wacore::runtime::timeout(
-                &*client.runtime(),
-                super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-                wait,
-            )
-            .await;
-        } else {
-            let _ = wait.await;
-        }
+        let _ = wait.await;
     }
 
     // Once queued, the socket can write a terminate after its caller stops waiting.
@@ -3782,14 +3784,7 @@ pub async fn send_answer_terminate(
     peer_jid: &Jid,
     call_creator: &Jid,
 ) {
-    let id = client.generate_request_id();
-    let stanza = build_terminate(&TerminateParams {
-        call_id,
-        to: peer_jid,
-        id: Some(&id),
-        call_creator,
-        reason: None,
-    });
+    let stanza = super::direct_control::answer_terminate(client, call_id, peer_jid, call_creator);
     if let Err(error) = client.send_node(stanza).await {
         warn!("voip: failed to terminate peer after answer failed call_id={call_id}: {error}");
     }
@@ -5841,6 +5836,8 @@ mod event_ownership_tests {
 
 #[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 mod tests {
+    mod abandoned;
+
     use super::*;
     use async_trait::async_trait;
     #[cfg(test)]
@@ -7390,14 +7387,17 @@ mod tests {
                 .is_some()
         );
         tokio::task::yield_now().await;
-        // The writer still owns the original terminate. Once released, a later send acts as a
-        // queue barrier: cancellation must not have scheduled a second terminal write behind it.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(client.call_registry().group_leave_pending(&call_id));
+        assert!(!client.call_registry().try_mark_incoming_ringing(&call_id));
+        // A later send is a queue barrier for the writer-owned terminate.
         release.send(()).await.unwrap();
         client
             .send_node(wacore_binary::builder::NodeBuilder::new("presence").build())
             .await
             .unwrap();
         assert_eq!(transport.attempts.load(Ordering::SeqCst), 4);
+        assert!(!client.call_registry().group_leave_pending(&call_id));
     }
 
     #[tokio::test]

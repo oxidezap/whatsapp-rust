@@ -250,6 +250,13 @@ impl CallRegistry {
         count < MAX_RINGING_CALLS && bytes <= MAX_RINGING_CALL_ID_BYTES
     }
 
+    pub fn group_leave_pending(&self, call_id: &str) -> bool {
+        matches!(
+            self.ringing_calls().get(call_id),
+            Some(RingingOfferState::GroupLeaving(_))
+        )
+    }
+
     /// Acquire the same slot as invitation admission. The async answer lane alone
     /// cannot protect a terminal write from a synchronous incoming offer.
     pub fn reserve_group_leave(&self, call_id: &str) -> Option<u64> {

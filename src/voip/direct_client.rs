@@ -15,6 +15,25 @@ use super::direct::{
 use super::facade::{drop_hosted_devices, keep_non_pkmsg_devices};
 use crate::client::{CallError, Client};
 
+struct LeaveObserver {
+    queued: Arc<std::sync::Mutex<Option<super::direct::GroupLeave>>>,
+    writing: std::sync::OnceLock<super::direct::GroupLeave>,
+}
+
+impl wacore::socket::noise_socket::SendObserver for LeaveObserver {
+    fn should_discard(&self) -> bool {
+        // The producer can revoke a queued frame only until the writer claims it
+        // before sealing. A claimed frame owns its reservation through transport completion.
+        let Some(leave) = self.queued.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return true;
+        };
+        self.writing.set(leave).is_err()
+    }
+
+    fn sending(&self) {}
+    fn sent(&self) {}
+}
+
 impl Client {
     pub(crate) fn direct_host(&self) -> Result<Arc<dyn DirectCallHost>, CallError> {
         self.self_weak
@@ -168,6 +187,33 @@ impl DirectCallHost for Client {
 
     async fn send_node(&self, node: Node) -> Result<(), CallError> {
         Client::send_node(self, node).await.map_err(Into::into)
+    }
+
+    async fn send_group_leave(
+        &self,
+        node: Node,
+        reservation: super::direct::GroupLeave,
+    ) -> Result<(), CallError> {
+        use crate::client::ClientError;
+        use wacore::socket::noise_socket::NoiseSocket;
+        let plaintext = self.marshal_checked_node(node)?;
+        let socket = self.get_noise_socket()?;
+        let queued = Arc::new(std::sync::Mutex::new(Some(reservation)));
+        let observer = LeaveObserver {
+            queued: queued.clone(),
+            writing: std::sync::OnceLock::new(),
+        };
+        let _revoke = scopeguard::guard(queued, |slot| {
+            slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+        });
+        let receiver = socket
+            .enqueue_send_observed(plaintext.into(), Some(Box::new(observer)))
+            .await
+            .map_err(ClientError::from)?;
+        NoiseSocket::await_send(receiver)
+            .await
+            .map_err(ClientError::from)?;
+        Ok(())
     }
 
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError> {
