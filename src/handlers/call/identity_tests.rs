@@ -34,7 +34,7 @@ fn offer(from: Jid, creator: Jid, pn: Option<Jid>, username: Option<&str>, offli
     stanza.build()
 }
 
-async fn deliver(client: &Arc<Client>, node: &Node) -> Vec<Arc<Event>> {
+pub(super) async fn deliver(client: &Arc<Client>, node: &Node) -> Vec<Arc<Event>> {
     let (handler, events) = ChannelEventHandler::new();
     let subscription = client.subscribe_handler(handler);
     let mut cancelled = false;
@@ -432,7 +432,7 @@ fn identity_offer(reason: Option<&str>) -> Arc<OwnedNodeRef> {
     identity_offer_for(reason, "STANZA-IDENTITY-TEST")
 }
 
-fn identity_offer_for(reason: Option<&str>, id: &str) -> Arc<OwnedNodeRef> {
+pub(super) fn identity_offer_for(reason: Option<&str>, id: &str) -> Arc<OwnedNodeRef> {
     let mut action = NodeBuilder::new("offer")
         .attr("call-id", "CALL-IDENTITY-TEST")
         .attr("call-creator", Jid::lid(LID))
@@ -464,7 +464,7 @@ fn identity_offer_for(reason: Option<&str>, id: &str) -> Arc<OwnedNodeRef> {
     )
 }
 
-fn identity_terminate() -> Node {
+pub(super) fn identity_terminate() -> Node {
     NodeBuilder::new("call")
         .attr("from", Jid::lid(LID))
         .attr("id", "STANZA-IDENTITY-TERMINATE")
@@ -475,67 +475,6 @@ fn identity_terminate() -> Node {
             .attr("reason", "timeout")
             .build()])
         .build()
-}
-
-#[cfg(not(feature = "voip-control"))]
-#[tokio::test]
-async fn overlapping_signal_offers_dispatch_once_per_delivery() {
-    for (first, second, second_id, terminate, expected) in [
-        ("vc_init", "vc_init", "A", false, vec!["vc_init"]),
-        ("vc_wave", "vc_wave", "A", false, vec!["vc_wave"]),
-        ("invite", "invite", "A", false, vec!["invite"]),
-        ("vc_init", "vc_wave", "A", false, vec!["vc_init", "vc_wave"]),
-        ("vc_wave", "vc_wave", "B", false, vec!["vc_wave", "vc_wave"]),
-        ("vc_init", "vc_wave", "B", true, vec!["vc_wave"]),
-        ("vc_wave", "vc_wave", "A", true, vec!["vc_wave"]),
-        ("vc_wave", "invite", "A", false, vec!["vc_wave", "invite"]),
-        ("invite", "vc_wave", "A", false, vec!["invite", "vc_wave"]),
-    ] {
-        let client = create_test_client().await;
-        let (handler, events) = ChannelEventHandler::new();
-        let _subscription = client.subscribe_handler(handler);
-        let guard = client.lid_pn_cache.lock_mutation().await;
-        let mut first_ack = false;
-        let mut second_ack = false;
-        let mut one = Box::pin(CallHandler.handle(
-            client.clone(),
-            identity_offer_for(Some(first), "A"),
-            &mut first_ack,
-        ));
-        assert!(futures::poll!(one.as_mut()).is_pending());
-        if terminate {
-            deliver(&client, &identity_terminate()).await;
-            assert!(
-                matches!(events.try_recv().as_deref(), Ok(Event::IncomingCall(call)) if matches!(call.action, CallAction::Terminate { .. }))
-            );
-        }
-        let mut two = Box::pin(CallHandler.handle(
-            client.clone(),
-            identity_offer_for(Some(second), second_id),
-            &mut second_ack,
-        ));
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        drop(guard);
-        assert!(one.await && two.await);
-        assert!(!first_ack && !second_ack);
-        let delivered: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
-            .map(|event| {
-                let Event::IncomingCall(call) = &*event else {
-                    panic!("expected an offer")
-                };
-                if call.is_voice_chat_announcement() {
-                    call.silence_reason.clone().unwrap()
-                } else {
-                    "invite".to_owned()
-                }
-            })
-            .collect();
-        assert_eq!(
-            delivered, expected,
-            "{first} then {second} ({second_id}), terminate={terminate}"
-        );
-        assert_eq!(client.pending_call_offers.len(), 0);
-    }
 }
 
 #[tokio::test]
@@ -579,7 +518,7 @@ async fn terminate_during_learning(announcement: bool) {
     assert!(futures::poll!(handling.as_mut()).is_pending());
     assert_eq!(
         client.memory_report().await.pending_call_offers,
-        u64::from(!announcement || !cfg!(feature = "voip-control"))
+        u64::from(!announcement || pending_offers::TRACKS_ANNOUNCEMENTS)
     );
 
     let terminate = identity_terminate();

@@ -121,7 +121,7 @@ impl Client {
         self.spawn_detached_retained_drain(target);
     }
 
-    fn spawn_detached_retained_drain(&self, target: u64) {
+    pub(crate) fn spawn_detached_retained_drain(&self, target: u64) {
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };

@@ -125,7 +125,7 @@ use signal_only::handle_signal_only;
 use crate::voip::call_ingress::validate_group_epoch_key;
 #[cfg(all(test, feature = "voip-control"))]
 use crate::voip::direct_ingress::{is_call_service_sender, routed_call_sender};
-#[cfg(all(test, feature = "voip-control"))]
+#[cfg(all(test, feature = "voip-engine-wacore"))]
 use wacore::messages::MessageUtils;
 #[cfg(all(test, feature = "voip-control"))]
 use wacore::stanza::call::parse_call_stanza;

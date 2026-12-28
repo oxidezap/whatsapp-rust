@@ -15190,7 +15190,7 @@ mod control_only_tests {
             async fn send(
                 &self,
                 _data: bytes::Bytes,
-            ) -> std::result::Result<(), crate::transport::TransportError> {
+            ) -> Result<(), crate::transport::TransportError> {
                 Ok(())
             }
             async fn disconnect(&self) {}
@@ -15356,7 +15356,7 @@ mod control_only_tests {
                         .direction(CallDirection::Outgoing)
                         .self_lid("1:0@lid".into())
                         .peer_lid("2:0@lid".into())
-                        .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
+                        .call_key(CallKey::from_vec(vec![0u8; 32]))
                         .ssrc(1)
                         .audio(
                             MediaAudioSpec::builder()
@@ -15559,7 +15559,7 @@ mod control_only_tests {
             .direction(CallDirection::Incoming)
             .self_lid("111111111111111:0@lid".into())
             .peer_lid("333333333333333:0@lid".into())
-            .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
+            .call_key(CallKey::from_vec(vec![0u8; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -15740,7 +15740,7 @@ mod control_only_tests {
             generation,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "333333333333333:0@lid".into(),
-            call_key: vec![0u8; 32],
+            call_key: CallKey::from_vec(vec![0u8; 32]),
             audio: AudioEndpoints::Pcm {
                 source: Arc::new(mic_rx),
                 sink: Arc::new(spk_tx),

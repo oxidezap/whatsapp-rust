@@ -3,7 +3,7 @@
 
 #[cfg(feature = "voip-control")]
 use std::sync::Arc;
-#[cfg(feature = "voip-control")]
+#[cfg(feature = "voip-engine-wacore")]
 use std::time::Duration;
 
 #[cfg(not(feature = "voip-control"))]

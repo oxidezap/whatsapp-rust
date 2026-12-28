@@ -93,12 +93,6 @@ fn initial_offer(
         // have been set for it yet.
         children.push(video_offer_node(0));
     }
-    children.push(NodeBuilder::new("net").attr("medium", "3").build());
-    let mut group_info = NodeBuilder::new("group_info");
-    if let Some(phash) = phash {
-        group_info = group_info.attr("phash", phash);
-    }
-    children.push(group_info.children(users).build());
     if matches!(mode, Some(VoiceChatOffer::WaveAll(_))) {
         children.push(
             NodeBuilder::new("silence")
@@ -106,6 +100,12 @@ fn initial_offer(
                 .build(),
         );
     }
+    children.push(NodeBuilder::new("net").attr("medium", "3").build());
+    let mut group_info = NodeBuilder::new("group_info");
+    if let Some(phash) = phash {
+        group_info = group_info.attr("phash", phash);
+    }
+    children.push(group_info.children(users).build());
 
     let mut action = call_action("offer", params.call_id, params.call_creator, children);
     if let Some(group_jid) = params.group_jid {
@@ -165,6 +165,13 @@ fn invite_offer(
     if params.video {
         children.push(video_offer_node(params.device_orientation));
     }
+    if wave {
+        children.push(
+            NodeBuilder::new("silence")
+                .attr("reason", "vc_wave")
+                .build(),
+        );
+    }
     children.push(NodeBuilder::new("net").attr("medium", "2").build());
     children.push(destination_to(params.target_devices));
     children.push(
@@ -174,13 +181,6 @@ fn invite_offer(
             .children(build_group_users(params.participants, None, false)?)
             .build(),
     );
-    if wave {
-        children.push(
-            NodeBuilder::new("silence")
-                .attr("reason", "vc_wave")
-                .build(),
-        );
-    }
     let mut action = call_action("offer", params.call_id, params.call_creator, children);
     if wave {
         action.attrs.insert("lightweight", "1");
@@ -248,8 +248,7 @@ fn build_group_users(
     Ok(users)
 }
 
-/// Experimental lobby encoding. WAWebVoipJoinVoiceChat and WAWebVoipWorkerHandler
-/// expose joinAndAccept and groupPhash but leave the wire format to the native stack.
+/// The native lobby serializer adds query="1" only for a roster lookup.
 pub fn build_lobby(
     call_id: &str,
     creator: &Jid,

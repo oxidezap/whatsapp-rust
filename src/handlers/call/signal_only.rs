@@ -2,7 +2,6 @@ use super::*;
 
 /// Without the call registry only offer receipts, identity learning and offline missed calls
 /// remain.
-#[cfg(not(feature = "voip-control"))]
 pub(super) async fn handle_signal_only(
     client: Arc<Client>,
     nr: &wacore_binary::NodeRef<'_>,
@@ -126,7 +125,7 @@ pub(super) async fn handle_signal_only(
             learn_offer_identity(&client, &call).await;
             let event = Event::IncomingCall(Box::new(call));
             if announcement && let Some(offer) = pending_offer.as_ref() {
-                *cancelled |= !offer.dispatch_announcement(&client.core.event_bus, event);
+                *cancelled |= !offer.dispatch_announcement(&client, event);
             } else if pending_offer.as_ref().is_none_or(|offer| offer.is_alive()) {
                 client.core.event_bus.dispatch(event);
             }
@@ -153,7 +152,9 @@ pub(super) async fn handle_signal_only(
 
 #[cfg(test)]
 mod tests {
+    use super::super::identity_tests::{deliver, identity_offer_for, identity_terminate};
     use super::*;
+    use crate::test_utils::create_test_client;
     use crate::test_utils::{
         create_iq_test_client, decrypt_wire_frames, node_to_owned_ref, wait_for_outbound_tasks,
     };
@@ -186,6 +187,8 @@ mod tests {
             EventInterest::of(&[EventKind::Connected, EventKind::IncomingCall]),
             blocked.clone(),
         );
+        let (fast, alerts) = ChannelEventHandler::new();
+        let _fast = client.subscribe(EventInterest::of(&[EventKind::IncomingCall]), fast);
         let fill = bus.begin_guaranteed_section();
         for _ in 0..4096 {
             bus.dispatch(Event::Connected(Connected::builder().build()));
@@ -218,7 +221,7 @@ mod tests {
             wait_for_outbound_tasks(&client).await;
         };
         replay().await;
-        assert_eq!(blocked.stats().dropped_full, 2);
+        assert_eq!(blocked.stats().dropped_full, 1, "rejected before fan-out");
         assert_eq!(ack_count(), 0);
         replay().await;
         assert_eq!(
@@ -227,6 +230,10 @@ mod tests {
             "overflow must not turn a replay into an empty success"
         );
 
+        assert!(
+            alerts.is_empty(),
+            "an overflow retry must not partially deliver"
+        );
         drop((subscription, mailbox));
         let _ = bus.begin_retained_drain_section().drain().await;
         // A retained event is still owed to the full mailbox. An overlapping
@@ -261,7 +268,72 @@ mod tests {
         replay().await;
         assert!(events.is_empty());
         assert_eq!(ack_count(), 2);
+        assert!(matches!(
+            alerts.try_recv().as_deref(),
+            Ok(Event::IncomingCall(_))
+        ));
+        assert!(alerts.is_empty());
         drop(parked);
         assert_eq!(client.pending_call_offers.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn overlapping_signal_offers_dispatch_once_per_delivery() {
+        for (first, second, second_id, terminate, expected) in [
+            ("vc_init", "vc_init", "A", false, vec!["vc_init"]),
+            ("vc_wave", "vc_wave", "A", false, vec!["vc_wave"]),
+            ("invite", "invite", "A", false, vec!["invite"]),
+            ("vc_init", "vc_wave", "A", false, vec!["vc_init", "vc_wave"]),
+            ("vc_wave", "vc_wave", "B", false, vec!["vc_wave", "vc_wave"]),
+            ("vc_init", "vc_wave", "B", true, vec!["vc_wave"]),
+            ("vc_wave", "vc_wave", "A", true, vec!["vc_wave"]),
+            ("vc_wave", "invite", "A", false, vec!["vc_wave", "invite"]),
+            ("invite", "vc_wave", "A", false, vec!["invite", "vc_wave"]),
+        ] {
+            let client = create_test_client().await;
+            let (handler, events) = ChannelEventHandler::new();
+            let _subscription = client.subscribe_handler(handler);
+            let guard = client.lid_pn_cache.lock_mutation().await;
+            let mut first_ack = false;
+            let mut second_ack = false;
+            let mut one = Box::pin(CallHandler.handle(
+                client.clone(),
+                identity_offer_for(Some(first), "A"),
+                &mut first_ack,
+            ));
+            assert!(futures::poll!(one.as_mut()).is_pending());
+            if terminate {
+                deliver(&client, &identity_terminate()).await;
+                assert!(
+                    matches!(events.try_recv().as_deref(), Ok(Event::IncomingCall(call)) if matches!(call.action, CallAction::Terminate { .. }))
+                );
+            }
+            let mut two = Box::pin(CallHandler.handle(
+                client.clone(),
+                identity_offer_for(Some(second), second_id),
+                &mut second_ack,
+            ));
+            assert!(futures::poll!(two.as_mut()).is_pending());
+            drop(guard);
+            assert!(one.await && two.await);
+            assert!(!first_ack && !second_ack);
+            let delivered: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .map(|event| {
+                    let Event::IncomingCall(call) = &*event else {
+                        panic!("expected an offer")
+                    };
+                    if call.is_voice_chat_announcement() {
+                        call.silence_reason.clone().unwrap()
+                    } else {
+                        "invite".to_owned()
+                    }
+                })
+                .collect();
+            assert_eq!(
+                delivered, expected,
+                "{first} then {second} ({second_id}), terminate={terminate}"
+            );
+            assert_eq!(client.pending_call_offers.len(), 0);
+        }
     }
 }

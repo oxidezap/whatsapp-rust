@@ -15,6 +15,9 @@ use wacore_binary::{Jid, NodeRef};
 /// WA Web bounds its stale-offer fingerprint set at 1000 entries.
 const MAX_STALE_OFFER_CLAIMS: usize = 1000;
 
+#[cfg(test)]
+pub(super) const TRACKS_ANNOUNCEMENTS: bool = !cfg!(feature = "voip-control");
+
 /// Which stale notice a delivery would surface. Part of the dedup key, so a
 /// delivery whose outcome differs stays distinct and surfaces.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -244,10 +247,11 @@ impl PendingOffer<'_> {
     #[cfg(not(feature = "voip-control"))]
     pub(crate) fn dispatch_announcement(
         &self,
-        bus: &wacore::types::events::CoreEventBus,
+        client: &crate::client::Client,
         event: wacore::types::events::Event,
     ) -> bool {
-        use wacore::types::events::SectionDrain;
+        use wacore::types::events::GuaranteedDispatch;
+        let bus = &client.core.event_bus;
         if let Err(state) = self.claim_dispatch() {
             // A replay has its own empty router section, so it must check the
             // original event before acknowledging on that section's strength.
@@ -257,14 +261,16 @@ impl PendingOffer<'_> {
                 _ => false,
             };
         }
-        // Keep overflow evidence while dispatching without the tracker lock.
-        // The router owns the actual drain and waits for retained events.
-        let mut section = bus.begin_guaranteed_section();
-        let next = match bus.dispatch_captured_seq(event) {
-            None => Dispatch::Closed,
-            Some(seq) if bus.captured_contains(seq) => Dispatch::Retained(seq),
-            Some(_) if section.completed_outcome() == Some(SectionDrain::Dropped) => Dispatch::Open,
-            Some(_) => Dispatch::Closed,
+        let next = match bus.try_dispatch_guaranteed(event) {
+            GuaranteedDispatch::Accepted => Dispatch::Closed,
+            GuaranteedDispatch::Full => Dispatch::Open,
+            GuaranteedDispatch::Retained(seq) => {
+                // An unrelated overflow can end the router section without a drain.
+                if bus.captured_contains(seq) {
+                    client.spawn_detached_retained_drain(seq);
+                }
+                Dispatch::Retained(seq)
+            }
         };
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if *state == Dispatch::Dispatching {
