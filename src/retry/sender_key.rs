@@ -22,7 +22,16 @@ pub(super) async fn targets(
         // redistribution; a missed one leaves the member without the key.
         let sent_from = wire.server.is_pn_family().then_some(wire);
         let listed = roster.and_then(|info| info.phone_jid_for_lid_user(&resolved.user));
-        let current = client.known_history_recipient_alias(resolved).await;
+        // The lookup shares a lock with mapping writes. Stalled storage must not
+        // hold back the marks already known.
+        let current = wacore::runtime::timeout(
+            &*client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            client.known_history_recipient_alias(resolved),
+        )
+        .await
+        .ok()
+        .flatten();
         for phone in sent_from.into_iter().chain(listed).chain(current.as_ref()) {
             let phone = phone.with_device_hosting(resolved.device, resolved.is_hosted());
             if !devices.contains(&phone) {

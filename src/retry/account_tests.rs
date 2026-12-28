@@ -298,4 +298,11 @@ async fn retry_targets_include_the_current_phone_when_the_roster_is_stale() {
             [lid.clone(), old.clone(), current.clone()]
         );
     }
+
+    // A stalled mapping write costs only the phone it would have resolved.
+    let stalled = client.lid_pn_cache.lock_mutation().await;
+    tokio::time::pause();
+    let targets = sender_key::targets(&client, &group, &old, &lid, Some(&roster)).await;
+    assert_eq!(targets.as_slice(), [lid, old]);
+    drop(stalled);
 }
