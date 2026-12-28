@@ -98,9 +98,13 @@ impl Client {
             }
         }
         if !fresh_authority
-            && self
+            && (self
                 .lid_pn_cache
                 .retained_phone_owner_conflicts(lid, phone_number)
+                || self
+                    .lid_pn_cache
+                    .is_retired_phone_pair(phone_number, lid)
+                    .await)
         {
             return if lid_pn_write_policy(source, false, false).1 {
                 RecordOutcome::NeedsUsync
@@ -461,6 +465,7 @@ impl Client {
             .as_ref()
             .is_some_and(|entry| entry.phone_number.as_ref() != phone)
             || cache.retained_phone_conflicts(lid, phone)
+            || cache.is_retired_phone_pair(phone, lid).await
         {
             return RecordOutcome::Skipped;
         }

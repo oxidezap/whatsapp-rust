@@ -1,6 +1,13 @@
 use super::*;
 
 impl LidPnCache {
+    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
+        self.pn_to_entry
+            .get(phone)
+            .await
+            .is_some_and(|entry| entry.lid.as_ref() == lid && entry.is_retired_phone_observation())
+    }
+
     pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
         if let Some(previous) = self.pn_to_entry.get(phone).await
             && previous.lid == current.lid
@@ -8,11 +15,11 @@ impl LidPnCache {
                 .picture_correction_time()
                 .is_some_and(|rank| rank <= current.created_at)
         {
-            // The old device hash remains a route to the LID. Its old
-            // forward row must no longer be usable as a live confirmation.
+            // Keep the former owner for migration admission. Its observation
+            // can no longer attest current ownership or be retried as a write.
             let _identity_change = self.identity_continuity.changing([phone]);
             self.invalidate_persisted(phone, Some(&previous)).await;
-            self.pn_to_entry.invalidate(phone).await;
+            previous.retire_phone_observation();
             if let Some(topology) = self.topology.get() {
                 topology.record([phone]);
             }

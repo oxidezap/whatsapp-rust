@@ -37,7 +37,7 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
         ))
         .await;
     cache.evict_reverse_for_tests(lid).await;
-    assert!(cache.get_entry_by_phone(old_phone).await.is_none());
+    assert_eq!(cache.get_current_lid(old_phone).await.as_deref(), Some(lid));
     assert!(
         client
             .confirmed_phone_entry(lid, old_phone)
@@ -85,6 +85,53 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
     assert!(
         matches!(resume, RecordOutcome::Written { entry, work: MigrationWork::MigrationOnly } if entry.created_at == 1)
     );
+}
+
+#[tokio::test]
+async fn a_new_owner_does_not_discover_devices_from_a_retired_phone_pair() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let prior = "111111111111111";
+    let next = "111111111111112";
+    let phone = "12025550111";
+    let cache = &client.lid_pn_cache;
+    for (number, at) in [(phone, 1), ("12025550112", 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                prior,
+                number,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    assert!(
+        client
+            .confirmed_phone_entry(prior, phone)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cache.memory_stats().await.pn.entries, 2);
+
+    let guard = cache.lock_mutation().await;
+    let recorded = client
+        .record_lid_pn_in_memory_guarded(
+            next,
+            phone,
+            LearningSource::Usync,
+            LearnKind::Fresh,
+            &guard,
+        )
+        .await;
+    assert!(matches!(
+        recorded,
+        RecordOutcome::Written {
+            work: MigrationWork::None,
+            ..
+        }
+    ));
+    assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(next));
 }
 
 #[tokio::test]

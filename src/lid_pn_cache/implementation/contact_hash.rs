@@ -312,7 +312,9 @@ impl CachedMapping {
     fn live_phone_observation(&self) -> Option<LivePhoneObservation> {
         // A peer message or historical observation can seed an empty cache.
         // Only sources that can correct a current pair can displace storage.
-        (self.flags.load(Ordering::Acquire) & super::FLAG_LIVE_PHONE_OBSERVATION != 0
+        (self.flags.load(Ordering::Acquire)
+            & (super::FLAG_LIVE_PHONE_OBSERVATION | super::FLAG_RETIRED_PHONE_OBSERVATION)
+            == super::FLAG_LIVE_PHONE_OBSERVATION
             && crate::lid_pn_cache::is_live_phone_authority(self.learning_source))
         .then_some(LivePhoneObservation {
             at: self.created_at,

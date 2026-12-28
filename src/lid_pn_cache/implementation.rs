@@ -130,8 +130,18 @@ const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
 const FLAG_REGISTRY_PENDING: u8 = 4;
 const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
+const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
 
 impl CachedMapping {
+    fn is_retired_phone_observation(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_RETIRED_PHONE_OBSERVATION != 0
+    }
+
+    fn retire_phone_observation(&self) {
+        self.flags
+            .fetch_or(FLAG_RETIRED_PHONE_OBSERVATION, Ordering::AcqRel);
+    }
+
     fn is_persisted(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_PERSISTED != 0
     }
@@ -743,6 +753,7 @@ impl LidPnCache {
     ) -> bool {
         let is_current = |entry: &CachedMapping| {
             entry.lid.as_ref() == lid
+                && !entry.is_retired_phone_observation()
                 && !(fresh_authority
                     && super::is_ranked_historical_alias(entry.learning_source, entry.created_at))
         };
@@ -947,7 +958,8 @@ impl LidPnCache {
                 || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
             && match &previous_pn {
                 Some(existing) => {
-                    existing.created_at < entry.created_at
+                    existing.is_retired_phone_observation()
+                        || existing.created_at < entry.created_at
                         || (existing.created_at == entry.created_at && !prefer_live_pn)
                 }
                 None => true,
@@ -1008,7 +1020,8 @@ impl LidPnCache {
         let mut pn_published = false;
         if write_lid || should_update_pn {
             let carried_flags = previous_pn.as_ref().map_or(STATE_UNPERSISTED, |previous| {
-                if mapping_changed {
+                if mapping_changed || (should_update_pn && previous.is_retired_phone_observation())
+                {
                     STATE_UNPERSISTED
                 } else {
                     previous.flags.load(Ordering::Acquire)
@@ -1023,6 +1036,7 @@ impl LidPnCache {
                 (Some(lid), Some(phone))
                     if !mapping_changed
                         && !confirm_authority
+                        && !phone.is_retired_phone_observation()
                         && Arc::ptr_eq(lid, phone)
                         && phone.lid == entry.lid
                         && phone.phone_number == entry.phone_number

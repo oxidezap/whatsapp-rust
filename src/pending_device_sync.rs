@@ -821,14 +821,15 @@ mod tests {
         let late = queue
             .claim_offline_scoped(None, epoch, revision, Some(&recovered), identity)
             .unwrap();
-        assert_eq!(late, [recovered.clone()]);
+        assert_eq!(late.as_slice(), std::slice::from_ref(&recovered));
         assert!(queue.add_offline(&recovered, None, revision, identity));
         assert!(!queue.add_offline(&recovered, None, revision, identity));
         assert_eq!(
             queue
                 .claim_offline_scoped(None, epoch, revision, None, identity)
-                .unwrap(),
-            [other.clone()]
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&other)
         );
         assert!(
             queue
@@ -846,7 +847,7 @@ mod tests {
             epoch,
             revision,
         );
-        assert_eq!(followups, [recovered.clone()]);
+        assert_eq!(followups.as_slice(), std::slice::from_ref(&recovered));
         assert_eq!(
             queue
                 .claim_offline_scoped(None, epoch, revision, Some(&recovered), identity)
