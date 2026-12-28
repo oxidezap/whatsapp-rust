@@ -403,6 +403,9 @@ pub struct IncomingCall {
     /// rather than adding a field to the public `CallAction::Offer` variant.
     pub caller_username: Option<String>,
     /// Lightweight group audio offer (WAWebVoipCallOfferStanzaParser).
+    /// Check [`Self::is_voice_chat_announcement`] before showing answer controls.
+    /// Human-readable events include this flag and any silence reason for lightweight
+    /// offers. Positional binary formats keep the original field sequence.
     #[builder(default)]
     pub is_lightweight: bool,
     pub silence_reason: Option<String>,

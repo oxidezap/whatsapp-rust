@@ -97,3 +97,43 @@ async fn voice_chat_join_applies_a_relay_update_received_before_the_lobby_reply(
     handle.hangup_local().await;
     host.assert_empty();
 }
+
+#[tokio::test]
+async fn replaying_a_video_roster_abandons_the_audio_lobby_once() {
+    use wacore_binary::NodeContent;
+    let host = Host::new();
+    ingest(&host, voice_offer_for(PID_GAP_CALL, Some(false), true)).await;
+    let join = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::join_voice_chat(host, PID_GAP_CALL, &peer(), None, pcm()).await
+        })
+    };
+    wait_for("lobby", || {
+        sent_actions(&host)
+            .contains(&"lobby".to_owned())
+            .then_some(())
+    })
+    .await;
+    let mut update = pid_gap_update("EARLY", 8, Some("3"), false, false);
+    let Some(NodeContent::Nodes(actions)) = &mut update.content else {
+        panic!("missing update")
+    };
+    let Some(NodeContent::Nodes(parts)) = &mut actions[0].content else {
+        panic!("missing roster")
+    };
+    parts[0].attrs.insert("media", "video");
+    ingest(&host, update).await;
+    answer_next_call_request(&host, "lobby", |id| lobby_reply(id, PID_GAP_CALL, "audio")).await;
+    assert!(
+        matches!(join.await.unwrap(), Err(CallError::Response(message)) if message.contains("media modes differ"))
+    );
+    wait_for("leave", || {
+        sent_actions(&host)
+            .contains(&"terminate".to_owned())
+            .then_some(())
+    })
+    .await;
+    assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
+    host.assert_empty();
+}

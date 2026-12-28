@@ -125,6 +125,11 @@ pub trait GroupCallHost: DirectCallHost {
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;
     /// The current members of a WhatsApp group, as user JIDs.
     async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError>;
+    /// Current group membership for voice chat hashes and waves. Hosts that cache
+    /// ordinary call routing should revalidate that snapshot here.
+    async fn voice_chat_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        self.group_participants(group).await
+    }
     /// Assert Signal sessions for `devices` ahead of
     /// [`encrypt_for_devices`](Self::encrypt_for_devices), so a caller can recheck its own state
     /// between the two before any ratchet advances. Idempotent; the default leaves assertion to `encrypt_for_devices`.

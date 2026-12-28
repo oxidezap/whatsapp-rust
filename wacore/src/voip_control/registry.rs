@@ -649,6 +649,7 @@ fn pending_initial_group_control_matches(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RingingOfferState {
     Ringing(u64),
+    LobbyJoining(u64),
     TerminalPending(u64),
 }
 
@@ -3581,7 +3582,7 @@ impl CallRegistry {
         let mut ringing = self.ringing_calls();
         if matches!(
             ringing.get(call_id),
-            Some(RingingOfferState::TerminalPending(_))
+            Some(RingingOfferState::TerminalPending(_) | RingingOfferState::LobbyJoining(_))
         ) {
             return None;
         }
@@ -3682,9 +3683,7 @@ impl CallRegistry {
         true
     }
 
-    /// Whether an incoming offer for `call_id` is still ringing. A slot whose
-    /// terminal send is in flight is no longer ringing, even though it still
-    /// occupies its ringing slot until the send settles.
+    /// Only incoming offers ring. Lobby joins and pending terminal writes reserve silent slots.
     pub fn is_ringing(&self, call_id: &str) -> bool {
         matches!(
             self.ringing_calls().get(call_id),
@@ -3692,12 +3691,12 @@ impl CallRegistry {
         )
     }
 
-    /// Consume the ringing flag for `call_id`, returning whether it was still ringing. True means a
-    /// genuine missed call (an unanswered incoming offer the peer gave up on); false means the call
-    /// was answered, was outgoing, or was already resolved (so a duplicate `<terminate>` is ended,
-    /// never a second missed). One-shot.
+    /// Consume the slot once. Only an unanswered incoming invitation counts as missed.
     pub fn take_ringing(&self, call_id: &str) -> bool {
-        self.ringing_calls().remove(call_id).is_some()
+        matches!(
+            self.ringing_calls().remove(call_id),
+            Some(RingingOfferState::Ringing(_))
+        )
     }
 
     /// Remove a call, aborting its media task. Returns true if it existed.

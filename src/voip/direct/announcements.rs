@@ -14,14 +14,71 @@ pub(crate) struct Announcement {
 /// A group audio lobby alone is not proof of a voice chat. Keep a bounded set of
 /// lightweight announcements and revoke them on a matching terminal control.
 #[derive(Default)]
-pub(crate) struct Announcements(Mutex<VecDeque<Arc<Announcement>>>);
+pub(crate) struct Announcements(Mutex<Entries>);
+
+#[derive(Default)]
+struct Entries {
+    live: VecDeque<Arc<Announcement>>,
+    pending: Vec<Arc<Delivery>>,
+}
+
+struct Delivery {
+    epoch: u64,
+    id: String,
+    creator: Jid,
+}
+
+pub(crate) struct PendingAnnouncement<'a> {
+    owner: &'a Announcements,
+    delivery: Arc<Delivery>,
+}
+
+impl Drop for PendingAnnouncement<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .entries()
+            .pending
+            .retain(|item| !Arc::ptr_eq(item, &self.delivery));
+    }
+}
+
+impl PendingAnnouncement<'_> {
+    pub(crate) fn publish(self, call: &IncomingCall) -> bool {
+        let mut entries = self.owner.entries();
+        if !entries
+            .pending
+            .iter()
+            .any(|item| Arc::ptr_eq(item, &self.delivery))
+        {
+            return false;
+        }
+        Announcements::announce(&mut entries.live, call, self.delivery.epoch);
+        true
+    }
+}
 
 impl Announcements {
-    fn entries(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<Announcement>>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn announce(&self, call: &IncomingCall, epoch: u64) {
+    pub(crate) fn begin(&self, call: &IncomingCall, epoch: u64) -> PendingAnnouncement<'_> {
+        let delivery = Arc::new(Delivery {
+            epoch,
+            id: call.action.call_id().to_owned(),
+            creator: call.action.call_creator().clone(),
+        });
+        let mut entries = self.entries();
+        if entries.pending.len() < 256 {
+            entries.pending.push(delivery.clone());
+        }
+        PendingAnnouncement {
+            owner: self,
+            delivery,
+        }
+    }
+
+    fn announce(entries: &mut VecDeque<Arc<Announcement>>, call: &IncomingCall, epoch: u64) {
         let CallAction::Offer {
             call_id,
             call_creator,
@@ -41,7 +98,6 @@ impl Announcements {
         if group.server != wacore_binary::Server::Group || group.user.is_empty() {
             return;
         }
-        let mut entries = self.entries();
         if entries
             .iter()
             .any(|item| item.epoch == epoch && item.id == *call_id)
@@ -62,6 +118,7 @@ impl Announcements {
 
     pub(crate) fn get(&self, id: &str, creator: &Jid, epoch: u64) -> Option<Arc<Announcement>> {
         self.entries()
+            .live
             .iter()
             .find(|item| item.epoch == epoch && item.id == id && item.creator == *creator)
             .cloned()
@@ -70,17 +127,24 @@ impl Announcements {
     pub(crate) fn end(&self, call: &IncomingCall, epoch: u64) {
         let sender = routed_call_sender(call);
         let id = call.action.call_id();
-        self.entries().retain(|item| {
-            item.epoch != epoch
-                || item.id != id
+        let keep = |item_epoch, item_id: &str, creator: &Jid| {
+            item_epoch != epoch
+                || item_id != id
                 || !(is_call_service_sender(&sender, id)
-                    || (sender.to_non_ad() == item.creator.to_non_ad()
-                        && call.action.call_creator().to_non_ad() == item.creator.to_non_ad()))
-        });
+                    || (sender.to_non_ad() == creator.to_non_ad()
+                        && call.action.call_creator().to_non_ad() == creator.to_non_ad()))
+        };
+        let mut entries = self.entries();
+        entries
+            .live
+            .retain(|item| keep(item.epoch, &item.id, &item.creator));
+        entries
+            .pending
+            .retain(|item| keep(item.epoch, &item.id, &item.creator));
     }
 
     pub(super) fn clear(&self) {
-        self.entries().clear();
+        *self.entries() = Entries::default();
     }
 }
 

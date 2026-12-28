@@ -97,7 +97,7 @@ impl CallRegistry {
                 if !map.contains_key(call_id)
                     && matches!(
                         ringing.get(call_id),
-                        Some(RingingOfferState::Ringing(existing)) if *existing == generation
+                        Some(RingingOfferState::Ringing(existing) | RingingOfferState::LobbyJoining(existing)) if *existing == generation
                     )
                 {
                     ringing.remove(call_id);
@@ -111,7 +111,7 @@ impl CallRegistry {
                 || entry.session.phase() != CallPhase::Ringing
                 || !matches!(
                     ringing.get(call_id),
-                    Some(RingingOfferState::Ringing(existing)) if *existing == generation
+                    Some(RingingOfferState::Ringing(existing) | RingingOfferState::LobbyJoining(existing)) if *existing == generation
                 )
             {
                 return false;
@@ -136,7 +136,7 @@ impl CallRegistry {
         &self,
         mut session: CallSession,
         count_attempt: bool,
-        require_vacant: bool,
+        lobby_join: bool,
     ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
         let Some(initial_update) = session.group.as_ref() else {
             return Err(GroupStateApply::InvalidSnapshot);
@@ -154,7 +154,7 @@ impl CallRegistry {
         let generation = {
             let mut ringing = self.ringing_calls();
             let mut map = self.active_calls();
-            if require_vacant && (ringing.contains_key(&call_id) || map.contains_key(&call_id)) {
+            if lobby_join && (ringing.contains_key(&call_id) || map.contains_key(&call_id)) {
                 return Ok(None);
             }
             if let Some(entry) = map.get(&call_id) {
@@ -243,7 +243,13 @@ impl CallRegistry {
                 {
                     return Err(GroupStateApply::InvalidSnapshot);
                 }
-                ringing.insert(call_id.clone(), RingingOfferState::Ringing(generation));
+                // Charge lobby setup to the same capacity, without creating a missed-call token.
+                let slot = if lobby_join {
+                    RingingOfferState::LobbyJoining(generation)
+                } else {
+                    RingingOfferState::Ringing(generation)
+                };
+                ringing.insert(call_id.clone(), slot);
                 map.insert(call_id, entry);
                 GroupOfferAdmission {
                     generation,

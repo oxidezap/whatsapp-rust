@@ -313,7 +313,7 @@ pub(crate) async fn ingest_stanza_observed(
     // Bypass both stale missed-call accounting and the ringing registry. A wave may
     // arrive on either side of a joinable invite with exactly the same call id.
     if call.is_voice_chat_announcement() {
-        // The receipt is separate from the delivery ack, which remains with the host.
+        let delivery = host.call_state().voice_chats.begin(&call, epoch);
         if let Err(error) = send_offer_receipt(&*host, &call).await {
             warn!("call: failed to send voice chat receipt: {error}");
         }
@@ -323,8 +323,7 @@ pub(crate) async fn ingest_stanza_observed(
             out.identity_error = Some(error);
             return out;
         }
-        if !call.is_stale_offer() && live() {
-            host.call_state().voice_chats.announce(&call, epoch);
+        if !call.is_stale_offer() && live() && delivery.publish(&call) {
             out.call = Some(call);
         }
         return out;
@@ -945,11 +944,8 @@ pub(crate) async fn ingest_stanza_observed(
     out
 }
 
-/// One delivery's claim on the ringing group generation it was admitted to (see
-/// [`wacore::voip_control::registry::CallRegistry::admit_ringing_group_offer`]). Dropping it, on any return or on cancellation,
-/// finishes the delivery, so an offer no delivery presented does not keep holding ringing capacity.
+/// Finishes an admitted delivery on cancellation too, releasing unpresented generations.
 pub(super) struct GroupOfferAttempt {
-    /// Weak: only a handback that returns a rekey needs it, to keep the expiry sweep running.
     host: std::sync::Weak<dyn DirectCallHost>,
     registry: Arc<wacore::voip_control::registry::CallRegistry>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
@@ -958,11 +954,10 @@ pub(super) struct GroupOfferAttempt {
     generation: u64,
     replaying: bool,
     presented: bool,
-    /// Controls this delivery drained and has not finished applying. A cancelled delivery puts
-    /// them back for the next delivery of the same generation, each with its buffer deadline.
+    pub(super) lobby: Option<super::direct::announcements::PendingLobby>,
+    /// Cancellation returns unapplied controls to this generation with their original deadlines.
     controls: std::collections::VecDeque<(IncomingCall, wacore::time::Instant)>,
-    /// Buffered `<enc_rekey>` controls that expired before this drain took them. Each still owes
-    /// its sender a receipt.
+    /// Expired rekeys still owe their sender a receipt.
     discarded: Vec<IncomingCall>,
 }
 
@@ -981,6 +976,7 @@ impl GroupOfferAttempt {
             generation,
             replaying: false,
             presented: false,
+            lobby: None,
             controls: std::collections::VecDeque::new(),
             discarded: Vec::new(),
         }
@@ -992,8 +988,7 @@ impl GroupOfferAttempt {
         controls: &mut Vec<IncomingCall>,
     ) -> bool {
         let mut replayed = false;
-        // What this delivery drained at admission, then anything a cancelled delivery of the same
-        // generation put back meanwhile.
+        // Another cancelled delivery may have returned more controls during replay.
         loop {
             if !self.replaying {
                 self.drain_for_replay();
@@ -1015,8 +1010,6 @@ impl GroupOfferAttempt {
         replayed
     }
 
-    /// Mark a replay pending, then drain the controls buffered ahead of this generation. The
-    /// mark stays only when there is something to replay.
     fn drain_for_replay(&mut self) {
         self.replaying = self
             .registry
@@ -1067,8 +1060,15 @@ impl Drop for GroupOfferAttempt {
             }
         }
         self.end_replay();
-        self.registry
-            .finish_ringing_group_offer(&self.call_id, self.generation, self.presented);
+        let released = self.registry.finish_ringing_group_offer(
+            &self.call_id,
+            self.generation,
+            self.presented,
+        );
+        // Promotion or rekey teardown takes over cleanup when it wins this generation.
+        if let Some(lobby) = &mut self.lobby {
+            lobby.sent = released;
+        }
     }
 }
 

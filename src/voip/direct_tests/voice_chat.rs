@@ -151,10 +151,14 @@ async fn voice_chat_lobby_can_join_without_an_invite_and_releases_failed_setup()
         } else {
             let handle = result.expect("voice chat join");
             assert!(sent_actions(&host).contains(&"accept".to_owned()));
+            host.unresolved_member.store(true, Ordering::Relaxed);
             handle
                 .wave_participant(&Jid::new("999999", Server::Lid))
                 .await
                 .expect("wave");
+            assert!(handle.wave_participant(&Jid::lid("888888")).await.is_err());
+            assert!(handle.wave_all().await.is_err());
+            host.unresolved_member.store(false, Ordering::Relaxed);
             handle.wave_all().await.expect("wave all");
             let reasons = host
                 .sent
@@ -237,19 +241,7 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
             .then_some(())
     })
     .await;
-    ingest(
-        &host,
-        NodeBuilder::new("call")
-            .attr("from", peer())
-            .attr("id", "END")
-            .attr("t", "1766847152")
-            .children([NodeBuilder::new("terminate")
-                .attr("call-id", "GROUP-CALL")
-                .attr("call-creator", peer())
-                .build()])
-            .build(),
-    )
-    .await;
+    ingest(&host, end_voice_chat(peer())).await;
     assert!(
         host.state
             .voice_chats
@@ -288,4 +280,74 @@ async fn cancelling_a_pending_voice_chat_join_leaves_once() {
     .await;
     assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
     host.assert_empty();
+}
+
+pub(super) fn test_members(host: &Host, group: &Jid) -> Vec<Jid> {
+    let mut members = vec![own().to_non_ad(), peer(), group_peer()];
+    if group.user.as_str() == "123" {
+        members.push(Jid::new("999999", Server::Lid));
+    }
+    if host.unresolved_member.load(Ordering::Relaxed) {
+        members.insert(0, Jid::pn("15550009999"));
+    }
+    members
+}
+
+fn end_voice_chat(from: Jid) -> Node {
+    NodeBuilder::new("call")
+        .attr("from", from)
+        .attr("id", "END")
+        .attr("t", "1766847152")
+        .children([NodeBuilder::new("terminate")
+            .attr("call-id", "GROUP-CALL")
+            .attr("call-creator", peer())
+            .build()])
+        .build()
+}
+
+#[tokio::test]
+async fn lobby_setup_does_not_ring_and_cancellation_before_promotion_leaves_once() {
+    for sender in [
+        None,
+        Some(peer()),
+        Some(Jid::new("GROUP-CALL", Server::Call)),
+    ] {
+        let host = Host::new();
+        ingest(&host, voice_offer(false, true)).await;
+        let lane = host.lock_answer_transition("GROUP-CALL").await;
+        let join = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+            })
+        };
+        answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
+        wait_for("lobby admission", || {
+            host.call_registry().generation_of("GROUP-CALL")
+        })
+        .await;
+        assert!(!host.call_registry().is_ringing("GROUP-CALL"));
+        if let Some(sender) = sender {
+            let ended = direct::ingest_call(host.clone(), &end_voice_chat(sender).as_node_ref())
+                .await
+                .unwrap();
+            assert!(ended.notices.is_empty());
+            assert!(host.call_registry().generation_of("GROUP-CALL").is_none());
+            drop(lane);
+            assert!(join.await.unwrap().is_err());
+            assert_eq!(sent_actions(&host), ["lobby"]);
+        } else {
+            join.abort();
+            assert!(join.await.is_err());
+            drop(lane);
+            wait_for("leave", || {
+                sent_actions(&host)
+                    .contains(&"terminate".to_owned())
+                    .then_some(())
+            })
+            .await;
+            assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
+        }
+        host.assert_empty();
+    }
 }

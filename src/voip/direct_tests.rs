@@ -110,6 +110,7 @@ struct Host {
     gate_offer: AtomicBool,
     gate_sends: AtomicBool,
     without_group_support: AtomicBool,
+    unresolved_member: AtomicBool,
     fail_learn: AtomicBool,
     during_group_ack: OnceHook,
     during_session_prepare: OnceHook,
@@ -147,6 +148,7 @@ impl Host {
             gate_offer: AtomicBool::new(false),
             gate_sends: AtomicBool::new(false),
             without_group_support: AtomicBool::new(false),
+            unresolved_member: AtomicBool::new(false),
             fail_learn: AtomicBool::new(false),
             during_group_ack: Mutex::new(None),
             during_session_prepare: Mutex::new(None),
@@ -207,9 +209,11 @@ impl DirectCallHost for Host {
     fn generate_request_id(&self) -> String {
         format!("DIRECT-{}", self.next.fetch_add(1, Ordering::Relaxed))
     }
-    async fn resolve_peer(&self, _peer: &Jid) -> Result<Jid, CallError> {
+    async fn resolve_peer(&self, address: &Jid) -> Result<Jid, CallError> {
         self.resolutions.fetch_add(1, Ordering::Relaxed);
-        Ok(self.resolved_peer.clone())
+        (*address != Jid::pn("15550009999"))
+            .then(|| self.resolved_peer.clone())
+            .ok_or(CallError::NoDevices)
     }
     async fn prepare_keys(
         &self,
@@ -359,11 +363,7 @@ impl GroupCallHost for Host {
             .collect())
     }
     async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
-        let mut members = vec![own().to_non_ad(), peer(), group_peer()];
-        if group.user.as_str() == "123" {
-            members.push(Jid::new("999999", Server::Lid));
-        }
-        Ok(members)
+        Ok(voice_chat::test_members(self, group))
     }
     async fn prepare_device_sessions(&self, _devices: &[Jid]) -> Result<(), CallError> {
         let hook = self.during_session_prepare.lock().unwrap().take();

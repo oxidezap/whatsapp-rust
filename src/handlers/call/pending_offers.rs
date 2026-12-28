@@ -96,7 +96,8 @@ impl StaleOfferClaims {
 
 #[derive(Default)]
 struct PendingOffersInner {
-    entries: HashMap<String, Arc<AtomicBool>>,
+    // A silent wave and a ringing offer may be in flight under the same id.
+    entries: HashMap<String, [Option<Arc<AtomicBool>>; 2]>,
     // Only the signal-only handler claims here. VoIP builds claim in the
     // shared ingress on the host's own call state instead.
     #[cfg(not(feature = "voip-control"))]
@@ -110,13 +111,20 @@ pub(crate) struct PendingOffers {
 }
 
 impl PendingOffers {
+    #[cfg(any(test, feature = "voip-control"))]
     /// Register an offer before any receipt or identity-learning await.
     pub(crate) fn register(&self, call_id: &str) -> PendingOffer<'_> {
+        self.register_delivery(call_id, false)
+    }
+
+    pub(crate) fn register_delivery(&self, call_id: &str, announcement: bool) -> PendingOffer<'_> {
+        let slot = usize::from(announcement);
         let alive = Arc::new(AtomicBool::new(true));
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let inner = guard.get_or_insert_with(Box::default);
-            if let Some(previous) = inner.entries.insert(call_id.to_owned(), alive.clone()) {
+            let slots = inner.entries.entry(call_id.to_owned()).or_default();
+            if let Some(previous) = slots[slot].replace(alive.clone()) {
                 previous.store(false, Ordering::Release);
             }
         }
@@ -124,6 +132,7 @@ impl PendingOffers {
             tracker: self,
             call_id: call_id.to_owned(),
             alive,
+            slot,
         }
     }
 
@@ -131,9 +140,11 @@ impl PendingOffers {
     pub(crate) fn terminate(&self, call_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(inner) = guard.as_mut()
-            && let Some(alive) = inner.entries.remove(call_id)
+            && let Some(slots) = inner.entries.remove(call_id)
         {
-            alive.store(false, Ordering::Release);
+            for alive in slots.into_iter().flatten() {
+                alive.store(false, Ordering::Release);
+            }
             crate::client::release_after_burst_map(&mut inner.entries);
         }
     }
@@ -164,6 +175,7 @@ impl PendingOffers {
 pub(crate) struct PendingOffer<'a> {
     tracker: &'a PendingOffers,
     call_id: String,
+    slot: usize,
     alive: Arc<AtomicBool>,
 }
 
@@ -176,15 +188,15 @@ impl PendingOffer<'_> {
 impl Drop for PendingOffer<'_> {
     fn drop(&mut self) {
         let mut guard = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(inner) = guard.as_mut() {
-            let current = inner
-                .entries
-                .get(&self.call_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.alive));
-            if current {
+        if let Some(inner) = guard.as_mut()
+            && let Some(slots) = inner.entries.get_mut(&self.call_id)
+            && slots[self.slot]
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.alive))
+        {
+            slots[self.slot] = None;
+            if slots.iter().all(Option::is_none) {
                 inner.entries.remove(&self.call_id);
-                // Retain the small table for the next sequential offer;
-                // the helper releases only capacity grown by a burst.
                 crate::client::release_after_burst_map(&mut inner.entries);
             }
         }
@@ -194,6 +206,17 @@ impl Drop for PendingOffer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wave_and_invitation_share_termination_but_do_not_replace_each_other() {
+        let pending = PendingOffers::default();
+        let invite = pending.register("CALL");
+        let wave = pending.register_delivery("CALL", true);
+        assert!(invite.is_alive() && wave.is_alive());
+        pending.terminate("CALL");
+        assert!(!invite.is_alive() && !wave.is_alive());
+        assert_eq!(pending.len(), 0);
+    }
 
     #[test]
     fn replacing_an_offer_does_not_let_the_old_guard_remove_the_new_one() {

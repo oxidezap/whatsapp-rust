@@ -44,7 +44,7 @@ async fn voice_chat_members(host: &dyn DirectCallHost, group: &Jid) -> Result<Ve
     let members = host
         .as_group_host()
         .ok_or(CallError::Media("group host required"))?
-        .group_participants(group)
+        .voice_chat_participants(group)
         .await?;
     if members.is_empty() || own.server != Server::Lid || own.user.is_empty() {
         return Err(CallError::NoDevices);
@@ -70,6 +70,32 @@ async fn voice_chat_members(host: &dyn DirectCallHost, group: &Jid) -> Result<Ve
         return Err(CallError::NoDevices);
     }
     Ok(lids)
+}
+
+// Only whole-group offers need every LID. Check known addresses first, then try
+// PN-only roster entries if the target was supplied as a LID.
+async fn wave_target_in_group(
+    host: &dyn DirectCallHost,
+    members: &[Jid],
+    requested: &Jid,
+    target: &Jid,
+) -> bool {
+    if members.iter().any(|member| {
+        let bare = member.to_non_ad();
+        bare == *target || bare == *requested
+    }) {
+        return true;
+    }
+    if requested.server == Server::Lid {
+        for member in members.iter().filter(|member| member.server == Server::Pn) {
+            if let Ok(lid) = host.resolve_peer(&member.to_non_ad()).await
+                && lid.to_non_ad() == *target
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(in crate::voip) async fn send_lobby_request(
@@ -145,7 +171,6 @@ pub(in crate::voip) async fn join_voice_chat_direct(
         .admit_lobby_join(session)
         .map_err(|_| CallError::CallEndedDuringSetup)?
         .ok_or(CallError::CallEndedDuringSetup)?;
-    pending.sent = false;
     let mut incoming = IncomingCall::builder()
         .from(call_target)
         .stanza_id(host.generate_request_id())
@@ -168,6 +193,7 @@ pub(in crate::voip) async fn join_voice_chat_direct(
     // Balance admission even when negotiation fails or the join future is cancelled.
     let mut attempt =
         crate::voip::call_ingress::GroupOfferAttempt::new(&host, &incoming, admission.generation);
+    attempt.lobby = Some(pending);
     // A terminate before admission cannot remove the generation. Recheck the original
     // announcement after registration so the two routes overlap.
     state.ensure_epoch(epoch)?;
@@ -273,12 +299,12 @@ impl CallHandle {
         };
         if action == ParticipantAction::Wave {
             let bound = self.voice_chat.as_ref().ok_or(CallError::NotAnOffer)?;
-            let members = voice_chat_members(&*client, bound).await?;
-            if !members.contains(&target)
-                || client
-                    .own_lid()
-                    .is_some_and(|own| own.to_non_ad() == target)
-            {
+            let own = client.own_lid().ok_or(CallError::Media("no own LID"))?;
+            if target.server != Server::Lid || target.user.is_empty() || target == own.to_non_ad() {
+                return Err(CallError::NoDevices);
+            }
+            let members = group.voice_chat_participants(bound).await?;
+            if !wave_target_in_group(&*client, &members, &requested_target, &target).await {
                 return Err(CallError::NoDevices);
             }
         }

@@ -420,21 +420,44 @@ async fn reconnect_and_disabled_fetch_respect_cached_privacy() {
 
 #[tokio::test]
 async fn terminate_cancels_an_offer_waiting_on_identity() {
+    terminate_during_learning(false).await;
+}
+
+#[tokio::test]
+async fn terminate_cancels_a_voice_chat_waiting_on_identity() {
+    terminate_during_learning(true).await;
+}
+
+async fn terminate_during_learning(announcement: bool) {
     let client = create_test_client().await;
     let (handler, events) = ChannelEventHandler::new();
     let _subscription = client.subscribe_handler(handler);
     let guard = client.lid_pn_cache.lock_mutation().await;
-    let node = node_to_owned_ref(&offer(
-        Jid::lid(LID),
-        Jid::lid(LID),
-        Some(Jid::pn(PN)),
-        None,
-        false,
-    ));
+    let mut action = NodeBuilder::new("offer")
+        .attr("call-id", "CALL-IDENTITY-TEST")
+        .attr("call-creator", Jid::lid(LID))
+        .attr("caller_pn", Jid::pn(PN));
+    if announcement {
+        action = action
+            .attr("lightweight", "1")
+            .attr("joinable", "0")
+            .attr("group-jid", Jid::new("123", Server::Group));
+    }
+    let node = node_to_owned_ref(
+        &NodeBuilder::new("call")
+            .attr("from", Jid::lid(LID))
+            .attr("id", "STANZA-IDENTITY-TEST")
+            .attr("t", "1766847151")
+            .children([action.build()])
+            .build(),
+    );
     let mut cancelled = false;
     let mut handling = Box::pin(CallHandler.handle(client.clone(), node, &mut cancelled));
     assert!(futures::poll!(handling.as_mut()).is_pending());
-    assert_eq!(client.memory_report().await.pending_call_offers, 1);
+    assert_eq!(
+        client.memory_report().await.pending_call_offers,
+        u64::from(!announcement || !cfg!(feature = "voip-control"))
+    );
 
     let terminate = NodeBuilder::new("call")
         .attr("from", Jid::lid(LID))
