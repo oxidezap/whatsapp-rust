@@ -4,16 +4,27 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use wacore::runtime::ShutdownSignal;
 
-/// Account binding a scoped device refresh was claimed under: the
-/// effective paired identity, the pending-sync binding epoch, and the
-/// manager account revision. Carried through send admission so a
-/// query waiting for socket queue capacity cannot enter the queue
-/// after the managed account changed under the same socket.
+/// Account ownership carried through socket queue admission.
 #[derive(Clone)]
-pub(crate) struct AccountBinding {
-    pub(crate) account: Option<wacore_binary::Jid>,
-    pub(crate) epoch: u64,
-    pub(crate) account_revision: u64,
+pub(crate) enum AccountBinding {
+    PendingSync {
+        account: Option<wacore_binary::Jid>,
+        epoch: u64,
+        account_revision: u64,
+    },
+    PairedSender {
+        sender: Arc<crate::usync::GroupSenderRoster>,
+        account_revision: u64,
+    },
+}
+
+impl AccountBinding {
+    pub(crate) fn pending_sync_epoch(&self) -> Option<u64> {
+        match self {
+            Self::PendingSync { epoch, .. } => Some(*epoch),
+            Self::PairedSender { .. } => None,
+        }
+    }
 }
 
 /// A socket and shutdown signal captured from one authenticated connection.
@@ -112,14 +123,28 @@ impl BoundConnection<'_> {
     ) -> bool {
         match &self.account_binding {
             None => true,
-            Some(binding) => {
-                let account = crate::store::persistence_manager::effective_paired_identity(
+            Some(AccountBinding::PendingSync {
+                account,
+                account_revision,
+                ..
+            }) => {
+                let current = crate::store::persistence_manager::effective_paired_identity(
                     snapshot.device().pn.as_ref(),
                     snapshot.device().lid.as_ref(),
                 )
                 .map(|jid| jid.to_non_ad());
-                account.as_ref() == binding.account.as_ref()
-                    && snapshot.account_revision() == binding.account_revision
+                current.as_ref() == account.as_ref()
+                    && snapshot.account_revision() == *account_revision
+            }
+            Some(AccountBinding::PairedSender {
+                sender,
+                account_revision,
+            }) => {
+                snapshot.account_revision() == *account_revision
+                    && sender.matches_device(
+                        snapshot.device(),
+                        self.client.persistence_manager.group_sender_revision(),
+                    )
             }
         }
     }
@@ -127,10 +152,15 @@ impl BoundConnection<'_> {
     pub(crate) fn account_binding_current(&self) -> bool {
         match &self.account_binding {
             None => true,
-            Some(binding) => self.client.device_sync_binding_current(
-                &binding.account,
-                binding.epoch,
-                binding.account_revision,
+            Some(AccountBinding::PendingSync {
+                account,
+                epoch,
+                account_revision,
+            }) => self
+                .client
+                .device_sync_binding_current(account, *epoch, *account_revision),
+            Some(AccountBinding::PairedSender { .. }) => self.account_binding_matches(
+                &self.client.persistence_manager.lock_published_snapshot(),
             ),
         }
     }

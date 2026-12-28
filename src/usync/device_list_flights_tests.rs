@@ -1745,6 +1745,7 @@ async fn cold_fetch_shares_the_dm_claim_and_scopes_refusals_to_the_remaining_use
             None,
             None,
             &mut devices,
+            None,
         ));
         let iq = tokio::select! {
             _ = &mut fetch => panic!("fetch completed before the reply"),

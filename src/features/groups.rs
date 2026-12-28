@@ -9539,8 +9539,8 @@ mod tests {
             .collect();
         let mut expected = vec![
             Jid::pn("15555550101"),
-            Jid::pn("15555550102"),
-            Jid::pn("15555550199"),
+            participants[1].clone(),
+            participants[2].clone(),
             participants[3].clone(),
         ];
         requested.sort_by(|a, b| a.user.cmp(&b.user));
