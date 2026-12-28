@@ -53,6 +53,15 @@ async fn persist_contact_observations(
     // The reverse cache can still be cold or have evicted the LID. An
     // observation may seed a vacant pair but cannot replace stored ownership.
     for (lid, phone) in mappings {
+        if client
+            .lid_pn_cache
+            .contact_mapping_conflicts(&lid, &phone)
+            .await
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
+        {
+            reconcile.push(phone);
+            continue;
+        }
         let (by_lid, by_phone) = futures::try_join!(
             backend.get_lid_mapping(&lid),
             backend.get_pn_mapping(&phone)
@@ -133,6 +142,49 @@ mod tests {
             );
         }
         assert!(backend.get_lid_mapping(other_lid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn contact_replay_preserves_a_live_correction_when_the_old_forward_row_survives() {
+        use crate::lid_pn_cache::LidPnEntry;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let adapter = AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: Arc::clone(&client.persistence_manager),
+        };
+        let lid = "111111111111111";
+        let old = "12025550111";
+        let new = "12025550112";
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: old.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        let cache = &client.lid_pn_cache;
+        for (phone, at) in [(old, 1), (new, 2)] {
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        assert_eq!(cache.get_current_lid(old).await.as_deref(), Some(lid));
+        adapter
+            .persist_contact_lid_pn_mappings(vec![(lid.into(), old.into())])
+            .await
+            .unwrap();
+        assert_eq!(cache.get_phone_number(lid).await.as_deref(), Some(new));
     }
 
     #[tokio::test]

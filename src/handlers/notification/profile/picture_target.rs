@@ -199,36 +199,48 @@ async fn read_durable_picture_target(
             .picture_phone_owner(&mapping, hint)
             .await
             .map_err(picture_alias_cache_error)?;
-        // Cache warm-up can order same-second rows differently from the store.
-        // A tie is safe only when both candidates already name this phone on disk.
-        if let PicturePhoneOwner::Tied(lid) = &owner
-            && backend
-                .get_lid_mapping(lid)
-                .await?
-                .is_none_or(|row| row.phone_number != phone.as_str())
-        {
-            return Ok(DurableHashMatch::Unsettled);
-        }
-        if let PicturePhoneOwner::Contradicted(lid) = &owner
-            && backend
-                .get_lid_mapping(lid)
-                .await?
-                .is_none_or(|row| row.phone_number == phone.as_str())
-        {
-            return Ok(DurableHashMatch::Unsettled);
-        }
-        match owner {
-            PicturePhoneOwner::Cached(lid) => Some(lid.to_string()),
-            PicturePhoneOwner::Unsettled => return Ok(DurableHashMatch::Unsettled),
-            PicturePhoneOwner::Durable
-            | PicturePhoneOwner::Tied(_)
-            | PicturePhoneOwner::Contradicted(_) => {
-                let retired = cache
-                    .picture_phone_retired(&mapping)
-                    .await
-                    .map_err(picture_alias_cache_error)?;
-                (!retired).then_some(mapping.lid)
+        let (cached, prefer_durable) = match owner {
+            PicturePhoneOwner::Cached { lid, observed_at } => {
+                let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
+                match reverse.as_ref() {
+                    Some(row)
+                        if row.phone_number != phone.as_str() && row.updated_at >= observed_at =>
+                    {
+                        (None, true)
+                    }
+                    // Warm-up can order two same-second rows differently from
+                    // storage. Its winner is authoritative while still current.
+                    Some(row)
+                        if row.phone_number == phone.as_str()
+                            && observed_at == mapping.updated_at =>
+                    {
+                        (Some(lid), true)
+                    }
+                    _ => (Some(lid), false),
+                }
             }
+            PicturePhoneOwner::Contradicted(lid) => {
+                if backend
+                    .get_lid_mapping(lid.as_ref())
+                    .await?
+                    .is_none_or(|row| row.phone_number == phone.as_str())
+                {
+                    return Ok(DurableHashMatch::Unsettled);
+                }
+                (None, true)
+            }
+            PicturePhoneOwner::Unsettled => return Ok(DurableHashMatch::Unsettled),
+            PicturePhoneOwner::Durable => (None, true),
+        };
+        if prefer_durable
+            && !cache
+                .picture_phone_retired(&mapping)
+                .await
+                .map_err(picture_alias_cache_error)?
+        {
+            Some(mapping.lid)
+        } else {
+            cached.map(|lid| lid.to_string())
         }
     } else {
         None

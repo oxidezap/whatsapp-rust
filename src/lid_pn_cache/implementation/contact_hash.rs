@@ -206,8 +206,7 @@ pub(crate) enum PictureHashMatch {
 
 pub(crate) enum PicturePhoneOwner {
     Durable,
-    Cached(Arc<str>),
-    Tied(Arc<str>),
+    Cached { lid: Arc<str>, observed_at: i64 },
     Contradicted(Arc<str>),
     Unsettled,
 }
@@ -254,6 +253,21 @@ impl CachedMapping {
 }
 
 impl LidPnCache {
+    pub(crate) async fn contact_mapping_conflicts(
+        &self,
+        lid: &str,
+        phone: &str,
+    ) -> CacheResult<bool> {
+        let (by_lid, by_phone) = futures::try_join!(
+            self.lid_to_entry.get_checked(lid),
+            self.pn_to_entry.get_checked(phone),
+        )?;
+        Ok(
+            by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
+                || by_phone.is_some_and(|entry| entry.lid.as_ref() != lid),
+        )
+    }
+
     pub(crate) async fn picture_phone_owner(
         &self,
         durable: &LidPnMappingEntry,
@@ -309,10 +323,10 @@ impl LidPnCache {
                     PicturePhoneOwner::Contradicted(Arc::clone(replacement))
                 }
             }
-            Some(_) if correction_at == durable.updated_at => {
-                PicturePhoneOwner::Tied(Arc::clone(replacement))
-            }
-            Some(_) => PicturePhoneOwner::Cached(Arc::clone(replacement)),
+            Some(_) => PicturePhoneOwner::Cached {
+                lid: Arc::clone(replacement),
+                observed_at: correction_at,
+            },
             None => PicturePhoneOwner::Unsettled,
         })
     }

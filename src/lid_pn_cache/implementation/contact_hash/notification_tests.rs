@@ -94,6 +94,64 @@ async fn picture_lookup_uses_the_durable_phone_owner_when_cache_order_is_stale()
 }
 
 #[tokio::test]
+async fn picture_lookup_resolves_same_second_corrections_with_and_without_a_hash_hint() {
+    let old_lid = "111111111111111";
+    let new_lid = "111111111111112";
+    let phone = "12025550111";
+    let other_phone = "12025550112";
+    let hash = contact_notification_hash(phone);
+    for has_durable_alternative in [false, true] {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let events = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(events.clone());
+        let backend = client.persistence_manager.backend();
+        for lid in [new_lid, old_lid]
+            .into_iter()
+            .filter(|lid| has_durable_alternative || *lid == old_lid)
+        {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: phone.into(),
+                    created_at: 1,
+                    updated_at: 1,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = &client.lid_pn_cache;
+        for lid in [old_lid, new_lid] {
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    1,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        if has_durable_alternative {
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    old_lid,
+                    other_phone,
+                    2,
+                    LearningSource::Usync,
+                ))
+                .await;
+            cache
+                .contact_hash_to_lid
+                .invalidate(&pack_contact_hash(hash))
+                .await;
+        }
+        assert!(dispatch_picture(&client, hash, "PIC-SAME-SECOND").await);
+        assert_eq!(picture_targets(&events), [Jid::lid(new_lid)]);
+    }
+}
+
+#[tokio::test]
 async fn picture_hash_recovers_when_many_competing_aliases_retire() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;
