@@ -112,7 +112,7 @@ async fn strict_status_refresh_rejects_a_recipient_lost_to_a_storage_collision()
                 vec![signed_roster_row(&recovering, 8)],
             )
             .await;
-            assert_eq!(subjects, [recovering.clone()]);
+            assert_eq!(subjects.as_slice(), std::slice::from_ref(&recovering));
             let subjects = reply(
                 &client,
                 &transport,
