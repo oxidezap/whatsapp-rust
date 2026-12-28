@@ -18,7 +18,7 @@ impl LidPnCache {
         self.contact_hash_to_lid.insert(key, entry).await;
     }
 
-    pub(super) async fn restore_warm_hashes(
+    pub(in super::super) async fn restore_warm_hashes(
         &self,
         durable: &LidPnEntry,
         previous_lid: Option<Arc<CachedMapping>>,
