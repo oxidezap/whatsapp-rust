@@ -111,9 +111,11 @@ pub(super) async fn handle_signal_only(
             // Keep the offer's liveness through the receipt and identity-learning awaits. The
             // guard also removes an offer if its handler is cancelled.
             let pending_offer = is_offer.then(|| {
-                client
-                    .pending_call_offers
-                    .register_delivery(call.action.call_id(), announcement)
+                if announcement {
+                    client.pending_call_offers.register_announcement(&call)
+                } else {
+                    client.pending_call_offers.register(call.action.call_id())
+                }
             });
             if matches!(call.action, CallAction::Terminate { .. }) {
                 client.pending_call_offers.terminate(call.action.call_id());
@@ -122,7 +124,10 @@ pub(super) async fn handle_signal_only(
                 warn!("call: failed to send offer ack receipt: {e}");
             }
             learn_offer_identity(&client, &call).await;
-            if pending_offer.as_ref().is_none_or(|offer| offer.is_alive()) {
+            if pending_offer
+                .as_ref()
+                .is_none_or(|offer| offer.claim_dispatch())
+            {
                 client
                     .core
                     .event_bus
