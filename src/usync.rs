@@ -3022,7 +3022,7 @@ impl Client {
             if let Some((routing, scope)) = verified_routing
                 && roster_users.as_slice() != attempt
                 && self
-                    .group_device_wire_users(attempt, routing, scope)
+                    .group_device_wire_users(attempt, routing, scope, sender_scope)
                     .await?
                     != roster_users
             {
