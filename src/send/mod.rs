@@ -3094,6 +3094,52 @@ impl Client {
             .collect())
     }
 
+    #[inline(never)]
+    fn validate_status_roster(
+        group_info: &wacore::client::context::GroupRoutingInfo,
+        sender: &Jid,
+        devices: &[Jid],
+        freshness: crate::cache::Freshness,
+    ) -> Result<(), crate::usync::DeviceSyncError> {
+        let mut audience: std::collections::HashSet<_> = group_info
+            .participants
+            .iter()
+            .filter(|participant| participant.server.is_lid_family())
+            .map(|participant| participant.user.as_str())
+            .collect();
+        let complete = freshness == crate::cache::Freshness::Refresh;
+        for device in devices.iter().filter(|device| !device.is_hosted()) {
+            if !device.server.is_lid_family()
+                || (device.user != sender.user && !audience.contains(device.user.as_str()))
+            {
+                return Err(
+                    crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
+                        .into(),
+                );
+            }
+        }
+        if complete {
+            audience.remove(sender.user.as_str());
+            for device in devices
+                .iter()
+                .filter(|device| device.device == 0 && !device.is_hosted())
+            {
+                audience.remove(device.user.as_str());
+            }
+        }
+        if complete
+            && let Some(missing) = group_info
+                .participants
+                .iter()
+                .find(|participant| audience.contains(participant.user.as_str()))
+        {
+            return Err(
+                crate::usync::DeviceSyncErrorKind::EmptyDeviceListForUser(missing.clone()).into(),
+            );
+        }
+        Ok(())
+    }
+
     /// SKDM target resolution for the status path, whose `GroupRoutingInfo` is built
     /// fresh per send (no stable identity to memoize against).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.resolve_skdm_targets", level = "debug", skip_all, fields(group = %ObservedJid::from(group_jid))))]
@@ -3167,23 +3213,7 @@ impl Client {
                     devices = self
                         .convert_unknown_status_devices(group_info, converted, unknown)
                         .await?;
-                    let audience: std::collections::HashSet<_> = group_info
-                        .participants
-                        .iter()
-                        .filter(|participant| participant.server.is_lid_family())
-                        .map(|participant| participant.user.as_str())
-                        .collect();
-                    if devices
-                        .iter()
-                        .filter(|device| !device.is_hosted())
-                        .any(|device| {
-                            !device.server.is_lid_family()
-                                || (device.user != own_sending_jid.user
-                                    && !audience.contains(device.user.as_str()))
-                        })
-                    {
-                        return Err(crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
-                    }
+                    Self::validate_status_roster(group_info, own_sending_jid, &devices, freshness)?;
                 }
                 if force_distribution {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);

@@ -1,4 +1,5 @@
 mod sender_retirement;
+mod status_coverage;
 
 use super::tests::{
     RefusedIdentityAnswer, adv_wire_response, adv_wire_response_with_device,

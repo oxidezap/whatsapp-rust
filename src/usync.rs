@@ -3589,18 +3589,28 @@ impl Client {
                             }
                         }
                     };
-                    if failure.response.device_lists.len() == 1 {
+                    let complete_paired = freshness == crate::cache::Freshness::Refresh
+                        && scope.is_some_and(|scope| scope.group_sender.is_some());
+                    if failure.response.device_lists.len() == 1
+                        && (!complete_paired || originals.len() == 1)
+                    {
                         return Ok(refreshed);
                     }
-                    let response_users: Vec<Jid> = failure
-                        .response
-                        .device_lists
-                        .into_iter()
-                        .map(|list| list.user)
-                        .collect();
+                    // A rejected response row cannot shrink the requested
+                    // audience when strict recovery reconstructs the batch.
+                    let response_users = if complete_paired {
+                        originals.clone()
+                    } else {
+                        failure
+                            .response
+                            .device_lists
+                            .into_iter()
+                            .map(|list| list.user)
+                            .collect()
+                    };
                     let mut devices = match self
                         .fetch_user_devices_once(
-                            response_users.into(),
+                            response_users,
                             freshness,
                             lease.clone(),
                             scope,
@@ -3617,8 +3627,6 @@ impl Client {
                             ));
                         }
                     };
-                    let complete_paired = freshness == crate::cache::Freshness::Refresh
-                        && scope.is_some_and(|scope| scope.group_sender.is_some());
                     if !complete_paired && !self.device_list_contains_user(&devices, &user).await {
                         // Partial replies may omit an unchanged user. Read its
                         // current record, since notifications may have superseded
@@ -3723,7 +3731,7 @@ impl Client {
                 identity,
                 snapshot,
             };
-            let devices = client
+            client
                 .apply_owned_device_list_response(
                     response,
                     DeviceListApplyMode::StrictRefresh,
@@ -3738,17 +3746,8 @@ impl Client {
                     Some(recovered),
                 )
                 .await?
-                .ok_or(DeviceSyncErrorKind::DeviceTopologyChangedDuringRecovery)?
-                .devices;
-            if let Some(sender) = scope.and_then(|scope| scope.group_sender.as_deref()) {
-                Self::validate_paired_refresh_primaries(
-                    sender,
-                    std::slice::from_ref(user),
-                    &devices,
-                    &failure.response.lid_mappings,
-                )?;
-            }
-            Ok(devices)
+                .map(|result| result.devices)
+                .ok_or_else(|| DeviceSyncErrorKind::DeviceTopologyChangedDuringRecovery.into())
         })
     }
 
@@ -3942,36 +3941,6 @@ impl Client {
             .await
     }
 
-    #[inline(never)]
-    fn validate_paired_refresh_primaries(
-        sender: &GroupSenderRoster,
-        users: &[Jid],
-        devices: &[Jid],
-        mappings: &[wacore::usync::UsyncLidMapping],
-    ) -> Result<(), DeviceSyncError> {
-        let primaries: std::collections::HashSet<_> = devices
-            .iter()
-            .filter(|device| {
-                device.device == 0 && !device.is_hosted() && !sender.contains_address(device)
-            })
-            .map(|device| (device.user.as_str(), device.server.user_server()))
-            .collect();
-        let mut aliases = None;
-        for user in users.iter().filter(|user| !sender.contains_address(user)) {
-            let requested = (user.user.as_str(), user.server.user_server());
-            if primaries.contains(&requested) {
-                continue;
-            }
-            // The complete reply already allowed its reciprocal wire alias
-            // to answer this request. Check that the applied roster kept it.
-            let aliases = aliases.get_or_insert_with(|| index_response_aliases(mappings));
-            if response_alias(aliases, requested).is_none_or(|alias| !primaries.contains(&alias)) {
-                return Err(DeviceSyncErrorKind::EmptyDeviceListForUser(user.clone()).into());
-            }
-        }
-        Ok(())
-    }
-
     /// Fetch and verify a device list without starting ADV recovery recursively.
     #[inline(never)]
     fn fetch_user_devices_once<'s>(
@@ -4058,16 +4027,6 @@ impl Client {
                     )
                     .await;
                 if let Some(devices) = processed? {
-                    if complete
-                        && let Some(sender) = scope.and_then(|scope| scope.group_sender.as_deref())
-                    {
-                        Self::validate_paired_refresh_primaries(
-                            sender,
-                            &subjects,
-                            &devices,
-                            &response.lid_mappings,
-                        )?;
-                    }
                     return Ok(devices);
                 }
                 if scope.is_some_and(|scope| scope.requires_flush_ack() || !scope.is_live(self)) {

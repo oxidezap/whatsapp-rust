@@ -3,7 +3,7 @@ use crate::store::commands::DeviceCommand;
 use crate::store::release::tests::ProbeBackend;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-async fn publish_sender(client: &Client, phone: &Jid, lid: &Jid) {
+pub(super) async fn publish_sender(client: &Client, phone: &Jid, lid: &Jid) {
     for command in [
         DeviceCommand::SetId(Some(phone.clone())),
         DeviceCommand::SetLid(Some(lid.clone())),
@@ -214,7 +214,7 @@ async fn retired_group_refresh_releases_guards_during_the_post_commit_peer_read(
     );
 }
 
-async fn seed_peer_alias(client: &Client, phone: &Jid, lid: &Jid) {
+pub(super) async fn seed_peer_alias(client: &Client, phone: &Jid, lid: &Jid) {
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
     use wacore::store::traits::LidPnMappingEntry;
 
@@ -241,7 +241,7 @@ async fn seed_peer_alias(client: &Client, phone: &Jid, lid: &Jid) {
         .await;
 }
 
-fn group_roster_reply(rows: Vec<wacore_binary::Node>) -> wacore_binary::Node {
+pub(super) fn group_roster_reply(rows: Vec<wacore_binary::Node>) -> wacore_binary::Node {
     NodeBuilder::new("iq")
         .attr("type", "result")
         .children([NodeBuilder::new("usync")
@@ -250,7 +250,7 @@ fn group_roster_reply(rows: Vec<wacore_binary::Node>) -> wacore_binary::Node {
         .build()
 }
 
-fn signed_roster_row(user: &Jid, device: u16) -> wacore_binary::Node {
+pub(super) fn signed_roster_row(user: &Jid, device: u16) -> wacore_binary::Node {
     adv_wire_response_with_device(user, signed_key_index_bytes(vec![1], 1), device)
         .get_optional_child("usync")
         .unwrap()
@@ -465,57 +465,6 @@ async fn group_refresh_admits_verified_replacement_for_a_colliding_cached_alias(
     assert_eq!(record_device_ids(&saved), [0, 8]);
     let own = storage.get_devices(&phone.user).await.unwrap().unwrap();
     assert_eq!(record_device_ids(&own), [0, 7]);
-}
-
-#[tokio::test]
-async fn strict_status_refresh_rejects_a_recipient_lost_to_a_storage_collision() {
-    let (client, transport) = create_iq_test_client().await;
-    crate::test_utils::authenticate_iq_test_client(&client);
-    let phone = Jid::pn("15550103293");
-    let lid = Jid::lid("100000000000293");
-    let peer = Jid::lid(phone.user.clone());
-    publish_sender(&client, &phone, &lid).await;
-    let (_, revision) = client.device_sync_account_and_revision();
-    let refresh = tokio::spawn({
-        let client = Arc::clone(&client);
-        let peer = peer.clone();
-        let phone = phone.clone();
-        async move {
-            client
-                .fetch_status_devices_for_paired_sender(
-                    &lid,
-                    &phone,
-                    revision,
-                    vec![phone.clone(), peer],
-                    crate::cache::Freshness::Refresh,
-                )
-                .await
-        }
-    });
-    let id = refresh_reply_id(&transport).await;
-    let rows = [&phone, &peer]
-        .into_iter()
-        .map(|user| {
-            NodeBuilder::new("user")
-                .attr("jid", user)
-                .children([NodeBuilder::new("devices")
-                    .children([NodeBuilder::new("device-list")
-                        .children([NodeBuilder::new("device").attr("id", "0").build()])
-                        .build()])
-                    .build()])
-                .build()
-        })
-        .collect();
-    answer_iq(&client, &id, &group_roster_reply(rows)).await;
-    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert!(matches!(
-        result,
-        Err(error) if matches!(error.kind(), DeviceSyncErrorKind::EmptyDeviceListForUser(user) if user == &peer)
-    ));
 }
 
 #[tokio::test]
