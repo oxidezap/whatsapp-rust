@@ -93,7 +93,7 @@ fn forced_distribution_and_phash_keep_the_other_namespace() {
     let peer = Jid::pn_device(own.user.as_str(), 3);
     let mut devices = vec![own.clone(), peer.clone()];
     retain_skdm_distribution_targets(&mut devices, &own);
-    assert_eq!(devices, [peer.clone()]);
+    assert_eq!(devices.as_slice(), std::slice::from_ref(&peer));
     let hash_set = build_group_phash_set(&devices, &own);
     assert!(hash_set.contains(&own) && hash_set.contains(&peer));
 }
