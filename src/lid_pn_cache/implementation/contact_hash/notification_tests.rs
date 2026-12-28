@@ -2,7 +2,9 @@ use super::*;
 use crate::client::Client;
 use crate::handlers::notification::NotificationHandler;
 use crate::lid_pn_cache::LidPnEntry;
-use crate::test_utils::{TestEventCollector, create_test_client, wait_for_lid_pn_startup};
+use crate::test_utils::{
+    TestEventCollector, create_test_client, create_test_client_with_name, wait_for_lid_pn_startup,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use wacore::crypto::contact_notification_hash;
 use wacore::types::events::Event;
@@ -59,7 +61,10 @@ async fn picture_lookup_uses_the_durable_phone_owner_when_cache_order_is_stale()
             first,
         ),
     ] {
-        let client = create_test_client().await;
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(
+            wacore::store::InMemoryBackend::new(),
+        ))
+        .await;
         wait_for_lid_pn_startup(&client).await;
         let events = Arc::new(TestEventCollector::default());
         let _subscription = client.subscribe_handler(events.clone());
@@ -75,16 +80,25 @@ async fn picture_lookup_uses_the_durable_phone_owner_when_cache_order_is_stale()
             })
             .collect();
         backend.put_lid_mappings(&rows).await.unwrap();
-        for (lid, phone, at) in cached {
+        if rows[0].updated_at == rows[1].updated_at {
             client
                 .lid_pn_cache
-                .add(&LidPnEntry::with_timestamp(
-                    lid,
-                    phone,
-                    at,
-                    LearningSource::Usync,
-                ))
+                .warm_up(cached.into_iter().map(|(lid, phone, at)| {
+                    LidPnEntry::with_timestamp(lid, phone, at, LearningSource::Usync)
+                }))
                 .await;
+        } else {
+            for (lid, phone, at) in cached {
+                client
+                    .lid_pn_cache
+                    .add(&LidPnEntry::with_timestamp(
+                        lid,
+                        phone,
+                        at,
+                        LearningSource::Usync,
+                    ))
+                    .await;
+            }
         }
         assert!(
             dispatch_picture(&client, contact_notification_hash(phone), "PIC-STALE-CACHE").await
@@ -183,9 +197,22 @@ async fn cold_mapping_hydration_does_not_retire_a_newer_picture_alias() {
                 LearningSource::Usync,
             ))
             .await;
-        cache.evict_forward_for_tests(phone).await;
     }
     cache.evict_reverse_for_tests(lid).await;
+    assert_eq!(
+        client
+            .get_lid_pn_entry_by_user(lid, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .phone_number
+            .as_ref(),
+        new_phone
+    );
+    cache.evict_forward_for_tests(new_phone).await;
+    client
+        .learn_lid_pn_mapping_fast(lid, old_phone, LearningSource::PeerLidMessage, true)
+        .await;
     assert!(
         client
             .get_lid_pn_entry_by_user(lid, true)
@@ -295,4 +322,57 @@ async fn picture_hash_after_historical_replay_and_cache_clear_uses_the_durable_o
         assert!(dispatch_picture(&client, hash, id).await);
     }
     assert_eq!(picture_targets(&events), [Jid::lid(owner), Jid::lid(owner)]);
+}
+
+#[tokio::test]
+async fn memory_report_counts_lid_pn_hashes_and_persisted_pairs() {
+    let client = create_test_client_with_name("lid_pn_side_maps").await;
+    let before = client.memory_report().await;
+    assert_eq!(before.lid_pn_contact_hash_entries.entries, 0);
+    assert_eq!(before.lid_pn_persisted_entries.entries, 0);
+
+    let entry = LidPnEntry::new(
+        "100000000000002".to_string(),
+        "19045550180".to_string(),
+        LearningSource::Usync,
+    );
+    client.lid_pn_cache.add(&entry).await;
+    client
+        .lid_pn_cache
+        .mark_persisted(&entry.phone_number, &entry.lid)
+        .await;
+
+    let report = client.memory_report().await;
+    assert_eq!(
+        report.lid_pn_contact_hash_entries.entries, 2,
+        "both sides of a pair are hash-indexed"
+    );
+    assert_eq!(report.lid_pn_persisted_entries.entries, 1);
+    assert!(report.lid_pn_contact_hash_entries.bytes > 0);
+    assert_eq!(report.lid_pn_persisted_entries.bytes, 0);
+    let longer = create_test_client_with_name("lid_pn_long_aliases").await;
+    longer
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            "1".repeat(32),
+            "2".repeat(32),
+            LearningSource::Usync,
+        ))
+        .await;
+    assert_eq!(
+        report.lid_pn_contact_hash_entries.bytes,
+        longer
+            .memory_report()
+            .await
+            .lid_pn_contact_hash_entries
+            .bytes,
+        "the hash index must not account for strings already charged to the entry map"
+    );
+    let names: Vec<&str> = report
+        .unbounded_counts()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert!(names.contains(&"lid_pn_contact_hash_entries"));
+    assert!(names.contains(&"lid_pn_persisted_entries"));
 }

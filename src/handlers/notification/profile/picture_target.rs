@@ -22,17 +22,28 @@ pub(super) async fn resolve_picture_target(
         log::debug!(target: "Client/Picture", "Ignoring unusable contact hash");
         return Ok(None);
     };
-    match scope
-        .run(client, client.lid_pn_cache.picture_hash_match(hash))
-        .await
-    {
-        Some(PictureHashMatch::Verified(lid)) => Ok(Some(Jid::lid(lid.as_ref()))),
-        Some(PictureHashMatch::Ambiguous) => Ok(None),
-        Some(PictureHashMatch::Missing | PictureHashMatch::Candidate(_)) => {
-            resolve_durable_picture_target(client, scope, hash).await
+    resolve_picture_hash(client, scope, hash).await
+}
+
+#[inline(never)]
+fn resolve_picture_hash<'a>(
+    client: &'a Client,
+    scope: NotificationScope<'a>,
+    hash: [u8; 3],
+) -> wacore::runtime::BoxFuture<'a, Result<Option<Jid>, ()>> {
+    Box::pin(async move {
+        match scope
+            .run(client, client.lid_pn_cache.picture_hash_match(hash))
+            .await
+        {
+            Some(PictureHashMatch::Verified(lid)) => Ok(Some(Jid::lid(lid.as_ref()))),
+            Some(PictureHashMatch::Ambiguous) => Ok(None),
+            Some(PictureHashMatch::Missing | PictureHashMatch::Candidate(_)) => {
+                resolve_durable_picture_target(client, scope, hash).await
+            }
+            None => Err(()),
         }
-        None => Err(()),
-    }
+    })
 }
 
 #[inline(never)]
@@ -201,18 +212,9 @@ async fn read_durable_picture_target(
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
                     Some(row)
-                        if row.phone_number != phone.as_str() && row.updated_at >= observed_at =>
+                        if row.phone_number != phone.as_str() && row.updated_at > observed_at =>
                     {
                         (None, true)
-                    }
-                    // Warm-up can order two same-second rows differently from
-                    // storage. Its winner is authoritative while still current.
-                    Some(row)
-                        if row.phone_number == phone.as_str()
-                            && row.updated_at == mapping.updated_at
-                            && observed_at == mapping.updated_at =>
-                    {
-                        (Some(lid), true)
                     }
                     _ => (Some(lid), false),
                 }

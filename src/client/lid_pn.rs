@@ -20,6 +20,7 @@ use wacore_binary::Jid;
 use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 
+mod cache_lookup;
 mod pair_verdict;
 pub(crate) use pair_verdict::PairVerdict;
 
@@ -864,15 +865,21 @@ impl Client {
 
         let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
         let reverse_pn = self.lid_pn_cache.get_phone_number(lid).await;
-        let exact = current_lid.as_deref() == Some(lid);
+        let retained_conflict = self
+            .lid_pn_cache
+            .retained_phone_conflicts(lid, phone_number);
+        let exact = current_lid.as_deref() == Some(lid)
+            && reverse_pn.as_deref().is_none_or(|pn| pn == phone_number)
+            && !retained_conflict;
 
         // Re-warm/re-affirm durability for a pair that is already the cached
         // mapping (exact, or reverse-only after a bounded-cache PN eviction).
         // Precedes the write/conflict branches so a self-consistent pair is
         // not re-queried as a conflict. A still-unpersisted pair retains its
         // pending discovery migration across retries.
-        let same_pair_forward_evicted =
-            current_lid.is_none() && reverse_pn.as_deref() == Some(phone_number);
+        let same_pair_forward_evicted = current_lid.is_none()
+            && reverse_pn.as_deref() == Some(phone_number)
+            && !retained_conflict;
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.
@@ -904,7 +911,7 @@ impl Client {
             };
             return match existing {
                 Some(entry) => {
-                    self.lid_pn_cache.add_guarded(&entry, guard).await;
+                    self.lid_pn_cache.restore_guarded(&entry, guard).await;
                     if work != MigrationWork::None {
                         self.lid_pn_cache
                             .set_migration_pending(phone_number, lid, true)
@@ -917,7 +924,7 @@ impl Client {
         }
 
         // Not a self-consistent pair: apply the source's write policy.
-        let lid_unseen = reverse_pn.is_none();
+        let lid_unseen = reverse_pn.is_none() && !retained_conflict;
         let (write, needs_usync) = lid_pn_write_policy(source, lid_unseen, exact);
 
         if write {
@@ -2537,40 +2544,6 @@ impl Client {
             }
             Some(alias)
         })
-    }
-
-    pub(crate) async fn get_lid_pn_entry_by_user(
-        &self,
-        user: &str,
-        is_lid: bool,
-    ) -> wacore::store::error::Result<Option<LidPnEntry>> {
-        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
-            return Ok(Some(entry));
-        }
-
-        let backend = self.persistence_manager.backend();
-        let mapping = if is_lid {
-            backend.get_lid_mapping(user).await?
-        } else {
-            backend.get_pn_mapping(user).await?
-        };
-
-        let Some(mapping) = mapping else {
-            return Ok(None);
-        };
-
-        let guard = self.lid_pn_cache.lock_mutation().await;
-        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
-            return Ok(Some(entry));
-        }
-        if self.lid_pn_cache.phone_alias_retired(&mapping).await? {
-            return Ok(None);
-        }
-        let entry = mapping_to_entry(mapping);
-        self.lid_pn_cache.add_guarded(&entry, &guard).await;
-        // Hydration leaves migration pending and preserves a newer PN winner.
-        let current = self.lid_pn_cache.get_entry(user, is_lid).await;
-        Ok(Some(current.unwrap_or(entry)))
     }
 
     /// Whether two user JIDs identify the same account, ignoring device

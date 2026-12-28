@@ -185,6 +185,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cache.get_phone_number(lid).await.as_deref(), Some(new));
+        cache.evict_reverse_for_tests(lid).await;
+        cache.evict_forward_for_tests(new).await;
+        adapter
+            .persist_contact_lid_pn_mappings(vec![(lid.into(), old.into())])
+            .await
+            .unwrap();
+        assert!(cache.get_phone_number(lid).await.is_none());
     }
 
     #[tokio::test]

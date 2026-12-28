@@ -18,9 +18,7 @@ use crate::cache_store::TypedCache;
 use wacore::types::{LearningSource, LidPnEntry};
 
 mod contact_hash;
-use contact_hash::{
-    ContactHashEntry, DurableMappingFence, PhoneWitnesses, contact_hash_key, pack_contact_hash,
-};
+use contact_hash::{ContactHashEntry, PictureMappingState, contact_hash_key, pack_contact_hash};
 pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch, PicturePhoneOwner};
 
 /// Namespaces used in the custom store.
@@ -131,6 +129,7 @@ impl From<LidPnEntry> for CachedMapping {
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
 const FLAG_REGISTRY_PENDING: u8 = 4;
+const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
 
 impl CachedMapping {
     fn is_persisted(&self) -> bool {
@@ -275,17 +274,14 @@ pub struct LidPnCache {
     mutation: async_lock::Mutex<()>,
     #[cfg(test)]
     mutation_waiters: std::sync::atomic::AtomicUsize,
-    // Startup writes break bootstrap ties; dropped after bootstrap, and
-    // allocated only on the first live startup write.
-    startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
+    // Startup provenance and picture ownership are allocated on demand.
+    mapping_aux: std::sync::Mutex<Option<Box<MappingAux>>>,
     /// Bit 0: startup finished; bits 1..: direction-write seqlock (no retained cost).
     startup_and_generation: portable_atomic::AtomicU32,
     pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
-    contact_phone_witnesses: PhoneWitnesses,
-    durable_mapping_fence: DurableMappingFence,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
 }
@@ -310,19 +306,19 @@ pub struct LidPnMemory {
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
     generation: &'a portable_atomic::AtomicU32,
-    visible: &'a event_listener::Event,
+    cache: &'a LidPnCache,
     dirty: AtomicBool,
 }
 impl<'a> LidPnMutationGuard<'a> {
     fn new(
         guard: async_lock::MutexGuard<'a, ()>,
         generation: &'a portable_atomic::AtomicU32,
-        visible: &'a event_listener::Event,
+        cache: &'a LidPnCache,
     ) -> Self {
         Self {
             _guard: guard,
             generation,
-            visible,
+            cache,
             dirty: AtomicBool::new(false),
         }
     }
@@ -336,7 +332,7 @@ impl<'a> LidPnMutationGuard<'a> {
     pub(crate) fn mark_visible(&self) {
         if self.dirty.swap(false, Ordering::AcqRel) {
             self.generation.fetch_add(2, Ordering::AcqRel);
-            self.visible.notify(usize::MAX);
+            self.cache.notify_mapping_visible();
         }
     }
 }
@@ -344,7 +340,7 @@ impl Drop for LidPnMutationGuard<'_> {
     fn drop(&mut self) {
         if self.dirty.load(Ordering::Acquire) {
             self.generation.fetch_add(2, Ordering::AcqRel);
-            self.visible.notify(usize::MAX);
+            self.cache.notify_mapping_visible();
         }
     }
 }
@@ -353,6 +349,12 @@ impl Drop for LidPnMutationGuard<'_> {
 struct StartupWrites {
     lids: HashMap<Arc<str>, Arc<CachedMapping>>,
     phones: HashMap<Arc<str>, Arc<CachedMapping>>,
+}
+
+#[derive(Default)]
+struct MappingAux {
+    startup: Option<Box<StartupWrites>>,
+    picture: Option<Arc<PictureMappingState>>,
 }
 
 pub(crate) struct LidPnWarmUpGuard<'a>(&'a LidPnCache);
@@ -372,6 +374,7 @@ fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
 
 enum MappingWrite {
     Live,
+    Restore,
     WarmUp {
         preserve_lid: bool,
         live_pn_created_at: Option<i64>,
@@ -412,15 +415,13 @@ impl LidPnCache {
                 mutation: async_lock::Mutex::new(()),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
-                startup_writes: std::sync::Mutex::new(None),
+                mapping_aux: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
                 identity_continuity,
                 // Always in-memory: tracks per-process persist state, never the
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
-                contact_phone_witnesses: PhoneWitnesses::default(),
-                durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
             None => Self {
@@ -429,14 +430,12 @@ impl LidPnCache {
                 mutation: async_lock::Mutex::new(()),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
-                startup_writes: std::sync::Mutex::new(None),
+                mapping_aux: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
                 identity_continuity,
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
-                contact_phone_witnesses: PhoneWitnesses::default(),
-                durable_mapping_fence: DurableMappingFence::default(),
                 topology: std::sync::OnceLock::new(),
             },
         }
@@ -458,28 +457,6 @@ impl LidPnCache {
     /// Releases transient startup provenance on success, read error, or cancellation.
     pub(crate) fn warm_up_guard(&self) -> LidPnWarmUpGuard<'_> {
         LidPnWarmUpGuard(self)
-    }
-
-    fn take_startup_writes(&self) -> Option<StartupWrites> {
-        self.startup_and_generation.fetch_or(1, Ordering::AcqRel);
-        self.startup_writes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .map(|writes| *writes)
-    }
-
-    fn track_startup_write(&self, record: impl FnOnce(&mut StartupWrites)) {
-        let mut writes = self
-            .startup_writes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        // A caller can pass the fast-path check before warm-up takes the maps.
-        // Check under the lock before lazily creating them, or that late writer
-        // would recreate provenance after bootstrap has already released it.
-        if !self.startup_finished() {
-            record(writes.get_or_insert_default());
-        }
     }
 
     /// Attach the device-topology tracker; earlier writes are not scoped.
@@ -888,18 +865,6 @@ impl LidPnCache {
         }
     }
 
-    /// Add or update a mapping: LID direction always, PN direction only
-    /// for newer-or-equal `created_at` (WA Web behavior), under the guard.
-    pub async fn add(&self, entry: &LidPnEntry) {
-        let guard = self.lock_mutation().await;
-        self.add_guarded(entry, &guard).await;
-    }
-
-    pub(crate) async fn add_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
-        self.add_guarded_impl(entry, guard, MappingWrite::Live)
-            .await;
-    }
-
     /// The write behind [`add_guarded`](Self::add_guarded). `record_topology`
     /// is `false` only for the startup warm-up, which records the whole batch
     /// as one scoped change instead of one lock round trip per entry. Scoped,
@@ -911,8 +876,9 @@ impl LidPnCache {
         guard: &LidPnMutationGuard<'_>,
         write: MappingWrite,
     ) {
+        let live = matches!(write, MappingWrite::Live);
         let (write_lid, live_pn_created_at, record_topology) = match write {
-            MappingWrite::Live => (true, None, true),
+            MappingWrite::Live | MappingWrite::Restore => (true, None, true),
             MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at,
@@ -1007,6 +973,11 @@ impl LidPnCache {
                     previous.flags.load(Ordering::Acquire)
                 }
             });
+            let flags = if live {
+                carried_flags | FLAG_LIVE_PHONE_OBSERVATION
+            } else {
+                carried_flags
+            };
             let shared = match (&previous_lid, &previous_pn) {
                 (Some(lid), Some(phone))
                     if !mapping_changed
@@ -1020,7 +991,7 @@ impl LidPnCache {
                 }
                 _ => Arc::new(CachedMapping::new(
                     entry.as_ref().clone(),
-                    carried_flags,
+                    flags,
                     previous_lid.as_deref(),
                     previous_pn.as_deref(),
                 )),
@@ -1166,7 +1137,7 @@ impl LidPnCache {
                         .flags
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
                             (flags & STATE_MASK == from_mask)
-                                .then_some((flags & FLAG_MIGRATION_PENDING) | to_mask)
+                                .then_some((flags & !STATE_MASK) | to_mask)
                         });
                 }
             }
@@ -1249,7 +1220,8 @@ impl LidPnCache {
         }
 
         for entry in entries {
-            let preserve_lid = live_lids.contains(&entry.lid);
+            let preserve_lid = live_lids.contains(&entry.lid)
+                || self.retained_phone_conflicts(&entry.lid, &entry.phone_number);
             let write = MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at: live_phones.get(&entry.phone_number).copied(),
@@ -1315,7 +1287,9 @@ impl LidPnCache {
             cache.clear().await;
         }
         self.contact_hash_to_lid.clear().await;
-        self.contact_phone_witnesses.clear();
+        if let Some(state) = self.picture_state_if_initialized() {
+            state.witnesses.clear();
+        }
         if let Some(topology) = self.topology.get() {
             topology.record_global();
         }
@@ -1811,16 +1785,19 @@ mod tests {
         for complete in [false, true] {
             let store = Arc::new(SharedCacheStore::default());
             let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store));
-            assert!(cache.startup_writes.lock().unwrap().is_none());
+            assert!(cache.mapping_aux.lock().unwrap().is_none());
             let entry = LidPnEntry::with_timestamp("lid1", "pn1", 10, LearningSource::Usync);
             cache.add(&entry).await;
             // The custom store keeps bytes and the hash index shares the
             // identifiers. Only startup provenance owns this mapping object.
             let observed = Arc::downgrade(
                 &cache
-                    .startup_writes
+                    .mapping_aux
                     .lock()
                     .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .startup
                     .as_ref()
                     .unwrap()
                     .phones["pn1"],
@@ -1845,11 +1822,29 @@ mod tests {
             // Model a writer that passed the outer fast-path check before the
             // warm-up completed, then acquired the provenance lock afterwards.
             cache.track_startup_write(|_| panic!("finished startup must reject late writers"));
-            assert!(cache.startup_writes.lock().unwrap().is_none());
+            assert!(
+                cache
+                    .mapping_aux
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .startup
+                    .is_none()
+            );
 
             let later = LidPnEntry::with_timestamp("lid2", "pn2", 20, LearningSource::Usync);
             cache.add(&later).await;
-            assert!(cache.startup_writes.lock().unwrap().is_none());
+            assert!(
+                cache
+                    .mapping_aux
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .startup
+                    .is_none()
+            );
         }
     }
 

@@ -1,0 +1,200 @@
+use super::*;
+
+#[tokio::test]
+async fn reverse_only_correction_retires_old_phone_without_claiming_the_new_phone() {
+    use crate::lid_pn_cache::LidPnEntry;
+
+    let cache = LidPnCache::new();
+    let lid = "111111111111111";
+    let owner = "111111111111112";
+    let old = "12025550111";
+    let new = "12025550112";
+    for (lid, phone, at) in [(lid, old, 1), (owner, new, 3), (lid, new, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    cache.evict_reverse_for_tests(lid).await;
+    let durable = LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: old.into(),
+        created_at: 1,
+        updated_at: 1,
+        learning_source: "usync".into(),
+    };
+    assert!(cache.phone_alias_retired(&durable).await.unwrap());
+    assert_eq!(
+        cache
+            .lid_for_contact_hash(wacore::crypto::contact_notification_hash(old))
+            .await
+            .as_deref(),
+        Some(lid)
+    );
+    assert!(matches!(
+        cache.picture_hash_match(wacore::crypto::contact_notification_hash(new)).await,
+        PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == owner
+    ));
+}
+
+#[tokio::test]
+async fn warm_up_preserves_device_hash_without_claiming_the_retired_picture_alias() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+    let cache = LidPnCache::new();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            "lid1",
+            "pn_new",
+            10,
+            LearningSource::Other,
+        ))
+        .await;
+    cache
+        .warm_up([LidPnEntry::with_timestamp(
+            "lid1",
+            "pn_old",
+            1,
+            LearningSource::Usync,
+        )])
+        .await;
+
+    let old_hash = wacore::crypto::contact_notification_hash("pn_old");
+    assert_eq!(
+        cache.get_phone_number("lid1").await.as_deref(),
+        Some("pn_new")
+    );
+    assert_eq!(
+        cache.lid_for_contact_hash(old_hash).await.as_deref(),
+        Some("lid1")
+    );
+    assert!(matches!(
+        cache.picture_hash_match(old_hash).await,
+        PictureHashMatch::Missing
+    ));
+}
+
+#[tokio::test]
+async fn phone_hash_keeps_an_offline_observation_until_the_alias_changes() {
+    use crate::cache_config::CacheEntryConfig;
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+    let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, 1), None);
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            1,
+            LearningSource::Other,
+        ))
+        .await;
+    let hash = wacore::crypto::contact_notification_hash(phone);
+    let PictureHashMatch::Candidate(hint) = cache.picture_hash_match(hash).await else {
+        panic!("the phone hash survives its sibling in the one-entry index");
+    };
+    cache.lid_to_entry.clear().await;
+    cache.pn_to_entry.clear().await;
+    assert!(cache.reciprocal_lid(phone).await.is_none());
+    assert!(
+        cache
+            .revalidate_picture_phone_hint(&hint, phone)
+            .await
+            .unwrap()
+    );
+    for at in 0..1025 {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                "unrelated-lid",
+                format!("unrelated-pn-{at}"),
+                at + 2,
+                LearningSource::Other,
+            ))
+            .await;
+    }
+    assert!(
+        cache
+            .revalidate_picture_phone_hint(&hint, phone)
+            .await
+            .unwrap()
+    );
+
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            "12025550112",
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    assert!(
+        !cache
+            .revalidate_picture_phone_hint(&hint, phone)
+            .await
+            .unwrap()
+    );
+    cache
+        .remember_contact_hash(
+            pack_contact_hash(hash),
+            &hint.lid,
+            Some((&Arc::from(phone), None)),
+        )
+        .await;
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Missing
+    ));
+}
+
+#[tokio::test]
+async fn picture_hash_tracks_aliases_and_recovers_after_retirement() {
+    let cache = LidPnCache::new();
+    let hash = [1, 2, 3];
+    let key = pack_contact_hash(hash);
+    let first: Arc<str> = "111111111111111".into();
+    let second: Arc<str> = "222222222222222".into();
+    let phone: Arc<str> = "12025550111".into();
+    cache.remember_contact_hash(key, &first, None).await;
+    cache
+        .remember_contact_hash(key, &first, Some((&phone, None)))
+        .await;
+    cache
+        .mark_picture_hash_checked(
+            hash,
+            &first,
+            cache.mutation_generation(),
+            cache.durable_mapping_generation(),
+        )
+        .await;
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Verified(_)
+    ));
+
+    cache
+        .remember_contact_hash(key, &second, Some((&phone, None)))
+        .await;
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Ambiguous
+    ));
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(second.as_ref())
+    );
+
+    let mut entry = cache.contact_hash_to_lid.get(&key).await.unwrap();
+    entry.remove_phone(&second, &phone);
+    cache.contact_hash_to_lid.insert(key, entry).await;
+    assert!(matches!(cache.picture_hash_match(hash).await,
+        PictureHashMatch::Candidate(binding) if binding.lid == first));
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(second.as_ref())
+    );
+}

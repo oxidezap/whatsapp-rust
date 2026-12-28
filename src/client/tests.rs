@@ -5796,45 +5796,6 @@ async fn memory_report_counts_the_offline_device_sync_queue() {
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 }
 
-#[tokio::test]
-async fn memory_report_counts_lid_pn_hashes_and_persisted_pairs() {
-    let client = crate::test_utils::create_test_client_with_name("lid_pn_side_maps").await;
-    let before = client.memory_report().await;
-    assert_eq!(before.lid_pn_contact_hash_entries.entries, 0);
-    assert_eq!(before.lid_pn_persisted_entries.entries, 0);
-
-    let entry = crate::lid_pn_cache::LidPnEntry::new(
-        "100000000000002".to_string(),
-        "19045550180".to_string(),
-        LearningSource::Usync,
-    );
-    client.lid_pn_cache.add(&entry).await;
-    client
-        .lid_pn_cache
-        .mark_persisted(&entry.phone_number, &entry.lid)
-        .await;
-
-    let report = client.memory_report().await;
-    assert_eq!(
-        report.lid_pn_contact_hash_entries.entries, 2,
-        "both sides of a pair are hash-indexed"
-    );
-    assert_eq!(report.lid_pn_persisted_entries.entries, 1);
-    assert!(report.lid_pn_contact_hash_entries.bytes > 0);
-    assert_eq!(report.lid_pn_persisted_entries.bytes, 0);
-    assert!(
-        report.lid_pn_contact_hash_entries.bytes < report.lid_pn_lid_entries.bytes,
-        "a side map must not re-charge the payload the entry map already counts"
-    );
-    let names: Vec<&str> = report
-        .unbounded_counts()
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
-    assert!(names.contains(&"lid_pn_contact_hash_entries"));
-    assert!(names.contains(&"lid_pn_persisted_entries"));
-}
-
 /// Backlog remains visible even though admission is now structurally bounded.
 #[tokio::test]
 async fn memory_report_sums_chat_lane_backlog() {

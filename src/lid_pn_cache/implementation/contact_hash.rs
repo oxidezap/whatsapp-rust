@@ -1,4 +1,6 @@
-use super::{CachedMapping, LearningSource, LidPnCache};
+use super::{
+    CachedMapping, LearningSource, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite,
+};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -225,12 +227,16 @@ impl PictureHashCandidate {
 }
 
 #[derive(Default)]
-pub(super) struct DurableMappingFence {
+pub(super) struct PictureMappingState {
     generation: AtomicU64,
     settled: event_listener::Event,
+    pub(super) witnesses: PhoneWitnesses,
 }
 
-pub(crate) struct DurableMappingWrite<'a>(&'a DurableMappingFence);
+pub(crate) struct DurableMappingWrite<'a>(
+    Arc<PictureMappingState>,
+    std::marker::PhantomData<&'a ()>,
+);
 
 impl Drop for DurableMappingWrite<'_> {
     fn drop(&mut self) {
@@ -243,17 +249,99 @@ impl CachedMapping {
     fn picture_correction_time(&self) -> Option<i64> {
         // A peer message or historical observation can seed an empty cache.
         // Only sources that can correct a current pair can displace storage.
-        matches!(
-            self.learning_source,
-            LearningSource::Usync
-                | LearningSource::RecipientLatestLid
-                | LearningSource::MigrationSyncLatest
-        )
+        (self.flags.load(Ordering::Acquire) & super::FLAG_LIVE_PHONE_OBSERVATION != 0
+            && matches!(
+                self.learning_source,
+                LearningSource::Usync
+                    | LearningSource::RecipientLatestLid
+                    | LearningSource::MigrationSyncLatest
+            ))
         .then_some(self.created_at)
     }
 }
 
 impl LidPnCache {
+    /// Add or update a mapping: LID direction always, PN direction only
+    /// for newer-or-equal `created_at` (WA Web behavior), under the guard.
+    #[cfg(any(test, feature = "bench-harness"))]
+    pub async fn add(&self, entry: &LidPnEntry) {
+        let guard = self.lock_mutation().await;
+        self.add_guarded(entry, &guard).await;
+    }
+
+    pub(crate) async fn add_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
+        self.add_guarded_impl(entry, guard, MappingWrite::Live)
+            .await;
+    }
+
+    pub(crate) async fn restore_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
+        self.add_guarded_impl(entry, guard, MappingWrite::Restore)
+            .await;
+    }
+
+    pub(super) fn take_startup_writes(&self) -> Option<super::StartupWrites> {
+        self.startup_and_generation.fetch_or(1, Ordering::AcqRel);
+        let mut slot = self
+            .mapping_aux
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let aux = slot.as_mut()?;
+        let startup = aux.startup.take();
+        if aux.picture.is_none() {
+            *slot = None;
+        }
+        startup.map(|writes| *writes)
+    }
+
+    pub(super) fn track_startup_write(&self, record: impl FnOnce(&mut super::StartupWrites)) {
+        let mut slot = self
+            .mapping_aux
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // A writer can reach the lock after warm-up released its provenance.
+        if !self.startup_finished() {
+            record(slot.get_or_insert_default().startup.get_or_insert_default());
+        }
+    }
+
+    pub(super) fn picture_state_if_initialized(&self) -> Option<Arc<PictureMappingState>> {
+        self.mapping_aux
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(|aux| aux.picture.clone())
+    }
+
+    fn picture_state(&self) -> Arc<PictureMappingState> {
+        Arc::clone(
+            self.mapping_aux
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert_default()
+                .picture
+                .get_or_insert_with(Arc::default),
+        )
+    }
+
+    pub(super) fn notify_mapping_visible(&self) {
+        if let Some(state) = self.picture_state_if_initialized() {
+            state.settled.notify(usize::MAX);
+        }
+    }
+
+    pub(crate) fn retained_phone_conflicts(&self, lid: &str, phone: &str) -> bool {
+        !self.has_custom_store()
+            && self
+                .picture_state_if_initialized()
+                .is_some_and(|state| state.witnesses.supersedes(lid, phone, i64::MIN))
+    }
+
+    pub(crate) async fn reciprocal_retained_mapping(&self, lid: &str) -> Option<super::LidPnEntry> {
+        let phone = self.picture_state_if_initialized()?.witnesses.phone(lid)?;
+        let forward = self.pn_to_entry.get(phone.as_ref()).await?;
+        (forward.lid.as_ref() == lid).then(|| forward.to_entry())
+    }
+
     pub(crate) async fn contact_mapping_conflicts(
         &self,
         lid: &str,
@@ -265,7 +353,8 @@ impl LidPnCache {
         )?;
         Ok(
             by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
-                || by_phone.is_some_and(|entry| entry.lid.as_ref() != lid),
+                || by_phone.is_some_and(|entry| entry.lid.as_ref() != lid)
+                || self.retained_phone_conflicts(lid, phone),
         )
     }
 
@@ -276,19 +365,24 @@ impl LidPnCache {
     ) -> CacheResult<PicturePhoneOwner> {
         let phone = durable.phone_number.as_str();
         let cached = self.pn_to_entry.get_checked(phone).await?;
-        let replacement = match cached.as_ref() {
-            Some(entry) => entry.picture_correction_time().map(|at| (&entry.lid, at)),
-            None if !self.has_custom_store() => hint.and_then(|hint| {
-                let witness = hint
-                    .phone
-                    .as_deref()
-                    .filter(|witness| witness.phone.as_ref() == phone)?;
-                self.contact_phone_witnesses
-                    .correction_time(witness)
-                    .map(|at| (&hint.lid, at))
-            }),
-            None => None,
-        };
+        let replacement = cached
+            .as_ref()
+            .and_then(|entry| entry.picture_correction_time().map(|at| (&entry.lid, at)))
+            .or_else(|| {
+                if self.has_custom_store() {
+                    return None;
+                }
+                hint.and_then(|hint| {
+                    let witness = hint
+                        .phone
+                        .as_deref()
+                        .filter(|witness| witness.phone.as_ref() == phone)?;
+                    self.picture_state_if_initialized()?
+                        .witnesses
+                        .correction_time(witness)
+                        .map(|at| (&hint.lid, at))
+                })
+            });
         let Some((replacement, correction_at)) = replacement
             .filter(|(lid, at)| lid.as_ref() != durable.lid.as_str() && *at >= durable.updated_at)
         else {
@@ -302,15 +396,19 @@ impl LidPnCache {
                 if self.has_custom_store() {
                     None
                 } else {
-                    self.contact_phone_witnesses.phone(replacement)
+                    self.picture_state_if_initialized()
+                        .and_then(|state| state.witnesses.phone(replacement))
                 }
             });
         Ok(match reverse_phone.as_deref() {
             Some(reverse_phone) if reverse_phone != phone => {
                 let corrected = reverse.as_ref().map_or_else(
                     || {
-                        self.contact_phone_witnesses
-                            .supersedes(replacement, phone, correction_at)
+                        self.picture_state_if_initialized().is_some_and(|state| {
+                            state
+                                .witnesses
+                                .supersedes(replacement, phone, correction_at)
+                        })
                     },
                     |entry| {
                         entry
@@ -350,11 +448,11 @@ impl LidPnCache {
             );
         }
         Ok(!self.has_custom_store()
-            && self.contact_phone_witnesses.supersedes(
-                &durable.lid,
-                &durable.phone_number,
-                durable.updated_at,
-            ))
+            && self.picture_state_if_initialized().is_some_and(|state| {
+                state
+                    .witnesses
+                    .supersedes(&durable.lid, &durable.phone_number, durable.updated_at)
+            }))
     }
 
     /// Keep a phone observation alive with its hash entry, independently of
@@ -385,26 +483,21 @@ impl LidPnCache {
         &'a self,
         guard: async_lock::MutexGuard<'a, ()>,
     ) -> super::LidPnMutationGuard<'a> {
-        super::LidPnMutationGuard::new(
-            guard,
-            &self.startup_and_generation,
-            &self.durable_mapping_fence.settled,
-        )
+        super::LidPnMutationGuard::new(guard, &self.startup_and_generation, self)
     }
 
     pub(crate) fn begin_durable_mapping_write<'a>(
         &'a self,
         _admission: &'a super::LidPnMutationGuard<'_>,
     ) -> DurableMappingWrite<'a> {
-        let fence = &self.durable_mapping_fence;
+        let fence = self.picture_state();
         fence.generation.fetch_add(1, Ordering::AcqRel);
-        DurableMappingWrite(fence)
+        DurableMappingWrite(fence, std::marker::PhantomData)
     }
 
     pub(crate) fn durable_mapping_generation(&self) -> u64 {
-        self.durable_mapping_fence
-            .generation
-            .load(Ordering::Acquire)
+        self.picture_state_if_initialized()
+            .map_or(0, |state| state.generation.load(Ordering::Acquire))
     }
 
     pub(crate) async fn await_picture_mapping_snapshot(&self) -> (u64, u64) {
@@ -416,7 +509,8 @@ impl LidPnCache {
             if (durable | resident) & 1 == 0 {
                 return (resident, durable);
             }
-            let listener = self.durable_mapping_fence.settled.listen();
+            let state = self.picture_state();
+            let listener = state.settled.listen();
             if self.durable_mapping_generation() == durable
                 && self.mutation_generation() == resident
             {
@@ -431,7 +525,11 @@ impl LidPnCache {
             .contact_hash_to_lid
             .memory_stats(|_, entry| entry.heap_bytes(include_identifiers))
             .await;
-        stats.bytes += self.contact_phone_witnesses.heap_bytes() as u64;
+        if let Some(state) = self.picture_state_if_initialized() {
+            stats.bytes += (size_of::<super::MappingAux>()
+                + size_of::<PictureMappingState>()
+                + state.witnesses.heap_bytes()) as u64;
+        }
         stats
     }
 
@@ -464,7 +562,8 @@ impl LidPnCache {
         let alias = match phone {
             Some((phone, correction_at)) => {
                 match self
-                    .contact_phone_witnesses
+                    .picture_state()
+                    .witnesses
                     .observe(lid, phone, correction_at)
                 {
                     Some(witness) => ContactAlias::Phone(witness),
@@ -489,7 +588,8 @@ impl LidPnCache {
         let key = mapping.lid_hash_key();
         let mut entry = self.contact_hash_entry(key).await;
         let witness = mapping.picture_correction_time().and_then(|at| {
-            self.contact_phone_witnesses
+            self.picture_state()
+                .witnesses
                 .observe(&mapping.lid, &mapping.phone_number, Some(at))
         });
         entry.add(ContactHashBinding {
@@ -521,8 +621,8 @@ impl LidPnCache {
 
     pub(super) async fn retire_contact_phone_hash(&self, lid: &str, current_phone: &str) {
         if let Some(previous) = self
-            .contact_phone_witnesses
-            .retire_different(lid, current_phone)
+            .picture_state_if_initialized()
+            .and_then(|state| state.witnesses.retire_different(lid, current_phone))
         {
             let key = contact_hash_key(&previous);
             if let Some(mut entry) = self.contact_hash_to_lid.get(&key).await {
@@ -577,205 +677,4 @@ impl LidPnCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn reverse_only_correction_retires_old_phone_without_claiming_the_new_phone() {
-        use crate::lid_pn_cache::LidPnEntry;
-
-        let cache = LidPnCache::new();
-        let lid = "111111111111111";
-        let owner = "111111111111112";
-        let old = "12025550111";
-        let new = "12025550112";
-        for (lid, phone, at) in [(lid, old, 1), (owner, new, 3), (lid, new, 2)] {
-            cache
-                .add(&LidPnEntry::with_timestamp(
-                    lid,
-                    phone,
-                    at,
-                    LearningSource::Usync,
-                ))
-                .await;
-        }
-        cache.evict_reverse_for_tests(lid).await;
-        let durable = LidPnMappingEntry {
-            lid: lid.into(),
-            phone_number: old.into(),
-            created_at: 1,
-            updated_at: 1,
-            learning_source: "usync".into(),
-        };
-        assert!(cache.phone_alias_retired(&durable).await.unwrap());
-        assert_eq!(
-            cache
-                .lid_for_contact_hash(wacore::crypto::contact_notification_hash(old))
-                .await
-                .as_deref(),
-            Some(lid)
-        );
-        assert!(matches!(
-            cache.picture_hash_match(wacore::crypto::contact_notification_hash(new)).await,
-            PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == owner
-        ));
-    }
-
-    #[tokio::test]
-    async fn warm_up_preserves_device_hash_without_claiming_the_retired_picture_alias() {
-        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
-
-        let cache = LidPnCache::new();
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                "lid1",
-                "pn_new",
-                10,
-                LearningSource::Other,
-            ))
-            .await;
-        cache
-            .warm_up([LidPnEntry::with_timestamp(
-                "lid1",
-                "pn_old",
-                1,
-                LearningSource::Usync,
-            )])
-            .await;
-
-        let old_hash = wacore::crypto::contact_notification_hash("pn_old");
-        assert_eq!(
-            cache.get_phone_number("lid1").await.as_deref(),
-            Some("pn_new")
-        );
-        assert_eq!(
-            cache.lid_for_contact_hash(old_hash).await.as_deref(),
-            Some("lid1")
-        );
-        assert!(matches!(
-            cache.picture_hash_match(old_hash).await,
-            PictureHashMatch::Missing
-        ));
-    }
-
-    #[tokio::test]
-    async fn phone_hash_keeps_an_offline_observation_until_the_alias_changes() {
-        use crate::cache_config::CacheEntryConfig;
-        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
-
-        let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, 1), None);
-        let lid = "111111111111111";
-        let phone = "12025550111";
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                lid,
-                phone,
-                1,
-                LearningSource::Other,
-            ))
-            .await;
-        let hash = wacore::crypto::contact_notification_hash(phone);
-        let PictureHashMatch::Candidate(hint) = cache.picture_hash_match(hash).await else {
-            panic!("the phone hash survives its sibling in the one-entry index");
-        };
-        cache.lid_to_entry.clear().await;
-        cache.pn_to_entry.clear().await;
-        assert!(cache.reciprocal_lid(phone).await.is_none());
-        assert!(
-            cache
-                .revalidate_picture_phone_hint(&hint, phone)
-                .await
-                .unwrap()
-        );
-        for at in 0..1025 {
-            cache
-                .add(&LidPnEntry::with_timestamp(
-                    "unrelated-lid",
-                    format!("unrelated-pn-{at}"),
-                    at + 2,
-                    LearningSource::Other,
-                ))
-                .await;
-        }
-        assert!(
-            cache
-                .revalidate_picture_phone_hint(&hint, phone)
-                .await
-                .unwrap()
-        );
-
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                lid,
-                "12025550112",
-                2,
-                LearningSource::Usync,
-            ))
-            .await;
-        assert!(
-            !cache
-                .revalidate_picture_phone_hint(&hint, phone)
-                .await
-                .unwrap()
-        );
-        cache
-            .remember_contact_hash(
-                pack_contact_hash(hash),
-                &hint.lid,
-                Some((&Arc::from(phone), None)),
-            )
-            .await;
-        assert!(matches!(
-            cache.picture_hash_match(hash).await,
-            PictureHashMatch::Missing
-        ));
-    }
-
-    #[tokio::test]
-    async fn picture_hash_tracks_aliases_and_recovers_after_retirement() {
-        let cache = LidPnCache::new();
-        let hash = [1, 2, 3];
-        let key = pack_contact_hash(hash);
-        let first: Arc<str> = "111111111111111".into();
-        let second: Arc<str> = "222222222222222".into();
-        let phone: Arc<str> = "12025550111".into();
-        cache.remember_contact_hash(key, &first, None).await;
-        cache
-            .remember_contact_hash(key, &first, Some((&phone, None)))
-            .await;
-        cache
-            .mark_picture_hash_checked(
-                hash,
-                &first,
-                cache.mutation_generation(),
-                cache.durable_mapping_generation(),
-            )
-            .await;
-        assert!(matches!(
-            cache.picture_hash_match(hash).await,
-            PictureHashMatch::Verified(_)
-        ));
-
-        cache
-            .remember_contact_hash(key, &second, Some((&phone, None)))
-            .await;
-        assert!(matches!(
-            cache.picture_hash_match(hash).await,
-            PictureHashMatch::Ambiguous
-        ));
-        assert_eq!(
-            cache.lid_for_contact_hash(hash).await.as_deref(),
-            Some(second.as_ref())
-        );
-
-        let mut entry = cache.contact_hash_to_lid.get(&key).await.unwrap();
-        entry.remove_phone(&second, &phone);
-        cache.contact_hash_to_lid.insert(key, entry).await;
-        assert!(matches!(cache.picture_hash_match(hash).await,
-            PictureHashMatch::Candidate(binding) if binding.lid == first));
-        assert_eq!(
-            cache.lid_for_contact_hash(hash).await.as_deref(),
-            Some(second.as_ref())
-        );
-    }
-}
+mod index_tests;
