@@ -312,6 +312,49 @@ pub async fn group_call_by_id(
     super::facade::call_group_by_id_direct(host, group_jid, audio, video).await
 }
 
+/// Start a lightweight, audio-only voice chat in `group_jid`.
+///
+/// When `targets` is `None`, computes `phashV1` over the group's members instead of listing their devices.
+/// When `targets` is `Some(list)`, sends a group-bound lightweight offer targeting those users.
+pub async fn voice_chat(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    targets: Option<&[Jid]>,
+    audio: DirectAudio,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_voice_chat_direct(host, group_jid, targets, audio).await
+}
+
+/// Query an ongoing group call / voice chat lobby (`<lobby query="1"/>`) without joining it.
+pub async fn query_lobby(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    call_creator: &Jid,
+) -> Result<Option<wacore::types::group_call::GroupCallUpdate>, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::send_lobby_request(host, call_id, call_creator, true).await
+}
+
+/// Join an ongoing voice chat directly via `<lobby/>` followed by active-group `<accept>`,
+/// without waiting for a manual ring/invite offer.
+pub async fn join_voice_chat(
+    host: Arc<dyn DirectCallHost>,
+    call_id: &str,
+    call_creator: &Jid,
+    group: Option<&Jid>,
+    audio: DirectAudio,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::join_voice_chat_direct(host, call_id, call_creator, group, audio).await
+}
+
 /// Start a direct PCM call using the host's existing connection and Signal sessions.
 pub async fn call_pcm(
     host: Arc<dyn DirectCallHost>,

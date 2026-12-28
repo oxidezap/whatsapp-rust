@@ -1928,7 +1928,7 @@ impl CallRegistry {
         &self,
         session: CallSession,
     ) -> Result<Option<u64>, GroupStateApply> {
-        self.insert_ringing_group_inner(session, false)
+        self.insert_ringing_group_inner(session, false, false)
             .map(|admitted| admitted.map(|admitted| admitted.generation))
     }
 
@@ -1940,7 +1940,7 @@ impl CallRegistry {
         &self,
         session: CallSession,
     ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
-        self.insert_ringing_group_inner(session, true)
+        self.insert_ringing_group_inner(session, true, false)
     }
 
     /// Mark one delivery of `generation` as replaying controls buffered ahead of it. Returns
@@ -2034,10 +2034,20 @@ impl CallRegistry {
         removed.is_some()
     }
 
+    /// Claim a lobby join only if no invitation or other call already owns the id.
+    /// Paired with `finish_ringing_group_offer` even when the join is cancelled.
+    pub fn admit_lobby_join(
+        &self,
+        session: CallSession,
+    ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
+        self.insert_ringing_group_inner(session, true, true)
+    }
+
     fn insert_ringing_group_inner(
         &self,
         mut session: CallSession,
         count_attempt: bool,
+        require_vacant: bool,
     ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
         let Some(initial_update) = session.group.as_ref() else {
             return Err(GroupStateApply::InvalidSnapshot);
@@ -2055,6 +2065,9 @@ impl CallRegistry {
         let generation = {
             let mut ringing = self.ringing_calls();
             let mut map = self.active_calls();
+            if require_vacant && (ringing.contains_key(&call_id) || map.contains_key(&call_id)) {
+                return Ok(None);
+            }
             if let Some(entry) = map.get(&call_id) {
                 if entry.session.phase() != CallPhase::Ringing {
                     return Ok(None);

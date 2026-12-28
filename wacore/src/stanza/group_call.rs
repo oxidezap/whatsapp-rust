@@ -47,6 +47,12 @@ pub enum GroupCallBuildError {
     InvalidAudioRate,
     #[error("group offer group_jid must use @g.us")]
     InvalidGroupJid,
+    #[error("lightweight voice chat calls are audio-only")]
+    LightweightVideoNotSupported,
+    #[error("lightweight voice chat requires a group_jid")]
+    LightweightRequiresGroup,
+    #[error("phash-based lightweight voice chat requires at least self participant")]
+    LightweightPhashNeedsSelf,
     #[error("group invite target is required")]
     MissingInviteTarget,
     #[error("group invite requires at least one target device")]
@@ -175,6 +181,36 @@ debug_as_display!(GroupCallParseError);
 // Group signaling is control-plane traffic. Marking its entry points cold keeps fat LTO from
 // expanding parser and builder error paths into the default call handler.
 
+/// Compute WhatsApp's `phashV1` (`"1:" + base64(sha1(sorted_user_lids)[..6])`) for voice chat
+/// group offers (`WAWebPhashUtils.phashV1`). Deduplicates and normalizes JIDs to bare user JIDs.
+pub fn compute_voice_chat_phash(member_lids: &[Jid]) -> String {
+    use base64::Engine as _;
+    use sha1::{Digest, Sha1};
+
+    let mut entries: Vec<String> = member_lids
+        .iter()
+        .map(|jid| jid.to_non_ad().to_string())
+        .collect();
+    entries.sort();
+    entries.dedup();
+    let mut hasher = Sha1::new();
+    for entry in &entries {
+        hasher.update(entry.as_bytes());
+    }
+    let digest = hasher.finalize();
+    format!(
+        "1:{}",
+        base64::engine::general_purpose::STANDARD.encode(&digest[..6])
+    )
+}
+
+/// Delivery mode for an audio-only group offer.
+pub enum VoiceChatOffer<'a> {
+    Targets,
+    Group(&'a str),
+    WaveAll(&'a str),
+}
+
 /// Initial ad-hoc or group-bound call offer.
 pub struct InitialGroupOfferParams<'a> {
     pub call_id: &'a str,
@@ -259,13 +295,46 @@ pub fn build_active_group_accept(
 pub fn build_initial_group_offer(
     params: &InitialGroupOfferParams<'_>,
 ) -> Result<Node, GroupCallBuildError> {
+    initial_offer(params, None)
+}
+
+pub fn build_voice_chat_offer(
+    params: &InitialGroupOfferParams<'_>,
+    mode: VoiceChatOffer<'_>,
+) -> Result<Node, GroupCallBuildError> {
+    initial_offer(params, Some(mode))
+}
+
+#[cold]
+fn initial_offer(
+    params: &InitialGroupOfferParams<'_>,
+    mode: Option<VoiceChatOffer<'_>>,
+) -> Result<Node, GroupCallBuildError> {
     validate_call_identity(params.call_id, params.id, params.call_creator)?;
-    let min_remote = group_call_min_remote_participants(params.group_jid.is_some());
-    if params.participants.len() < 1 + min_remote {
-        if params.group_jid.is_some() {
-            return Err(GroupCallBuildError::GroupOfferNeedsRemote);
+    let phash = match mode {
+        Some(VoiceChatOffer::Group(hash) | VoiceChatOffer::WaveAll(hash)) => Some(hash),
+        _ => None,
+    };
+    if mode.is_some() {
+        if params.video {
+            return Err(GroupCallBuildError::LightweightVideoNotSupported);
         }
-        return Err(GroupCallBuildError::OfferNeedsTwoRemotes);
+        if params.group_jid.is_none() {
+            return Err(GroupCallBuildError::LightweightRequiresGroup);
+        }
+    }
+    if phash.is_some() {
+        if params.participants.is_empty() {
+            return Err(GroupCallBuildError::LightweightPhashNeedsSelf);
+        }
+    } else {
+        let min_remote = group_call_min_remote_participants(params.group_jid.is_some());
+        if params.participants.len() < 1 + min_remote {
+            if params.group_jid.is_some() {
+                return Err(GroupCallBuildError::GroupOfferNeedsRemote);
+            }
+            return Err(GroupCallBuildError::OfferNeedsTwoRemotes);
+        }
     }
     if params.participants.len() > GROUP_CALL_MAX_PARTICIPANTS {
         return Err(GroupCallBuildError::TooManyParticipants {
@@ -285,7 +354,18 @@ pub fn build_initial_group_offer(
         children.push(video_offer_node(0));
     }
     children.push(NodeBuilder::new("net").attr("medium", "3").build());
-    children.push(NodeBuilder::new("group_info").children(users).build());
+    let mut group_info = NodeBuilder::new("group_info");
+    if let Some(phash) = phash {
+        group_info = group_info.attr("phash", phash);
+    }
+    children.push(group_info.children(users).build());
+    if matches!(mode, Some(VoiceChatOffer::WaveAll(_))) {
+        children.push(
+            NodeBuilder::new("silence")
+                .attr("reason", "vc_wave_all")
+                .build(),
+        );
+    }
 
     let mut action = call_action("offer", params.call_id, params.call_creator, children);
     if let Some(group_jid) = params.group_jid {
@@ -293,6 +373,9 @@ pub fn build_initial_group_offer(
             return Err(GroupCallBuildError::InvalidGroupJid);
         }
         action.attrs.insert("group-jid", group_jid);
+    }
+    if mode.is_some() {
+        action.attrs.insert("lightweight", "1");
     }
     Ok(call_wrap(
         &Jid::new(params.call_id, Server::Call),
@@ -306,6 +389,23 @@ pub fn build_initial_group_offer(
 pub fn build_group_invite_offer(
     params: &GroupInviteOfferParams<'_>,
 ) -> Result<Node, GroupCallBuildError> {
+    invite_offer(params, false)
+}
+
+pub fn build_voice_chat_wave(
+    params: &GroupInviteOfferParams<'_>,
+) -> Result<Node, GroupCallBuildError> {
+    invite_offer(params, true)
+}
+
+#[cold]
+fn invite_offer(
+    params: &GroupInviteOfferParams<'_>,
+    wave: bool,
+) -> Result<Node, GroupCallBuildError> {
+    if wave && params.video {
+        return Err(GroupCallBuildError::LightweightVideoNotSupported);
+    }
     validate_call_identity(params.call_id, params.id, params.call_creator)?;
     if params.to.user.is_empty() {
         return Err(GroupCallBuildError::MissingInviteTarget);
@@ -334,11 +434,18 @@ pub fn build_group_invite_offer(
             .children(build_group_users(params.participants, None, false)?)
             .build(),
     );
-    Ok(call_wrap(
-        params.to,
-        params.id,
-        call_action("offer", params.call_id, params.call_creator, children),
-    ))
+    if wave {
+        children.push(
+            NodeBuilder::new("silence")
+                .attr("reason", "vc_wave")
+                .build(),
+        );
+    }
+    let mut action = call_action("offer", params.call_id, params.call_creator, children);
+    if wave {
+        action.attrs.insert("lightweight", "1");
+    }
+    Ok(call_wrap(params.to, params.id, action))
 }
 
 #[cold]
@@ -441,6 +548,69 @@ pub fn parse_initial_group_call_ack(
     node: &NodeRef<'_>,
 ) -> Result<Option<GroupCallUpdate>, GroupCallParseError> {
     parse_group_snapshot(node, GroupSnapshotEnvelope::Ack)
+}
+
+/// Build `<call to="{callId}@call" id="{requestId}"><lobby call-id call-creator [query="1"]/></call>`.
+///
+/// With `query = false`, enters the lobby of an ongoing group call / voice chat; with `query = true`,
+/// queries the current participants without joining.
+#[cold]
+pub fn build_lobby(
+    call_id: &str,
+    creator: &Jid,
+    query: bool,
+    request_id: &str,
+) -> Result<Node, GroupCallBuildError> {
+    validate_call_identity(call_id, request_id, creator)?;
+    let mut lobby = NodeBuilder::new("lobby")
+        .attr("call-id", call_id)
+        .attr("call-creator", creator);
+    if query {
+        lobby = lobby.attr("query", "1");
+    }
+    Ok(call_wrap(
+        &Jid::new(call_id, Server::Call),
+        request_id,
+        lobby.build(),
+    ))
+}
+
+/// Only a reply for this lobby request can supply its roster.
+pub fn parse_lobby_ack(
+    node: &NodeRef<'_>,
+    request_id: &str,
+    call_id: &str,
+    creator: &Jid,
+) -> Result<Option<GroupCallUpdate>, GroupCallParseError> {
+    let mut attrs = node.attrs();
+    if attrs.optional_string("class").as_deref() != Some("call")
+        || attrs.optional_string("type").as_deref() != Some("lobby")
+        || attrs.optional_string("id").as_deref() != Some(request_id)
+        || node
+            .get_attr("from")
+            .is_some_and(|v| v.to_jid() != Some(Jid::new(call_id, Server::Call)))
+    {
+        return Err(GroupCallParseError::InvalidAckEnvelope {
+            expected: "lobby".into(),
+        });
+    }
+    let snapshot = parse_group_snapshot(node, GroupSnapshotEnvelope::Ack)?;
+    if let Some(update) = &snapshot {
+        if update.call_id != call_id {
+            return Err(GroupCallParseError::CallIdMismatch);
+        }
+        if update.call_creator != *creator {
+            return Err(GroupCallParseError::CreatorMismatch);
+        }
+        if update
+            .group_jid
+            .as_ref()
+            .is_some_and(|jid| jid.server != Server::Group || jid.user.is_empty())
+        {
+            return Err(GroupCallParseError::GroupJidMismatch);
+        }
+    }
+    Ok(snapshot)
 }
 
 #[derive(Clone, Copy)]
@@ -3096,6 +3266,99 @@ mod tests {
         assert_eq!(
             ack.attrs.get("recipient").and_then(|value| value.to_jid()),
             Some(recipient)
+        );
+    }
+    #[test]
+    fn lightweight_phash_offer_allows_self_only_and_rejects_video() {
+        let creator = jid("100001", 1);
+        let group = Jid::new("1234567890-1111111111", Server::Group);
+        let self_only = [participant("100001", 1, &CAPABILITY_OFFER)];
+        let lids: Vec<Jid> = (1..=50)
+            .map(|i| Jid::new(format!("{i}00000"), Server::Lid))
+            .collect();
+        let phash = compute_voice_chat_phash(&lids);
+        assert_eq!(phash, "1:V0c9Bf/r");
+        assert_eq!(
+            phash,
+            compute_voice_chat_phash(&lids.iter().rev().cloned().collect::<Vec<_>>()),
+            "phashV1 is order-independent"
+        );
+
+        let node = build_voice_chat_offer(
+            &InitialGroupOfferParams {
+                call_id: "CID",
+                id: "REQ-LW",
+                call_creator: &creator,
+                group_jid: Some(&group),
+                participants: &self_only,
+                audio_rate: 16_000,
+                video: false,
+            },
+            VoiceChatOffer::WaveAll(&phash),
+        )
+        .expect("lightweight phash offer for 50-member group");
+        let offer = action(&node);
+        assert_eq!(
+            offer
+                .attrs
+                .get("lightweight")
+                .map(|v| v.as_str())
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(child_tags(offer), ["audio", "net", "group_info", "silence"]);
+        let offer_ref = offer.as_node_ref();
+        assert_eq!(
+            offer_ref
+                .get_optional_child("group_info")
+                .and_then(|g| g.attrs().optional_string("phash"))
+                .as_deref(),
+            Some(phash.as_str())
+        );
+        assert_eq!(
+            offer_ref
+                .get_optional_child("silence")
+                .and_then(|s| s.attrs().optional_string("reason"))
+                .as_deref(),
+            Some("vc_wave_all")
+        );
+
+        // Video must be rejected on lightweight voice chats
+        let err = build_voice_chat_offer(
+            &InitialGroupOfferParams {
+                call_id: "CID",
+                id: "REQ-LW-VID",
+                call_creator: &creator,
+                group_jid: Some(&group),
+                participants: &self_only,
+                audio_rate: 16_000,
+                video: true,
+            },
+            VoiceChatOffer::Group(&phash),
+        )
+        .expect_err("lightweight voice chat is audio-only");
+        assert!(matches!(
+            err,
+            GroupCallBuildError::LightweightVideoNotSupported
+        ));
+    }
+
+    #[test]
+    fn lobby_query_and_join_are_distinct() {
+        let creator = jid("100001", 1);
+        let lobby = build_lobby("CID", &creator, false, "REQ-LOBBY").expect("lobby");
+        assert_eq!(action(&lobby).tag, "lobby");
+        assert!(action(&lobby).attrs.get("query").is_none());
+
+        let lobby_query = build_lobby("CID", &creator, true, "REQ-LOBBY-Q").expect("lobby query");
+        assert_eq!(action(&lobby_query).tag, "lobby");
+        assert_eq!(
+            action(&lobby_query)
+                .attrs
+                .get("query")
+                .map(|v| v.as_str())
+                .as_deref(),
+            Some("1")
         );
     }
 }

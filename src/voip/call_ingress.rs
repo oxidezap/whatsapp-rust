@@ -344,6 +344,20 @@ pub(crate) async fn ingest_stanza_observed(
         call.from.observe()
     );
     let is_offer = matches!(call.action, CallAction::Offer { .. });
+    // Bypass both stale missed-call accounting and the ringing registry. A wave may
+    // arrive on either side of a joinable invite with exactly the same call id.
+    if call.is_voice_chat_announcement() {
+        // WAWebHandleVoipCall routes offers through its receipt handler before
+        // deciding whether to ring. The receipt owns the acknowledgement.
+        out.ack = AckOwnership::Engine;
+        if let Err(error) = send_offer_receipt(&*host, &call).await {
+            warn!("call: failed to send voice chat receipt: {error}");
+        }
+        if !call.is_stale_offer() && live() {
+            out.call = Some(call);
+        }
+        return out;
+    }
     let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
     // An offer is stale when the server marked it `is_call_ended`, or once it waited 30 s or more
     // in the offline queue (`e`); the `offline` flag alone does not decide it, so a fresh replay
@@ -984,7 +998,7 @@ pub(crate) async fn ingest_stanza_observed(
 /// One delivery's claim on the ringing group generation it was admitted to (see
 /// [`wacore::voip_control::registry::CallRegistry::admit_ringing_group_offer`]). Dropping it, on any return or on cancellation,
 /// finishes the delivery, so an offer no delivery presented does not keep holding ringing capacity.
-struct GroupOfferAttempt {
+pub(super) struct GroupOfferAttempt {
     /// Weak: only a handback that returns a rekey needs it, to keep the expiry sweep running.
     host: std::sync::Weak<dyn DirectCallHost>,
     registry: Arc<wacore::voip_control::registry::CallRegistry>,
@@ -1003,7 +1017,11 @@ struct GroupOfferAttempt {
 }
 
 impl GroupOfferAttempt {
-    fn new(host: &Arc<dyn DirectCallHost>, call: &IncomingCall, generation: u64) -> Self {
+    pub(super) fn new(
+        host: &Arc<dyn DirectCallHost>,
+        call: &IncomingCall,
+        generation: u64,
+    ) -> Self {
         Self {
             host: Arc::downgrade(host),
             registry: host.call_registry(),

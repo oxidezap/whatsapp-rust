@@ -211,6 +211,16 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
+        .is_lightweight(
+            is_offer && child.attrs().optional_string("lightweight").as_deref() == Some("1"),
+        )
+        .maybe_silence_reason(if is_offer {
+            child
+                .get_optional_child("silence")
+                .and_then(|s| s.attrs().optional_string("reason").map(|s| s.into_owned()))
+        } else {
+            None
+        })
         .maybe_caller_username(caller_username)
         .maybe_video_orientation(video_orientation)
         .maybe_group(group);
