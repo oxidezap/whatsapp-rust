@@ -992,7 +992,13 @@ impl LidPnCache {
                     previous_pn.as_deref(),
                 )),
             };
-            if write_lid {
+            let lid_published = write_lid
+                && self
+                    .lid_to_entry
+                    .try_insert(shared.lid.clone(), Arc::clone(&shared))
+                    .await
+                    .is_ok();
+            if lid_published {
                 self.retire_contact_phone_hash(&shared.lid, &shared.phone_number)
                     .await;
                 if track_startup {
@@ -1002,17 +1008,20 @@ impl LidPnCache {
                             .insert(Arc::clone(&shared.lid), Arc::clone(&shared));
                     });
                 }
-                self.lid_to_entry
-                    .insert(shared.lid.clone(), Arc::clone(&shared))
-                    .await;
                 if mapping_changed || !self.is_unbounded_local() {
                     self.publish_contact_hash(&shared, true, picture_alias)
                         .await;
                 }
             }
-            if should_update_pn {
+            if should_update_pn
+                && self
+                    .pn_to_entry
+                    .try_insert(shared.phone_number.clone(), Arc::clone(&shared))
+                    .await
+                    .is_ok()
+            {
                 if mapping_changed || !self.is_unbounded_local() {
-                    self.publish_contact_hash(&shared, false, picture_alias)
+                    self.publish_contact_hash(&shared, false, picture_alias && lid_published)
                         .await;
                 }
                 if track_startup {
@@ -1022,9 +1031,6 @@ impl LidPnCache {
                             .insert(Arc::clone(&shared.phone_number), Arc::clone(&shared));
                     });
                 }
-                self.pn_to_entry
-                    .insert(shared.phone_number.clone(), shared)
-                    .await;
             }
         }
 
@@ -1622,7 +1628,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct SharedCacheStore {
         entries: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
-        fail_namespace: std::sync::Mutex<Option<&'static str>>,
+        pub(super) fail_namespace: std::sync::Mutex<Option<&'static str>>,
     }
 
     #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]

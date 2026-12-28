@@ -1,6 +1,47 @@
 use super::*;
 
 #[tokio::test]
+async fn a_failed_custom_reverse_write_does_not_retire_the_persisted_phone() {
+    use super::super::{NS_LID, tests::SharedCacheStore};
+    use crate::cache_config::CacheConfig;
+
+    let lid = "111111111111111";
+    let old = "12025550111";
+    let new = "12025550112";
+    let store = Arc::new(SharedCacheStore::default());
+    let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store.clone()));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            old,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    *store.fail_namespace.lock().unwrap() = Some(NS_LID);
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            new,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    let durable = LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: old.into(),
+        created_at: 1,
+        updated_at: 1,
+        learning_source: "usync".into(),
+    };
+    assert!(!cache.phone_alias_retired(&durable).await.unwrap());
+    assert!(
+        matches!(cache.picture_hash_match(wacore::crypto::contact_notification_hash(old)).await,
+        PictureHashMatch::Candidate(candidate) if candidate.lid.as_ref() == lid)
+    );
+}
+
+#[tokio::test]
 async fn a_serialized_reverse_row_can_confirm_a_live_phone_correction() {
     use super::super::tests::SharedCacheStore;
     use crate::cache_config::CacheConfig;
