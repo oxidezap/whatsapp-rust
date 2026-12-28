@@ -336,7 +336,7 @@ impl LidPnCache {
                 .is_some_and(|state| state.witnesses.supersedes(lid, phone, i64::MIN))
     }
 
-    pub(crate) async fn reciprocal_retained_mapping(&self, lid: &str) -> Option<super::LidPnEntry> {
+    pub(crate) async fn reciprocal_retained_mapping(&self, lid: &str) -> Option<LidPnEntry> {
         let phone = self.picture_state_if_initialized()?.witnesses.phone(lid)?;
         let forward = self.pn_to_entry.get(phone.as_ref()).await?;
         (forward.lid.as_ref() == lid).then(|| forward.to_entry())
@@ -482,13 +482,13 @@ impl LidPnCache {
     pub(super) fn mutation_guard<'a>(
         &'a self,
         guard: async_lock::MutexGuard<'a, ()>,
-    ) -> super::LidPnMutationGuard<'a> {
-        super::LidPnMutationGuard::new(guard, &self.startup_and_generation, self)
+    ) -> LidPnMutationGuard<'a> {
+        LidPnMutationGuard::new(guard, &self.startup_and_generation, self)
     }
 
     pub(crate) fn begin_durable_mapping_write<'a>(
         &'a self,
-        _admission: &'a super::LidPnMutationGuard<'_>,
+        _admission: &'a LidPnMutationGuard<'_>,
     ) -> DurableMappingWrite<'a> {
         let fence = self.picture_state();
         fence.generation.fetch_add(1, Ordering::AcqRel);
