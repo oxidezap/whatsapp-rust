@@ -3462,7 +3462,10 @@ impl Client {
                     return Ok(());
                 }
                 if lookup.repair_missing_sender_key(is_history_bundle) {
-                    self.mark_requester_for_fresh_skdm(&info, &jid, None).await;
+                    let roster = self.groups().retry_roster(&info.chat).await;
+                    let roster = roster.as_ref().map(|snapshot| snapshot.info.as_ref());
+                    self.mark_requester_for_fresh_skdm(&info, &jid, roster)
+                        .await;
                 }
             }
             log::debug!(
@@ -4273,11 +4276,13 @@ impl Client {
             self.mark_forget_sender_key_scoped(
                 &chat.to_string(),
                 &sender_key::targets(
+                    self,
                     &chat,
                     &wire_requester,
                     &encryption_jid,
                     group_info.as_deref(),
-                ),
+                )
+                .await,
                 history.then_some(retry_generation),
             )
             .await?;
@@ -4826,7 +4831,7 @@ impl Client {
         match self
             .mark_forget_sender_key(
                 &group_jid,
-                &sender_key::targets(&info.chat, &info.requester, resolved_jid, roster),
+                &sender_key::targets(self, &info.chat, &info.requester, resolved_jid, roster).await,
             )
             .await
         {
@@ -12510,7 +12515,7 @@ pub(crate) mod tests {
 
     /// L1 recent-message cache enabled, matching the shape the retry path is
     /// tuned for (the default is DB-only).
-    async fn retry_repair_client(name: &str) -> Arc<Client> {
+    pub(super) async fn retry_repair_client(name: &str) -> Arc<Client> {
         let mut config = crate::cache_config::CacheConfig::default();
         config.recent_messages.capacity = 1_000;
         crate::test_utils::create_test_client_with_config(name, Arc::new(MockHttpClient), config)

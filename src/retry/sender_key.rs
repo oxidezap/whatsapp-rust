@@ -5,7 +5,8 @@ use wacore::types::message::AddressingMode;
 
 // Signal repair always cools its resolved device. A phone-addressed group
 // can also have an outstanding mark under the original wire address.
-pub(super) fn targets(
+pub(super) async fn targets(
+    client: &Client,
     chat: &Jid,
     wire: &Jid,
     resolved: &Jid,
@@ -18,10 +19,18 @@ pub(super) fn targets(
     {
         if wire.server.is_pn_family() {
             devices.push(wire.clone());
-        } else if let Some(phone) =
-            roster.and_then(|info| info.phone_jid_for_lid_user(&resolved.user))
-        {
-            devices.push(phone.with_device_hosting(resolved.device, resolved.is_hosted()));
+        } else {
+            // The roster can predate a number change or carry no pair at all.
+            // An extra cold mark costs one redistribution; a missed one leaves
+            // the member without the key.
+            let current = client.known_history_recipient_alias(resolved).await;
+            let listed = roster.and_then(|info| info.phone_jid_for_lid_user(&resolved.user));
+            for phone in listed.into_iter().chain(current.as_ref()) {
+                let phone = phone.with_device_hosting(resolved.device, resolved.is_hosted());
+                if !devices.contains(&phone) {
+                    devices.push(phone);
+                }
+            }
         }
     }
     devices

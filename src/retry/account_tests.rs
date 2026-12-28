@@ -206,3 +206,90 @@ fn group_retry_policy_requires_exact_listed_device_and_current_participant() {
         true,
     ));
 }
+
+#[tokio::test]
+async fn cache_missed_group_retry_cools_only_the_rows_the_group_sends_to() {
+    use wacore::types::message::AddressingMode;
+    let phone = Jid::pn("15550002222");
+    let lid = Jid::lid("100000000000222");
+    let same_digits = Jid::lid(phone.user.as_str());
+    for (id, mode, lid, requester, phone_stays_warm) in [
+        ("MISSPNGROUP", AddressingMode::Pn, &lid, &lid, false),
+        (
+            "MISSSAMEDIGITS",
+            AddressingMode::Pn,
+            &same_digits,
+            &same_digits,
+            false,
+        ),
+        ("MISSLIDGROUP", AddressingMode::Lid, &lid, &phone, true),
+    ] {
+        let client = tests::retry_repair_client("retry_cache_miss_roster").await;
+        let group = Jid::group("120363021033254961");
+        client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &phone.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![requester.clone()],
+                    mode,
+                )),
+            )
+            .await;
+        let rows = [phone.to_string(), lid.to_string()];
+        client
+            .persistence_manager
+            .set_sender_key_status(
+                &group.to_string(),
+                &rows.each_ref().map(|row| (row.as_str(), true)),
+            )
+            .await
+            .unwrap();
+
+        // The message was never stored, so the receipt takes the miss path.
+        tests::drive_group_retry(&client, &group, &requester.to_string(), id, false).await;
+
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(&group.to_string())
+            .await
+            .unwrap();
+        let map = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        assert_eq!(map.key_status(lid), Some(false), "{id}");
+        assert_eq!(map.key_status(&phone), Some(phone_stays_warm), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn retry_targets_include_the_current_phone_when_the_roster_is_stale() {
+    let client = crate::test_utils::create_test_client().await;
+    let group = Jid::group("120363021033254962");
+    let lid = Jid::lid_device("100000000000333", 3);
+    let old = Jid::pn("15550003333");
+    let current = Jid::pn_device("15550004444", 3);
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &current.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let mut roster = wacore::client::context::GroupRoutingInfo::new(
+        Vec::new(),
+        wacore::types::message::AddressingMode::Pn,
+    );
+    roster.set_lid_to_pn_map([(lid.user.clone(), old.clone())].into_iter().collect());
+
+    let targets = sender_key::targets(&client, &group, &lid, &lid, Some(&roster)).await;
+
+    assert_eq!(targets.as_slice(), [lid, old.with_device(3), current]);
+}
