@@ -715,6 +715,38 @@ impl LidPnCache {
             })
     }
 
+    pub(crate) async fn picture_lid_hash_match(
+        &self,
+        hash: [u8; 3],
+        rejected_phones: &[String],
+    ) -> Option<Arc<str>> {
+        let ContactHashEntry::Picture(details) = self
+            .contact_hash_to_lid
+            .get(&pack_contact_hash(hash))
+            .await?
+        else {
+            return None;
+        };
+        let mut eligible = details
+            .first
+            .iter()
+            .chain(details.others.iter().flat_map(|bindings| bindings.iter()))
+            .filter(|binding| {
+                binding.phone_witness().is_none_or(|witness| {
+                    witness.is_current()
+                        && !rejected_phones
+                            .iter()
+                            .any(|phone| phone.as_str() == witness.phone.as_ref())
+                })
+            });
+        let first = eligible
+            .clone()
+            .find(|binding| binding.phone_witness().is_none())?;
+        eligible
+            .all(|binding| binding.lid == first.lid)
+            .then(|| Arc::clone(&first.lid))
+    }
+
     pub(crate) async fn mark_picture_hash_checked(
         &self,
         hash: [u8; 3],

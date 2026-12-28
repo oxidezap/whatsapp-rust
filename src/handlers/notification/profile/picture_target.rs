@@ -127,12 +127,18 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             } else {
                 !ambiguous
             };
+        let direct_lid = if let Ok(DurableHashMatch::RejectedPhones(phones)) = &result {
+            cache.picture_lid_hash_match(hash, phones).await
+        } else {
+            None
+        };
         if cache.mutation_generation() == generation
             && cache.durable_mapping_generation() == durable_generation
         {
             let target = match result? {
                 DurableHashMatch::Unsettled => continue,
-                DurableHashMatch::Ambiguous | DurableHashMatch::RejectedPhone => None,
+                DurableHashMatch::Ambiguous => None,
+                DurableHashMatch::RejectedPhones(_) => direct_lid.map(|lid| Jid::lid(lid.as_ref())),
                 DurableHashMatch::Missing => {
                     candidate.map(|binding| Jid::lid(binding.lid.as_ref()))
                 }
@@ -162,7 +168,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
 
 enum DurableHashMatch {
     Missing,
-    RejectedPhone,
+    RejectedPhones(Vec<String>),
     Unique { lid: String, phone: Option<String> },
     Ambiguous,
     Unsettled,
@@ -218,7 +224,7 @@ async fn read_durable_picture_target(
         (Some(lid), DurableHashMatch::Unique { lid: phone_lid, .. }) if lid != phone_lid => {
             Ok(DurableHashMatch::Ambiguous)
         }
-        (Some(lid), DurableHashMatch::Missing | DurableHashMatch::RejectedPhone) => {
+        (Some(lid), DurableHashMatch::Missing | DurableHashMatch::RejectedPhones(_)) => {
             Ok(DurableHashMatch::Unique { lid, phone: None })
         }
         (_, result) => Ok(result),
@@ -232,7 +238,7 @@ async fn read_durable_phone_candidates(
     phones.sort_unstable();
     phones.dedup();
     let mut selected = DurableHashMatch::Missing;
-    let mut rejected = false;
+    let mut rejected = Vec::new();
     for phone in phones {
         // A retired alias left on disk must not turn an otherwise unique
         // live alias into a collision.
@@ -251,7 +257,7 @@ async fn read_durable_phone_candidates(
                 {
                     // A surviving reverse alias can answer routing lookups but
                     // cannot identify a picture's subject without confirmation.
-                    rejected = true;
+                    rejected.push(phone);
                     continue;
                 }
                 row.lid
@@ -266,8 +272,8 @@ async fn read_durable_phone_candidates(
             phone: Some(phone),
         };
     }
-    if rejected && matches!(selected, DurableHashMatch::Missing) {
-        return Ok(DurableHashMatch::RejectedPhone);
+    if !rejected.is_empty() && matches!(selected, DurableHashMatch::Missing) {
+        return Ok(DurableHashMatch::RejectedPhones(rejected));
     }
     Ok(selected)
 }
@@ -322,7 +328,7 @@ mod tests {
             read_durable_picture_target(&client, contact_notification_hash(phone))
                 .await
                 .unwrap(),
-            DurableHashMatch::RejectedPhone
+            DurableHashMatch::RejectedPhones(_)
         ));
         assert!(
             matches!(read_durable_picture_target(&client, contact_notification_hash(alias)).await.unwrap(), DurableHashMatch::Unique { lid, phone: None } if lid == alias)

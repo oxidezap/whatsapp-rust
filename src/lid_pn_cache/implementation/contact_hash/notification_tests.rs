@@ -223,6 +223,48 @@ async fn a_stale_phone_binding_does_not_veto_a_durable_lid_with_the_same_hash() 
 }
 
 #[tokio::test]
+async fn a_cached_lid_binding_survives_a_rejected_phone_alias_at_the_same_hash() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let phone: Arc<str> = "12025550111".into();
+    let cached_lid: Arc<str> = "111111111111111".into();
+    let alias: Arc<str> = "111111111111112".into();
+    let hash = contact_notification_hash(&phone);
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: alias.to_string(),
+            phone_number: phone.to_string(),
+            created_at: -1,
+            updated_at: -1,
+            learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+        })
+        .await
+        .unwrap();
+    client
+        .lid_pn_cache
+        .remember_contact_hash(pack_contact_hash(hash), &cached_lid, None)
+        .await;
+    assert!(dispatch_picture(&client, hash, "PIC-DIRECT-LID").await);
+    client
+        .lid_pn_cache
+        .remember_contact_hash(pack_contact_hash(hash), &alias, Some((&phone, None)))
+        .await;
+    assert!(matches!(
+        client.lid_pn_cache.picture_hash_match(hash).await,
+        PictureHashMatch::Ambiguous
+    ));
+    assert!(dispatch_picture(&client, hash, "PIC-DIRECT-WITH-PHONE-ALIAS").await);
+    assert_eq!(
+        picture_targets(&events),
+        [Jid::lid(cached_lid.as_ref()), Jid::lid(cached_lid.as_ref())]
+    );
+}
+
+#[tokio::test]
 async fn a_cold_picture_lookup_does_not_evict_an_unrelated_device_hash() {
     use crate::cache_config::{CacheConfig, CacheEntryConfig};
     use crate::test_utils::create_iq_test_client_with_runtime_and_config;

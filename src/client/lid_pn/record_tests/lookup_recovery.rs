@@ -385,7 +385,7 @@ async fn device_recovery_retries_when_another_mapping_changes_during_the_read() 
 }
 
 #[tokio::test]
-async fn a_recovery_finishing_after_the_offline_drain_schedules_online() {
+async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() {
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let (entered, observed) = async_channel::bounded(1);
     let (release, gate) = async_channel::bounded(1);
@@ -410,7 +410,6 @@ async fn a_recovery_finishing_after_the_offline_drain_schedules_online() {
         })
         .await
         .unwrap();
-    let before = socket.sent_count();
     client
         .offline_sync_metrics
         .active
@@ -430,15 +429,15 @@ async fn a_recovery_finishing_after_the_offline_drain_schedules_online() {
         .active
         .store(false, Ordering::Release);
     client.flush_pending_device_sync().await;
+    socket.fail_next_sends(1);
     release.send(()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while socket.sent_count() == before {
+        while socket.failed_sends() == 0 || client.pending_device_sync.queued_binding().is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
     .unwrap();
-    assert!(client.pending_device_sync.queued_binding().is_none());
     client.notify_connection_shutdown();
 }
 
