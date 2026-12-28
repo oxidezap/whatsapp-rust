@@ -5,7 +5,6 @@ use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::store::cache::CacheResult;
-use wacore::store::error::{Result as StoreResult, StoreError};
 use wacore::store::traits::LidPnMappingEntry;
 mod device_recovery;
 #[cfg(test)]
@@ -447,31 +446,6 @@ impl LidPnCache {
                 || self.retained_phone_conflicts(lid, phone)
                 || self.retained_phone_owner_conflicts(lid, phone),
         )
-    }
-
-    pub(crate) async fn phone_alias_retired(
-        &self,
-        durable: &LidPnMappingEntry,
-    ) -> StoreResult<bool> {
-        if let Some(reverse) = self
-            .lid_to_entry
-            .get_checked(durable.lid.as_str())
-            .await
-            .map_err(|_| StoreError::Io(std::io::Error::other("contact alias cache read failed")))?
-        {
-            return Ok(
-                reverse.phone_number.as_ref() != durable.phone_number.as_str()
-                    && self
-                        .cached_correction_time(&reverse)
-                        .is_some_and(|at| at >= durable.updated_at),
-            );
-        }
-        Ok(!self.has_custom_store()
-            && self.picture_state_if_initialized().is_some_and(|state| {
-                state
-                    .witnesses
-                    .supersedes(&durable.lid, &durable.phone_number, durable.updated_at)
-            }))
     }
 
     /// Keep a phone observation alive with its hash entry, independently of

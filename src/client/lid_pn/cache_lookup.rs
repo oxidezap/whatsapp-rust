@@ -264,6 +264,11 @@ impl Client {
         mut row: LidPnMappingEntry,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
+        match self.lid_pn_cache.phone_alias_retired(&row).await {
+            Ok(true) => return RecordOutcome::Skipped,
+            Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+            Ok(false) => {}
+        }
         let (entry, work) = if let Some(live) = self
             .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
             .await

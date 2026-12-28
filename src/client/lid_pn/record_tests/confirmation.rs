@@ -1,6 +1,56 @@
 use super::*;
 
 #[tokio::test]
+async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let old_phone = "12025550111";
+    let new_phone = "12025550112";
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: old_phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::PeerLidMessage.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    for (phone, at) in [(old_phone, 2), (new_phone, 3)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    cache.evict_reverse_for_tests(lid).await;
+    assert!(cache.get_entry_by_phone(old_phone).await.is_some());
+    assert!(cache.confirmed_phone_entry(lid, old_phone).await.is_none());
+    assert!(cache.confirmed_phone_entry(lid, new_phone).await.is_some());
+
+    let guard = cache.lock_mutation().await;
+    assert!(matches!(
+        client
+            .record_lid_pn_in_memory_guarded(
+                lid,
+                old_phone,
+                LearningSource::Usync,
+                LearnKind::ResumeCurrent,
+                &guard,
+            )
+            .await,
+        RecordOutcome::Skipped
+    ));
+    assert!(cache.get_phone_number(lid).await.is_none());
+}
+
+#[tokio::test]
 async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
