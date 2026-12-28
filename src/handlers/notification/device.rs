@@ -636,7 +636,7 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
         );
         return;
     };
-    let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(hash).await else {
+    let Some(lid) = client.resolve_device_contact_hash(hash).await else {
         debug!(
             "Device update for an unknown contact hash {:?}",
             wire_hash.map(ObservedId::new)

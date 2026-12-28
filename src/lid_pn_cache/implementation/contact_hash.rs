@@ -73,6 +73,7 @@ impl ContactHashBinding {
 pub(super) enum ContactHashEntry {
     Device(DeviceRoute),
     Picture(Arc<ContactHashDetails>),
+    UnresolvedPhone(Arc<str>),
 }
 
 #[derive(Clone)]
@@ -118,6 +119,7 @@ impl ContactHashEntry {
                 ..Default::default()
             },
             Self::Picture(details) => Arc::unwrap_or_clone(details),
+            Self::UnresolvedPhone(_) => ContactHashDetails::default(),
         }
     }
 
@@ -125,6 +127,7 @@ impl ContactHashEntry {
         match self {
             Self::Device(route) => Some(route),
             Self::Picture(details) => details.device.as_ref(),
+            Self::UnresolvedPhone(_) => None,
         }
     }
 }
@@ -547,6 +550,13 @@ impl LidPnCache {
                 ContactHashEntry::Device(route) if include_identifiers => route.heap_bytes(),
                 ContactHashEntry::Device(_) => 0,
                 ContactHashEntry::Picture(details) => details.heap_bytes(include_identifiers),
+                ContactHashEntry::UnresolvedPhone(phone) => {
+                    if include_identifiers {
+                        phone.len()
+                    } else {
+                        0
+                    }
+                }
             })
             .await;
         if let Some(state) = self.picture_state_if_initialized() {
@@ -682,12 +692,38 @@ impl LidPnCache {
             .and_then(|entry| entry.device().map(|route| Arc::clone(route.lid())))
     }
 
+    pub(crate) async fn remember_unresolved_phone(
+        &self,
+        phone: Arc<str>,
+        _guard: &LidPnMutationGuard<'_>,
+    ) {
+        let key = contact_hash_key(&phone);
+        if self.contact_hash_to_lid.get(&key).await.is_none() {
+            self.contact_hash_to_lid
+                .insert(key, ContactHashEntry::UnresolvedPhone(phone))
+                .await;
+        }
+    }
+
+    pub(crate) async fn unresolved_phone_for_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
+        match self
+            .contact_hash_to_lid
+            .get(&pack_contact_hash(hash))
+            .await?
+        {
+            ContactHashEntry::UnresolvedPhone(phone) => Some(phone),
+            ContactHashEntry::Device(_) | ContactHashEntry::Picture(_) => None,
+        }
+    }
+
     pub(crate) async fn picture_hash_match(&self, hash: [u8; 3]) -> PictureHashMatch {
         self.contact_hash_to_lid
             .get(&pack_contact_hash(hash))
             .await
             .map_or(PictureHashMatch::Missing, |entry| match entry {
-                ContactHashEntry::Device(_) => PictureHashMatch::Missing,
+                ContactHashEntry::Device(_) | ContactHashEntry::UnresolvedPhone(_) => {
+                    PictureHashMatch::Missing
+                }
                 ContactHashEntry::Picture(details) => details.picture_match(|| {
                     (
                         self.mutation_generation(),

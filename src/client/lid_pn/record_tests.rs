@@ -1,3 +1,5 @@
+mod lookup_recovery;
+
 use super::*;
 use crate::test_utils::{create_test_client_with_backend, wait_for_lid_pn_startup};
 use wacore::store::InMemoryBackend;

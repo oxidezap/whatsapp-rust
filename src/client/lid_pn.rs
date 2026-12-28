@@ -219,6 +219,12 @@ enum LearnKind {
     AdoptDurable,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordReadFailure {
+    AbortBatch,
+    SkipPair,
+}
+
 impl MappingLearningMode {
     fn fast(cardinality: MappingCardinality) -> Self {
         Self {
@@ -620,7 +626,13 @@ impl Client {
         let publication =
             (!is_offline).then(|| self.lid_pn_cache.begin_durable_mapping_write(guard));
         let outcome = self
-            .record_lid_pn_batch_in_memory_guarded(mappings, source, LearnKind::Fresh, guard)
+            .record_lid_pn_batch_in_memory_guarded(
+                mappings,
+                source,
+                LearnKind::Fresh,
+                RecordReadFailure::AbortBatch,
+                guard,
+            )
             .await?;
         let BatchRecordOutcome {
             entries,
@@ -728,12 +740,18 @@ impl Client {
         source: LearningSource,
     ) -> BatchRecordOutcome {
         let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_batch_in_memory_guarded(mappings, source, LearnKind::Fresh, &guard)
-            .await
-            .unwrap_or_else(|error| {
-                log::warn!("Could not record offline LID-PN mappings: {error}");
-                BatchRecordOutcome::default()
-            })
+        self.record_lid_pn_batch_in_memory_guarded(
+            mappings,
+            source,
+            LearnKind::Fresh,
+            RecordReadFailure::SkipPair,
+            &guard,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("Could not record offline LID-PN mappings: {error}");
+            BatchRecordOutcome::default()
+        })
     }
 
     /// Clear migration-pending marks for flagged entries whose
@@ -748,48 +766,6 @@ impl Client {
                     .await;
             }
         }
-    }
-
-    async fn record_lid_pn_batch_in_memory_guarded(
-        &self,
-        mappings: Vec<(String, String)>,
-        source: LearningSource,
-        kind: LearnKind,
-        guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
-    ) -> Result<BatchRecordOutcome, MappingLearningError> {
-        let cap = mappings.len();
-        let mut deduped = std::collections::HashMap::with_capacity(cap);
-        for (position, (lid, phone_number)) in mappings.into_iter().enumerate() {
-            deduped.insert(phone_number, (position, lid));
-        }
-        // Retain the existing last-LID-per-phone policy, but apply retained
-        // observations in their input order. Other must never choose a LID's
-        // first PN through randomized HashMap iteration.
-        let mut deduped: Vec<_> = deduped.into_iter().collect();
-        deduped.sort_unstable_by_key(|(_, (position, _))| *position);
-
-        let mut entries: Vec<LidPnEntry> = Vec::with_capacity(deduped.len());
-        let mut migration_work: Vec<MigrationWork> = Vec::with_capacity(deduped.len());
-        let mut usync_phones: Vec<String> = Vec::new();
-        for (phone_number, (_, lid)) in deduped {
-            match self
-                .record_lid_pn_in_memory_guarded(&lid, &phone_number, source, kind, guard)
-                .await
-            {
-                RecordOutcome::Failed(error) => return Err(error),
-                RecordOutcome::Skipped => {}
-                RecordOutcome::Written { entry, work } => {
-                    entries.push(entry);
-                    migration_work.push(work);
-                }
-                RecordOutcome::NeedsUsync => usync_phones.push(phone_number),
-            }
-        }
-        Ok(BatchRecordOutcome {
-            entries,
-            migration_work,
-            usync_phones,
-        })
     }
 
     /// Record one pair in the in-memory cache under [`lid_pn_write_policy`].
@@ -868,16 +844,13 @@ impl Client {
             && reverse_pn.as_deref() == Some(phone_number)
             && !retained_conflict;
         if same_pair_forward_evicted && !fresh_authority {
-            match self.check_replayed_phone_owner(lid, phone_number).await {
-                Ok(false) => {
-                    return if lid_pn_write_policy(source, false, false).1 {
-                        RecordOutcome::NeedsUsync
-                    } else {
-                        RecordOutcome::Skipped
-                    };
-                }
+            match self
+                .record_evicted_forward_retry(lid, phone_number, source, guard)
+                .await
+            {
+                Ok(Some(outcome)) => return outcome,
                 Err(error) => return RecordOutcome::Failed(error),
-                Ok(true) => {}
+                Ok(None) => {}
             }
         }
         if exact || same_pair_forward_evicted {
@@ -1323,12 +1296,23 @@ impl Client {
             }
         }
         let publication = self.lid_pn_cache.begin_durable_mapping_write(&guard);
+        let read_failure = if recorded.is_some() {
+            RecordReadFailure::SkipPair
+        } else {
+            RecordReadFailure::AbortBatch
+        };
         let BatchRecordOutcome {
             entries,
             migration_work,
             usync_phones,
         } = self
-            .record_lid_pn_batch_in_memory_guarded(mappings, source, mode.kind, &guard)
+            .record_lid_pn_batch_in_memory_guarded(
+                mappings,
+                source,
+                mode.kind,
+                read_failure,
+                &guard,
+            )
             .await?;
         let count = entries.len();
         self.spawn_lid_usync_reconcile(usync_phones);

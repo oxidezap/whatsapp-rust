@@ -10,7 +10,7 @@ impl Client {
         mut rows: Vec<LidPnMappingEntry>,
         pending: WarmPending<'_>,
     ) {
-        let aliases = self.snapshot_phone_aliases(&mut rows).await;
+        let (aliases, unresolved) = self.snapshot_phone_aliases(&mut rows).await;
         let entries = rows.into_iter().map(|mut row| {
             let owner = !aliases.contains(&row.lid);
             if owner {
@@ -19,9 +19,20 @@ impl Client {
             (mapping_to_entry(row), owner)
         });
         self.lid_pn_cache.warm_up_impl(entries, pending).await;
+        if !unresolved.is_empty() {
+            let guard = self.lid_pn_cache.lock_mutation().await;
+            for phone in unresolved {
+                self.lid_pn_cache
+                    .remember_unresolved_phone(phone.into(), &guard)
+                    .await;
+            }
+        }
     }
 
-    async fn snapshot_phone_aliases(&self, rows: &mut [LidPnMappingEntry]) -> HashSet<String> {
+    async fn snapshot_phone_aliases(
+        &self,
+        rows: &mut [LidPnMappingEntry],
+    ) -> (HashSet<String>, Vec<String>) {
         // Both built-in stores order phone claims by updated_at. Ask the
         // backend itself for a winner only when the latest claims tie.
         rows.sort_unstable_by(|a, b| {
@@ -30,6 +41,7 @@ impl Client {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
         let mut aliases = HashSet::new();
+        let mut unresolved = Vec::new();
         for group in rows.chunk_by(|a, b| a.phone_number == b.phone_number) {
             let first = &group[0];
             let tied = group
@@ -53,6 +65,9 @@ impl Client {
             } else {
                 Some(first.lid.as_str())
             };
+            if owner.is_none() {
+                unresolved.push(first.phone_number.clone());
+            }
             aliases.extend(
                 group
                     .iter()
@@ -60,22 +75,22 @@ impl Client {
                     .map(|row| row.lid.clone()),
             );
         }
-        aliases
+        (aliases, unresolved)
     }
 
-    pub(super) async fn check_replayed_phone_owner(
+    pub(crate) async fn resolve_device_contact_hash(
         &self,
-        lid: &str,
-        phone: &str,
-    ) -> Result<bool, super::MappingLearningError> {
-        self.persistence_manager
-            .backend()
-            .get_pn_mapping(phone)
+        hash: [u8; 3],
+    ) -> Option<std::sync::Arc<str>> {
+        if let Some(lid) = self.lid_pn_cache.lid_for_contact_hash(hash).await {
+            return Some(lid);
+        }
+        let phone = self.lid_pn_cache.unresolved_phone_for_hash(hash).await?;
+        self.get_lid_pn_entry_by_user(&phone, false)
             .await
-            .map(|row| row.is_none_or(|row| row.lid == lid))
-            .map_err(|error| {
-                super::MappingLearningError::StoreRead(super::MappingStoreError::new(error))
-            })
+            .ok()
+            .flatten()
+            .map(|entry| entry.lid)
     }
 
     pub(super) async fn record_durable_adoption(
@@ -127,13 +142,19 @@ impl Client {
             return Ok(None);
         };
 
-        let owner = !is_lid
-            || backend
+        let owner = if is_lid {
+            backend
                 .get_pn_mapping(&mapping.phone_number)
                 .await
+                .map(|row| {
+                    row.is_some_and(|row| {
+                        row.lid == mapping.lid && row.updated_at == mapping.updated_at
+                    })
+                })
                 .ok()
-                .flatten()
-                .is_some_and(|row| row.lid == mapping.lid && row.updated_at == mapping.updated_at);
+        } else {
+            Some(true)
+        };
         let guard = self.lid_pn_cache.lock_mutation().await;
         if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
@@ -150,6 +171,13 @@ impl Client {
                 None
             });
         }
+        let Some(owner) = owner else {
+            let entry = mapping_to_entry(mapping);
+            self.lid_pn_cache
+                .remember_unresolved_phone(entry.phone_number.clone(), &guard)
+                .await;
+            return Ok(Some(entry));
+        };
         if owner {
             mapping.created_at = mapping.updated_at;
         }
