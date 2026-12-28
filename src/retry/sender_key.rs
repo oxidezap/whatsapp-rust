@@ -3,6 +3,23 @@ use smallvec::{SmallVec, smallvec};
 use wacore::client::context::GroupRoutingInfo;
 use wacore::types::message::AddressingMode;
 
+/// Roster for a repair with no resend behind it. A host cache store can stall
+/// this read, and the marks below work without it.
+pub(super) async fn cached_roster(client: &Client, chat: &Jid) -> Option<Arc<GroupRoutingInfo>> {
+    if !chat.is_group() {
+        return None;
+    }
+    wacore::runtime::timeout(
+        &*client.runtime,
+        crate::send::OWNED_MARKING_WAIT,
+        client.groups().retry_roster(chat),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|snapshot| snapshot.info)
+}
+
 // Signal repair always cools its resolved device. A phone-addressed group
 // can also have an outstanding mark under the original wire address.
 pub(super) async fn targets(

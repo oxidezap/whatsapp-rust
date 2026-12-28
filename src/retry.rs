@@ -3462,9 +3462,8 @@ impl Client {
                     return Ok(());
                 }
                 if lookup.repair_missing_sender_key(is_history_bundle) {
-                    let roster = self.groups().retry_roster(&info.chat).await;
-                    let roster = roster.as_ref().map(|snapshot| snapshot.info.as_ref());
-                    self.mark_requester_for_fresh_skdm(&info, &jid, roster)
+                    let roster = sender_key::cached_roster(self, &info.chat).await;
+                    self.mark_requester_for_fresh_skdm(&info, &jid, roster.as_deref())
                         .await;
                 }
             }

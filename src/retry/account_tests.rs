@@ -306,3 +306,55 @@ async fn retry_targets_include_the_current_phone_when_the_roster_is_stale() {
     assert_eq!(targets.as_slice(), [lid, old]);
     drop(stalled);
 }
+
+struct StalledGroupStore(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl crate::cache_store::CacheStore for StalledGroupStore {
+    async fn get(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::future::pending().await
+    }
+
+    async fn set(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: Option<std::time::Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+
+    async fn delete(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+
+    async fn clear(&self, _: &str) -> crate::cache_store::CacheResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_group_store_cannot_hold_a_cache_missed_repair() {
+    let store = Arc::new(StalledGroupStore(false.into()));
+    let mut config = crate::cache_config::CacheConfig::default();
+    config.cache_stores.group_cache = Some(store.clone());
+    let client = crate::test_utils::create_test_client_with_config(
+        "retry_stalled_group_store",
+        Arc::new(crate::test_utils::MockHttpClient),
+        config,
+    )
+    .await;
+    let read = || store.0.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::pause();
+
+    // Status has no roster, so its repair must not read the store at all.
+    let status = Jid::status_broadcast();
+    assert!(sender_key::cached_roster(&client, &status).await.is_none());
+    assert!(!read());
+
+    let group = Jid::group("120363021033254963");
+    assert!(sender_key::cached_roster(&client, &group).await.is_none());
+    assert!(read());
+}
