@@ -325,16 +325,64 @@ async fn peer_identity_change_keeps_our_roster_and_clears_only_the_peer() {
                         "own companion lost: {case}"
                     );
                 }
-                // The peer's roster is reachable only through its alias row.
+                // An unmapped alias is a stranger's account.
                 assert_eq!(has_roster(&client, alias).await, !mapped, "{case}");
-                for companion in [&peer_companion, &alias_companion] {
-                    assert_eq!(
-                        has_companion(&client, companion).await,
-                        (!mapped, !mapped),
-                        "{case}"
-                    );
-                }
+                assert_eq!(
+                    has_companion(&client, &peer_companion).await,
+                    (false, false),
+                    "peer companion kept: {case}"
+                );
+                assert_eq!(
+                    has_companion(&client, &alias_companion).await,
+                    (!mapped, !mapped),
+                    "{case}"
+                );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn retired_lid_identity_change_keeps_the_phones_current_account() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+    // The first LID shares digits with our own phone number.
+    for retired in ["5511999999999", "100000000000003"] {
+        for server_push in [false, true] {
+            let case = format!("retired={retired} push={server_push}");
+            let client = client_with_own_ids(&format!("retired_lid_{retired}_{server_push}")).await;
+            for lid in [retired, "100000000000002"] {
+                client
+                    .lid_pn_cache
+                    .add(&LidPnEntry::new(
+                        lid,
+                        "5511888888888",
+                        LearningSource::Usync,
+                    ))
+                    .await;
+            }
+            seed_roster(&client, "5511888888888").await;
+            let phone_companion = "5511888888888:7@s.whatsapp.net";
+            let retired_companion = format!("{retired}:7@lid");
+            seed_companion(&client, phone_companion).await;
+            seed_companion(&client, &retired_companion).await;
+            if retired != "5511999999999" {
+                seed_roster(&client, retired).await;
+            }
+
+            change_identity(&client, &format!("{retired}@lid"), server_push).await;
+
+            assert!(has_roster(&client, "5511888888888").await, "{case}");
+            assert_eq!(
+                has_companion(&client, phone_companion).await,
+                (true, true),
+                "{case}"
+            );
+            assert_eq!(
+                has_companion(&client, &retired_companion).await,
+                (false, false),
+                "{case}"
+            );
         }
     }
 }

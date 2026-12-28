@@ -3969,19 +3969,40 @@ impl Client {
     /// identity changed, so the next send runs a fresh usync.
     ///
     /// The registry is keyed by bare user, so a peer whose digits equal our own
-    /// PN or LID reaches our row. That row is never read or deleted here.
+    /// PN or LID reaches our row. That row is never read or deleted here; the
+    /// peer's companions are recovered from its Signal addresses instead.
     pub(crate) async fn clear_peer_device_record(&self, peer: &Jid) {
-        let lookup = self.resolve_device_cleanup_keys(peer).await;
-        let Some(registry) = self.peer_registry_lookup(&lookup) else {
-            return;
+        let mut lookup = self.resolve_device_cleanup_keys(peer).await;
+        // A retired LID can still name a phone that now belongs to another LID.
+        if let UserLookupKeys::LidWithPn { lid, pn } = &lookup
+            && let Some(current) = self.lid_pn_cache.get_current_lid(pn).await
+            && current != *lid
+        {
+            lookup = UserLookupKeys::LidOnly { user: lid.clone() };
+        }
+        let registry = self.peer_registry_lookup(&lookup);
+        let shares_our_key = registry
+            .as_ref()
+            .is_none_or(|registry| registry.all_keys().count() < lookup.all_keys().count());
+        let record = if shares_our_key {
+            self.recover_device_cleanup_record_with_lookup(peer, &lookup)
+                .await
+                .map(Some)
+        } else {
+            self.load_device_record_in(&lookup, None)
+                .await
+                .map_err(Into::into)
         };
-        match self.load_device_record_in(&registry, None).await {
+        match record {
             Ok(Some(record)) => {
                 self.clear_device_record(&peer.user, &lookup, &record).await;
             }
             Ok(None) => {}
-            Err(error) => warn!("clear_peer_device_record: DB lookup failed: {error}"),
+            Err(error) => warn!("clear_peer_device_record: device lookup failed: {error:#}"),
         }
+        let Some(registry) = registry else {
+            return;
+        };
         let guard = self.device_topology.lock_registry().await;
         // Best effort: the callee logs each failed key.
         let _ = self
