@@ -78,6 +78,14 @@ impl PhoneWitnesses {
             .map(|entry| Arc::clone(&entry.phone))
     }
 
+    pub(super) fn correction_time_for(&self, lid: &str, phone: &str) -> Option<i64> {
+        let witness = self.current(lid, None)?;
+        if witness.phone.as_ref() != phone {
+            return None;
+        }
+        self.correction_time(&witness)
+    }
+
     pub(super) fn observe(
         &self,
         lid: &Arc<str>,

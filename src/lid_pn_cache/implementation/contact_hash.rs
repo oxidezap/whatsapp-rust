@@ -342,6 +342,14 @@ impl LidPnCache {
         (forward.lid.as_ref() == lid).then(|| forward.to_entry())
     }
 
+    fn cached_correction_time(&self, entry: &CachedMapping) -> Option<i64> {
+        entry.picture_correction_time().or_else(|| {
+            self.picture_state_if_initialized()?
+                .witnesses
+                .correction_time_for(&entry.lid, &entry.phone_number)
+        })
+    }
+
     pub(crate) async fn contact_mapping_conflicts(
         &self,
         lid: &str,
@@ -367,7 +375,10 @@ impl LidPnCache {
         let cached = self.pn_to_entry.get_checked(phone).await?;
         let replacement = cached
             .as_ref()
-            .and_then(|entry| entry.picture_correction_time().map(|at| (&entry.lid, at)))
+            .and_then(|entry| {
+                self.cached_correction_time(entry)
+                    .map(|at| (&entry.lid, at))
+            })
             .or_else(|| {
                 if self.has_custom_store() {
                     return None;
@@ -411,8 +422,7 @@ impl LidPnCache {
                         })
                     },
                     |entry| {
-                        entry
-                            .picture_correction_time()
+                        self.cached_correction_time(entry)
                             .is_some_and(|at| at >= correction_at)
                     },
                 );
@@ -442,8 +452,8 @@ impl LidPnCache {
         {
             return Ok(
                 reverse.phone_number.as_ref() != durable.phone_number.as_str()
-                    && reverse
-                        .picture_correction_time()
+                    && self
+                        .cached_correction_time(&reverse)
                         .is_some_and(|at| at >= durable.updated_at),
             );
         }

@@ -1,5 +1,6 @@
 use super::{AppStateClientPersistence, Client};
 use crate::lid_pn_cache::LearningSource;
+use std::collections::HashMap;
 use std::sync::Arc;
 use wacore::store::error::{Result, StoreError};
 
@@ -44,20 +45,37 @@ impl AppStateClientPersistence {
 
 async fn persist_contact_observations(
     client: &Arc<Client>,
-    mappings: Vec<(String, String)>,
+    mut mappings: Vec<(String, String)>,
 ) -> Result<()> {
+    // A SET is only observational. Multiple claims in one segment cannot
+    // decide a vacant binding by the order in which the learner sees them.
+    mappings.sort_unstable();
+    mappings.dedup();
+    let competing: Vec<bool> = {
+        let mut lids = HashMap::new();
+        let mut phones = HashMap::new();
+        for (lid, phone) in &mappings {
+            *lids.entry(lid.as_str()).or_insert(0_usize) += 1;
+            *phones.entry(phone.as_str()).or_insert(0_usize) += 1;
+        }
+        mappings
+            .iter()
+            .map(|(lid, phone)| lids[lid.as_str()] > 1 || phones[phone.as_str()] > 1)
+            .collect()
+    };
     let guard = client.lid_pn_cache.lock_mutation().await;
     let backend = client.persistence_manager.backend();
     let mut seeds = Vec::new();
     let mut reconcile = Vec::new();
     // The reverse cache can still be cold or have evicted the LID. An
     // observation may seed a vacant pair but cannot replace stored ownership.
-    for (lid, phone) in mappings {
-        if client
-            .lid_pn_cache
-            .contact_mapping_conflicts(&lid, &phone)
-            .await
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
+    for ((lid, phone), competing) in mappings.into_iter().zip(competing) {
+        if competing
+            || client
+                .lid_pn_cache
+                .contact_mapping_conflicts(&lid, &phone)
+                .await
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
         {
             reconcile.push(phone);
             continue;
@@ -83,6 +101,8 @@ async fn persist_contact_observations(
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
     }
     drop(guard);
+    reconcile.sort_unstable();
+    reconcile.dedup();
     client.spawn_lid_usync_reconcile(reconcile);
     Ok(())
 }
@@ -93,6 +113,41 @@ mod tests {
     use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
     use wacore::appstate_sync::AppStateMutationPersistence;
     use wacore::store::traits::LidPnMappingEntry;
+
+    #[tokio::test]
+    async fn a_contact_batch_does_not_seed_a_pair_with_competing_claims() {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let adapter = AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: Arc::clone(&client.persistence_manager),
+        };
+        adapter
+            .persist_contact_lid_pn_mappings(
+                [
+                    ("111111111111111", "12025550111"),
+                    ("111111111111112", "12025550111"),
+                    ("111111111111113", "12025550112"),
+                    ("111111111111113", "12025550113"),
+                    ("111111111111114", "12025550114"),
+                    ("111111111111114", "12025550114"),
+                ]
+                .into_iter()
+                .map(|(lid, phone)| (lid.into(), phone.into()))
+                .collect(),
+            )
+            .await
+            .unwrap();
+        let rows = client
+            .persistence_manager
+            .backend()
+            .get_all_lid_mappings()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].lid, "111111111111114");
+        assert_eq!(rows[0].phone_number, "12025550114");
+    }
 
     #[tokio::test]
     async fn contacts_cannot_replace_either_durable_owner_in_a_cold_cache() {

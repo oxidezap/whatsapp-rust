@@ -1618,7 +1618,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct SharedCacheStore {
+    pub(super) struct SharedCacheStore {
         entries: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
         fail_namespace: std::sync::Mutex<Option<&'static str>>,
     }

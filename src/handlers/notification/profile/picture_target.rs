@@ -32,26 +32,23 @@ fn resolve_picture_hash<'a>(
     hash: [u8; 3],
 ) -> wacore::runtime::BoxFuture<'a, Result<Option<Jid>, ()>> {
     Box::pin(async move {
-        match scope
-            .run(client, client.lid_pn_cache.picture_hash_match(hash))
+        scope
+            .run(client, async {
+                match client.lid_pn_cache.picture_hash_match(hash).await {
+                    PictureHashMatch::Verified(lid) => Ok(Some(Jid::lid(lid.as_ref()))),
+                    PictureHashMatch::Ambiguous => Ok(None),
+                    PictureHashMatch::Missing | PictureHashMatch::Candidate(_) => {
+                        resolve_durable_picture_target(client, hash).await
+                    }
+                }
+            })
             .await
-        {
-            Some(PictureHashMatch::Verified(lid)) => Ok(Some(Jid::lid(lid.as_ref()))),
-            Some(PictureHashMatch::Ambiguous) => Ok(None),
-            Some(PictureHashMatch::Missing | PictureHashMatch::Candidate(_)) => {
-                resolve_durable_picture_target(client, scope, hash).await
-            }
-            None => Err(()),
-        }
+            .unwrap_or(Err(()))
     })
 }
 
 #[inline(never)]
-async fn resolve_durable_picture_target(
-    client: &Client,
-    scope: NotificationScope<'_>,
-    hash: [u8; 3],
-) -> Result<Option<Jid>, ()> {
+async fn resolve_durable_picture_target(client: &Client, hash: [u8; 3]) -> Result<Option<Jid>, ()> {
     // The bounded index can miss before warm-up or after eviction. A failed
     // storage read cannot establish absence and must not acknowledge delivery.
     let lookup = wacore::runtime::timeout(
@@ -59,17 +56,17 @@ async fn resolve_durable_picture_target(
         Duration::from_secs(5),
         read_stable_picture_target(client, hash),
     );
-    match scope.run(client, lookup).await {
-        Some(Ok(Ok(ColdTarget::Stable(target)))) if scope.is_current(client) => Ok(target),
-        Some(Ok(Err(_))) => {
+    match lookup.await {
+        Ok(Ok(ColdTarget::Stable(target))) => Ok(target),
+        Ok(Err(_)) => {
             log::warn!(target: "Client/Picture", "Contact hash lookup failed in storage");
             Err(())
         }
-        Some(Err(_)) => {
+        Err(_) => {
             log::warn!(target: "Client/Picture", "Contact hash lookup timed out");
             Err(())
         }
-        _ => Err(()),
+        Ok(Ok(ColdTarget::MappingChanged)) => Err(()),
     }
 }
 
@@ -216,6 +213,13 @@ async fn read_durable_picture_target(
                     {
                         (None, true)
                     }
+                    Some(row)
+                        if row.phone_number == phone.as_str()
+                            && row.updated_at == mapping.updated_at
+                            && observed_at == mapping.updated_at =>
+                    {
+                        (Some(lid), true)
+                    }
                     _ => (Some(lid), false),
                 }
             }
@@ -309,15 +313,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(
-                resolve_durable_picture_target(&client, scope, hash).await,
-                Ok(None)
-            );
+            assert_eq!(resolve_picture_hash(&client, scope, hash).await, Ok(None));
             cache.evict_reverse_for_tests(lid).await;
-            assert_eq!(
-                resolve_durable_picture_target(&client, scope, hash).await,
-                Ok(None)
-            );
+            assert_eq!(resolve_picture_hash(&client, scope, hash).await, Ok(None));
         }
     }
 
@@ -359,13 +357,11 @@ mod tests {
         );
         for _ in 0..2 {
             assert_eq!(
-                resolve_durable_picture_target(&client, scope, contact_notification_hash(current))
-                    .await,
+                resolve_picture_hash(&client, scope, contact_notification_hash(current)).await,
                 Ok(Some(Jid::lid(lid)))
             );
             assert_eq!(
-                resolve_durable_picture_target(&client, scope, contact_notification_hash(old))
-                    .await,
+                resolve_picture_hash(&client, scope, contact_notification_hash(old)).await,
                 Ok(None)
             );
             client.lid_pn_cache.evict_reverse_for_tests(lid).await;
@@ -412,7 +408,7 @@ mod tests {
             &shutdown,
         );
         assert_eq!(
-            resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
+            resolve_picture_hash(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(new_lid)))
         );
         let cache = &client.lid_pn_cache;
@@ -427,7 +423,7 @@ mod tests {
             ))
             .await;
         assert_eq!(
-            resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
+            resolve_picture_hash(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(new_lid)))
         );
     }
@@ -472,7 +468,7 @@ mod tests {
             &shutdown,
         );
         assert_eq!(
-            resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
+            resolve_picture_hash(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(durable_lid))),
         );
     }
@@ -511,7 +507,7 @@ mod tests {
             client.connection_generation.load(Ordering::Acquire),
             &shutdown,
         );
-        let mut target = std::pin::pin!(resolve_durable_picture_target(
+        let mut target = std::pin::pin!(resolve_picture_hash(
             &client,
             scope,
             contact_notification_hash(phone),
@@ -531,7 +527,7 @@ mod tests {
         assert_eq!(target.await, Ok(Some(Jid::lid(lid))));
 
         guard.mark_write();
-        let mut target = std::pin::pin!(resolve_durable_picture_target(
+        let mut target = std::pin::pin!(resolve_picture_hash(
             &client,
             scope,
             contact_notification_hash(phone),
@@ -581,7 +577,7 @@ mod tests {
             &shutdown,
         );
         assert_eq!(
-            resolve_durable_picture_target(&client, scope, hash).await,
+            resolve_picture_hash(&client, scope, hash).await,
             Ok(Some(Jid::lid(lid)))
         );
     }

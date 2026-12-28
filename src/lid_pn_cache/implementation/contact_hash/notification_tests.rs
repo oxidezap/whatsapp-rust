@@ -114,8 +114,16 @@ async fn picture_lookup_resolves_same_second_corrections_with_and_without_a_hash
     let phone = "12025550111";
     let other_phone = "12025550112";
     let hash = contact_notification_hash(phone);
-    for (alternative_at, retire_old_owner) in [(None, false), (Some(0), false), (Some(1), true)] {
-        let client = create_test_client().await;
+    for (alternative_at, retire_old_owner) in [
+        (None, false),
+        (Some(0), false),
+        (Some(1), true),
+        (Some(1), false),
+    ] {
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(
+            wacore::store::InMemoryBackend::new(),
+        ))
+        .await;
         wait_for_lid_pn_startup(&client).await;
         let events = Arc::new(TestEventCollector::default());
         let _subscription = client.subscribe_handler(events.clone());
@@ -162,7 +170,12 @@ async fn picture_lookup_resolves_same_second_corrections_with_and_without_a_hash
                 .await;
         }
         assert!(dispatch_picture(&client, hash, "PIC-SAME-SECOND").await);
-        assert_eq!(picture_targets(&events), [Jid::lid(new_lid)]);
+        let expected = if alternative_at == Some(1) && !retire_old_owner {
+            old_lid
+        } else {
+            new_lid
+        };
+        assert_eq!(picture_targets(&events), [Jid::lid(expected)]);
     }
 }
 

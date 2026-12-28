@@ -1,6 +1,38 @@
 use super::*;
 
 #[tokio::test]
+async fn a_serialized_reverse_row_can_confirm_a_live_phone_correction() {
+    use super::super::tests::SharedCacheStore;
+    use crate::cache_config::CacheConfig;
+
+    let lid = "111111111111111";
+    let old = "12025550111";
+    let new = "12025550112";
+    let cache = LidPnCache::with_config(
+        &CacheConfig::default().lid_pn_cache,
+        Some(Arc::new(SharedCacheStore::default())),
+    );
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            new,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    let durable = LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: old.into(),
+        created_at: 1,
+        updated_at: 1,
+        learning_source: "usync".into(),
+    };
+    assert!(cache.phone_alias_retired(&durable).await.unwrap());
+    cache.evict_reverse_for_tests(lid).await;
+    assert!(!cache.phone_alias_retired(&durable).await.unwrap());
+}
+
+#[tokio::test]
 async fn reverse_only_correction_retires_old_phone_without_claiming_the_new_phone() {
     use crate::lid_pn_cache::LidPnEntry;
 
