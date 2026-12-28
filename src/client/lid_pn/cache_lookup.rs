@@ -200,12 +200,11 @@ impl Client {
         is_offline: bool,
     ) {
         if is_offline && jid.is_pn() {
-            // Recovery knows the phone hash but has no confirmed owner or
-            // replacement roster to publish. Invalidate only the miss so
-            // queue admission can proceed independently of registry I/O.
+            // The notification makes replies already in flight stale even
+            // when owner recovery fails. Record that evidence before queueing
+            // without waiting on a registry operation that may be stalled.
             if scope.is_current(self) && self.device_sync_account_and_revision() == binding {
-                self.device_topology
-                    .record_identity_miss_invalidation([jid.user.as_str()]);
+                self.device_topology.record([jid.user.as_str()]);
                 self.forget_group_identity_miss(&jid);
             }
             self.schedule_unknown_device_sync_bound(jid, true, binding.0, binding.1)

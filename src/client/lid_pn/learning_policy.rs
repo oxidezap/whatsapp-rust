@@ -546,12 +546,27 @@ impl Client {
             };
         }
 
-        let resume_migration = already_saved
-            && durable_forward.is_some_and(|row| row.lid == lid)
+        let durable_owner = durable_forward.filter(|forward| {
+            forward.lid == lid
+                && forward.phone_number == phone
+                && durable_reverse.as_ref().is_some_and(|reverse| {
+                    reverse.lid == lid
+                        && reverse.phone_number == phone
+                        && reverse.updated_at == forward.updated_at
+                })
+        });
+        let verified_owner = durable_owner.is_some();
+        let resume_migration = verified_owner
             && (cache.persisted_pair_state(phone, lid).await != PersistedPairState::Persisted
                 || cache.has_pending_discovery_migration(phone, lid).await);
         let retry_confirmation = retry.is_some();
         let entry = retry
+            .or_else(|| {
+                durable_owner.map(|mut row| {
+                    row.created_at = row.updated_at;
+                    mapping_to_entry(row)
+                })
+            })
             .or_else(|| {
                 forward
                     .filter(|entry| entry.lid.as_ref() == lid)
@@ -566,6 +581,8 @@ impl Client {
         };
         if retry_confirmation {
             cache.add_guarded(&entry, guard).await;
+        } else if verified_owner {
+            cache.restore_guarded(&entry, guard).await;
         } else {
             cache.restore_observation_guarded(&entry, guard).await;
         }

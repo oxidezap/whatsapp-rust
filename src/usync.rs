@@ -17471,7 +17471,7 @@ mod tests {
     async fn pending_device_sync_stale_flush_hands_off_a_newer_notification() {
         let (client, transport) = pds_iq_client().await;
         let user = Jid::pn("12025550218");
-        pds_seed_record(&client, &user, &[0]).await;
+        pds_seed_record(&client, &user, &[0, 7]).await;
         crate::test_utils::seed_adv_primary(&client, &user).await;
         client
             .schedule_unknown_device_sync(user.clone(), true)
@@ -17486,26 +17486,15 @@ mod tests {
         poll_until("initial offline IQ", || transport.sent_count() == 1).await;
 
         let binding = client.device_sync_account_and_revision();
-        assert!(client.pending_device_sync.add_offline(
-            &user,
-            binding.0.as_ref(),
-            binding.1,
-            || client.device_sync_account_and_revision()
-        ));
+        let shutdown = client.connection_shutdown_signal();
+        let scope = crate::client::NotificationScope::new(generation, &shutdown);
+        client
+            .queue_hashed_device_update(user.clone(), scope, binding.clone(), true)
+            .await;
         client
             .flush_recovered_offline_contact(&user, &binding)
             .await;
         assert_eq!(transport.sent_count(), 1);
-        client
-            .update_device_list(DeviceListRecord {
-                user: user.user.as_str().into(),
-                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, None)].into(),
-                timestamp: 2,
-                phash: None,
-                raw_id: Some(1),
-            })
-            .await
-            .unwrap();
 
         let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
         pds_answer_frame(&client, &transport, 0, &answer).await;
@@ -17514,6 +17503,7 @@ mod tests {
             .unwrap()
             .unwrap();
         poll_until("follow-up offline IQ", || transport.sent_count() == 2).await;
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 7]);
         pds_answer_frame(&client, &transport, 1, &pds_error_iq()).await;
         poll_until("failure leaves the user queued", || {
             client.pending_device_sync.contains_for_test(&user)

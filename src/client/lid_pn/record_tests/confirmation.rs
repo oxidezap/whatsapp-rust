@@ -35,9 +35,50 @@ async fn failed_offline_hash_recovery_queues_the_known_phone_for_retry() {
     assert!(!client.device_topology.unchanged_for(topology, &members));
     assert_eq!(
         client.device_topology.touched_since(topology, &[members]),
-        Some(vec![false])
+        Some(vec![true])
     );
     drop(registry);
+}
+
+#[tokio::test]
+async fn historical_replay_retires_the_former_phone_after_confirming_a_durable_owner() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let former = "12025550111";
+    let current = "12025550112";
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            former,
+            1,
+            LearningSource::Other,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(lid).await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: current.into(),
+            created_at: 1,
+            updated_at: 3,
+            learning_source: "other".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cache.get_current_lid(former).await.as_deref(), Some(lid));
+    assert!(
+        matches!(client.record_lid_pn_in_memory(lid, current, LearningSource::MigrationSyncOld).await, RecordOutcome::Written { work: MigrationWork::MigrationOnly, entry } if entry.created_at == 3)
+    );
+    assert!(cache.get_current_lid(former).await.is_none());
+    assert_eq!(
+        cache.retired_phone_owner(former).await.as_deref(),
+        Some(lid)
+    );
+    assert_eq!(cache.get_current_lid(current).await.as_deref(), Some(lid));
 }
 
 #[tokio::test]
