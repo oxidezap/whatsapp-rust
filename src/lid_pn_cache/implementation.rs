@@ -910,9 +910,7 @@ impl LidPnCache {
             Cow::Borrowed(entry)
         };
         let should_update_pn = (entry.created_at != 0
-            || !self
-                .retained_phone_owner_conflicts(&entry.lid, &entry.phone_number)
-                .await)
+            || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
             && match &previous_pn {
                 Some(existing) => {
                     existing.created_at < entry.created_at
