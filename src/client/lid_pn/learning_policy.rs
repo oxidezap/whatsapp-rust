@@ -111,7 +111,7 @@ impl Client {
                 };
                 entry.created_at = rank;
             }
-            cache.rewarm_guarded(&entry, guard).await;
+            cache.add_guarded(&entry, guard).await;
             cache.set_migration_pending(phone, lid, true).await;
             return RecordOutcome::Written {
                 entry,

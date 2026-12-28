@@ -28,6 +28,7 @@ pub(crate) fn is_live_phone_authority(source: LearningSource) -> bool {
         LearningSource::Usync
             | LearningSource::RecipientLatestLid
             | LearningSource::MigrationSyncLatest
+            | LearningSource::BlocklistActive
     )
 }
 

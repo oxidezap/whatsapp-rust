@@ -290,7 +290,10 @@ async fn historical_retry_saves_the_confirmed_live_owner_after_reverse_eviction(
 }
 
 async fn retry_confirmed_live_owner_after_reverse_eviction(observed_at: i64) {
-    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let fail_write = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.fail_before_method = Some(("put_lid_mapping", fail_write.clone()));
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
     wait_for_lid_pn_startup(&client).await;
     let old_lid = "111111111111111";
     let live_lid = "111111111111112";
@@ -317,6 +320,18 @@ async fn retry_confirmed_live_owner_after_reverse_eviction(observed_at: i64) {
         .await;
     cache.evict_reverse_for_tests(live_lid).await;
 
+    fail_write.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        assert!(matches!(
+            client
+                .add_lid_pn_mapping(live_lid, phone, LearningSource::MigrationSyncOld)
+                .await,
+            Err(MappingLearningError::StoreSingle(_))
+        ));
+        assert!(backend.get_lid_mapping(live_lid).await.unwrap().is_none());
+        cache.evict_reverse_for_tests(live_lid).await;
+    }
+    fail_write.store(false, Ordering::Relaxed);
     client
         .add_lid_pn_mapping(live_lid, phone, LearningSource::MigrationSyncOld)
         .await
@@ -330,6 +345,45 @@ async fn retry_confirmed_live_owner_after_reverse_eviction(observed_at: i64) {
     assert_eq!(
         cache.get_current_lid(phone).await.as_deref(),
         Some(live_lid)
+    );
+}
+
+#[tokio::test]
+async fn active_blocklist_learning_can_replace_a_retained_phone_owner() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let old = "111111111111111";
+    let current = "111111111111112";
+    let phone = "12025550111";
+    client
+        .add_lid_pn_mapping(old, phone, LearningSource::Usync)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .lid_pn_cache
+            .retained_phone_owner_conflicts(current, phone)
+    );
+
+    client
+        .add_lid_pn_mapping(current, phone, LearningSource::BlocklistActive)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
+        Some(current)
+    );
+    let owner = client
+        .persistence_manager
+        .backend()
+        .get_pn_mapping(phone)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.lid, current);
+    assert_eq!(
+        owner.learning_source,
+        LearningSource::BlocklistActive.as_str()
     );
 }
 

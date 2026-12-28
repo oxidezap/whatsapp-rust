@@ -1297,11 +1297,8 @@ impl Client {
                         .is_some_and(|entry| {
                             entry.lid.as_ref() == lid.as_str()
                                 && entry.created_at >= durable_updated_at
-                                && matches!(
+                                && crate::lid_pn_cache::is_live_phone_authority(
                                     entry.learning_source,
-                                    LearningSource::Usync
-                                        | LearningSource::RecipientLatestLid
-                                        | LearningSource::MigrationSyncLatest
                                 )
                         })
                         && self.lid_pn_cache.get_phone_number(lid).await.as_deref()
