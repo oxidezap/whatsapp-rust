@@ -235,7 +235,9 @@ impl Client {
             if kind == LearnKind::Fresh {
                 self.lid_pn_cache.add_guarded(&entry, guard).await;
             } else {
-                self.lid_pn_cache.restore_guarded(&entry, guard).await;
+                self.lid_pn_cache
+                    .restore_observation_guarded(&entry, guard)
+                    .await;
             }
             if discovery {
                 self.lid_pn_cache
@@ -266,7 +268,7 @@ impl Client {
         phone: &str,
         wall_time: i64,
     ) -> Result<i64, MappingLearningError> {
-        let cached = self.lid_pn_cache.get_entry_by_phone(phone).await;
+        let (cached, retirement) = self.lid_pn_cache.phone_routing_evidence(phone).await;
         let retained = self.lid_pn_cache.retained_phone_owner_rank(phone);
         let cached_reverse = self.lid_pn_cache.get_entry_by_lid(lid).await;
         let retained_reverse = self.lid_pn_cache.retained_lid_phone_rank(lid);
@@ -284,6 +286,9 @@ impl Client {
             retained
                 .as_ref()
                 .map(|(owner, rank)| (owner.as_ref() != lid, *rank)),
+            retirement
+                .filter(|(owner, _)| owner.as_ref() == lid)
+                .map(|(_, rank)| (true, rank)),
             durable.as_ref().map(|row| (row.lid != lid, row.updated_at)),
             cached_reverse
                 .as_ref()
@@ -562,7 +567,7 @@ impl Client {
         if retry_confirmation {
             cache.add_guarded(&entry, guard).await;
         } else {
-            cache.restore_guarded(&entry, guard).await;
+            cache.restore_observation_guarded(&entry, guard).await;
         }
         if work == MigrationWork::None {
             return RecordOutcome::Skipped;

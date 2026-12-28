@@ -338,14 +338,17 @@ impl LidPnCache {
     }
 
     pub(crate) async fn restore_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
-        self.add_guarded_impl(
-            entry,
-            guard,
-            MappingWrite::Restore {
-                reverse_only: false,
-            },
-        )
-        .await;
+        self.add_guarded_impl(entry, guard, MappingWrite::RestoreOwner)
+            .await;
+    }
+
+    pub(crate) async fn restore_observation_guarded(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        self.add_guarded_impl(entry, guard, MappingWrite::RestoreObservation)
+            .await;
     }
 
     pub(crate) async fn restore_reverse_guarded(
@@ -353,7 +356,7 @@ impl LidPnCache {
         entry: &LidPnEntry,
         guard: &LidPnMutationGuard<'_>,
     ) {
-        self.add_guarded_impl(entry, guard, MappingWrite::Restore { reverse_only: true })
+        self.add_guarded_impl(entry, guard, MappingWrite::RestoreReverse)
             .await;
     }
 
@@ -463,6 +466,7 @@ impl LidPnCache {
         let forward = self.pn_to_entry.get_checked(phone).await?;
         let reverse = self.lid_to_entry.get_checked(lid).await?;
         Ok(match (forward.as_deref(), reverse.as_deref()) {
+            (Some(entry), _) if entry.is_retired_phone_observation() => false,
             (Some(other), _) if other.lid.as_ref() != lid => false,
             (_, Some(other)) if other.phone_number.as_ref() != phone => false,
             (Some(_), Some(_)) => true,
@@ -669,9 +673,11 @@ impl LidPnCache {
                 .await;
         }
         if let Some(previous) = self.picture_state_if_initialized().and_then(|state| {
-            state
-                .witnesses
-                .retire_different(&current.lid, &current.phone_number)
+            state.witnesses.retire_different(
+                &current.lid,
+                &current.phone_number,
+                current.created_at,
+            )
         }) {
             if Some(previous.as_ref()) != previous_phone {
                 self.retire_forward_confirmation(current, &previous).await;

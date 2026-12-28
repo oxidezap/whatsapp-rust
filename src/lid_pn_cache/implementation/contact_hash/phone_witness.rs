@@ -226,13 +226,20 @@ impl PhoneWitnesses {
         witness
     }
 
-    pub(super) fn retire_different(&self, lid: &str, phone: &str) -> Option<Arc<str>> {
+    pub(super) fn retire_different(&self, lid: &str, phone: &str, rank: i64) -> Option<Arc<str>> {
         let mut entries = self
             .0
             .get()?
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let entry = entries.by_lid.get(lid)?.witness.upgrade()?;
+        let row = entries.by_lid.get(lid)?;
+        if row
+            .observation
+            .is_some_and(|observation| observation.at > rank)
+        {
+            return None;
+        }
+        let entry = row.witness.upgrade()?;
         let retired = (entry.phone.as_ref() != phone).then(|| {
             entry.revoked.store(true, Ordering::Release);
             entries.by_lid.remove(lid);

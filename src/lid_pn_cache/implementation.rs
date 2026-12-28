@@ -86,7 +86,6 @@ struct PersistedValue {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(from = "LidPnEntry")]
 struct CachedMapping {
     lid: Arc<str>,
     phone_number: Arc<str>,
@@ -95,34 +94,43 @@ struct CachedMapping {
     /// Flags byte: persisted, migration-pending and registry-pending are
     /// independent bits (a pair can owe both moves at once); one byte
     /// keeps the entry's padding, pinned by the layout test.
-    #[serde(skip)]
+    #[serde(
+        default,
+        rename = "retired",
+        with = "phone_retirement_serde",
+        skip_serializing_if = "phone_retirement_serde::active"
+    )]
     flags: AtomicU8,
     #[cfg(target_pointer_width = "64")]
-    #[serde(skip)]
+    #[serde(skip, default = "CachedMapping::empty_lid_hash")]
     lid_hash: LidHash,
     #[cfg(target_pointer_width = "64")]
-    #[serde(skip)]
+    #[serde(skip, default = "CachedMapping::empty_phone_hash")]
     phone_hash: PhoneHash,
 }
 
-impl From<LidPnEntry> for CachedMapping {
-    fn from(entry: LidPnEntry) -> Self {
-        #[cfg(target_pointer_width = "64")]
-        {
-            Self {
-                lid: entry.lid,
-                phone_number: entry.phone_number,
-                created_at: entry.created_at,
-                learning_source: entry.learning_source,
-                flags: AtomicU8::new(STATE_UNPERSISTED),
-                lid_hash: LidHash::from_bytes([0; 3]),
-                phone_hash: PhoneHash::from_bytes([0; 3]),
-            }
-        }
-        #[cfg(not(target_pointer_width = "64"))]
-        {
-            Self::new(entry, STATE_UNPERSISTED, None, None)
-        }
+mod phone_retirement_serde {
+    use super::{AtomicU8, FLAG_RETIRED_PHONE_OBSERVATION, Ordering};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn active(flags: &AtomicU8) -> bool {
+        flags.load(Ordering::Acquire) & FLAG_RETIRED_PHONE_OBSERVATION == 0
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        flags: &AtomicU8,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(!active(flags))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AtomicU8, D::Error> {
+        let retired = bool::deserialize(deserializer)?;
+        Ok(AtomicU8::new(
+            u8::from(retired) * FLAG_RETIRED_PHONE_OBSERVATION,
+        ))
     }
 }
 
@@ -133,6 +141,16 @@ const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
 const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
 
 impl CachedMapping {
+    #[cfg(target_pointer_width = "64")]
+    fn empty_lid_hash() -> LidHash {
+        LidHash::from_bytes([0; 3])
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn empty_phone_hash() -> PhoneHash {
+        PhoneHash::from_bytes([0; 3])
+    }
+
     fn is_retired_phone_observation(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_RETIRED_PHONE_OBSERVATION != 0
     }
@@ -386,9 +404,9 @@ fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
 
 enum MappingWrite {
     Live,
-    Restore {
-        reverse_only: bool,
-    },
+    RestoreOwner,
+    RestoreObservation,
+    RestoreReverse,
     Replay,
     WarmUp {
         preserve_lid: bool,
@@ -894,17 +912,23 @@ impl LidPnCache {
 
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
-        self.phone_routing_evidence(phone).await.0
+        self.pn_to_entry
+            .get(phone)
+            .await
+            .filter(|entry| !entry.is_retired_phone_observation())
+            .map(|entry| entry.to_entry())
     }
 
     pub(crate) async fn phone_routing_evidence(
         &self,
         phone: &str,
-    ) -> (Option<LidPnEntry>, Option<Arc<str>>) {
+    ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
         match self.pn_to_entry.get(phone).await {
-            Some(entry) if entry.is_retired_phone_observation() => (None, Some(entry.lid.clone())),
+            Some(entry) if entry.is_retired_phone_observation() => {
+                (None, Some((entry.lid.clone(), entry.created_at)))
+            }
             Some(entry) => (Some(entry.to_entry()), None),
-            None => (None, None),
+            None => (None, self.retired_phone_route(phone).await),
         }
     }
 
@@ -929,11 +953,18 @@ impl LidPnCache {
     ) {
         let live = matches!(write, MappingWrite::Live);
         let replay = matches!(write, MappingWrite::Replay);
-        let hydration = matches!(write, MappingWrite::Restore { .. });
+        let hydration = matches!(
+            write,
+            MappingWrite::RestoreOwner
+                | MappingWrite::RestoreObservation
+                | MappingWrite::RestoreReverse
+        );
         let (write_lid, live_pn_created_at, record_topology) = match write {
-            MappingWrite::Live | MappingWrite::Restore { .. } | MappingWrite::Replay => {
-                (true, None, true)
-            }
+            MappingWrite::Live
+            | MappingWrite::RestoreOwner
+            | MappingWrite::RestoreObservation
+            | MappingWrite::RestoreReverse
+            | MappingWrite::Replay => (true, None, true),
             MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at,
@@ -941,9 +972,16 @@ impl LidPnCache {
             } => (!preserve_lid, live_pn_created_at, false),
         };
         let previous_pn = self.pn_to_entry.get(&*entry.phone_number).await;
+        let durable_owner = matches!(
+            write,
+            MappingWrite::RestoreOwner | MappingWrite::WarmUp { owner: true, .. }
+        );
+        let directed = live && super::is_live_phone_authority(entry.learning_source);
         if previous_pn.as_ref().is_some_and(|previous| {
-            previous.lid == entry.lid && previous.is_retired_phone_observation()
-        }) && !(live && super::is_live_phone_authority(entry.learning_source))
+            previous.lid == entry.lid
+                && previous.is_retired_phone_observation()
+                && !(durable_owner && entry.created_at > previous.created_at)
+        }) && !directed
         {
             return;
         }
@@ -971,9 +1009,12 @@ impl LidPnCache {
         let ranked_alias =
             super::is_ranked_historical_alias(entry.learning_source, entry.created_at);
         let reverse_only = match write {
-            MappingWrite::Restore { reverse_only } => reverse_only,
             MappingWrite::WarmUp { owner, .. } => !owner,
-            MappingWrite::Live | MappingWrite::Replay => false,
+            MappingWrite::RestoreReverse => true,
+            MappingWrite::Live
+            | MappingWrite::Replay
+            | MappingWrite::RestoreOwner
+            | MappingWrite::RestoreObservation => false,
         };
         let should_update_pn = !reverse_only
             && ((entry.created_at != 0 && !ranked_alias)
@@ -1028,8 +1069,7 @@ impl LidPnCache {
                 .changing(aliases.into_iter().flatten())
         });
         let track_startup = record_topology && !self.startup_finished();
-        let confirm_authority = live
-            && crate::lid_pn_cache::is_live_phone_authority(entry.learning_source)
+        let confirm_authority = directed
             && previous_pn
                 .as_ref()
                 .and_then(|previous| previous.picture_correction_time())
@@ -1081,8 +1121,10 @@ impl LidPnCache {
                     .await
                     .is_ok();
             if lid_published {
-                self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
-                    .await;
+                if directed || durable_owner {
+                    self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
+                        .await;
+                }
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes

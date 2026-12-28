@@ -2,29 +2,85 @@ use super::*;
 
 impl LidPnCache {
     pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
-        self.pn_to_entry
-            .get(phone)
-            .await
-            .filter(|entry| entry.is_retired_phone_observation())
-            .map(|entry| entry.lid.clone())
+        self.retired_phone_evidence(phone).await.map(|(lid, _)| lid)
     }
 
     pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
         self.retired_phone_owner(phone).await.as_deref() == Some(lid)
     }
 
+    pub(super) async fn retired_phone_evidence(&self, phone: &str) -> Option<(Arc<str>, i64)> {
+        match self.pn_to_entry.get(phone).await {
+            Some(entry) => entry
+                .is_retired_phone_observation()
+                .then(|| (entry.lid.clone(), entry.created_at)),
+            None => self.retired_phone_route(phone).await,
+        }
+    }
+
+    pub(in super::super) async fn retired_phone_route(
+        &self,
+        phone: &str,
+    ) -> Option<(Arc<str>, i64)> {
+        if !self.has_custom_store() {
+            return None;
+        }
+        let entry = self
+            .contact_hash_to_lid
+            .get(&contact_hash_key(phone))
+            .await?;
+        match entry.device()? {
+            DeviceRoute::Phone(route)
+                if route.phone_number.as_ref() == phone && route.is_retired_phone_observation() =>
+            {
+                Some((route.lid.clone(), route.created_at))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
         if let Some(previous) = self.pn_to_entry.get(phone).await
             && previous.lid == current.lid
+            && !previous.is_retired_phone_observation()
             && previous.created_at <= current.created_at
+            && self
+                .cached_correction_time(&previous)
+                .is_none_or(|at| at <= current.created_at)
         {
             // Keep the former owner for migration admission. Its observation
             // can no longer attest current ownership or be retried as a write.
             let _identity_change = self.identity_continuity.changing([phone]);
             self.invalidate_persisted(phone, Some(&previous)).await;
             previous.retire_phone_observation();
-            if self.has_custom_store() {
+            let mut entry = previous.to_entry();
+            entry.created_at = current.created_at;
+            let retired = Arc::new(CachedMapping::new(
+                entry,
+                super::super::FLAG_RETIRED_PHONE_OBSERVATION,
+                Some(&previous),
+                Some(&previous),
+            ));
+            if self
+                .pn_to_entry
+                .try_insert(retired.phone_number.clone(), retired.clone())
+                .await
+                .is_err()
+                && self.pn_to_entry.try_invalidate(phone).await.is_err()
+            {
                 self.pn_to_entry.suppress_key(phone);
+            }
+            let key = retired.phone_hash_key();
+            if self
+                .contact_hash_to_lid
+                .get(&key)
+                .await
+                .as_ref()
+                .and_then(ContactHashEntry::device)
+                .is_none_or(|route| route.names_phone(phone) && route.lid() == &retired.lid)
+            {
+                self.remember_device_route(key, DeviceRoute::Phone(retired))
+                    .await;
             }
             if let Some(topology) = self.topology.get() {
                 topology.record([phone]);

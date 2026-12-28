@@ -274,6 +274,91 @@ async fn a_serialized_reverse_row_can_confirm_a_live_phone_correction() {
 }
 
 #[tokio::test]
+async fn custom_phone_retirement_remains_readable_as_history() {
+    use super::super::tests::SharedCacheStore;
+    use crate::cache_config::CacheConfig;
+
+    let cache = LidPnCache::with_config(
+        &CacheConfig::default().lid_pn_cache,
+        Some(Arc::new(SharedCacheStore::default())),
+    );
+    let former = "111111111111111";
+    let replacement = "111111111111112";
+    let phone = "12025550111";
+    for (number, at) in [(phone, 1), ("12025550112", 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                former,
+                number,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    assert_eq!(
+        cache.retired_phone_owner(phone).await.as_deref(),
+        Some(former)
+    );
+    assert!(cache.get_current_lid(phone).await.is_none());
+    assert!(
+        !cache
+            .contact_mapping_conflicts(replacement, phone)
+            .await
+            .unwrap()
+    );
+    let durable = LidPnMappingEntry {
+        lid: replacement.into(),
+        phone_number: phone.into(),
+        created_at: 3,
+        updated_at: 3,
+        learning_source: "usync".into(),
+    };
+    assert!(matches!(
+        cache
+            .picture_phone_owner(phone, Some(&durable))
+            .await
+            .unwrap(),
+        PicturePhoneOwner::Durable
+    ));
+}
+
+#[tokio::test]
+async fn an_offline_seed_cannot_retire_a_phone_after_reverse_eviction() {
+    let cache = LidPnCache::new();
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            1,
+            LearningSource::Other,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(lid).await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            "12025550112",
+            2,
+            LearningSource::PeerLidMessage,
+        ))
+        .await;
+    let durable = LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: phone.into(),
+        created_at: 1,
+        updated_at: 1,
+        learning_source: "other".into(),
+    };
+    assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(lid));
+    assert!(!cache.phone_alias_retired(&durable).await.unwrap());
+    assert!(
+        matches!(cache.picture_hash_match(wacore::crypto::contact_notification_hash(phone)).await, PictureHashMatch::Candidate(candidate) if candidate.lid.as_ref() == lid)
+    );
+}
+
+#[tokio::test]
 async fn reverse_only_correction_retires_old_phone_without_claiming_the_new_phone() {
     use crate::lid_pn_cache::LidPnEntry;
 

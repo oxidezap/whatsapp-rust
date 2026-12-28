@@ -150,7 +150,28 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
 #[tokio::test]
 async fn a_new_owner_does_not_discover_devices_from_a_retired_phone_pair() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
-    wait_for_lid_pn_startup(&client).await;
+    assert_retired_phone_does_not_migrate_devices(&client).await;
+    assert_eq!(client.lid_pn_cache.memory_stats().await.pn.entries, 2);
+}
+
+#[tokio::test]
+async fn a_new_owner_does_not_discover_devices_from_custom_cache_history() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    let config = CacheConfig::default().with_cache_stores(
+        CacheStores::default()
+            .with_lid_pn_cache(Arc::new(crate::test_utils::FailingCacheStore::default())),
+    );
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        Arc::new(InMemoryBackend::new()),
+        Arc::new(crate::TokioRuntime),
+        config,
+    )
+    .await;
+    assert_retired_phone_does_not_migrate_devices(&client).await;
+}
+
+async fn assert_retired_phone_does_not_migrate_devices(client: &Arc<Client>) {
+    wait_for_lid_pn_startup(client).await;
     let prior = "111111111111111";
     let next = "111111111111112";
     let phone = "12025550111";
@@ -172,7 +193,10 @@ async fn a_new_owner_does_not_discover_devices_from_a_retired_phone_pair() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(cache.memory_stats().await.pn.entries, 2);
+    assert_eq!(
+        cache.retired_phone_owner(phone).await.as_deref(),
+        Some(prior)
+    );
 
     let guard = cache.lock_mutation().await;
     let recorded = client

@@ -59,8 +59,9 @@ impl LidPnCache {
         durable: &LidPnMappingEntry,
     ) -> StoreResult<bool> {
         if self
-            .is_retired_phone_pair(&durable.phone_number, &durable.lid)
+            .retired_phone_evidence(&durable.phone_number)
             .await
+            .is_some_and(|(lid, rank)| lid.as_ref() == durable.lid && rank >= durable.updated_at)
         {
             return Ok(true);
         }
@@ -85,7 +86,10 @@ impl LidPnCache {
                 .map(|observation| (Arc::clone(&entry.lid), observation))
         });
         let published = published.filter(|(lid, _)| {
-            !self.has_custom_store() || cached.as_ref().is_some_and(|entry| entry.lid == *lid)
+            !self.has_custom_store()
+                || cached
+                    .as_ref()
+                    .is_some_and(|entry| entry.lid == *lid && !entry.is_retired_phone_observation())
         });
         Ok(published
             .into_iter()

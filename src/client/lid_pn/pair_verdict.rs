@@ -31,7 +31,11 @@ impl Client {
         );
         let (by_pn, by_lid) = match (by_pn, by_lid) {
             (Ok(by_pn), Ok(by_lid)) => (
-                by_pn.filter(|row| retired.as_deref() != Some(row.lid.as_str())),
+                by_pn.filter(|row| {
+                    retired.as_ref().is_none_or(|(owner, rank)| {
+                        owner.as_ref() != row.lid || row.updated_at > *rank
+                    })
+                }),
                 by_lid,
             ),
             _ => return PairVerdict::Unknown,
@@ -74,7 +78,19 @@ impl Client {
                 lid: row.lid.clone(),
             };
         }
-        if retired.as_deref() == Some(lid)
+        let returned = by_pn
+            .as_ref()
+            .zip(by_lid.as_ref())
+            .is_some_and(|(forward, reverse)| {
+                forward.lid == lid
+                    && reverse.lid == lid
+                    && reverse.phone_number == pn
+                    && forward.updated_at == reverse.updated_at
+            });
+        if (retired
+            .as_ref()
+            .is_some_and(|(owner, _)| owner.as_ref() == lid)
+            && !returned)
             || reverse.as_deref().is_some_and(|owner| owner != pn)
             || by_lid
                 .as_ref()
@@ -185,6 +201,53 @@ mod tests {
             PairVerdict::Superseded { lid: new.into() }
         );
         assert_eq!(client.resolve_dm_wire_jid(&pn).await, Jid::lid(new));
+    }
+
+    #[tokio::test]
+    async fn a_newer_durable_return_can_replace_retired_phone_history() {
+        let client = create_test_client().await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let cache = &client.lid_pn_cache;
+        let lid = "111111111111111";
+        let phone = "12025550111";
+        for (number, at) in [(phone, 1), ("12025550112", 3)] {
+            cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    number,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        cache.evict_reverse_for_tests(lid).await;
+        let backend = client.persistence_manager.backend();
+        for (rank, verdict) in [
+            (2, PairVerdict::Conflict),
+            (3, PairVerdict::Conflict),
+            (4, PairVerdict::Current),
+        ] {
+            let row = LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: rank,
+                learning_source: "usync".into(),
+            };
+            backend.put_lid_mapping(&row).await.unwrap();
+            assert_eq!(cache.phone_alias_retired(&row).await.unwrap(), rank <= 3);
+            assert_eq!(client.pair_verdict(phone, lid).await, verdict);
+        }
+        assert!(
+            matches!(client.read_durable_phone_hash_owner(phone).await.unwrap(), super::super::DurablePhoneMatch::Stored(row) if row.lid == lid)
+        );
+        let stored = client
+            .get_lid_pn_entry_by_user(phone, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.lid.as_ref(), lid);
+        assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(lid));
     }
 
     /// Precedence verdict cycle, repeated: absent, current after a
