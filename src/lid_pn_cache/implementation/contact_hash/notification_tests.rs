@@ -40,6 +40,48 @@ fn picture_targets(events: &TestEventCollector) -> Vec<Jid> {
 }
 
 #[tokio::test]
+async fn warm_up_keeps_a_compact_hash_until_picture_delivery_needs_it() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    let key = pack_contact_hash(hash);
+    let cache = &client.lid_pn_cache;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache
+        .warm_up([LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            1,
+            LearningSource::Usync,
+        )])
+        .await;
+    assert!(
+        matches!(cache.contact_hash_to_lid.get(&key).await, Some(ContactHashEntry::Device(owner)) if owner.as_ref() == lid)
+    );
+    assert!(dispatch_picture(&client, hash, "PIC-WARMED-MAPPING").await);
+    assert_eq!(picture_targets(&events), [Jid::lid(lid)]);
+    assert!(
+        matches!(cache.picture_hash_match(hash).await, PictureHashMatch::Verified(owner) if owner.as_ref() == lid)
+    );
+    assert_eq!(cache.lid_for_contact_hash(hash).await.as_deref(), Some(lid));
+}
+
+#[tokio::test]
 async fn picture_lookup_uses_the_durable_phone_owner_when_cache_order_is_stale() {
     let first = "111111111111111";
     let second = "111111111111112";
@@ -279,11 +321,11 @@ async fn picture_hash_recovers_when_many_competing_aliases_retire() {
     assert!(dispatch_picture(&client, hash, "PIC-COLLIDING").await);
     assert!(picture_targets(&events).is_empty());
 
-    let mut entry = cache.contact_hash_to_lid.get(&key).await.unwrap();
+    let mut entry = cache.contact_hash_details(key).await;
     for (lid, phone) in &competing {
         entry.remove_phone(lid, phone);
     }
-    cache.contact_hash_to_lid.insert(key, entry).await;
+    cache.store_picture_details(key, entry).await;
     assert!(dispatch_picture(&client, hash, "PIC-SURVIVING").await);
     assert_eq!(picture_targets(&events), [Jid::lid(first.as_ref())]);
 }

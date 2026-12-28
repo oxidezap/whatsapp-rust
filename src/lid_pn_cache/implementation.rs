@@ -958,11 +958,7 @@ impl LidPnCache {
                 .changing(aliases.into_iter().flatten())
         });
         let track_startup = record_topology && !self.startup_finished();
-        let protected_lid = if write_lid {
-            None
-        } else {
-            previous_lid.as_deref()
-        };
+        let picture_alias = live && mapping_changed;
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
         if write_lid || should_update_pn {
@@ -1009,10 +1005,16 @@ impl LidPnCache {
                 self.lid_to_entry
                     .insert(shared.lid.clone(), Arc::clone(&shared))
                     .await;
-                self.remember_lid_hash(&shared).await;
+                if mapping_changed || !self.is_unbounded_local() {
+                    self.publish_contact_hash(&shared, true, picture_alias)
+                        .await;
+                }
             }
             if should_update_pn {
-                self.remember_phone_hash(&shared, protected_lid).await;
+                if mapping_changed || !self.is_unbounded_local() {
+                    self.publish_contact_hash(&shared, false, picture_alias)
+                        .await;
+                }
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1030,22 +1032,22 @@ impl LidPnCache {
         // need the always-local hash index rebuilt, without rewriting either map.
         if !record_topology {
             if !write_lid && let Some(existing) = &previous_lid {
-                self.remember_contact_hash(existing.lid_hash_key(), &existing.lid, None)
+                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
                     .await;
                 if existing.phone_number != entry.phone_number {
                     let owner = self.pn_to_entry.get(&*existing.phone_number).await;
-                    self.remember_contact_hash(
+                    self.remember_device_hash(
                         existing.phone_hash_key(),
                         owner.as_ref().map_or(&existing.lid, |owner| &owner.lid),
-                        Some((&existing.phone_number, None)),
                     )
                     .await;
                 }
             }
             if !should_update_pn && let Some(existing) = &previous_pn {
-                self.remember_contact_hash(existing.lid_hash_key(), &existing.lid, None)
+                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
                     .await;
-                self.remember_phone_hash(existing, protected_lid).await;
+                self.remember_device_hash(existing.phone_hash_key(), &existing.lid)
+                    .await;
             }
         }
 

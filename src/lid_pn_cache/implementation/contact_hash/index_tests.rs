@@ -220,9 +220,9 @@ async fn picture_hash_tracks_aliases_and_recovers_after_retirement() {
         Some(second.as_ref())
     );
 
-    let mut entry = cache.contact_hash_to_lid.get(&key).await.unwrap();
+    let mut entry = cache.contact_hash_details(key).await;
     entry.remove_phone(&second, &phone);
-    cache.contact_hash_to_lid.insert(key, entry).await;
+    cache.store_picture_details(key, entry).await;
     assert!(matches!(cache.picture_hash_match(hash).await,
         PictureHashMatch::Candidate(binding) if binding.lid == first));
     assert_eq!(

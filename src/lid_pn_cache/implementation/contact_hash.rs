@@ -70,39 +70,55 @@ impl ContactHashBinding {
 }
 
 #[derive(Clone)]
-pub(super) struct ContactHashEntry {
-    // Device refresh already uses the last published owner. The picture
-    // resolver checks the aliases separately before emitting a public event.
+pub(super) enum ContactHashEntry {
+    Device(Arc<str>),
+    Picture(Arc<ContactHashDetails>),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ContactHashDetails {
     device_lid: Option<Arc<str>>,
     first: Option<ContactHashBinding>,
     others: Option<Arc<Vec<ContactHashBinding>>>,
-    checked_generation: Option<u64>,
+    checked: Option<((u64, u64), Arc<str>)>,
 }
 
 impl ContactHashEntry {
+    fn into_details(self) -> ContactHashDetails {
+        match self {
+            Self::Device(lid) => ContactHashDetails {
+                device_lid: Some(lid),
+                ..Default::default()
+            },
+            Self::Picture(details) => Arc::unwrap_or_clone(details),
+        }
+    }
+}
+
+impl ContactHashDetails {
     fn add(&mut self, binding: ContactHashBinding) {
         self.device_lid = Some(Arc::clone(&binding.lid));
         if let Some(first) = &mut self.first {
             if first.same_alias(&binding) {
                 if !first.same_observation(&binding) {
                     *first = binding;
-                    self.checked_generation = None;
+                    self.checked = None;
                 }
                 return;
             }
         } else {
             self.first = Some(binding);
-            self.checked_generation = None;
+            self.checked = None;
             return;
         }
         let others = Arc::make_mut(self.others.get_or_insert_with(Arc::default));
         if let Some(existing) = others.iter_mut().find(|entry| entry.same_alias(&binding)) {
             if !existing.same_observation(&binding) {
                 *existing = binding;
-                self.checked_generation = None;
+                self.checked = None;
             }
         } else {
-            self.checked_generation = None;
+            self.checked = None;
             others.push(binding);
         }
     }
@@ -132,7 +148,7 @@ impl ContactHashEntry {
         if self.others.as_ref().is_some_and(|others| others.is_empty()) {
             self.others = None;
         }
-        self.checked_generation = None;
+        self.checked = None;
     }
 
     fn unique_binding(&self) -> Result<Option<&ContactHashBinding>, ()> {
@@ -160,11 +176,13 @@ impl ContactHashEntry {
         Ok(Some(candidate))
     }
 
-    fn picture_match(&self, generation: u64) -> PictureHashMatch {
+    fn picture_match(&self, generations: impl FnOnce() -> (u64, u64)) -> PictureHashMatch {
+        if let Some((checked_at, lid)) = &self.checked
+            && *checked_at == generations()
+        {
+            return PictureHashMatch::Verified(Arc::clone(lid));
+        }
         match self.unique_binding() {
-            Ok(Some(binding)) if self.checked_generation == Some(generation) => {
-                PictureHashMatch::Verified(Arc::clone(&binding.lid))
-            }
             Ok(Some(binding)) => PictureHashMatch::Candidate(PictureHashCandidate {
                 lid: Arc::clone(&binding.lid),
                 phone: binding.phone_witness().cloned(),
@@ -180,10 +198,11 @@ impl ContactHashEntry {
     }
 
     fn heap_bytes(&self, include_identifiers: bool) -> usize {
-        let others = self.others.as_ref().map_or(0, |others| {
-            size_of::<Vec<ContactHashBinding>>()
-                + others.capacity() * size_of::<ContactHashBinding>()
-        });
+        let others = size_of::<Self>()
+            + self.others.as_ref().map_or(0, |others| {
+                size_of::<Vec<ContactHashBinding>>()
+                    + others.capacity() * size_of::<ContactHashBinding>()
+            });
         if include_identifiers {
             let bindings = self
                 .first
@@ -533,7 +552,11 @@ impl LidPnCache {
         let include_identifiers = !self.is_unbounded_local();
         let mut stats = self
             .contact_hash_to_lid
-            .memory_stats(|_, entry| entry.heap_bytes(include_identifiers))
+            .memory_stats(|_, entry| match entry {
+                ContactHashEntry::Device(lid) if include_identifiers => lid.len(),
+                ContactHashEntry::Device(_) => 0,
+                ContactHashEntry::Picture(details) => details.heap_bytes(include_identifiers),
+            })
             .await;
         if let Some(state) = self.picture_state_if_initialized() {
             stats.bytes += (size_of::<super::MappingAux>()
@@ -543,17 +566,27 @@ impl LidPnCache {
         stats
     }
 
-    pub(super) async fn remember_phone_hash(
+    pub(super) async fn publish_contact_hash(
         &self,
         entry: &CachedMapping,
-        protected_lid: Option<&CachedMapping>,
+        is_lid: bool,
+        picture_alias: bool,
     ) {
-        if protected_lid
-            .is_some_and(|row| row.lid == entry.lid && row.phone_number != entry.phone_number)
-        {
-            self.remember_device_phone_hash(entry).await;
-            return;
+        match (is_lid, picture_alias) {
+            (true, true) => self.remember_lid_hash(entry).await,
+            (false, true) => self.remember_phone_hash(entry).await,
+            (true, false) => {
+                self.remember_device_hash(entry.lid_hash_key(), &entry.lid)
+                    .await
+            }
+            (false, false) => {
+                self.remember_device_hash(entry.phone_hash_key(), &entry.lid)
+                    .await
+            }
         }
+    }
+
+    async fn remember_phone_hash(&self, entry: &CachedMapping) {
         self.remember_contact_hash(
             entry.phone_hash_key(),
             &entry.lid,
@@ -568,7 +601,7 @@ impl LidPnCache {
         lid: &Arc<str>,
         phone: Option<(&Arc<str>, Option<i64>)>,
     ) {
-        let mut entry = self.contact_hash_entry(key).await;
+        let mut entry = self.contact_hash_details(key).await;
         let alias = match phone {
             Some((phone, correction_at)) => {
                 match self
@@ -580,7 +613,7 @@ impl LidPnCache {
                     None => {
                         entry.remove_picture_phone(phone);
                         entry.device_lid = Some(Arc::clone(lid));
-                        self.contact_hash_to_lid.insert(key, entry).await;
+                        self.store_picture_details(key, entry).await;
                         return;
                     }
                 }
@@ -591,12 +624,12 @@ impl LidPnCache {
             lid: Arc::clone(lid),
             alias,
         });
-        self.contact_hash_to_lid.insert(key, entry).await;
+        self.store_picture_details(key, entry).await;
     }
 
-    pub(super) async fn remember_lid_hash(&self, mapping: &CachedMapping) {
+    async fn remember_lid_hash(&self, mapping: &CachedMapping) {
         let key = mapping.lid_hash_key();
-        let mut entry = self.contact_hash_entry(key).await;
+        let mut entry = self.contact_hash_details(key).await;
         let witness = mapping.picture_correction_time().and_then(|at| {
             self.picture_state()
                 .witnesses
@@ -606,27 +639,33 @@ impl LidPnCache {
             lid: Arc::clone(&mapping.lid),
             alias: ContactAlias::Lid(witness),
         });
-        self.contact_hash_to_lid.insert(key, entry).await;
+        self.store_picture_details(key, entry).await;
     }
 
-    async fn contact_hash_entry(&self, key: u32) -> ContactHashEntry {
+    async fn contact_hash_details(&self, key: u32) -> ContactHashDetails {
         self.contact_hash_to_lid
             .get(&key)
             .await
-            .unwrap_or(ContactHashEntry {
-                device_lid: None,
-                first: None,
-                others: None,
-                checked_generation: None,
-            })
+            .map(ContactHashEntry::into_details)
+            .unwrap_or_default()
     }
 
-    async fn remember_device_phone_hash(&self, entry: &CachedMapping) {
-        let key = entry.phone_hash_key();
-        let mut hash_entry = self.contact_hash_entry(key).await;
-        hash_entry.remove_picture_phone(&entry.phone_number);
-        hash_entry.device_lid = Some(Arc::clone(&entry.lid));
-        self.contact_hash_to_lid.insert(key, hash_entry).await;
+    async fn store_picture_details(&self, key: u32, details: ContactHashDetails) {
+        self.contact_hash_to_lid
+            .insert(key, ContactHashEntry::Picture(Arc::new(details)))
+            .await;
+    }
+
+    pub(super) async fn remember_device_hash(&self, key: u32, lid: &Arc<str>) {
+        if let Some(ContactHashEntry::Picture(details)) = self.contact_hash_to_lid.get(&key).await {
+            let mut details = Arc::unwrap_or_clone(details);
+            details.device_lid = Some(Arc::clone(lid));
+            self.store_picture_details(key, details).await;
+        } else {
+            self.contact_hash_to_lid
+                .insert(key, ContactHashEntry::Device(Arc::clone(lid)))
+                .await;
+        }
     }
 
     pub(super) async fn retire_contact_phone_hash(&self, lid: &str, current_phone: &str) {
@@ -635,9 +674,11 @@ impl LidPnCache {
             .and_then(|state| state.witnesses.retire_different(lid, current_phone))
         {
             let key = contact_hash_key(&previous);
-            if let Some(mut entry) = self.contact_hash_to_lid.get(&key).await {
+            if let Some(ContactHashEntry::Picture(entry)) = self.contact_hash_to_lid.get(&key).await
+            {
+                let mut entry = Arc::unwrap_or_clone(entry);
                 entry.remove_phone(lid, &previous);
-                self.contact_hash_to_lid.insert(key, entry).await;
+                self.store_picture_details(key, entry).await;
             }
         }
     }
@@ -646,15 +687,24 @@ impl LidPnCache {
         self.contact_hash_to_lid
             .get(&pack_contact_hash(hash))
             .await
-            .and_then(|entry| entry.device_lid)
+            .and_then(|entry| match entry {
+                ContactHashEntry::Device(lid) => Some(lid),
+                ContactHashEntry::Picture(details) => details.device_lid.clone(),
+            })
     }
 
     pub(crate) async fn picture_hash_match(&self, hash: [u8; 3]) -> PictureHashMatch {
         self.contact_hash_to_lid
             .get(&pack_contact_hash(hash))
             .await
-            .map_or(PictureHashMatch::Missing, |entry| {
-                entry.picture_match(self.mutation_generation())
+            .map_or(PictureHashMatch::Missing, |entry| match entry {
+                ContactHashEntry::Device(_) => PictureHashMatch::Missing,
+                ContactHashEntry::Picture(details) => details.picture_match(|| {
+                    (
+                        self.mutation_generation(),
+                        self.durable_mapping_generation(),
+                    )
+                }),
             })
     }
 
@@ -677,12 +727,15 @@ impl LidPnCache {
             return;
         }
         let key = pack_contact_hash(hash);
-        if let Some(mut entry) = self.contact_hash_to_lid.get(&key).await
-            && matches!(entry.picture_match(generation), PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == lid)
-        {
-            entry.checked_generation = Some(generation);
-            self.contact_hash_to_lid.insert(key, entry).await;
-        }
+        let mut entry = self.contact_hash_details(key).await;
+        let generations = (generation, durable_generation);
+        let owner = match entry.picture_match(|| generations) {
+            PictureHashMatch::Missing => Arc::from(lid),
+            PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == lid => binding.lid,
+            _ => return,
+        };
+        entry.checked = Some((generations, owner));
+        self.store_picture_details(key, entry).await;
     }
 }
 
