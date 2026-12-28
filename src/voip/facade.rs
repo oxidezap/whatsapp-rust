@@ -3691,88 +3691,9 @@ impl AnswerTeardown {
             let _ = completed.try_send(());
         }
     }
-
-    async fn terminate(&mut self, client: &dyn DirectCallHost) {
-        if !self.armed {
-            return;
-        }
-        if self.local_only_on_cancel {
-            terminate_abandoned(
-                client,
-                &self.call_id,
-                &self.peer_jid,
-                &self.call_creator,
-                self.epoch,
-                Abandoned::Answer(self.generation),
-            )
-            .await;
-            self.disarm();
-            return;
-        }
-        let (done, wait) = futures::channel::oneshot::channel();
-        self.start_cleanup(Some(done));
-        let _ = wait.await;
-    }
-
-    // Cancellation must not schedule a second write while the first is in flight.
-    fn start_cleanup(&mut self, done: Option<futures::channel::oneshot::Sender<()>>) {
-        self.armed = false;
-        let client: Option<Arc<dyn DirectCallHost>> = self
-            .host
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .or_else(|| {
-                self.client
-                    .upgrade()
-                    .map(|client| client as Arc<dyn DirectCallHost>)
-            });
-        let Some(client) = client else {
-            return;
-        };
-        let epoch = self.epoch;
-        let call_id = std::mem::take(&mut self.call_id);
-        let peer_jid = self.peer_jid.clone();
-        let call_creator = self.call_creator.clone();
-        let generation = self.generation;
-        #[cfg(test)]
-        let completed = self.cleanup_completed.take();
-        let runtime = client.runtime();
-        runtime
-            .spawn(Box::pin(async move {
-                terminate_abandoned(
-                    &*client,
-                    &call_id,
-                    &peer_jid,
-                    &call_creator,
-                    epoch,
-                    Abandoned::Answer(generation),
-                )
-                .await;
-                if let Some(done) = done {
-                    let _ = done.send(());
-                }
-                #[cfg(test)]
-                if let Some(completed) = completed {
-                    let _ = completed.try_send(());
-                }
-            }))
-            .detach();
-    }
 }
 
-impl Drop for AnswerTeardown {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.local_only_on_cancel {
-            cancel_start_registration(&self.registry, &self.call_id, self.generation);
-            self.disarm();
-        } else {
-            self.start_cleanup(None);
-        }
-    }
-}
+mod answer_teardown;
 
 /// Send `peer_jid` a bare `<terminate>` for `call_id`, logging (not returning) a send failure.
 pub async fn send_answer_terminate(

@@ -15,6 +15,11 @@ use super::direct::{
 use super::facade::{drop_hosted_devices, keep_non_pkmsg_devices};
 use crate::client::{CallError, Client};
 
+impl wacore::socket::noise_socket::SendObserver for super::direct::GroupLeave {
+    fn sending(&self) {}
+    fn sent(&self) {}
+}
+
 struct LeaveObserver {
     queued: Arc<std::sync::Mutex<Option<super::direct::GroupLeave>>>,
     writing: std::sync::OnceLock<super::direct::GroupLeave>,
@@ -207,6 +212,30 @@ impl DirectCallHost for Client {
         let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
         self.call_state().ensure_epoch(reservation.epoch)?;
+        if reservation.is_required() {
+            // The writer owns a required leave even if the caller's deadline expires.
+            // If the queue itself is full, keep the same admission future alive.
+            let mut admission = Box::pin(async move {
+                socket
+                    .enqueue_send_observed(plaintext.into(), Some(Box::new(reservation)))
+                    .await
+            });
+            let receiver = match futures::poll!(&mut admission) {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        let _ = tx.send(admission.await);
+                    }));
+                    rx.await.map_err(|_| CallError::CallEndedDuringSetup)?
+                }
+            }
+            .map_err(ClientError::from)?;
+            return NoiseSocket::await_send(receiver)
+                .await
+                .map_err(ClientError::from)
+                .map_err(Into::into);
+        }
         let queued = Arc::new(std::sync::Mutex::new(Some(reservation)));
         let observer = LeaveObserver {
             queued: queued.clone(),

@@ -241,6 +241,7 @@ pub(super) fn answer_terminate(
 
 pub(super) enum Abandoned<'a> {
     Answer(u64),
+    LocalAnswer(u64),
     Lobby(&'a Arc<super::direct::announcements::Announcement>),
 }
 
@@ -261,13 +262,15 @@ pub(super) async fn terminate_abandoned(
             return;
         }
         let generation = match owner {
-            Abandoned::Answer(generation) if peer.server != wacore_binary::Server::Call => {
+            Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation)
+                if peer.server != wacore_binary::Server::Call =>
+            {
                 if registry.remove_if_current(call_id, generation) {
                     super::facade::send_answer_terminate(host, call_id, peer, creator).await;
                 }
                 return;
             }
-            Abandoned::Answer(generation) => Some(generation),
+            Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation) => Some(generation),
             Abandoned::Lobby(entry) => {
                 if !state
                     .voice_chats
@@ -290,6 +293,10 @@ pub(super) async fn terminate_abandoned(
         id: call_id.to_owned(),
         token,
         epoch,
+        delivery: match owner {
+            Abandoned::LocalAnswer(_) => super::direct::LeaveDelivery::LocalOnlyOnCancel,
+            Abandoned::Answer(_) | Abandoned::Lobby(_) => super::direct::LeaveDelivery::Required,
+        },
     };
     let node = answer_terminate(host, call_id, peer, creator);
     match wacore::runtime::timeout(

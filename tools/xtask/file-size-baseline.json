@@ -119,7 +119,7 @@
     "src/voip/call_link_pending.rs": 874,
     "src/voip/direct_ingress.rs": 2764,
     "src/voip/direct_tests.rs": 2929,
-    "src/voip/facade.rs": 15860,
+    "src/voip/facade.rs": 15781,
     "src/voip/transport/native.rs": 3726,
     "src/voip_control/wacore_backend.rs": 1329,
     "storages/sqlite-storage/src/shared.rs": 837,

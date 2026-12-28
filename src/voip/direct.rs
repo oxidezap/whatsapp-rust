@@ -159,6 +159,12 @@ pub trait GroupCallHost: DirectCallHost {
     ) -> Result<DirectCallKeys, CallError>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeaveDelivery {
+    Required,
+    LocalOnlyOnCancel,
+}
+
 /// Exclusive ownership of the call ID until the group leave settles.
 #[must_use]
 pub struct GroupLeave {
@@ -166,6 +172,14 @@ pub struct GroupLeave {
     pub(super) id: String,
     pub(super) token: u64,
     pub(super) epoch: u64,
+    pub(super) delivery: LeaveDelivery,
+}
+
+impl GroupLeave {
+    /// Queue-backed hosts must retain required leaves after the caller stops waiting.
+    pub fn is_required(&self) -> bool {
+        self.delivery == LeaveDelivery::Required
+    }
 }
 
 impl Drop for GroupLeave {
