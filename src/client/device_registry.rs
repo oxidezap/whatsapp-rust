@@ -801,6 +801,7 @@ impl Client {
         Box::pin(async move {
             let scope = crate::usync::ColdFetchScope::capture(self);
             let read = async {
+                let observed = self.device_topology.current();
                 let keys: Vec<&str> = aliases
                     .iter()
                     .flat_map(|alias| [alias.lid.as_str(), alias.pn.as_str()])
@@ -811,36 +812,60 @@ impl Client {
                     .get_devices_batch(&keys)
                     .await
                 else {
-                    return false;
+                    return Ok::<_, crate::usync::DeviceSyncError>(false);
                 };
                 let rows: HashMap<_, _> = rows.iter().map(|row| (row.user.as_ref(), row)).collect();
                 let stale: Vec<_> = aliases
                     .iter()
-                    .filter(|alias| {
+                    .filter_map(|alias| {
                         let preferred = rows
                             .get(alias.lid.as_str())
                             .filter(|row| !row.devices.is_empty())
                             .or_else(|| {
                                 rows.get(alias.pn.as_str())
                                     .filter(|row| !row.devices.is_empty())
-                            });
-                        preferred.is_none_or(|row| !same_device_record(&alias.record, row))
+                            })
+                            .copied();
+                        preferred
+                            .is_none_or(|row| !same_device_record(&alias.record, row))
+                            .then_some((alias, preferred))
                     })
                     .collect();
                 if evict_stale && !stale.is_empty() {
                     let guard = self.device_topology.lock_registry().await;
-                    for alias in &stale {
+                    if !self
+                        .device_topology
+                        .unchanged_for(observed, &MemberIndex::from_users(keys))
+                    {
+                        return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+                    }
+                    for (alias, replacement) in &stale {
                         let key = alias.record.user.as_ref();
                         if let Some(cached) = self.device_registry_cache.get(key).await
                             && same_device_record(&alias.record, &cached)
                         {
                             self.device_registry_cache.invalidate(&guard, key).await;
                         }
+                        // A native cache hit could shadow the refreshed
+                        // alias during the recompute after this miss.
+                        if let Some(row) = replacement
+                            && self.device_registry_cache.get(&row.user).await.is_none()
+                        {
+                            self.device_registry_cache
+                                .promote_guarded(
+                                    &guard,
+                                    Arc::clone(&row.user),
+                                    Arc::new((*row).clone()),
+                                )
+                                .await;
+                            self.device_registry_cache
+                                .record_invalidation(&guard, &row.user);
+                        }
                     }
                 }
-                stale.is_empty()
+                Ok(stale.is_empty())
             };
-            let current = crate::usync::race_scope_shutdown(&scope, read).await?;
+            let current = crate::usync::race_scope_shutdown(&scope, read).await??;
             scope.ensure_current(self)?;
             Ok(current)
         })
