@@ -313,7 +313,10 @@ pub(crate) async fn ingest_stanza_observed(
     // Bypass both stale missed-call accounting and the ringing registry. A wave may
     // arrive on either side of a joinable invite with exactly the same call id.
     if call.is_voice_chat_announcement() {
-        let delivery = host.call_state().voice_chats.begin(&call, epoch);
+        let Some(delivery) = host.call_state().voice_chats.begin(&call, epoch) else {
+            out.ack = AckOwnership::Engine;
+            return out;
+        };
         if let Err(error) = send_offer_receipt(&*host, &call).await {
             warn!("call: failed to send voice chat receipt: {error}");
         }
@@ -323,8 +326,12 @@ pub(crate) async fn ingest_stanza_observed(
             out.identity_error = Some(error);
             return out;
         }
-        if !call.is_stale_offer() && live() && delivery.publish(&call) {
-            out.call = Some(call);
+        if !call.is_stale_offer() && live() {
+            match delivery.publish(&call) {
+                super::direct::announcements::Publication::Accepted => out.call = Some(call),
+                super::direct::announcements::Publication::Retry => out.ack = AckOwnership::Engine,
+                super::direct::announcements::Publication::Ended => {}
+            }
         }
         return out;
     }
@@ -1038,39 +1045,7 @@ impl GroupOfferAttempt {
     }
 }
 
-impl Drop for GroupOfferAttempt {
-    fn drop(&mut self) {
-        if !self.controls.is_empty() {
-            let returns_rekey = self
-                .controls
-                .iter()
-                .any(|(call, _)| matches!(call.action, CallAction::EncRekey { .. }));
-            let restored = self.registry.restore_initial_group_controls_if_current(
-                &self.call_id,
-                self.generation,
-                std::mem::take(&mut self.controls).into(),
-            );
-            // The sweeper may have exited while this delivery held the only buffered rekey;
-            // without it a returned one would outlive its deadline with no receipt sent.
-            if restored
-                && returns_rekey
-                && let Some(host) = self.host.upgrade()
-            {
-                schedule_initial_rekey_sweep(&host);
-            }
-        }
-        self.end_replay();
-        let released = self.registry.finish_ringing_group_offer(
-            &self.call_id,
-            self.generation,
-            self.presented,
-        );
-        // Promotion or rekey teardown takes over cleanup when it wins this generation.
-        if let Some(lobby) = &mut self.lobby {
-            lobby.sent = released;
-        }
-    }
-}
+mod finish_offer;
 
 /// WAWebVoipLidUtils associates caller_pn with peer_jid (the outer `from`), independently of
 /// call-creator. Learned before the offer is surfaced; the host owns persistence, migration and

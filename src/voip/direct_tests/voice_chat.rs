@@ -1,4 +1,5 @@
 use super::*;
+use crate::voip::direct::announcements::Publication;
 
 fn voice_offer(joinable: bool, silent: bool) -> Node {
     voice_offer_for("GROUP-CALL", Some(joinable), silent)
@@ -353,6 +354,135 @@ async fn lobby_setup_does_not_ring_and_cancellation_before_promotion_leaves_once
             .await;
             assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
         }
+        host.assert_empty();
+    }
+}
+
+#[tokio::test]
+async fn overlapping_announcements_publish_once_and_reject_excess_work() {
+    let host = Host::new();
+    let announcements = &host.state.voice_chats;
+    let call = parse_call_stanza(&voice_offer(false, true).as_node_ref())
+        .unwrap()
+        .unwrap();
+    let first = announcements.begin(&call, host.state.epoch()).unwrap();
+    let second = announcements.begin(&call, host.state.epoch()).unwrap();
+    assert_eq!(first.publish(&call), Publication::Accepted);
+    assert_eq!(second.publish(&call), Publication::Retry);
+}
+
+#[tokio::test]
+async fn saturated_announcement_admission_withholds_ack() {
+    let host = Host::new();
+    let announcements = &host.state.voice_chats;
+    let _pending: Vec<_> = (0..256)
+        .map(|n| {
+            let node = voice_offer_for(&format!("CALL-{n}"), Some(false), true);
+            let call = parse_call_stanza(&node.as_node_ref()).unwrap().unwrap();
+            announcements.begin(&call, host.state.epoch()).unwrap()
+        })
+        .collect();
+    let outcome = direct::ingest_call(host.clone(), &voice_offer(false, true).as_node_ref())
+        .await
+        .unwrap();
+    assert!(outcome.call.is_none());
+    assert!(matches!(
+        outcome.ack,
+        crate::voip::direct_ingress::AckOwnership::Engine
+    ));
+}
+
+#[tokio::test]
+async fn pending_lobby_survives_announcement_eviction() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let join = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+        })
+    };
+    wait_for("lobby", || {
+        sent_actions(&host)
+            .contains(&"lobby".to_owned())
+            .then_some(())
+    })
+    .await;
+    for n in 0..256 {
+        let node = voice_offer_for(&format!("CALL-{n}"), Some(false), true);
+        let call = parse_call_stanza(&node.as_node_ref()).unwrap().unwrap();
+        assert_eq!(
+            host.state
+                .voice_chats
+                .begin(&call, host.state.epoch())
+                .unwrap()
+                .publish(&call),
+            Publication::Accepted
+        );
+    }
+    join.abort();
+    assert!(join.await.is_err());
+    wait_for("leave", || {
+        sent_actions(&host)
+            .contains(&"terminate".to_owned())
+            .then_some(())
+    })
+    .await;
+    assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
+}
+
+#[tokio::test]
+async fn final_unpresented_delivery_releases_the_shared_lobby() {
+    for lobby_first in [true, false] {
+        let host = Host::new();
+        ingest(&host, voice_offer(false, true)).await;
+        let lane = host.lock_answer_transition("GROUP-CALL").await;
+        let join = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+            })
+        };
+        answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
+        let generation = wait_for("lobby admission", || {
+            host.call_registry().generation_of("GROUP-CALL")
+        })
+        .await;
+        host.gate_sends.store(true, Ordering::Relaxed);
+        let invite = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                direct::ingest_call(host, &voice_offer(true, false).as_node_ref()).await
+            })
+        };
+        wait_for("shared invite", || {
+            host.call_registry().is_ringing("GROUP-CALL").then_some(())
+        })
+        .await;
+        assert_eq!(
+            host.call_registry().generation_of("GROUP-CALL"),
+            Some(generation)
+        );
+        if lobby_first {
+            join.abort();
+            assert!(join.await.is_err());
+            invite.abort();
+            assert!(invite.await.is_err());
+        } else {
+            invite.abort();
+            assert!(invite.await.is_err());
+            join.abort();
+            assert!(join.await.is_err());
+        }
+        host.gate_sends.store(false, Ordering::Relaxed);
+        drop(lane);
+        wait_for("leave", || {
+            sent_actions(&host)
+                .contains(&"terminate".to_owned())
+                .then_some(())
+        })
+        .await;
+        assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
         host.assert_empty();
     }
 }

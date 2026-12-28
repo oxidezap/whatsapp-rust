@@ -96,7 +96,6 @@ impl StaleOfferClaims {
     }
 }
 
-#[cfg(any(test, not(feature = "voip-control")))]
 #[derive(Eq, Hash, PartialEq)]
 struct AnnouncementId {
     from: Jid,
@@ -107,16 +106,15 @@ struct AnnouncementId {
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum Slot {
     Invite,
-    #[cfg(any(test, not(feature = "voip-control")))]
+
     Announcement(Arc<AnnouncementId>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dispatch {
     Open,
-    #[cfg(any(test, not(feature = "voip-control")))]
+
     Dispatching,
-    #[cfg(not(feature = "voip-control"))]
     Retained(u64),
     Closed,
 }
@@ -147,7 +145,6 @@ impl PendingOffers {
         self.register_delivery(call_id, Slot::Invite)
     }
 
-    #[cfg(not(feature = "voip-control"))]
     pub(crate) fn register_announcement(
         &self,
         call: &wacore::types::call::IncomingCall,
@@ -214,6 +211,27 @@ impl PendingOffers {
             .claim(key)
     }
 
+    pub(crate) fn release_delivered(&self, bus: &wacore::types::events::CoreEventBus) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(inner) = guard.as_mut() else { return };
+        // Captures drain in FIFO order. Sample under the tracker lock so a
+        // newly registered delivery cannot be retired by an older snapshot.
+        let oldest = bus.oldest_captured_seq();
+        inner.entries.retain(|_, slots| {
+            slots.retain(|_, delivery| {
+                let mut state = delivery.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Dispatch::Retained(seq) = *state
+                    && oldest.is_none_or(|head| seq < head)
+                {
+                    *state = Dispatch::Closed;
+                }
+                delivery.handlers != 0 || matches!(*state, Dispatch::Retained(_))
+            });
+            !slots.is_empty()
+        });
+        crate::client::release_after_burst_map(&mut inner.entries);
+    }
+
     /// Number of in-flight offers retained by this client.
     pub(crate) fn len(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -233,7 +251,6 @@ pub(crate) struct PendingOffer<'a> {
 }
 
 impl PendingOffer<'_> {
-    #[cfg(any(test, not(feature = "voip-control")))]
     fn claim_dispatch(&self) -> Result<(), Dispatch> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if *state != Dispatch::Open {
@@ -244,7 +261,6 @@ impl PendingOffer<'_> {
     }
 
     /// Whether this copy may proceed to the router's generic ACK gate.
-    #[cfg(not(feature = "voip-control"))]
     pub(crate) fn dispatch_announcement(
         &self,
         client: &crate::client::Client,
@@ -267,15 +283,19 @@ impl PendingOffer<'_> {
                 client.spawn_detached_retained_drain();
                 Dispatch::Open
             }
-            GuaranteedDispatch::Retained(seq) => {
-                // An unrelated overflow can end the router section without a drain.
-                client.spawn_detached_retained_drain();
-                Dispatch::Retained(seq)
-            }
+            GuaranteedDispatch::Retained(seq) => Dispatch::Retained(seq),
         };
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if *state == Dispatch::Dispatching {
-            *state = next;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if *state == Dispatch::Dispatching {
+                *state = next;
+            }
+        }
+        if let Dispatch::Retained(seq) = next {
+            client.spawn_detached_retained_drain();
+            if !bus.captured_contains(seq) {
+                self.tracker.release_delivered(bus);
+            }
         }
         next != Dispatch::Open
     }
@@ -294,7 +314,12 @@ impl Drop for PendingOffer<'_> {
             && Arc::ptr_eq(&delivery.state, &self.state)
         {
             delivery.handlers -= 1;
-            if delivery.handlers != 0 {
+            if delivery.handlers != 0
+                || matches!(
+                    *delivery.state.lock().unwrap_or_else(|p| p.into_inner()),
+                    Dispatch::Retained(_)
+                )
+            {
                 return;
             }
             slots.remove(&self.slot);

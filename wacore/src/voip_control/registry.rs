@@ -8,7 +8,7 @@
 //! the portable core to a specific executor.
 
 mod group_admission;
-
+pub use group_admission::GroupOfferFinish;
 use std::collections::{HashMap, VecDeque};
 use std::mem::{size_of, size_of_val};
 use std::sync::atomic::Ordering;

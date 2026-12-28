@@ -107,9 +107,7 @@ impl Client {
         self.core.event_bus.subscribe_handler(handler)
     }
 
-    /// Dispatch a terminal event that must not sit retained behind a
-    /// full mailbox on an idle connection: if it queues, a detached
-    /// drain retries until the capture queue empties.
+    /// A bounded subscriber can refuse the terminal event on an otherwise idle bus.
     pub(crate) fn dispatch_guaranteed_detached(&self, event: Event) {
         let _section = self.core.event_bus.begin_guaranteed_section();
         if self.core.event_bus.dispatch_captured_seq(event).is_some() {
@@ -131,11 +129,9 @@ impl Client {
         self.runtime
             .spawn(Box::pin(async move {
                 loop {
-                    // Upgrade only to prove the host still owns the client;
-                    // holding it across the drain would keep the client
-                    // alive past its last host Arc and block its drop.
-                    if client.upgrade().is_none() || shutdown.is_fired() || !drain.has_work() {
-                        return;
+                    // Never hold the client across a mailbox wait.
+                    if client.upgrade().is_none() || shutdown.is_fired() {
+                        break;
                     }
                     let mut section = bus.begin_retained_drain_section();
                     let _ = Self::drain_section_without_client(
@@ -147,9 +143,15 @@ impl Client {
                     )
                     .await;
                     if !drain.has_work() {
-                        return;
+                        break;
+                    }
+                    if let Some(owner) = client.upgrade() {
+                        owner.pending_call_offers.release_delivered(&bus);
                     }
                     runtime.sleep(Duration::from_millis(50)).await;
+                }
+                if let Some(owner) = client.upgrade() {
+                    owner.pending_call_offers.release_delivered(&bus);
                 }
             }))
             .detach();
@@ -293,19 +295,16 @@ impl Client {
         section.completed_outcome() == Some(SectionDrain::Accepted)
     }
 
-    /// Events captured past a completed section's target have no producer
-    /// waiting on them; arrange a detached drain so freeing mailbox space
-    /// still delivers them on an otherwise idle connection.
+    /// The producer only drains through its own target.
     fn spawn_retained_tail_drain(&self, section: &mut wacore::types::events::GuaranteedSection) {
         let bus = &self.core.event_bus;
-        if bus.captured_pending() == 0 {
-            return;
+        if bus.captured_pending() != 0
+            && section
+                .target_seq()
+                .is_none_or(|own| bus.captured_next_seq().saturating_sub(1) > own)
+        {
+            self.spawn_detached_retained_drain();
         }
-        let target = bus.captured_next_seq().saturating_sub(1);
-        if section.target_seq().is_some_and(|own| target <= own) {
-            return;
-        }
-        self.spawn_detached_retained_drain();
     }
 
     /// Outcome variant: `Waiting` is shutdown, reconnect or timeout

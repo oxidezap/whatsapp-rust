@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupOfferFinish {
+    Pending,
+    Released,
+    Settled,
+}
+
 impl CallRegistry {
     /// Register an active-group invitation without marking it answered.
     ///
@@ -84,6 +91,16 @@ impl CallRegistry {
         generation: u64,
         presented: bool,
     ) -> bool {
+        self.finish_group_delivery(call_id, generation, presented) == GroupOfferFinish::Released
+    }
+
+    /// A pending delivery can still present this generation or abandon it.
+    pub fn finish_group_delivery(
+        &self,
+        call_id: &str,
+        generation: u64,
+        presented: bool,
+    ) -> GroupOfferFinish {
         let removed = {
             let mut ringing = self.ringing_calls();
             let mut map = self.active_calls();
@@ -102,25 +119,28 @@ impl CallRegistry {
                 {
                     ringing.remove(call_id);
                 }
-                return false;
+                return GroupOfferFinish::Settled;
             };
             entry.offer_attempts = entry.offer_attempts.saturating_sub(1);
             entry.offer_unpresented &= !presented;
-            if entry.offer_attempts != 0
-                || !entry.offer_unpresented
+            if !entry.offer_unpresented
                 || entry.session.phase() != CallPhase::Ringing
                 || !matches!(
                     ringing.get(call_id),
                     Some(RingingOfferState::Ringing(existing) | RingingOfferState::LobbyJoining(existing)) if *existing == generation
                 )
             {
-                return false;
+                return GroupOfferFinish::Settled;
+            }
+            if entry.offer_attempts != 0 {
+                return GroupOfferFinish::Pending;
             }
             ringing.remove(call_id);
             map.remove(call_id)
         };
         // Dropped off-lock, like every other removal.
-        removed.is_some()
+        drop(removed);
+        GroupOfferFinish::Released
     }
 
     /// Claim a lobby join only if no invitation or other call already owns the id.

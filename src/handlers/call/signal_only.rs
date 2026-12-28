@@ -235,6 +235,7 @@ mod tests {
             "an overflow retry must not partially deliver"
         );
         drop((subscription, mailbox));
+        drop(parked);
         crate::test_utils::poll_until("abandoned queue drains after unsubscribe", || {
             bus.captured_pending() == 0
         })
@@ -262,6 +263,7 @@ mod tests {
             events.try_recv().as_deref(),
             Ok(Event::Connected(_))
         ));
+        let parked = client.pending_call_offers.register_announcement(&call);
         queued.await;
         assert!(matches!(
             events.try_recv().as_deref(),

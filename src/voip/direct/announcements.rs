@@ -20,9 +20,14 @@ pub(crate) struct Announcements(Mutex<Entries>);
 struct Entries {
     live: VecDeque<Arc<Announcement>>,
     pending: Vec<Arc<Delivery>>,
+    deferred: Vec<(u64, PendingLobby)>,
 }
 
 struct Delivery {
+    from: Jid,
+    stanza_id: String,
+    reason: Option<String>,
+    published: std::sync::atomic::AtomicBool,
     epoch: u64,
     id: String,
     creator: Jid,
@@ -35,25 +40,46 @@ pub(crate) struct PendingAnnouncement<'a> {
 
 impl Drop for PendingAnnouncement<'_> {
     fn drop(&mut self) {
-        self.owner
-            .entries()
+        let mut entries = self.owner.entries();
+        if let Some(index) = entries
             .pending
-            .retain(|item| !Arc::ptr_eq(item, &self.delivery));
+            .iter()
+            .position(|item| Arc::ptr_eq(item, &self.delivery))
+        {
+            entries.pending.swap_remove(index);
+        }
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Publication {
+    Accepted,
+    Retry,
+    Ended,
+}
+
 impl PendingAnnouncement<'_> {
-    pub(crate) fn publish(self, call: &IncomingCall) -> bool {
+    pub(crate) fn publish(self, call: &IncomingCall) -> Publication {
         let mut entries = self.owner.entries();
         if !entries
             .pending
             .iter()
             .any(|item| Arc::ptr_eq(item, &self.delivery))
         {
-            return false;
+            return Publication::Ended;
         }
-        Announcements::announce(&mut entries.live, call, self.delivery.epoch);
-        true
+        if self
+            .delivery
+            .published
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Publication::Retry;
+        }
+        if Announcements::announce(&mut entries.live, call, self.delivery.epoch) {
+            Publication::Accepted
+        } else {
+            Publication::Retry
+        }
     }
 }
 
@@ -62,23 +88,64 @@ impl Announcements {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn begin(&self, call: &IncomingCall, epoch: u64) -> PendingAnnouncement<'_> {
-        let delivery = Arc::new(Delivery {
-            epoch,
-            id: call.action.call_id().to_owned(),
-            creator: call.action.call_creator().clone(),
-        });
+    pub(crate) fn begin(&self, call: &IncomingCall, epoch: u64) -> Option<PendingAnnouncement<'_>> {
         let mut entries = self.entries();
-        if entries.pending.len() < 256 {
-            entries.pending.push(delivery.clone());
+        if entries.pending.len() >= 256 {
+            return None;
         }
-        PendingAnnouncement {
+        let delivery = entries
+            .pending
+            .iter()
+            .find(|item| {
+                item.epoch == epoch
+                    && item.id == call.action.call_id()
+                    && item.creator == *call.action.call_creator()
+                    && item.from == call.from
+                    && item.stanza_id == call.stanza_id
+                    && item.reason == call.silence_reason
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(Delivery {
+                    epoch,
+                    id: call.action.call_id().to_owned(),
+                    creator: call.action.call_creator().clone(),
+                    from: call.from.clone(),
+                    stanza_id: call.stanza_id.clone(),
+                    reason: call.silence_reason.clone(),
+                    published: false.into(),
+                })
+            });
+        entries.pending.push(delivery.clone());
+        Some(PendingAnnouncement {
             owner: self,
             delivery,
+        })
+    }
+
+    pub(crate) fn defer_leave(&self, generation: u64, mut lobby: PendingLobby) {
+        lobby.sent = false;
+        self.entries().deferred.push((generation, lobby));
+    }
+
+    pub(crate) fn settle_leave(&self, generation: u64, released: bool) {
+        let mut entries = self.entries();
+        if let Some(index) = entries
+            .deferred
+            .iter()
+            .position(|(id, _)| *id == generation)
+        {
+            let (_, mut lobby) = entries.deferred.swap_remove(index);
+            drop(entries);
+            lobby.sent = released;
         }
     }
 
-    fn announce(entries: &mut VecDeque<Arc<Announcement>>, call: &IncomingCall, epoch: u64) {
+    fn announce(
+        entries: &mut VecDeque<Arc<Announcement>>,
+        call: &IncomingCall,
+        epoch: u64,
+    ) -> bool {
         let CallAction::Offer {
             call_id,
             call_creator,
@@ -87,25 +154,29 @@ impl Announcements {
             ..
         } = &call.action
         else {
-            return;
+            return true;
         };
         let Some(group) = group_jid
             .as_ref()
             .or_else(|| call.group.as_ref()?.group_jid.as_ref())
         else {
-            return;
+            return true;
         };
         if group.server != wacore_binary::Server::Group || group.user.is_empty() {
-            return;
+            return true;
         }
         if entries
             .iter()
             .any(|item| item.epoch == epoch && item.id == *call_id)
         {
-            return;
+            return true;
         }
         if entries.len() == 256 {
-            entries.pop_front();
+            // A reserved lobby needs its entry until admission or its leave.
+            let Some(index) = entries.iter().position(|item| Arc::strong_count(item) == 1) else {
+                return false;
+            };
+            entries.remove(index);
         }
         entries.push_back(Arc::new(Announcement {
             epoch,
@@ -114,6 +185,7 @@ impl Announcements {
             group: group.clone(),
             joining: Arc::new(AsyncMutex::new(())),
         }));
+        true
     }
 
     pub(crate) fn get(&self, id: &str, creator: &Jid, epoch: u64) -> Option<Arc<Announcement>> {

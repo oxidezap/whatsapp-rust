@@ -67,10 +67,7 @@ async fn handle_with_voip(
     use crate::voip::direct_ingress::AckOwnership;
     use wacore::types::call::CallAction;
 
-    // Keep an offer's liveness visible to `memory_report` and to a racing terminate while the
-    // shared ingress awaits its receipt and identity learning. Only a stanza that parsed and
-    // passed authorization reaches this: a malformed redelivery or a forged terminate with the
-    // same call id must not hide a valid offer that is still in flight.
+    // Only an authorized terminate can retire an offer during identity learning.
     let mut pending_offer = None;
     let pending_offers = &client.pending_call_offers;
     let host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
@@ -102,16 +99,19 @@ async fn handle_with_voip(
     if let Some(call) = ingested.call
         && pending_offer.as_ref().is_none_or(|offer| offer.is_alive())
     {
-        client
-            .core
-            .event_bus
-            .dispatch(Event::IncomingCall(Box::new(call)));
+        let offer = call
+            .is_voice_chat_announcement()
+            .then(|| pending_offers.register_announcement(&call));
+        let event = Event::IncomingCall(Box::new(call));
+        if let Some(offer) = offer {
+            *cancelled |= !offer.dispatch_announcement(&client, event);
+        } else {
+            client.core.event_bus.dispatch(event);
+        }
     }
     for control in ingested.controls {
-        client
-            .core
-            .event_bus
-            .dispatch(Event::IncomingCall(Box::new(control)));
+        let event = Event::IncomingCall(Box::new(control));
+        client.core.event_bus.dispatch(event);
     }
     true
 }
