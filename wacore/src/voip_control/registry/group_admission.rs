@@ -7,7 +7,70 @@ pub enum GroupOfferFinish {
     Settled,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupOfferPresentation {
+    Ready,
+    Retry,
+    Ended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Register,
+    Invite,
+    Lobby,
+}
+
+fn replay_pending(entry: &CallEntry, pending: &VecDeque<PendingInitialGroupControl>) -> bool {
+    entry.offer_replays_pending != 0
+        || pending.iter().any(|queued| {
+            pending_initial_group_control_matches(
+                &queued.call,
+                &entry.session.call_id,
+                &entry.session.call_creator,
+            )
+        })
+}
+
 impl CallRegistry {
+    pub(super) fn promote_group(
+        &self,
+        mut session: CallSession,
+        generation: Option<u64>,
+    ) -> Option<u64> {
+        // Cancellation returns controls under the queue lock before releasing its replay claim.
+        let pending = self.pending_controls();
+        let mut ringing = self.ringing_calls();
+        let mut calls = self.active_calls();
+        let entry = calls.get_mut(&session.call_id)?;
+        if generation.is_some_and(|expected| expected != entry.generation)
+            || !matches!(
+                entry.session.phase(),
+                CallPhase::Ringing | CallPhase::Connecting
+            )
+            || entry.session.call_creator != session.call_creator
+            || replay_pending(entry, &pending)
+        {
+            return None;
+        }
+        if let Some(latest) = entry.group.as_ref()?.snapshot() {
+            // An audio-only answer to a video offer is valid. The roster must still
+            // match the offered media that setup checked before taking these locks.
+            if session
+                .group
+                .as_ref()
+                .is_some_and(|offer| offer.media != latest.media)
+            {
+                return None;
+            }
+            session.group = Some(latest.clone());
+        }
+        ringing.remove(&session.call_id);
+        entry.video = VideoNegotiation::new(session.media);
+        entry.adopt_session(session);
+        Some(entry.generation)
+    }
+
     /// Register an active-group invitation without marking it answered.
     ///
     /// Roster and epoch updates can land while the user decides, while the separate ringing set
@@ -24,7 +87,7 @@ impl CallRegistry {
         &self,
         session: CallSession,
     ) -> Result<Option<u64>, GroupStateApply> {
-        self.insert_ringing_group_inner(session, false, false)
+        self.insert_ringing_group_inner(session, Admission::Register)
             .map(|admitted| admitted.map(|admitted| admitted.generation))
     }
 
@@ -36,7 +99,7 @@ impl CallRegistry {
         &self,
         session: CallSession,
     ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
-        self.insert_ringing_group_inner(session, true, false)
+        self.insert_ringing_group_inner(session, Admission::Invite)
     }
 
     /// Mark one delivery of `generation` as replaying controls buffered ahead of it. Returns
@@ -72,13 +135,31 @@ impl CallRegistry {
         call_creator: &Jid,
         generation: u64,
     ) -> bool {
-        self.active_calls().get(call_id).is_some_and(|entry| {
+        self.group_offer_presentation(call_id, call_creator, generation)
+            == GroupOfferPresentation::Ready
+    }
+
+    pub fn group_offer_presentation(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+    ) -> GroupOfferPresentation {
+        let pending = self.pending_controls();
+        let calls = self.active_calls();
+        let Some(entry) = calls.get(call_id).filter(|entry| {
             entry.generation == generation
                 && entry.is_group_call
                 && entry.session.phase() == CallPhase::Ringing
                 && entry.session.call_creator == *call_creator
-                && entry.offer_replays_pending == 0
-        })
+        }) else {
+            return GroupOfferPresentation::Ended;
+        };
+        if replay_pending(entry, &pending) {
+            GroupOfferPresentation::Retry
+        } else {
+            GroupOfferPresentation::Ready
+        }
     }
 
     /// Finish one delivery admitted by [`admit_ringing_group_offer`](Self::admit_ringing_group_offer).
@@ -149,15 +230,35 @@ impl CallRegistry {
         &self,
         session: CallSession,
     ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
-        self.insert_ringing_group_inner(session, true, true)
+        self.insert_ringing_group_inner(session, Admission::Lobby)
+    }
+
+    /// Acquire the same slot as invitation admission. The async answer lane alone
+    /// cannot protect a terminal write from a synchronous incoming offer.
+    pub fn reserve_group_leave(&self, call_id: &str) -> Option<u64> {
+        let mut ringing = self.ringing_calls();
+        if ringing.contains_key(call_id) || !Self::ringing_admits(&ringing, call_id) {
+            return None;
+        }
+        let calls = self.active_calls();
+        if calls.contains_key(call_id) {
+            return None;
+        }
+        let token = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        ringing.insert(
+            call_id.to_owned(),
+            RingingOfferState::TerminalPending(token),
+        );
+        Some(token)
     }
 
     fn insert_ringing_group_inner(
         &self,
         mut session: CallSession,
-        count_attempt: bool,
-        lobby_join: bool,
+        admission: Admission,
     ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
+        let count_attempt = admission != Admission::Register;
+        let lobby_join = admission == Admission::Lobby;
         let Some(initial_update) = session.group.as_ref() else {
             return Err(GroupStateApply::InvalidSnapshot);
         };
@@ -174,6 +275,12 @@ impl CallRegistry {
         let generation = {
             let mut ringing = self.ringing_calls();
             let mut map = self.active_calls();
+            if matches!(
+                ringing.get(&call_id),
+                Some(RingingOfferState::TerminalPending(_))
+            ) {
+                return Err(GroupStateApply::UnknownCall);
+            }
             if lobby_join && (ringing.contains_key(&call_id) || map.contains_key(&call_id)) {
                 return Ok(None);
             }
@@ -254,7 +361,14 @@ impl CallRegistry {
                         )
                     });
                 let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
-                let mut entry = Self::new_entry(&self.backend(), session, generation, true, false);
+                let mut entry = Self::new_entry(
+                    &self.backend(),
+                    session,
+                    generation,
+                    true,
+                    false,
+                    Some(initial_state),
+                );
                 entry.offer_attempts = u32::from(count_attempt);
                 entry.offer_unpresented = count_attempt;
                 if ringing_group_entries >= MAX_RINGING_GROUP_CALLS

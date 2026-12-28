@@ -280,6 +280,9 @@ mod tests {
         assert!(alerts.is_empty());
         drop(parked);
         assert_eq!(client.pending_call_offers.len(), 0);
+        replay().await;
+        assert!(events.is_empty() && alerts.is_empty());
+        assert_eq!(ack_count(), 3);
     }
 
     #[tokio::test]

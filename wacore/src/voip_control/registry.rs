@@ -8,7 +8,7 @@
 //! the portable core to a specific executor.
 
 mod group_admission;
-pub use group_admission::GroupOfferFinish;
+pub use group_admission::{GroupOfferFinish, GroupOfferPresentation};
 use std::collections::{HashMap, VecDeque};
 use std::mem::{size_of, size_of_val};
 use std::sync::atomic::Ordering;
@@ -1063,8 +1063,16 @@ impl CallRegistry {
         generation: u64,
         controls: Vec<(IncomingCall, crate::time::Instant)>,
     ) -> bool {
-        // Both locks, queue first as everywhere else: a same-id removal or replacement takes the
-        // calls lock, so it cannot slip between the generation check and the push.
+        self.try_restore_initial_group_controls(call_id, generation, &mut controls.into())
+    }
+
+    /// A rejected handback leaves the controls with the caller so it can answer the rekeys.
+    pub fn try_restore_initial_group_controls(
+        &self,
+        call_id: &str,
+        generation: u64,
+        controls: &mut VecDeque<(IncomingCall, crate::time::Instant)>,
+    ) -> bool {
         let mut pending = self.pending_controls();
         let calls = self.active_calls();
         if !calls
@@ -1073,7 +1081,7 @@ impl CallRegistry {
         {
             return false;
         }
-        for (call, expires_at) in controls.into_iter().rev() {
+        while let Some((call, expires_at)) = controls.pop_back() {
             pending.push_front(PendingInitialGroupControl { call, expires_at });
         }
         drop(calls);
@@ -1939,6 +1947,7 @@ impl CallRegistry {
                     generation,
                     force_group,
                     is_call_link,
+                    None,
                 ),
             )
         };
@@ -1968,7 +1977,7 @@ impl CallRegistry {
             ringing.remove(&session.call_id);
             map.insert(
                 session.call_id.clone(),
-                Self::new_entry(&self.backend(), session, generation, false, false),
+                Self::new_entry(&self.backend(), session, generation, false, false, None),
             );
             generation
         };
@@ -2018,6 +2027,7 @@ impl CallRegistry {
         generation: u64,
         force_group: bool,
         is_call_link: bool,
+        prepared_group: Option<GroupCallState>,
     ) -> CallEntry {
         // `CallSession.direction` is the neutral `CallDirection` already, so it moves straight
         // through to the backend with no translation.
@@ -2032,11 +2042,13 @@ impl CallRegistry {
         let media = backend.reserve(&key, direction);
         let video = VideoNegotiation::new(session.media);
         let is_group_call = force_group || session.group.is_some();
-        let group = session.group.as_ref().map(|update| {
-            let mut state =
-                GroupCallState::new(session.call_id.clone(), session.call_creator.clone());
-            let _ = state.apply_update(update.clone());
-            state
+        let group = prepared_group.or_else(|| {
+            session.group.as_ref().map(|update| {
+                let mut state =
+                    GroupCallState::new(session.call_id.clone(), session.call_creator.clone());
+                let _ = state.apply_update(update.clone());
+                state
+            })
         });
         let announced = session.peer_video_orientation.clone();
         let mut entry = CallEntry {
@@ -2080,67 +2092,13 @@ impl CallRegistry {
 
     /// Promote a previously registered active-group invitation into media setup without replacing
     /// its entry. This preserves any newer roster and buffered epoch that arrived during acceptance.
-    pub fn promote_ringing_group(&self, mut session: CallSession) -> Option<u64> {
-        let call_id = session.call_id.clone();
-        let generation = {
-            let mut map = self.active_calls();
-            let entry = map.get_mut(&call_id)?;
-            if !matches!(
-                entry.session.phase(),
-                CallPhase::Ringing | CallPhase::Connecting
-            ) || entry.session.call_creator != session.call_creator
-                || entry.group.is_none()
-            {
-                return None;
-            }
-            if let Some(latest) = entry
-                .group
-                .as_ref()
-                .and_then(GroupCallState::snapshot)
-                .cloned()
-            {
-                session.group = Some(latest);
-            }
-            entry.video = VideoNegotiation::new(session.media);
-            entry.adopt_session(session);
-            entry.generation
-        };
-        self.take_ringing(&call_id);
-        Some(generation)
+    pub fn promote_ringing_group(&self, session: CallSession) -> Option<u64> {
+        self.promote_group(session, None)
     }
 
     /// Promote only the exact ringing group generation captured for an incoming offer.
-    pub fn promote_ringing_group_if_current(
-        &self,
-        mut session: CallSession,
-        generation: u64,
-    ) -> bool {
-        let call_id = session.call_id.clone();
-        let mut ringing = self.ringing_calls();
-        let mut map = self.active_calls();
-        let Some(entry) = map.get_mut(&call_id).filter(|entry| {
-            entry.generation == generation
-                && matches!(
-                    entry.session.phase(),
-                    CallPhase::Ringing | CallPhase::Connecting
-                )
-                && entry.session.call_creator == session.call_creator
-                && entry.group.is_some()
-        }) else {
-            return false;
-        };
-        if let Some(latest) = entry
-            .group
-            .as_ref()
-            .and_then(GroupCallState::snapshot)
-            .cloned()
-        {
-            session.group = Some(latest);
-        }
-        entry.video = VideoNegotiation::new(session.media);
-        entry.adopt_session(session);
-        ringing.remove(&call_id);
-        true
+    pub fn promote_ringing_group_if_current(&self, session: CallSession, generation: u64) -> bool {
+        self.promote_group(session, Some(generation)).is_some()
     }
 
     /// Media counters for one call generation, read through the neutral seam.
@@ -3693,10 +3651,14 @@ impl CallRegistry {
 
     /// Consume the slot once. Only an unanswered incoming invitation counts as missed.
     pub fn take_ringing(&self, call_id: &str) -> bool {
-        matches!(
-            self.ringing_calls().remove(call_id),
-            Some(RingingOfferState::Ringing(_))
-        )
+        let mut ringing = self.ringing_calls();
+        if matches!(
+            ringing.get(call_id),
+            Some(RingingOfferState::TerminalPending(_))
+        ) {
+            return false;
+        }
+        matches!(ringing.remove(call_id), Some(RingingOfferState::Ringing(_)))
     }
 
     /// Remove a call, aborting its media task. Returns true if it existed.
@@ -4624,6 +4586,24 @@ mod tests {
     }
 
     #[test]
+    fn promotion_compares_roster_media_with_the_offer_even_for_audio_only_answers() {
+        let reg = CallRegistry::new();
+        let creator = Jid::lid("111111111111111");
+        let mut session = CallSession::new_incoming("GROUP-CALL", creator.clone(), creator);
+        session.group = Some(group_update(1));
+        let generation = reg.insert_ringing_group(session.clone());
+        let mut video = group_update(2);
+        video.media = "video".into();
+        assert_eq!(
+            reg.apply_group_update(video.clone()),
+            GroupStateApply::Applied
+        );
+        assert!(!reg.promote_ringing_group_if_current(session.clone(), generation));
+        session.group = Some(video);
+        assert!(reg.promote_ringing_group_if_current(session, generation));
+    }
+
+    #[test]
     fn an_unpresented_group_offer_is_released_by_its_last_delivery_only() {
         let reg = CallRegistry::new();
         let creator = Jid::new("111111111111111", Server::Lid);
@@ -4633,6 +4613,12 @@ mod tests {
             session.group = Some(group_update(1));
             session
         };
+        assert!(reg.buffer_initial_group_control(initial_group_update(
+            "GROUP-CALL",
+            "RETURNED",
+            creator.clone().with_device(1),
+        )));
+        let returned = reg.pending_controls().pop_front().unwrap();
         let first = reg
             .admit_ringing_group_offer(incoming())
             .expect("valid group snapshot")
@@ -4649,7 +4635,20 @@ mod tests {
         // A replay pending on one delivery keeps every delivery from presenting the offer.
         assert!(reg.begin_ringing_group_offer_replay("GROUP-CALL", first));
         assert!(!reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
+        assert!(!reg.promote_ringing_group_if_current(incoming(), first));
         reg.end_ringing_group_offer_replay("GROUP-CALL", first);
+        assert!(reg.restore_initial_group_controls_if_current(
+            "GROUP-CALL",
+            first,
+            vec![(returned.call, returned.expires_at)],
+        ));
+        assert!(!reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
+        assert!(!reg.promote_ringing_group_if_current(incoming(), first));
+        assert_eq!(
+            reg.take_initial_group_controls("GROUP-CALL", &creator)
+                .len(),
+            1
+        );
         assert!(reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
 
         assert!(
@@ -8475,6 +8474,7 @@ mod tests {
         assert!(reg.admit_incoming_offer("CID").is_none());
         assert!(!reg.try_mark_incoming_ringing("CID"));
 
+        assert!(!reg.take_ringing("CID"));
         assert!(reg.settle_terminal_ringing_offer("CID", token));
         assert!(!reg.is_ringing("CID"));
         assert!(!reg.is_current_ringing_offer("CID", token));

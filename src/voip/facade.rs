@@ -52,6 +52,7 @@ use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::direct::{CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys};
+use super::direct_control::terminate_abandoned;
 use crate::client::{CallError, Client};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
@@ -3509,9 +3510,7 @@ impl GroupRekeyTeardown {
     }
 }
 
-/// Send the call-scoped terminate that abandons a group setup. Callers hold the call-id lane
-/// across it so a replacement cannot register in between; the deadline keeps a stalled write from
-/// holding that lane.
+/// A stalled leave must release the transition lane at the request deadline.
 async fn leave_group_call_bounded(client: &dyn DirectCallHost, call_id: &str, call_creator: &Jid) {
     let target = Jid::new(call_id, Server::Call);
     if wacore::runtime::timeout(
@@ -3719,7 +3718,7 @@ impl AnswerTeardown {
             .remove_if_current(&self.call_id, self.generation)
         {
             self.claimed = true;
-            send_answer_terminate(client, &self.call_id, &self.peer_jid, &self.call_creator).await;
+            terminate_abandoned(client, &self.call_id, &self.peer_jid, &self.call_creator).await;
         }
         self.disarm();
     }
@@ -3771,7 +3770,7 @@ impl Drop for AnswerTeardown {
                     return;
                 }
                 if claimed || registry.remove_if_current(&call_id, generation) {
-                    send_answer_terminate(&*client, &call_id, &peer_jid, &call_creator).await;
+                    terminate_abandoned(&*client, &call_id, &peer_jid, &call_creator).await;
                 }
                 #[cfg(test)]
                 if let Some(completed) = completed {

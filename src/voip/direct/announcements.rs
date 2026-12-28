@@ -271,16 +271,11 @@ impl Drop for PendingLobby {
                     return;
                 }
                 let target = Jid::new(entry.id.as_str(), wacore_binary::Server::Call);
-                let leave = crate::voip::facade::send_answer_terminate(
+                crate::voip::direct_control::terminate_abandoned(
                     &*host,
                     &entry.id,
                     &target,
                     &entry.creator,
-                );
-                let _ = wacore::runtime::timeout(
-                    &*host.runtime(),
-                    crate::voip::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-                    leave,
                 )
                 .await;
             }))

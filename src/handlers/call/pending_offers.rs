@@ -70,7 +70,7 @@ pub(crate) fn stale_claim_key(
     Some(hasher.finish())
 }
 
-/// Claimed stale-notice digests, evicted oldest first at the bound.
+/// Delivery digests, evicted oldest first at the bound.
 #[derive(Default)]
 pub(crate) struct StaleOfferClaims {
     keys: HashSet<u64>,
@@ -96,18 +96,29 @@ impl StaleOfferClaims {
     }
 }
 
-#[derive(Eq, Hash, PartialEq)]
-struct AnnouncementId {
-    from: Jid,
-    stanza_id: String,
-    reason: Option<String>,
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Slot {
     Invite,
+    Announcement(u64),
+    Anonymous(u64),
+}
 
-    Announcement(Arc<AnnouncementId>),
+impl Slot {
+    fn announcement(
+        call_id: &str,
+        creator: &Jid,
+        from: &Jid,
+        stanza_id: &str,
+        reason: Option<&str>,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (call_id, creator, from, stanza_id, reason).hash(&mut hasher);
+        if stanza_id.is_empty() {
+            Self::Anonymous(hasher.finish())
+        } else {
+            Self::Announcement(hasher.finish())
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,8 +135,24 @@ struct Delivery {
     handlers: usize,
 }
 
+impl Delivery {
+    fn keep(&self, state: Dispatch, slot: Slot, delivered: &mut StaleOfferClaims) -> bool {
+        if self.handlers != 0 {
+            return true;
+        }
+        // Another event can cost the section its ACK even after this one reached every listener.
+        if state == Dispatch::Closed
+            && let Slot::Announcement(key) = slot
+        {
+            delivered.claim(key);
+        }
+        matches!(state, Dispatch::Retained(_))
+    }
+}
+
 #[derive(Default)]
 struct PendingOffersInner {
+    delivered: StaleOfferClaims,
     // A silent wave and a ringing offer may be in flight under the same id.
     entries: HashMap<String, HashMap<Slot, Delivery>>,
     // Only the signal-only handler claims here. VoIP builds claim in the
@@ -134,7 +161,7 @@ struct PendingOffersInner {
     stale_claims: Option<Box<StaleOfferClaims>>,
 }
 
-/// Tracks only offers still inside the handler; completed offers retain no entry.
+/// Completed announcements leave only a bounded replay fingerprint.
 #[derive(Default)]
 pub(crate) struct PendingOffers {
     inner: Mutex<Option<Box<PendingOffersInner>>>,
@@ -151,11 +178,13 @@ impl PendingOffers {
     ) -> PendingOffer<'_> {
         self.register_delivery(
             call.action.call_id(),
-            Slot::Announcement(Arc::new(AnnouncementId {
-                from: call.from.clone(),
-                stanza_id: call.stanza_id.clone(),
-                reason: call.silence_reason.clone(),
-            })),
+            Slot::announcement(
+                call.action.call_id(),
+                call.action.call_creator(),
+                &call.from,
+                &call.stanza_id,
+                call.silence_reason.as_deref(),
+            ),
         )
     }
 
@@ -171,9 +200,18 @@ impl PendingOffers {
             {
                 *previous.state.lock().unwrap_or_else(|p| p.into_inner()) = Dispatch::Closed;
             }
-            let delivery = slots.entry(slot.clone()).or_insert_with(|| Delivery {
-                state: Arc::new(Mutex::new(Dispatch::Open)),
-                handlers: 0,
+            let delivery = slots.entry(slot).or_insert_with(|| {
+                let state = if let Slot::Announcement(key) = slot
+                    && inner.delivered.keys.contains(&key)
+                {
+                    Dispatch::Closed
+                } else {
+                    Dispatch::Open
+                };
+                Delivery {
+                    state: Arc::new(Mutex::new(state)),
+                    handlers: 0,
+                }
             });
             delivery.handlers += 1;
             delivery.state.clone()
@@ -218,14 +256,14 @@ impl PendingOffers {
         // newly registered delivery cannot be retired by an older snapshot.
         let oldest = bus.oldest_captured_seq();
         inner.entries.retain(|_, slots| {
-            slots.retain(|_, delivery| {
+            slots.retain(|slot, delivery| {
                 let mut state = delivery.state.lock().unwrap_or_else(|p| p.into_inner());
                 if let Dispatch::Retained(seq) = *state
                     && oldest.is_none_or(|head| seq < head)
                 {
                     *state = Dispatch::Closed;
                 }
-                delivery.handlers != 0 || matches!(*state, Dispatch::Retained(_))
+                delivery.keep(*state, *slot, &mut inner.delivered)
             });
             !slots.is_empty()
         });
@@ -314,12 +352,8 @@ impl Drop for PendingOffer<'_> {
             && Arc::ptr_eq(&delivery.state, &self.state)
         {
             delivery.handlers -= 1;
-            if delivery.handlers != 0
-                || matches!(
-                    *delivery.state.lock().unwrap_or_else(|p| p.into_inner()),
-                    Dispatch::Retained(_)
-                )
-            {
+            let state = *delivery.state.lock().unwrap_or_else(|p| p.into_inner());
+            if delivery.keep(state, self.slot, &mut inner.delivered) {
                 return;
             }
             slots.remove(&self.slot);
@@ -336,11 +370,8 @@ mod tests {
     use super::*;
 
     fn announcement(reason: &str) -> Slot {
-        Slot::Announcement(Arc::new(AnnouncementId {
-            from: Jid::lid("100000000000001"),
-            stanza_id: "STANZA".to_owned(),
-            reason: Some(reason.to_owned()),
-        }))
+        let sender = Jid::lid("100000000000001");
+        Slot::announcement("CALL", &sender, &sender, "STANZA", Some(reason))
     }
 
     #[test]

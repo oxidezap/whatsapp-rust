@@ -136,6 +136,9 @@ pub(in crate::voip) async fn join_voice_chat_direct(
 ) -> Result<CallHandle, CallError> {
     let state = host.call_state();
     let epoch = state.epoch();
+    // A previous generation holds this lane until its call-scoped terminate has been sent.
+    let lane = host.lock_answer_transition(call_id).await;
+    state.ensure_epoch(epoch)?;
     let announcement = state
         .voice_chats
         .get(call_id, call_creator, epoch)
@@ -150,6 +153,7 @@ pub(in crate::voip) async fn join_voice_chat_direct(
         return Err(CallError::CallEndedDuringSetup);
     }
     let mut pending = announcement.reserve(&host)?;
+    drop(lane);
     let snapshot = send_lobby_request(&*host, call_id, call_creator, Some(&mut pending))
         .await?
         .ok_or_else(|| CallError::Response("lobby ack has no group snapshot".to_string()))?;
@@ -191,8 +195,12 @@ pub(in crate::voip) async fn join_voice_chat_direct(
         .build();
     incoming.set_ringing_generation(admission.generation);
     // Balance admission even when negotiation fails or the join future is cancelled.
-    let mut attempt =
-        crate::voip::call_ingress::GroupOfferAttempt::new(&host, &incoming, admission.generation);
+    let mut attempt = crate::voip::call_ingress::GroupOfferAttempt::new(
+        &host,
+        &incoming,
+        admission.generation,
+        epoch,
+    );
     attempt.lobby = Some(pending);
     // A terminate before admission cannot remove the generation. Recheck the original
     // announcement after registration so the two routes overlap.

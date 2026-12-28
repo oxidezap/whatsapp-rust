@@ -224,6 +224,28 @@ impl Drop for TerminalSendGuard<'_> {
     }
 }
 
+pub(super) async fn terminate_abandoned(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    creator: &Jid,
+) {
+    let leave = super::facade::send_answer_terminate(host, call_id, peer, creator);
+    if peer.server != wacore_binary::Server::Call {
+        return leave.await;
+    }
+    let Some(token) = host.call_registry().reserve_group_leave(call_id) else {
+        return;
+    };
+    let _terminal = TerminalSendGuard::new(host, call_id, token);
+    let _ = wacore::runtime::timeout(
+        &*host.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        leave,
+    )
+    .await;
+}
+
 async fn finish_direct_offer(
     host: &dyn DirectCallHost,
     call_id: &str,

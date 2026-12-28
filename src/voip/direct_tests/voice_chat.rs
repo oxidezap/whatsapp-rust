@@ -134,6 +134,51 @@ async fn voice_chat_lobby_rejects_unrelated_or_video_rosters_before_answering() 
 }
 
 #[tokio::test]
+async fn lobby_retry_waits_for_the_previous_terminate() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let lane = host.lock_answer_transition("GROUP-CALL").await;
+    let creator = peer();
+    let mut retry = Box::pin(direct::join_voice_chat(
+        host.clone(),
+        "GROUP-CALL",
+        &creator,
+        None,
+        pcm(),
+    ));
+    assert!(futures::poll!(retry.as_mut()).is_pending());
+    assert!(sent_actions(&host).is_empty());
+    drop(lane);
+    assert!(futures::poll!(retry.as_mut()).is_pending());
+    assert_eq!(sent_actions(&host), ["lobby"]);
+}
+
+#[tokio::test]
+async fn invitation_blocked_by_lobby_replay_needs_redelivery() {
+    let host = Host::new();
+    let node = voice_offer(true, false);
+    let call = parse_call_stanza(&node.as_node_ref()).unwrap().unwrap();
+    let mut session =
+        wacore::voip_control::CallSession::new_incoming("GROUP-CALL", call.from, peer());
+    session.group = call.group.map(|group| *group);
+    let reg = host.call_registry();
+    let gen_id = reg.admit_lobby_join(session).unwrap().unwrap().generation;
+    assert!(reg.begin_ringing_group_offer_replay("GROUP-CALL", gen_id));
+    let result = direct::ingest_call(host.clone(), &node.as_node_ref())
+        .await
+        .unwrap();
+    assert!(result.call.is_none());
+    assert!(matches!(result.ack, direct::AckOwnership::Engine));
+    reg.end_ringing_group_offer_replay("GROUP-CALL", gen_id);
+    assert!(reg.finish_ringing_group_offer("GROUP-CALL", gen_id, false));
+    let result = direct::ingest_call(host.clone(), &node.as_node_ref())
+        .await
+        .unwrap();
+    assert!(result.call.is_some());
+    assert!(matches!(result.ack, direct::AckOwnership::Host));
+}
+
+#[tokio::test]
 async fn voice_chat_lobby_can_join_without_an_invite_and_releases_failed_setup() {
     for fail in [false, true] {
         let host = Host::new();
@@ -256,6 +301,110 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
 }
 
 #[tokio::test]
+async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
+    for disconnect in [false, true] {
+        let host = Host::new();
+        let registry = host.call_registry();
+        let rekey = NodeBuilder::new("call")
+            .attr("from", peer().with_device(1))
+            .attr("id", "CANCELLED-REKEY")
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", "GROUP-CALL")
+                .attr("call-creator", peer())
+                .attr("transaction-id", "2")
+                .children([
+                    NodeBuilder::new("encopt").attr("keygen", "2").build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", "msg")
+                        .attr("v", "2")
+                        .bytes(vec![0x33; 48])
+                        .build(),
+                ])
+                .build()])
+            .build();
+        assert!(registry.buffer_initial_group_control(
+            parse_call_stanza(&rekey.as_node_ref()).unwrap().unwrap()
+        ));
+        host.gate_sends.store(true, Ordering::Relaxed);
+        let offer = voice_offer(true, false);
+        let node = offer.as_node_ref();
+        let mut invite = Box::pin(direct::ingest_call(host.clone(), &node));
+        assert!(futures::poll!(invite.as_mut()).is_pending());
+        let generation = registry.generation_of("GROUP-CALL").unwrap();
+        assert!(!registry.has_pending_initial_rekeys());
+        assert!(registry.remove_if_current("GROUP-CALL", generation));
+        host.gate_sends.store(false, Ordering::Relaxed);
+        if disconnect {
+            direct::disconnect(&*host);
+        }
+        drop(invite);
+        tokio::task::yield_now().await;
+        let answers = host
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|node| node.tag == "receipt" && node.get_optional_child("enc_rekey").is_some())
+            .count();
+        assert_eq!(answers, usize::from(!disconnect));
+    }
+}
+
+#[tokio::test]
+async fn an_unrelated_transition_cannot_suppress_a_new_invitation() {
+    let host = Host::new();
+    let target = host.call_state().transition("GROUP-CALL");
+    let other = (0..1024)
+        .map(|n| format!("OTHER-{n}"))
+        .find(|id| Arc::ptr_eq(&target, &host.call_state().transition(id)))
+        .expect("a second call on the same lane");
+    let _guard = host.lock_answer_transition(&other).await;
+    let result = direct::ingest_call(host.clone(), &voice_offer(true, false).as_node_ref())
+        .await
+        .unwrap();
+    assert!(result.call.is_some());
+}
+
+#[tokio::test]
+async fn invitation_during_lobby_leave_retries_after_the_write() {
+    tokio::time::pause();
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let creator = peer();
+    let mut join = Box::pin(direct::join_voice_chat(
+        host.clone(),
+        "GROUP-CALL",
+        &creator,
+        None,
+        pcm(),
+    ));
+    assert!(futures::poll!(join.as_mut()).is_pending());
+    assert_eq!(sent_actions(&host), ["lobby"]);
+    host.gate_sends.store(true, Ordering::Relaxed);
+    drop(join);
+    wait_for("leave", || {
+        sent_actions(&host)
+            .contains(&"terminate".to_owned())
+            .then_some(())
+    })
+    .await;
+    host.gate_sends.store(false, Ordering::Relaxed);
+    let offer = voice_offer(true, false);
+    let result = direct::ingest_call(host.clone(), &offer.as_node_ref())
+        .await
+        .unwrap();
+    assert!(result.call.is_none());
+    assert!(matches!(result.ack, direct::AckOwnership::Engine));
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    let result = direct::ingest_call(host.clone(), &offer.as_node_ref())
+        .await
+        .unwrap();
+    assert!(result.call.is_some());
+    assert!(matches!(result.ack, direct::AckOwnership::Host));
+}
+
+#[tokio::test]
 async fn cancelling_a_pending_voice_chat_join_leaves_once() {
     let host = Host::new();
     ingest(&host, voice_offer(false, true)).await;
@@ -315,13 +464,19 @@ async fn lobby_setup_does_not_ring_and_cancellation_before_promotion_leaves_once
     ] {
         let host = Host::new();
         ingest(&host, voice_offer(false, true)).await;
-        let lane = host.lock_answer_transition("GROUP-CALL").await;
         let join = {
             let host = host.clone();
             tokio::spawn(async move {
                 direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
             })
         };
+        wait_for("lobby", || {
+            sent_actions(&host)
+                .contains(&"lobby".to_owned())
+                .then_some(())
+        })
+        .await;
+        let lane = host.lock_answer_transition("GROUP-CALL").await;
         answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
         wait_for("lobby admission", || {
             host.call_registry().generation_of("GROUP-CALL")
@@ -436,13 +591,19 @@ async fn final_unpresented_delivery_releases_the_shared_lobby() {
     for lobby_first in [true, false] {
         let host = Host::new();
         ingest(&host, voice_offer(false, true)).await;
-        let lane = host.lock_answer_transition("GROUP-CALL").await;
         let join = {
             let host = host.clone();
             tokio::spawn(async move {
                 direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
             })
         };
+        wait_for("lobby", || {
+            sent_actions(&host)
+                .contains(&"lobby".to_owned())
+                .then_some(())
+        })
+        .await;
+        let lane = host.lock_answer_transition("GROUP-CALL").await;
         answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
         let generation = wait_for("lobby admission", || {
             host.call_registry().generation_of("GROUP-CALL")
