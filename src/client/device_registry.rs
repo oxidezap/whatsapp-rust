@@ -10964,10 +10964,11 @@ mod tests {
         assert!(rows.is_empty(), "sender_key_devices must be cleared");
     }
 
-    /// No rotation when removed participants never received an SKDM — there
-    /// is nothing for them to decrypt forward, so don't pay the redistribute cost.
+    /// A retry cools the row of a device that may already hold the key, so a
+    /// cold row still rotates. Only an untracked participant, who was never
+    /// sent the key, skips the redistribute cost.
     #[tokio::test]
-    async fn participant_remove_skips_rotation_when_none_had_key() {
+    async fn participant_remove_skips_rotation_only_when_untracked() {
         use std::str::FromStr;
         use wacore::libsignal::protocol::SenderKeyRecord;
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -10996,20 +10997,18 @@ mod tests {
             .await
             .unwrap();
 
-        client
-            .rotate_sender_key_on_participant_remove(&group, &["271060335329480"])
-            .await;
-
         let device_snapshot = client.persistence_manager.get_device_snapshot();
-        let key = client
-            .signal_cache
-            .get_sender_key(&sk_name, &*device_snapshot.backend)
-            .await
-            .unwrap();
-        assert!(
-            key.is_some(),
-            "sender key must survive when removed had no key"
-        );
+        for (removed, survives) in [("271060335329499", true), ("271060335329480", false)] {
+            client
+                .rotate_sender_key_on_participant_remove(&group, &[removed])
+                .await;
+            let key = client
+                .signal_cache
+                .get_sender_key(&sk_name, &*device_snapshot.backend)
+                .await
+                .unwrap();
+            assert_eq!(key.is_some(), survives, "removed {removed}");
+        }
     }
 
     #[tokio::test]

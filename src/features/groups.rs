@@ -3545,7 +3545,7 @@ impl GroupMetadataGuard<'_> {
     }
 
     /// Rotation for a notification Remove, decided from one device-row
-    /// read. A matching warm row rotates through the shared state reset.
+    /// read. A matching row rotates through the shared state reset.
     /// Without a match, force only when the namespace cannot be proved
     /// from the incoming evidence. Contradictory evidence proves nothing,
     /// so any warm row forces. A read failure forces, mirroring the
