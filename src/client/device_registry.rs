@@ -777,7 +777,7 @@ impl Client {
     }
 
     #[inline(never)]
-    async fn race_group_sender_retirement<T>(
+    pub(crate) async fn race_group_sender_retirement<T>(
         &self,
         revision: u64,
         mut operation: crate::PinnedFuture<'_, Result<T, crate::usync::DeviceSyncError>>,

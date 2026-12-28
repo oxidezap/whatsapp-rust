@@ -6014,19 +6014,34 @@ impl Client {
                 .into());
             }
 
+            // Keep retries on the sender snapshot that supplied the account
+            // and addressing, even when its PN stayed the same.
+            let resolve_roster = async |info: &wacore::client::context::GroupRoutingInfo,
+                                        freshness| {
+                let mut lookup = std::pin::pin!(self.resolve_group_devices_uncached(
+                    info,
+                    &own_sending_jid,
+                    freshness,
+                ));
+                self.race_group_sender_retirement(sender_revision, lookup.as_mut())
+                    .await
+            };
+            let resolve_targets = async || {
+                let mut lookup = std::pin::pin!(async {
+                    Ok(self
+                        .resolve_skdm_targets_memoized(to, &to_str, &routing.info, &own_sending_jid)
+                        .await)
+                });
+                self.race_group_sender_retirement(sender_revision, lookup.as_mut())
+                    .await
+            };
+
             // Memo identity must be the CACHED Arc: ensure_self_in_group clones
             // a fresh GroupRoutingInfo whenever self is absent from the snapshot, which
             // would make the memo miss on every send to such groups. The memoized
             // resolver applies the same self-append internally.
             let refreshed_devices = if device_freshness == crate::cache::Freshness::Refresh {
-                Some(
-                    self.resolve_group_devices_uncached(
-                        &routing.info,
-                        &own_sending_jid,
-                        crate::cache::Freshness::Refresh,
-                    )
-                    .await?,
-                )
+                Some(resolve_roster(&routing.info, crate::cache::Freshness::Refresh).await?)
             } else {
                 None
             };
@@ -6124,9 +6139,8 @@ impl Client {
                         );
                         Some((all, needs))
                     }
-                    None => self
-                        .resolve_skdm_targets_memoized(to, &to_str, &routing.info, &own_sending_jid)
-                        .await
+                    None => resolve_targets()
+                        .await?
                         .map(|(all, needs)| (GroupDeviceSnapshot::Shared(all), needs)),
                 };
                 match initial_targets {
@@ -6153,15 +6167,7 @@ impl Client {
                         // which would otherwise turn this into a full
                         // re-distribution to every member.
                         self.sender_key_device_cache.invalidate(&to_str).await;
-                        match self
-                            .resolve_skdm_targets_memoized(
-                                to,
-                                &to_str,
-                                &routing.info,
-                                &own_sending_jid,
-                            )
-                            .await
-                        {
+                        match resolve_targets().await? {
                             Some((all, needs)) => {
                                 // Fully warm OR down to the own-only steady
                                 // state: nothing left that needs the
@@ -6192,12 +6198,7 @@ impl Client {
                 Some(GroupDeviceSnapshot::Shared(all)) => all,
                 Some(GroupDeviceSnapshot::Owned(all)) => std::sync::Arc::new(all),
                 None => std::sync::Arc::new(
-                    self.resolve_group_devices_uncached(
-                        &group_info,
-                        &own_sending_jid,
-                        crate::cache::Freshness::CachePreferred,
-                    )
-                    .await?,
+                    resolve_roster(&group_info, crate::cache::Freshness::CachePreferred).await?,
                 ),
             };
             let skdm_target_devices = match skdm_target_devices {
@@ -6321,13 +6322,7 @@ impl Client {
                         let (key_recreated, _, recreated_chain) = read_sender_key_state().await?;
                         let warm_targets = if key_recreated {
                             self.sender_key_device_cache.invalidate(&to_str).await;
-                            self.resolve_skdm_targets_memoized(
-                                to,
-                                &to_str,
-                                &routing.info,
-                                &own_sending_jid,
-                            )
-                            .await
+                            resolve_targets().await?
                         } else {
                             None
                         };
@@ -9061,6 +9056,82 @@ mod tests {
     /// primed, so a send reaches the wire without a single IQ and the captured
     /// frames are exactly the message stanzas the test asked for.
     use wacore::types::message::AddressingMode;
+
+    #[tokio::test]
+    async fn pn_group_send_does_not_retry_roster_lookup_after_sender_retirement() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (mut backend, _) = ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, parked) = async_channel::bounded(1);
+        backend.gate_method = "get_devices_batch";
+        // The paired sender's roster is read before the peer alias proof.
+        backend.gate_skip = 1;
+        backend.gate_enabled = Some(Arc::clone(&enabled));
+        backend.gate = Some(gate);
+        backend.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(backend)).await;
+        fixture.send_text("distribute the initial group key").await;
+        let client = &fixture.client;
+        let peer_lid = "200000000001887";
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                peer_lid,
+                fixture.member.user.as_str(),
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        let roster = DeviceListRecord {
+            user: peer_lid.into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        };
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(roster.clone())
+            .await
+            .unwrap();
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(Arc::clone(&roster.user), Arc::new(roster))
+            .await;
+        client.group_devices_memo.invalidate(&fixture.group).await;
+
+        enabled.store(true, Ordering::Release);
+        let send = tokio::spawn({
+            let client = Arc::clone(client);
+            let group = fixture.group.clone();
+            async move { client.send_text(group, "retired send").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000001887"))))
+            .await;
+        let result = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the retired send must stop while subsequent reads remain parked")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(SendError::DeviceSync(error))
+                if matches!(error.kind(), crate::usync::DeviceSyncErrorKind::StaleDeviceResponse)
+        ));
+        assert_eq!(fixture.transport.sent_count(), 1);
+    }
 
     struct GroupSendFixture {
         client: Arc<Client>,
