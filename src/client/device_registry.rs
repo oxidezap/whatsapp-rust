@@ -1335,14 +1335,6 @@ impl Client {
                 all_dm_jids.append(&mut own_devices);
             }
 
-            // Exclude exact sender device (WA Web: isMeDevice in getFanOutList)
-            // so ensure_e2e_sessions never creates a self-session
-            all_dm_jids.retain(|j| {
-                let is_sender = crate::retry::same_user_device(j, own_jid)
-                    || own_lid.is_some_and(|lid| crate::retry::same_user_device(j, lid));
-                !is_sender
-            });
-
             // own_cached is keyed by the bot's PN, so own devices come back
             // PN-addressed (either Server::Pn or Server::Hosted). The server rejects
             // a stanza that mixes PN and LID participants, so align own devices to LID
@@ -1352,7 +1344,11 @@ impl Client {
                 let lid =
                     own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
                 for j in all_dm_jids.iter_mut() {
-                    if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
+                    // Preserve the original sender address until the DM partition excludes it.
+                    if j.server.is_pn_family()
+                        && j.device != own_jid.device
+                        && j.is_same_user_as(own_jid)
+                    {
                         *j = lid.with_device_hosting(j.device, j.is_hosted());
                     }
                 }
@@ -6321,7 +6317,7 @@ mod tests {
             .await
             .expect("resolve should succeed");
         assert!(
-            std::sync::Arc::ptr_eq(&stale, &first),
+            Arc::ptr_eq(&stale, &first),
             "same Arc + same generation must be a memo hit"
         );
 
@@ -6393,7 +6389,7 @@ mod tests {
             .await
             .expect("resolve");
         assert!(
-            std::sync::Arc::ptr_eq(&stale, &first),
+            Arc::ptr_eq(&stale, &first),
             "non-member changes must re-stamp, not recompute"
         );
 
@@ -8753,7 +8749,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("15551234567:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         let elem = make_device_element(3, Some(5));
@@ -8797,7 +8793,7 @@ mod tests {
         ]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         // Re-add device 3 (already exists) — should NOT invalidate cache
@@ -10724,7 +10720,7 @@ mod tests {
         let map = SenderKeyDeviceMap::from_db_rows(&[(format!("{user}:5@s.whatsapp.net"), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         client.patch_device_remove(user, 5).await;
@@ -10732,7 +10728,7 @@ mod tests {
         let reloaded = client
             .sender_key_device_cache
             .get_or_init(group, async {
-                std::sync::Arc::new(SenderKeyDeviceMap::from_db_rows(
+                Arc::new(SenderKeyDeviceMap::from_db_rows(
                     &client
                         .persistence_manager
                         .get_sender_key_devices(group)
@@ -10865,7 +10861,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("99999999999:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         let elem = make_device_element(3, Some(5));
@@ -10892,7 +10888,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("99999999999:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         client.patch_device_remove("15551234567", 5).await;
@@ -11309,11 +11305,11 @@ mod tests {
     /// returns Ok: the durable row is the truth from here on.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_shadow_and_records_topology_once() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11321,7 +11317,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "single_publish_cache_failure",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -11368,11 +11364,11 @@ mod tests {
     /// advance, and reads see the committed LID roster.
     #[tokio::test]
     async fn migration_cache_failure_evicts_stale_lid_and_records_both_aliases() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11380,7 +11376,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "migration_cache_failure",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -11473,11 +11469,11 @@ mod tests {
     /// companions; with eviction itself failing it returns Err.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_alias_shadow() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11485,7 +11481,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "single_publish_alias_shadow",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -11640,11 +11636,11 @@ mod tests {
             (false, false, 0usize),
             (true, true, 1usize),
         ] {
-            let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+            let store = Arc::new(crate::test_utils::FailingCacheStore::default());
             let config = crate::cache_config::CacheConfig {
                 cache_stores: crate::cache_config::CacheStores {
                     device_registry_cache: Some(
-                        store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                        store.clone() as Arc<dyn crate::cache_store::CacheStore>
                     ),
                     ..Default::default()
                 },
@@ -11653,8 +11649,8 @@ mod tests {
             let (mut probe, _dropped) = ProbeBackend::new();
             probe.fail_device_lists_after = Some(backend_after);
             let (client, _transport) = create_iq_test_client_with_runtime_and_config(
-                std::sync::Arc::new(probe),
-                std::sync::Arc::new(crate::runtime_impl::TokioRuntime),
+                Arc::new(probe),
+                Arc::new(crate::runtime_impl::TokioRuntime),
                 config,
             )
             .await;
@@ -11829,11 +11825,11 @@ mod tests {
     /// ride the retained stale entry.
     #[tokio::test]
     async fn guarded_invalidate_records_topology_once_when_cache_delete_fails() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11841,7 +11837,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "guarded_invalidate_topology",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -12218,30 +12214,7 @@ mod tests {
         );
     }
 
-    /// A message to our own chat addresses each own device exactly once and
-    /// never the sending device itself.
-    #[tokio::test]
-    async fn dm_devices_memo_self_dm_stays_correct() {
-        let client = create_test_client().await;
-        setup_device_record(&client, DM_OWN_PN, &[0, 1, 2, 4]).await;
-        let recipient = Jid::pn(DM_OWN_PN);
-
-        let first = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
-            .await
-            .expect("self-DM resolve");
-        assert_eq!(
-            device_ids_of(first.devices(), DM_OWN_PN),
-            vec![0, 2, 4],
-            "the sending device is excluded and no device is addressed twice"
-        );
-        assert_eq!(first.devices().len(), 3, "no cross-namespace duplicates");
-
-        let second = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
-            .await
-            .expect("repeat self-DM resolve");
-        assert_eq!(dm_recomputes(&client), 1, "a repeat self-DM hits the memo");
-        assert!(Arc::ptr_eq(&first, &second));
-    }
+    mod dm_identity;
 
     /// Hosted devices are included in 1:1 DM fan-out for WhatsApp Business Coexistence
     /// (WA Web: WAWebSendUserMsgJob and WAWebDBDeviceListFanout), on the memoized

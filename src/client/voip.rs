@@ -3,7 +3,7 @@
 
 #[cfg(feature = "voip-control")]
 use std::sync::Arc;
-#[cfg(feature = "voip-control")]
+#[cfg(feature = "voip-engine-wacore")]
 use std::time::Duration;
 
 #[cfg(not(feature = "voip-control"))]
@@ -323,8 +323,7 @@ pub enum CallError {
     Send(#[from] ClientError),
     #[error("call_id cannot be empty")]
     EmptyCallId,
-    /// `accept` was called with an `IncomingCall` that is not an `<offer>` (nothing to answer).
-    #[cfg(feature = "voip-control")]
+    /// The event is not an answerable offer.
     #[error("not an incoming call offer")]
     NotAnOffer,
     /// The selected media profile was not present in the incoming offer.
@@ -408,6 +407,9 @@ impl std::fmt::Debug for CallError {
 impl Voip<'_> {
     /// Reject an incoming call. Fire-and-forget — no server response is expected.
     pub async fn reject(&self, incoming: &IncomingCall) -> Result<(), CallError> {
+        if incoming.is_voice_chat_announcement() {
+            return Err(CallError::NotAnOffer);
+        }
         self.reject_call_inner(
             incoming.action.call_id(),
             &incoming.from,
@@ -418,11 +420,8 @@ impl Voip<'_> {
         .await
     }
 
-    /// Reject a call when its signaling identifiers are already available.
-    /// `peer` is the outer `<call to>` target, while `call_creator` is the
-    /// action's `call-creator` attribute; preserve them separately because
-    /// they may differ for companion-device signaling.
-    /// Fire-and-forget — no server response is expected.
+    /// Reject by signaling identifiers without waiting for a reply. Preserve both the outer
+    /// `peer` and the action's `call_creator`: they can differ for companion devices.
     pub async fn reject_call(
         &self,
         call_id: &str,

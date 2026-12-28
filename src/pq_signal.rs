@@ -552,15 +552,8 @@ impl Client {
         {
             return false;
         }
-        let device = self.persistence_manager.get_device_snapshot();
-        !device
-            .pn
-            .as_ref()
-            .is_some_and(|pn| from.is_same_user_as(pn))
-            && !device
-                .lid
-                .as_ref()
-                .is_some_and(|lid| from.is_same_user_as(lid))
+        // A LID with our phone number's digits (or the reverse) is a peer.
+        !self.is_own_jid(from)
     }
 
     /// The PQ half of `WAWebProcessRetryKeyBundle` for a 1:1 retry: drop
@@ -951,6 +944,10 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pq_signal/retry_peer_tests.rs"]
+mod retry_peer_tests;
 
 #[cfg(test)]
 mod tests {

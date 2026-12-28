@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wacore::stanza::call::elsewhere_outcome;
@@ -15,6 +14,9 @@ use wacore_binary::{Jid, NodeRef};
 
 /// WA Web bounds its stale-offer fingerprint set at 1000 entries.
 const MAX_STALE_OFFER_CLAIMS: usize = 1000;
+
+#[cfg(test)]
+pub(super) const TRACKS_ANNOUNCEMENTS: bool = !cfg!(feature = "voip-control");
 
 /// Which stale notice a delivery would surface. Part of the dedup key, so a
 /// delivery whose outcome differs stays distinct and surfaces.
@@ -94,9 +96,38 @@ impl StaleOfferClaims {
     }
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct AnnouncementId {
+    from: Jid,
+    stanza_id: String,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Slot {
+    Invite,
+
+    Announcement(Arc<AnnouncementId>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    Open,
+
+    Dispatching,
+    Retained(u64),
+    Closed,
+}
+
+struct Delivery {
+    state: Arc<Mutex<Dispatch>>,
+    handlers: usize,
+}
+
 #[derive(Default)]
 struct PendingOffersInner {
-    entries: HashMap<String, Arc<AtomicBool>>,
+    // A silent wave and a ringing offer may be in flight under the same id.
+    entries: HashMap<String, HashMap<Slot, Delivery>>,
     // Only the signal-only handler claims here. VoIP builds claim in the
     // shared ingress on the host's own call state instead.
     #[cfg(not(feature = "voip-control"))]
@@ -110,20 +141,48 @@ pub(crate) struct PendingOffers {
 }
 
 impl PendingOffers {
-    /// Register an offer before any receipt or identity-learning await.
     pub(crate) fn register(&self, call_id: &str) -> PendingOffer<'_> {
-        let alive = Arc::new(AtomicBool::new(true));
-        {
+        self.register_delivery(call_id, Slot::Invite)
+    }
+
+    pub(crate) fn register_announcement(
+        &self,
+        call: &wacore::types::call::IncomingCall,
+    ) -> PendingOffer<'_> {
+        self.register_delivery(
+            call.action.call_id(),
+            Slot::Announcement(Arc::new(AnnouncementId {
+                from: call.from.clone(),
+                stanza_id: call.stanza_id.clone(),
+                reason: call.silence_reason.clone(),
+            })),
+        )
+    }
+
+    fn register_delivery(&self, call_id: &str, slot: Slot) -> PendingOffer<'_> {
+        let state = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let inner = guard.get_or_insert_with(Box::default);
-            if let Some(previous) = inner.entries.insert(call_id.to_owned(), alive.clone()) {
-                previous.store(false, Ordering::Release);
+            let slots = inner.entries.entry(call_id.to_owned()).or_default();
+            // Only the latest invite is answerable. Duplicate announcements instead
+            // share one claim so cancelling either handler leaves the other eligible.
+            if slot == Slot::Invite
+                && let Some(previous) = slots.remove(&slot)
+            {
+                *previous.state.lock().unwrap_or_else(|p| p.into_inner()) = Dispatch::Closed;
             }
-        }
+            let delivery = slots.entry(slot.clone()).or_insert_with(|| Delivery {
+                state: Arc::new(Mutex::new(Dispatch::Open)),
+                handlers: 0,
+            });
+            delivery.handlers += 1;
+            delivery.state.clone()
+        };
         PendingOffer {
             tracker: self,
             call_id: call_id.to_owned(),
-            alive,
+            state,
+            slot,
         }
     }
 
@@ -131,9 +190,11 @@ impl PendingOffers {
     pub(crate) fn terminate(&self, call_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(inner) = guard.as_mut()
-            && let Some(alive) = inner.entries.remove(call_id)
+            && let Some(slots) = inner.entries.remove(call_id)
         {
-            alive.store(false, Ordering::Release);
+            for delivery in slots.into_values() {
+                *delivery.state.lock().unwrap_or_else(|p| p.into_inner()) = Dispatch::Closed;
+            }
             crate::client::release_after_burst_map(&mut inner.entries);
         }
     }
@@ -150,6 +211,27 @@ impl PendingOffers {
             .claim(key)
     }
 
+    pub(crate) fn release_delivered(&self, bus: &wacore::types::events::CoreEventBus) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(inner) = guard.as_mut() else { return };
+        // Captures drain in FIFO order. Sample under the tracker lock so a
+        // newly registered delivery cannot be retired by an older snapshot.
+        let oldest = bus.oldest_captured_seq();
+        inner.entries.retain(|_, slots| {
+            slots.retain(|_, delivery| {
+                let mut state = delivery.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Dispatch::Retained(seq) = *state
+                    && oldest.is_none_or(|head| seq < head)
+                {
+                    *state = Dispatch::Closed;
+                }
+                delivery.handlers != 0 || matches!(*state, Dispatch::Retained(_))
+            });
+            !slots.is_empty()
+        });
+        crate::client::release_after_burst_map(&mut inner.entries);
+    }
+
     /// Number of in-flight offers retained by this client.
     pub(crate) fn len(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -164,27 +246,85 @@ impl PendingOffers {
 pub(crate) struct PendingOffer<'a> {
     tracker: &'a PendingOffers,
     call_id: String,
-    alive: Arc<AtomicBool>,
+    slot: Slot,
+    state: Arc<Mutex<Dispatch>>,
 }
 
 impl PendingOffer<'_> {
+    fn claim_dispatch(&self) -> Result<(), Dispatch> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if *state != Dispatch::Open {
+            return Err(*state);
+        }
+        *state = Dispatch::Dispatching;
+        Ok(())
+    }
+
+    /// Whether this copy may proceed to the router's generic ACK gate.
+    pub(crate) fn dispatch_announcement(
+        &self,
+        client: &crate::client::Client,
+        event: wacore::types::events::Event,
+    ) -> bool {
+        use wacore::types::events::GuaranteedDispatch;
+        let bus = &client.core.event_bus;
+        if let Err(state) = self.claim_dispatch() {
+            // A replay has its own empty router section, so it must check the
+            // original event before acknowledging on that section's strength.
+            return match state {
+                Dispatch::Retained(seq) => !bus.captured_contains(seq),
+                Dispatch::Closed => true,
+                _ => false,
+            };
+        }
+        let next = match bus.try_dispatch_guaranteed(event) {
+            GuaranteedDispatch::Accepted => Dispatch::Closed,
+            GuaranteedDispatch::Full => {
+                client.spawn_detached_retained_drain();
+                Dispatch::Open
+            }
+            GuaranteedDispatch::Retained(seq) => Dispatch::Retained(seq),
+        };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if *state == Dispatch::Dispatching {
+                *state = next;
+            }
+        }
+        if let Dispatch::Retained(seq) = next {
+            client.spawn_detached_retained_drain();
+            if !bus.captured_contains(seq) {
+                self.tracker.release_delivered(bus);
+            }
+        }
+        next != Dispatch::Open
+    }
+
     pub(crate) fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) == Dispatch::Open
     }
 }
 
 impl Drop for PendingOffer<'_> {
     fn drop(&mut self) {
         let mut guard = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(inner) = guard.as_mut() {
-            let current = inner
-                .entries
-                .get(&self.call_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.alive));
-            if current {
+        if let Some(inner) = guard.as_mut()
+            && let Some(slots) = inner.entries.get_mut(&self.call_id)
+            && let Some(delivery) = slots.get_mut(&self.slot)
+            && Arc::ptr_eq(&delivery.state, &self.state)
+        {
+            delivery.handlers -= 1;
+            if delivery.handlers != 0
+                || matches!(
+                    *delivery.state.lock().unwrap_or_else(|p| p.into_inner()),
+                    Dispatch::Retained(_)
+                )
+            {
+                return;
+            }
+            slots.remove(&self.slot);
+            if slots.is_empty() {
                 inner.entries.remove(&self.call_id);
-                // Retain the small table for the next sequential offer;
-                // the helper releases only capacity grown by a burst.
                 crate::client::release_after_burst_map(&mut inner.entries);
             }
         }
@@ -194,6 +334,61 @@ impl Drop for PendingOffer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn announcement(reason: &str) -> Slot {
+        Slot::Announcement(Arc::new(AnnouncementId {
+            from: Jid::lid("100000000000001"),
+            stanza_id: "STANZA".to_owned(),
+            reason: Some(reason.to_owned()),
+        }))
+    }
+
+    #[test]
+    fn concurrent_redeliveries_share_a_claim_until_the_last_guard_drops() {
+        let pending = PendingOffers::default();
+        let wave = || pending.register_delivery("CALL", announcement("vc_wave"));
+        let first = wave();
+        let second = wave();
+        drop(wave());
+        assert!(second.claim_dispatch().is_ok());
+        drop(second);
+        assert!(first.claim_dispatch().is_err());
+        assert!(wave().claim_dispatch().is_err());
+        drop(first);
+        assert_eq!(pending.len(), 0);
+        assert!(wave().claim_dispatch().is_ok());
+    }
+
+    #[test]
+    fn a_wave_and_invitation_share_termination_but_do_not_replace_each_other() {
+        let pending = PendingOffers::default();
+        let invite = pending.register("CALL");
+        let wave = pending.register_delivery("CALL", announcement("vc_wave"));
+        assert!(invite.is_alive() && wave.is_alive());
+        pending.terminate("CALL");
+        assert!(!invite.is_alive() && !wave.is_alive());
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn overlapping_announcements_live_until_termination_or_the_last_handler_exits() {
+        let pending = PendingOffers::default();
+        let init = pending.register_delivery("CALL", announcement("vc_init"));
+        let wave = pending.register_delivery("CALL", announcement("vc_wave"));
+        assert!(init.is_alive() && wave.is_alive());
+        drop(wave);
+        assert!(init.is_alive());
+        let later = pending.register_delivery("CALL", announcement("vc_wave"));
+        pending.terminate("CALL");
+        assert!(!init.is_alive() && !later.is_alive());
+
+        let retry = pending.register_delivery("CALL", announcement("vc_wave"));
+        drop((init, later));
+        assert!(retry.is_alive());
+        assert_eq!(pending.len(), 1);
+        drop(retry);
+        assert_eq!(pending.len(), 0);
+    }
 
     #[test]
     fn replacing_an_offer_does_not_let_the_old_guard_remove_the_new_one() {

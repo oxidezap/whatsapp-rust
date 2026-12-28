@@ -23,8 +23,9 @@ use wacore::stanza::call::{
     OfferParams, TerminateParams, VideoStateParams, build_offer, build_terminate, build_video_state,
 };
 use wacore::stanza::group_call::{
-    GroupInviteOfferParams, InitialGroupOfferParams, build_group_invite_offer,
-    build_initial_group_offer, parse_initial_group_call_ack,
+    GroupInviteOfferParams, InitialGroupOfferParams, VoiceChatOffer, build_group_invite_offer,
+    build_initial_group_offer, build_lobby, build_voice_chat_offer, build_voice_chat_wave,
+    compute_voice_chat_phash, parse_initial_group_call_ack, parse_lobby_ack,
 };
 use wacore::types::call::{CallAction, IncomingCall, VideoState};
 use wacore::types::group_call::{
@@ -300,6 +301,9 @@ pub(super) async fn accept_direct(
     video: Option<super::direct::DirectVideo>,
     local_only_on_cancel: bool,
 ) -> Result<CallHandle, CallError> {
+    if incoming.is_voice_chat_announcement() {
+        return Err(CallError::NotAnOffer);
+    }
     if incoming.group.is_some() {
         return start_group_accept(
             host,
@@ -615,6 +619,9 @@ impl<'a> ReadyAcceptCall<'a> {
         )
     )]
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
+        if self.incoming.is_voice_chat_announcement() {
+            return Err(CallError::NotAnOffer);
+        }
         let audio = self.audio;
         if self.incoming.group.is_none() {
             let mut handle = start_direct_accept(
@@ -904,7 +911,7 @@ async fn start_group_accept(
         .await
     }
     .await;
-    let handle = match result {
+    let mut handle = match result {
         Ok(handle) => {
             teardown.disarm();
             registration.disarm();
@@ -915,6 +922,12 @@ async fn start_group_accept(
             return Err(error);
         }
     };
+    if incoming.is_lightweight {
+        handle.voice_chat = incoming
+            .group
+            .as_ref()
+            .and_then(|roster| roster.group_jid.clone());
+    }
     Ok(handle)
 }
 
@@ -1127,6 +1140,7 @@ impl<'a> ReadyOutgoingGroupCall<'a> {
             self.targets,
             self.group_jid.take(),
             self.exclude_local_user,
+            None,
             audio,
             self.video.take(),
         )
@@ -1149,6 +1163,7 @@ pub(super) async fn call_group_direct(
         targets,
         group_jid,
         false,
+        None,
         audio.into(),
         video.map(Into::into),
     )
@@ -1164,6 +1179,9 @@ pub(super) async fn call_group_by_id_direct(
 ) -> Result<CallHandle, CallError> {
     start_group_bound_call(host, group_jid, audio.into(), video.map(Into::into)).await
 }
+
+mod voice_chat;
+pub(super) use voice_chat::{call_voice_chat_direct, join_voice_chat_direct, send_lobby_request};
 
 async fn start_group_bound_call(
     host: Arc<dyn DirectCallHost>,
@@ -1188,6 +1206,7 @@ async fn start_group_bound_call(
         &participants,
         Some(group_jid.to_non_ad()),
         true,
+        None,
         audio,
         video,
     )
@@ -1199,6 +1218,7 @@ async fn start_group_call(
     targets: &[Jid],
     group_jid: Option<Jid>,
     exclude_local_user: bool,
+    voice_chat: Option<VoiceChatOffer<'_>>,
     audio: AudioEndpoints,
     video: Option<VideoEndpoints>,
 ) -> Result<CallHandle, CallError> {
@@ -1289,11 +1309,16 @@ async fn start_group_call(
             return Err(roster_error());
         }
     }
-    if !(min_remote..=GROUP_CALL_MAX_REMOTE_PARTICIPANTS).contains(&targets.len()) {
+    let whole_group = matches!(voice_chat, Some(VoiceChatOffer::Group(_)));
+    if !whole_group && !(min_remote..=GROUP_CALL_MAX_REMOTE_PARTICIPANTS).contains(&targets.len()) {
         return Err(roster_error());
     }
 
-    let devices = group.user_devices(&targets).await?;
+    let devices = if whole_group {
+        Vec::new()
+    } else {
+        group.user_devices(&targets).await?
+    };
     let mut participants = Vec::with_capacity(targets.len() + 1);
     let self_device = GroupCallDevice::new(own_lid.clone()).with_capability(
         1,
@@ -1323,7 +1348,7 @@ async fn start_group_call(
 
     let call_id = gen_call_id();
     let request_id = host.generate_request_id();
-    let offer = build_initial_group_offer(&InitialGroupOfferParams {
+    let params = InitialGroupOfferParams {
         call_id: &call_id,
         id: &request_id,
         call_creator: &own_lid,
@@ -1331,7 +1356,12 @@ async fn start_group_call(
         participants: &participants,
         audio_rate: audio.config().format.signaling_rate,
         video: video.is_some(),
-    })
+    };
+    let is_voice_chat = voice_chat.is_some();
+    let offer = match voice_chat {
+        Some(mode) => build_voice_chat_offer(&params, mode),
+        None => build_initial_group_offer(&params),
+    }
     .map_err(|error| CallError::Response(error.to_string()))?;
     // Registered before the send so a fast server reply cannot land unobserved; dropping the
     // future unregisters it.
@@ -1360,13 +1390,19 @@ async fn start_group_call(
             Ok(response) => response?,
             Err(_) => return Err(CallError::ResponseTimeout),
         };
-    let ack_update = parse_initial_group_call_ack(&response.as_node_ref())
+    let mut ack_update = parse_initial_group_call_ack(&response.as_node_ref())
         .map_err(|error| CallError::Response(error.to_string()))?
         .ok_or_else(|| CallError::Response("group offer ack has no group snapshot".to_string()))?;
     if ack_update.call_id != call_id || ack_update.call_creator != own_lid {
         return Err(CallError::Response(
             "group offer ack identity mismatch".to_string(),
         ));
+    }
+    if is_voice_chat {
+        if ack_update.group_jid.is_some() && ack_update.group_jid != group_jid {
+            return Err(CallError::Response("voice chat group mismatch".into()));
+        }
+        ack_update.group_jid = group_jid.clone();
     }
     ensure_group_offer_media(&ack_update, video.is_some())?;
     let registry = host.call_registry();
@@ -1457,7 +1493,7 @@ async fn start_group_call(
     if !host.is_connected() {
         return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
     }
-    let handle = open_registered_media_host(
+    let mut handle = open_registered_media_host(
         host.clone(),
         &registration,
         spec,
@@ -1469,6 +1505,9 @@ async fn start_group_call(
     .await?;
     registration.disarm();
     teardown.disarm();
+    if is_voice_chat {
+        handle.voice_chat = group_jid;
+    }
     Ok(handle)
 }
 
@@ -2550,6 +2589,7 @@ async fn place_call_prepared(
     startup.armed = false;
 
     Ok(CallHandle {
+        voice_chat: None,
         call_id: call_id.clone(),
         generation,
         peer_jid: peer.clone(),
@@ -3922,6 +3962,7 @@ async fn open_registered_media_host(
     }
 
     Ok(CallHandle {
+        voice_chat: None,
         call_id: registration.call_id.clone(),
         generation: registration.generation,
         peer_jid: registration.peer_jid.clone(),
@@ -4344,6 +4385,7 @@ impl Drop for DirectHandleTeardown<'_> {
 /// breaking callers. `Clone` is cheap (shared `Arc` state); every clone controls the SAME live call.
 #[derive(Clone)]
 pub struct CallHandle {
+    voice_chat: Option<Jid>,
     call_id: String,
     /// The registry generation this handle owns, so hangup only tears down THIS call and not a
     /// same-call-id replacement (glare/retry) that superseded it.
@@ -4411,13 +4453,20 @@ fn group_invite_target_matches(
             .any(|device| matches(&device.jid))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParticipantAction {
+    Invite,
+    Ring,
+    Wave,
+}
+
 fn current_group_invite_offer_context(
     registry: &wacore::voip_control::registry::CallRegistry,
     call_id: &str,
     generation: u64,
     target: &Jid,
     requested_target: &Jid,
-    existing_only: bool,
+    action: ParticipantAction,
 ) -> Result<(Vec<GroupCallParticipant>, bool), CallError> {
     if let Some(state) = registry.group_state_if_current(call_id, generation)
         && let Some(snapshot) = state.snapshot()
@@ -4426,7 +4475,14 @@ fn current_group_invite_offer_context(
             .participants
             .iter()
             .find(|participant| group_invite_target_matches(participant, target, requested_target));
-        ensure_group_invite_capacity(snapshot, existing_only)?;
+        let existing_only = match action {
+            ParticipantAction::Ring => true,
+            ParticipantAction::Invite => false,
+            ParticipantAction::Wave => member.is_some(),
+        };
+        if action != ParticipantAction::Wave {
+            ensure_group_invite_capacity(snapshot, existing_only)?;
+        }
         let participants = if existing_only {
             let member =
                 member.ok_or(CallError::Media("ring target does not belong to the call"))?;
@@ -4457,7 +4513,7 @@ fn current_group_invite_offer_context(
         };
         return Ok((participants, snapshot.media == "video"));
     }
-    if existing_only {
+    if action != ParticipantAction::Invite {
         return Err(CallError::Media(
             "ring target does not belong to an authoritative group roster",
         ));
@@ -4593,90 +4649,6 @@ impl CallHandle {
     pub fn group_state(&self) -> Option<wacore::voip_control::group::GroupCallState> {
         self.client_registry
             .group_state_if_current(&self.call_id, self.generation)
-    }
-
-    /// Invite a user who does not yet belong to the current authoritative roster.
-    pub async fn invite_participant(&self, target: &Jid) -> Result<(), CallError> {
-        self.send_participant_invite(target, false).await
-    }
-
-    /// Ring a disconnected user already present in the current authoritative roster.
-    pub async fn ring_participant(&self, target: &Jid) -> Result<(), CallError> {
-        self.send_participant_invite(target, true).await
-    }
-
-    async fn send_participant_invite(
-        &self,
-        target: &Jid,
-        existing_only: bool,
-    ) -> Result<(), CallError> {
-        self.ensure_current()?;
-        let client = self.upgrade_host()?;
-        let group = client.as_group_host().ok_or(CallError::Media(
-            "inviting needs a host implementing GroupCallHost",
-        ))?;
-        let requested_target = target.to_non_ad();
-        if !is_group_call_user(&requested_target) {
-            return Err(CallError::NoDevices);
-        }
-        // An explicit LID is the member's address already, as in group startup; only a PN needs
-        // resolving, and the resolver must never swap one LID for another.
-        let target = if requested_target.server == Server::Lid {
-            requested_target.clone()
-        } else {
-            client
-                .resolve_peer(&requested_target)
-                .await
-                .map_err(|_| CallError::NoDevices)?
-                .to_non_ad()
-        };
-        let (initial_participants, _) = current_group_invite_offer_context(
-            &self.client_registry,
-            &self.call_id,
-            self.generation,
-            &target,
-            &requested_target,
-            existing_only,
-        )?;
-        if initial_participants.is_empty() {
-            return Err(CallError::Media("call has no connected invite roster"));
-        }
-        let devices = group.user_devices(std::slice::from_ref(&target)).await?;
-        if devices.is_empty() {
-            return Err(CallError::NoDevices);
-        }
-        let transition_lock = self
-            .client_registry
-            .group_transition_lock(&self.call_id, self.generation)
-            .ok_or(CallError::Media("call is no longer active"))?;
-        let _transition_guard = transition_lock.lock().await;
-        self.ensure_current()?;
-        let (participants, video) = current_group_invite_offer_context(
-            &self.client_registry,
-            &self.call_id,
-            self.generation,
-            &target,
-            &requested_target,
-            existing_only,
-        )?;
-        if participants.is_empty() {
-            return Err(CallError::Media("call has no connected invite roster"));
-        }
-        let request_id = client.generate_request_id();
-        let node = build_group_invite_offer(&GroupInviteOfferParams {
-            call_id: &self.call_id,
-            id: &request_id,
-            to: &target,
-            call_creator: &self.call_creator,
-            target_devices: &devices,
-            participants: &participants,
-            video,
-            device_orientation: self.local_video_orientation(),
-        })
-        .map_err(|error| CallError::Response(error.to_string()))?;
-        self.ensure_current()?;
-        client.send_node(node).await?;
-        Ok(())
     }
 
     /// Publish the local persistent raise/lower-hand state.
@@ -5318,6 +5290,9 @@ impl CallHandle {
         sink: Arc<dyn VideoSink>,
         role: VideoUpgradeRole,
     ) -> Result<(), CallError> {
+        if self.voice_chat.is_some() {
+            return Err(CallError::Media("voice chats are audio-only"));
+        }
         // A stale handle (superseded by a same-call-id glare/retry) must not attach endpoints or
         // send `<video>` for a call it no longer owns — that would mutate the replacement's state.
         self.ensure_current()?;
@@ -5700,6 +5675,7 @@ mod event_ownership_tests {
         let (sender, receiver) = async_channel::bounded(8);
         (
             CallHandle {
+                voice_chat: None,
                 call_id: "CALL-EVENT-OWNERSHIP".into(),
                 generation: 1,
                 peer_jid: Jid::lid("123456"),
@@ -6404,11 +6380,23 @@ mod tests {
                 generation,
                 &target,
                 &target,
-                true,
+                ParticipantAction::Ring,
             )
             .expect("initial disconnected target")
             .1
         );
+
+        let wave = || {
+            current_group_invite_offer_context(
+                &registry,
+                "GROUP-CALL",
+                generation,
+                &target,
+                &target,
+                ParticipantAction::Wave,
+            )
+        };
+        assert!(wave().is_ok(), "a disconnected member can receive a wave");
 
         assert_eq!(
             registry
@@ -6422,7 +6410,7 @@ mod tests {
                 generation,
                 &target,
                 &target,
-                true,
+                ParticipantAction::Ring,
             )
             .expect("latest disconnected target")
             .1,
@@ -6441,10 +6429,12 @@ mod tests {
                 generation,
                 &target,
                 &target,
-                true,
+                ParticipantAction::Ring,
             ),
             Err(CallError::Media("ring target is already connected"))
         ));
+
+        assert!(wave().is_err(), "a connected member does not need a wave");
 
         assert_eq!(
             registry
@@ -6458,7 +6448,7 @@ mod tests {
                 generation,
                 &Jid::new("444444444444444", Server::Lid),
                 &Jid::new("444444444444444", Server::Lid),
-                false,
+                ParticipantAction::Invite,
             ),
             Err(CallError::Media(
                 "group connected-participant limit reached"
@@ -6509,7 +6499,7 @@ mod tests {
             generation,
             &target,
             &target,
-            false,
+            ParticipantAction::Invite,
         )
         .expect("new target can be invited");
         assert!(!video);
@@ -6562,7 +6552,7 @@ mod tests {
             generation,
             &target_lid,
             &target_pn,
-            true,
+            ParticipantAction::Ring,
         )
         .expect("the PN request and resolved LID identify the same disconnected member");
         assert!(!video);
@@ -6580,7 +6570,7 @@ mod tests {
                 generation,
                 &target_lid,
                 &target_pn,
-                false,
+                ParticipantAction::Invite,
             ),
             Err(CallError::Media(
                 "invite target already belongs to the call"
@@ -7968,6 +7958,7 @@ mod tests {
         let generation = client.call_registry().insert(mk_session());
         let (_ev_tx, ev_rx) = async_channel::unbounded::<CallEvent>();
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -8971,6 +8962,7 @@ mod tests {
     fn registry_handle(client: &Arc<Client>, generation: u64) -> CallHandle {
         let (_ev_tx, ev_rx) = async_channel::unbounded::<CallEvent>();
         CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -9095,6 +9087,7 @@ mod tests {
         let generation = client.call_registry().insert(mk_session());
         let (_ev_tx, ev_rx) = async_channel::unbounded::<CallEvent>();
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -14078,6 +14071,7 @@ mod tests {
             video_teardown_hook(&video_shared),
         );
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -14160,6 +14154,7 @@ mod tests {
             video_teardown_hook(&video),
         );
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -14252,6 +14247,7 @@ mod tests {
             video_teardown_hook(&video),
         );
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -14387,6 +14383,7 @@ mod tests {
             video_teardown_hook(&video),
         );
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -14625,6 +14622,7 @@ mod tests {
             video_teardown_hook(&video),
         );
         let handle = CallHandle {
+            voice_chat: None,
             call_id: "CID-FACADE".into(),
             generation,
             peer_jid: caller(),
@@ -15192,7 +15190,7 @@ mod control_only_tests {
             async fn send(
                 &self,
                 _data: bytes::Bytes,
-            ) -> std::result::Result<(), crate::transport::TransportError> {
+            ) -> Result<(), crate::transport::TransportError> {
                 Ok(())
             }
             async fn disconnect(&self) {}
@@ -15358,7 +15356,7 @@ mod control_only_tests {
                         .direction(CallDirection::Outgoing)
                         .self_lid("1:0@lid".into())
                         .peer_lid("2:0@lid".into())
-                        .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
+                        .call_key(CallKey::from_vec(vec![0u8; 32]))
                         .ssrc(1)
                         .audio(
                             MediaAudioSpec::builder()
@@ -15561,7 +15559,7 @@ mod control_only_tests {
             .direction(CallDirection::Incoming)
             .self_lid("111111111111111:0@lid".into())
             .peer_lid("333333333333333:0@lid".into())
-            .call_key(crate::CallKey::from_vec(vec![0u8; 32]))
+            .call_key(CallKey::from_vec(vec![0u8; 32]))
             .ssrc(1)
             .audio(
                 MediaAudioSpec::builder()
@@ -15742,7 +15740,7 @@ mod control_only_tests {
             generation,
             self_lid: "111111111111111:0@lid".into(),
             peer_lid: "333333333333333:0@lid".into(),
-            call_key: vec![0u8; 32],
+            call_key: CallKey::from_vec(vec![0u8; 32]),
             audio: AudioEndpoints::Pcm {
                 source: Arc::new(mic_rx),
                 sink: Arc::new(spk_tx),

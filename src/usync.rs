@@ -17076,7 +17076,7 @@ mod tests {
                     std::sync::Arc::new(SenderKeyDeviceMap::from_db_rows(&rows))
                 })
                 .await;
-            assert!(warm.device_and_primary_warm(&user.user, 7));
+            assert!(warm.device_and_primary_warm(&user.with_device(7)));
 
             let valid_indexes = if previous_index_valid {
                 vec![3, 4]
