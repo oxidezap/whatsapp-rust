@@ -331,8 +331,21 @@ async fn retry_phone_metadata_requires_matching_account_namespace() {
     let (_, chat) = seed_dm_wire_namespace_state(&client).await;
     let own = client.persistence_manager.get_device_snapshot();
     let requester = Jid::lid(own.pn.as_ref().unwrap().user.as_str()).with_device(7);
-    let node = capture_retry(&client, &chat, &requester, Some(&chat)).await;
-    assert!(node.attrs().optional_jid("peer_recipient_pn").is_none());
+    let request = crate::features::MessageRetransmission::new(
+        chat.clone(),
+        requester.clone(),
+        wacore::messages::wrap_device_sent(text(), chat.to_string()),
+        crate::MessageId::new("RETRY_PEER_PHONE").unwrap(),
+        1,
+    )
+    .with_recipient(chat);
+    assert!(matches!(
+        client.retransmit_message(request).await,
+        Err(SendError::InvalidRequest(crate::error::InvalidSendRequest::InvalidRecipient {
+            jid: Some(rejected),
+            requirement: crate::error::RecipientRequirement::LocalDeviceOrBot,
+        })) if rejected == requester
+    ));
 }
 
 #[tokio::test]
