@@ -2665,9 +2665,9 @@ impl Client {
             .unwrap_or_else(|| self.generate_message_id_at(self.runtime.wall_time_secs_u64()));
 
         // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
-        let (device_snapshot, revision) = self
+        let (device_snapshot, revision, sender_revision) = self
             .persistence_manager
-            .get_device_snapshot_and_account_revision();
+            .get_device_snapshot_and_sender_revisions();
         let account_info = &device_snapshot.account;
         let own_jid = device_snapshot.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
         // Status is LID-addressed (matches WA Web post-LID-migration). Without
@@ -2767,14 +2767,24 @@ impl Client {
         // and only use the SKDM-target subset.
         let skdm_target_devices =
             if !force_skdm || options.device_freshness == crate::cache::Freshness::Refresh {
-                self.resolve_status_skdm_targets(
-                    &to_str,
-                    &group_info,
-                    sender,
-                    options.device_freshness,
-                    force_skdm,
-                )
-                .await?
+                let scope = crate::usync::ColdFetchScope::capture(self);
+                let mut targets = std::pin::pin!(async {
+                    let devices = crate::usync::race_scope_shutdown(
+                        &scope,
+                        self.resolve_status_skdm_targets(
+                            &to_str,
+                            &group_info,
+                            sender,
+                            options.device_freshness,
+                            force_skdm,
+                        ),
+                    )
+                    .await??;
+                    scope.ensure_current(self)?;
+                    Ok(devices)
+                });
+                self.race_group_sender_retirement(sender_revision, targets.as_mut())
+                    .await?
             } else {
                 None
             };
@@ -3148,14 +3158,7 @@ impl Client {
         let targets = match resolved {
             Ok(mut devices) => {
                 if own_phone.is_some() {
-                    let scope = crate::usync::ColdFetchScope::capture(self);
-                    let own_devices = crate::usync::race_scope_shutdown(
-                        &scope,
-                        self.resolve_status_sender_devices(sender),
-                    )
-                    .await??;
-                    scope.ensure_current(self)?;
-                    devices.extend(own_devices);
+                    devices.extend(self.resolve_status_sender_devices(sender).await?);
                 }
                 if is_lid_mode {
                     let (converted, _, unknown) = self
@@ -5986,9 +5989,9 @@ impl Client {
             let group_info = std::sync::Arc::clone(&routing.info);
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
-            let (device_snapshot, revision) = self
+            let (device_snapshot, _, revision) = self
                 .persistence_manager
-                .get_device_snapshot_and_group_sender_revision();
+                .get_device_snapshot_and_sender_revisions();
             sender_revision = revision;
             let account_info = &device_snapshot.account;
             let own_jid = device_snapshot
@@ -8367,11 +8370,12 @@ mod tests {
         Jid,
         Arc<crate::transport::mock::CapturingMockTransport>,
     ) {
-        status_skdm_client_with_recipient_devices(&[0]).await
+        status_skdm_client_with_recipient_devices(&[0], None).await
     }
 
     async fn status_skdm_client_with_recipient_devices(
         recipient_devices: &[u16],
+        backend: Option<Arc<dyn wacore::store::traits::Backend>>,
     ) -> (
         Arc<Client>,
         Jid,
@@ -8379,7 +8383,14 @@ mod tests {
     ) {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (client, transport) = match backend {
+            Some(backend) => {
+                let fixture = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+                crate::test_utils::wait_for_lid_pn_startup(&fixture.0).await;
+                fixture
+            }
+            None => crate::test_utils::create_iq_test_client().await,
+        };
         let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let own_lid: Jid = "100000000000001@lid".parse().unwrap();
         let recipient_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
@@ -8427,6 +8438,81 @@ mod tests {
         }
         crate::test_utils::seed_peer_session(&client, &recipient).await;
         (client, recipient, transport)
+    }
+
+    #[tokio::test]
+    async fn warm_status_roster_read_releases_distribution_when_the_sender_retires() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        for change in [
+            DeviceCommand::SetLid(Some(Jid::lid("100000000001888"))),
+            DeviceCommand::SetId(Some(Jid::pn("5511000000001").with_device(7))),
+            DeviceCommand::SetAccount(None),
+        ] {
+            let (mut backend, _) = ProbeBackend::new();
+            let enabled = Arc::new(AtomicBool::new(false));
+            let (_release, gate) = async_channel::bounded(1);
+            let (entered, parked) = async_channel::bounded(1);
+            backend.gate_method = "get_devices_batch";
+            backend.gate_enabled = Some(Arc::clone(&enabled));
+            backend.gate = Some(gate);
+            backend.entered = Some(entered);
+            let (client, recipient, transport) =
+                status_skdm_client_with_recipient_devices(&[0], Some(Arc::new(backend))).await;
+            let recipient_pn = Jid::pn(
+                client
+                    .lid_pn_cache
+                    .get_phone_number(&recipient.user)
+                    .await
+                    .unwrap(),
+            );
+            client
+                .send_status_message(
+                    wa::Message::text("establish the sender key"),
+                    std::slice::from_ref(&recipient_pn),
+                    crate::features::status::StatusSendOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            enabled.store(true, Ordering::Release);
+            let send = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move {
+                    client
+                        .send_status_message(
+                            wa::Message::text("retired status"),
+                            &[recipient_pn],
+                            crate::features::status::StatusSendOptions::default(),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            client.persistence_manager.process_command(change).await;
+
+            let status = Jid::status_broadcast();
+            let guard = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.group_distribution_lock_bounded(&status),
+            )
+            .await
+            .expect("retirement releases the distribution lock while storage is parked")
+            .unwrap();
+            let result = send.await.unwrap();
+            assert!(matches!(
+                result,
+                Err(SendError::DeviceSync(error))
+                    if matches!(error.kind(), crate::usync::DeviceSyncErrorKind::StaleDeviceResponse)
+            ));
+            drop(guard);
+            assert_eq!(transport.sent_count(), 1);
+        }
     }
 
     async fn status_device_has_key(client: &Arc<Client>, user: &str, device: u16) -> Option<bool> {
@@ -8721,7 +8807,7 @@ mod tests {
     #[tokio::test]
     async fn a_status_companion_that_got_no_skdm_stays_cold_after_a_clean_ack() {
         let (client, recipient, transport) =
-            status_skdm_client_with_recipient_devices(&[0, 5]).await;
+            status_skdm_client_with_recipient_devices(&[0, 5], None).await;
         let companion = recipient.with_device(5);
 
         let first = send_status_failing_companion_fetch(
