@@ -124,14 +124,11 @@ pub(super) async fn handle_signal_only(
                 warn!("call: failed to send offer ack receipt: {e}");
             }
             learn_offer_identity(&client, &call).await;
-            if pending_offer
-                .as_ref()
-                .is_none_or(|offer| offer.claim_dispatch())
-            {
-                client
-                    .core
-                    .event_bus
-                    .dispatch(Event::IncomingCall(Box::new(call)));
+            let event = Event::IncomingCall(Box::new(call));
+            if announcement && let Some(offer) = pending_offer.as_ref() {
+                *cancelled |= !offer.dispatch_announcement(&client.core.event_bus, event);
+            } else if pending_offer.as_ref().is_none_or(|offer| offer.is_alive()) {
+                client.core.event_bus.dispatch(event);
             }
         }
         Ok(None) => {
@@ -152,4 +149,119 @@ pub(super) async fn handle_signal_only(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{
+        create_iq_test_client, decrypt_wire_frames, node_to_owned_ref, wait_for_outbound_tasks,
+    };
+    use wacore::types::events::{ChannelEventHandler, Connected, EventInterest, EventKind};
+    use wacore_binary::{Jid, builder::NodeBuilder};
+
+    #[tokio::test]
+    async fn overflow_does_not_let_an_overlapping_replay_ack_an_undelivered_announcement() {
+        let (client, transport) = create_iq_test_client().await;
+        let peer = Jid::lid("100000000000001");
+        let node = NodeBuilder::new("call")
+            .attr("from", &peer)
+            .attr("id", "ANNOUNCEMENT")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("offer")
+                .attr("call-id", "CALL")
+                .attr("call-creator", &peer)
+                .attr("lightweight", "1")
+                .children([NodeBuilder::new("silence")
+                    .attr("reason", "vc_init")
+                    .build()])
+                .build()])
+            .build();
+        let call = parse_call_stanza(&node.as_node_ref()).unwrap().unwrap();
+        // A copy still awaiting identity learning keeps the delivery alive across replays.
+        let parked = client.pending_call_offers.register_announcement(&call);
+        let bus = &client.core.event_bus;
+        let (blocked, mailbox) = ChannelEventHandler::with_capacity(1);
+        let subscription = client.subscribe(
+            EventInterest::of(&[EventKind::Connected, EventKind::IncomingCall]),
+            blocked.clone(),
+        );
+        let fill = bus.begin_guaranteed_section();
+        for _ in 0..4096 {
+            bus.dispatch(Event::Connected(Connected::builder().build()));
+            if blocked.stats().dropped_full > 0 {
+                break;
+            }
+        }
+        assert_eq!(blocked.stats().dropped_full, 1);
+        drop(fill);
+        let ack_count = || {
+            decrypt_wire_frames(&transport.sent(), &[0; 32])
+                .iter()
+                .filter(|frame| {
+                    let unpacked = wacore_binary::util::unpack(frame).unwrap();
+                    let sent = OwnedNodeRef::new(unpacked.into_owned()).unwrap();
+                    sent.get().tag == "ack"
+                        && sent.get().attrs().optional_string("id").as_deref()
+                            == Some("ANNOUNCEMENT")
+                })
+                .count()
+        };
+        let replay = || async {
+            client
+                .process_decrypted_node(Arc::try_unwrap(node_to_owned_ref(&node)).unwrap())
+                .await;
+            client
+                .outbound_flush
+                .flush(&*client.runtime, std::time::Duration::from_secs(5))
+                .await;
+            wait_for_outbound_tasks(&client).await;
+        };
+        replay().await;
+        assert_eq!(blocked.stats().dropped_full, 2);
+        assert_eq!(ack_count(), 0);
+        replay().await;
+        assert_eq!(
+            ack_count(),
+            0,
+            "overflow must not turn a replay into an empty success"
+        );
+
+        drop((subscription, mailbox));
+        let _ = bus.begin_retained_drain_section().drain().await;
+        // A retained event is still owed to the full mailbox. An overlapping
+        // copy must neither dispatch again nor ACK ahead of the original.
+        let (live, events) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.subscribe(
+            EventInterest::of(&[EventKind::Connected, EventKind::IncomingCall]),
+            live,
+        );
+        bus.dispatch(Event::Connected(Connected::builder().build()));
+        let mut queued = Box::pin(replay());
+        tokio::select! {
+            () = &mut queued => panic!("delivery completed before the mailbox had space"),
+            () = crate::test_utils::poll_until("one retained announcement", || bus.captured_pending() == 1) => {}
+        }
+        assert_eq!(bus.captured_pending(), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), replay())
+            .await
+            .expect("duplicate must not queue a second event");
+        assert_eq!(ack_count(), 0);
+        assert_eq!(bus.captured_pending(), 1);
+        assert!(matches!(
+            events.try_recv().as_deref(),
+            Ok(Event::Connected(_))
+        ));
+        queued.await;
+        assert!(matches!(
+            events.try_recv().as_deref(),
+            Ok(Event::IncomingCall(_))
+        ));
+        assert_eq!(ack_count(), 1);
+        replay().await;
+        assert!(events.is_empty());
+        assert_eq!(ack_count(), 2);
+        drop(parked);
+        assert_eq!(client.pending_call_offers.len(), 0);
+    }
 }

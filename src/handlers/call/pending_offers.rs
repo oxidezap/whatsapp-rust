@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wacore::stanza::call::elsewhere_outcome;
@@ -109,8 +108,18 @@ enum Slot {
     Announcement(Arc<AnnouncementId>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    Open,
+    #[cfg(any(test, not(feature = "voip-control")))]
+    Dispatching,
+    #[cfg(not(feature = "voip-control"))]
+    Retained(u64),
+    Closed,
+}
+
 struct Delivery {
-    available: Arc<AtomicBool>,
+    state: Arc<Mutex<Dispatch>>,
     handlers: usize,
 }
 
@@ -151,7 +160,7 @@ impl PendingOffers {
     }
 
     fn register_delivery(&self, call_id: &str, slot: Slot) -> PendingOffer<'_> {
-        let available = {
+        let state = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let inner = guard.get_or_insert_with(Box::default);
             let slots = inner.entries.entry(call_id.to_owned()).or_default();
@@ -160,19 +169,19 @@ impl PendingOffers {
             if slot == Slot::Invite
                 && let Some(previous) = slots.remove(&slot)
             {
-                previous.available.store(false, Ordering::Release);
+                *previous.state.lock().unwrap_or_else(|p| p.into_inner()) = Dispatch::Closed;
             }
             let delivery = slots.entry(slot.clone()).or_insert_with(|| Delivery {
-                available: Arc::new(AtomicBool::new(true)),
+                state: Arc::new(Mutex::new(Dispatch::Open)),
                 handlers: 0,
             });
             delivery.handlers += 1;
-            delivery.available.clone()
+            delivery.state.clone()
         };
         PendingOffer {
             tracker: self,
             call_id: call_id.to_owned(),
-            available,
+            state,
             slot,
         }
     }
@@ -184,7 +193,7 @@ impl PendingOffers {
             && let Some(slots) = inner.entries.remove(call_id)
         {
             for delivery in slots.into_values() {
-                delivery.available.store(false, Ordering::Release);
+                *delivery.state.lock().unwrap_or_else(|p| p.into_inner()) = Dispatch::Closed;
             }
             crate::client::release_after_burst_map(&mut inner.entries);
         }
@@ -217,18 +226,55 @@ pub(crate) struct PendingOffer<'a> {
     tracker: &'a PendingOffers,
     call_id: String,
     slot: Slot,
-    available: Arc<AtomicBool>,
+    state: Arc<Mutex<Dispatch>>,
 }
 
 impl PendingOffer<'_> {
     #[cfg(any(test, not(feature = "voip-control")))]
-    pub(crate) fn claim_dispatch(&self) -> bool {
-        self.available.swap(false, Ordering::AcqRel)
+    fn claim_dispatch(&self) -> Result<(), Dispatch> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if *state != Dispatch::Open {
+            return Err(*state);
+        }
+        *state = Dispatch::Dispatching;
+        Ok(())
     }
 
-    #[cfg(any(test, feature = "voip-control"))]
+    /// Whether this copy may proceed to the router's generic ACK gate.
+    #[cfg(not(feature = "voip-control"))]
+    pub(crate) fn dispatch_announcement(
+        &self,
+        bus: &wacore::types::events::CoreEventBus,
+        event: wacore::types::events::Event,
+    ) -> bool {
+        use wacore::types::events::SectionDrain;
+        if let Err(state) = self.claim_dispatch() {
+            // A replay has its own empty router section, so it must check the
+            // original event before acknowledging on that section's strength.
+            return match state {
+                Dispatch::Retained(seq) => !bus.captured_contains(seq),
+                Dispatch::Closed => true,
+                _ => false,
+            };
+        }
+        // Keep overflow evidence while dispatching without the tracker lock.
+        // The router owns the actual drain and waits for retained events.
+        let mut section = bus.begin_guaranteed_section();
+        let next = match bus.dispatch_captured_seq(event) {
+            None => Dispatch::Closed,
+            Some(seq) if bus.captured_contains(seq) => Dispatch::Retained(seq),
+            Some(_) if section.completed_outcome() == Some(SectionDrain::Dropped) => Dispatch::Open,
+            Some(_) => Dispatch::Closed,
+        };
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if *state == Dispatch::Dispatching {
+            *state = next;
+        }
+        next != Dispatch::Open
+    }
+
     pub(crate) fn is_alive(&self) -> bool {
-        self.available.load(Ordering::Acquire)
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) == Dispatch::Open
     }
 }
 
@@ -238,7 +284,7 @@ impl Drop for PendingOffer<'_> {
         if let Some(inner) = guard.as_mut()
             && let Some(slots) = inner.entries.get_mut(&self.call_id)
             && let Some(delivery) = slots.get_mut(&self.slot)
-            && Arc::ptr_eq(&delivery.available, &self.available)
+            && Arc::ptr_eq(&delivery.state, &self.state)
         {
             delivery.handlers -= 1;
             if delivery.handlers != 0 {
@@ -272,13 +318,13 @@ mod tests {
         let first = wave();
         let second = wave();
         drop(wave());
-        assert!(second.claim_dispatch());
+        assert!(second.claim_dispatch().is_ok());
         drop(second);
-        assert!(!first.claim_dispatch());
-        assert!(!wave().claim_dispatch());
+        assert!(first.claim_dispatch().is_err());
+        assert!(wave().claim_dispatch().is_err());
         drop(first);
         assert_eq!(pending.len(), 0);
-        assert!(wave().claim_dispatch());
+        assert!(wave().claim_dispatch().is_ok());
     }
 
     #[test]
