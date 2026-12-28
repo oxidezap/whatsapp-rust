@@ -710,7 +710,7 @@ impl Client {
     /// `LearningSource::Usync` (which cannot itself trigger another reconcile,
     /// so there is no query→learn→query loop). Best-effort: a failed query
     /// leaves the existing mapping untouched.
-    fn spawn_lid_usync_reconcile(&self, phones: Vec<String>) {
+    pub(super) fn spawn_lid_usync_reconcile(&self, phones: Vec<String>) {
         if phones.is_empty() {
             return;
         }

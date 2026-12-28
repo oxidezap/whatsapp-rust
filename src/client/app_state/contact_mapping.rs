@@ -1,5 +1,6 @@
-use super::AppStateClientPersistence;
+use super::{AppStateClientPersistence, Client};
 use crate::lid_pn_cache::LearningSource;
+use std::sync::Arc;
 use wacore::store::error::{Result, StoreError};
 
 impl AppStateClientPersistence {
@@ -7,15 +8,128 @@ impl AppStateClientPersistence {
         &self,
         mappings: Vec<(String, String)>,
     ) -> Result<()> {
-        let client = self.client.upgrade().ok_or_else(|| {
-            StoreError::Io(std::io::Error::other(
-                "app-state client dropped before mapping persistence",
-            ))
-        })?;
-        client
+        self.mapping_client()?
             .add_lid_pn_mappings(mappings, LearningSource::Other)
             .await
             .map(|_| ())
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))
+    }
+
+    pub(super) async fn persist_contact_observations(
+        &self,
+        mappings: Vec<(String, String)>,
+    ) -> Result<()> {
+        let client = self.mapping_client()?;
+        let runtime = client.runtime.clone();
+        let (finished, completion) = futures::channel::oneshot::channel();
+        runtime.spawn_detached(Box::pin(async move {
+            let result = persist_contact_observations(&client, mappings).await;
+            if let Err(Err(error)) = finished.send(result) {
+                log::warn!("Background app-state contact mapping failed: {error}");
+            }
+        }));
+        completion.await.map_err(|_| {
+            StoreError::Io(std::io::Error::other("app-state contact mapper stopped"))
+        })?
+    }
+
+    fn mapping_client(&self) -> Result<Arc<Client>> {
+        self.client.upgrade().ok_or_else(|| {
+            StoreError::Io(std::io::Error::other(
+                "app-state client dropped before mapping persistence",
+            ))
+        })
+    }
+}
+
+async fn persist_contact_observations(
+    client: &Arc<Client>,
+    mappings: Vec<(String, String)>,
+) -> Result<()> {
+    let guard = client.lid_pn_cache.lock_mutation().await;
+    let backend = client.persistence_manager.backend();
+    let mut seeds = Vec::new();
+    let mut reconcile = Vec::new();
+    // The reverse cache can still be cold or have evicted the LID. An
+    // observation may seed a vacant pair but cannot replace stored ownership.
+    for (lid, phone) in mappings {
+        let (by_lid, by_phone) = futures::try_join!(
+            backend.get_lid_mapping(&lid),
+            backend.get_pn_mapping(&phone)
+        )?;
+        if by_lid.as_ref().is_some_and(|row| row.phone_number != phone)
+            || by_phone.as_ref().is_some_and(|row| row.lid != lid)
+        {
+            reconcile.push(phone);
+        } else if by_lid.is_none() && by_phone.is_none() {
+            seeds.push((lid, phone));
+        }
+    }
+    if !seeds.is_empty() {
+        client
+            .learn_lid_pn_mappings_batch_guarded(seeds, LearningSource::Other, false, &guard)
+            .await
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+    }
+    drop(guard);
+    client.spawn_lid_usync_reconcile(reconcile);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+    use wacore::appstate_sync::AppStateMutationPersistence;
+    use wacore::store::traits::LidPnMappingEntry;
+
+    #[tokio::test]
+    async fn contacts_cannot_replace_either_durable_owner_in_a_cold_cache() {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let adapter = AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: Arc::clone(&client.persistence_manager),
+        };
+        let lid = "111111111111111";
+        let other_lid = "111111111111112";
+        let current_phone = "12025550111";
+        let other_phone = "12025550112";
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: current_phone.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        for pair in [(lid, other_phone), (other_lid, current_phone)] {
+            adapter
+                .persist_contact_lid_pn_mappings(vec![(pair.0.into(), pair.1.into())])
+                .await
+                .unwrap();
+            assert_eq!(
+                backend
+                    .get_lid_mapping(lid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phone_number,
+                current_phone
+            );
+            assert_eq!(
+                backend
+                    .get_pn_mapping(current_phone)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .lid,
+                lid
+            );
+        }
+        assert!(backend.get_lid_mapping(other_lid).await.unwrap().is_none());
     }
 }

@@ -590,7 +590,7 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         mappings: Vec<(String, String)>,
     ) -> wacore::store::error::Result<()> {
-        self.persist_observed_lid_pn_mappings(mappings).await
+        self.persist_contact_observations(mappings).await
     }
 
     async fn persist_wasa_root_secrets(

@@ -103,17 +103,11 @@ impl ContactHashEntry {
     }
 
     fn remove_phone(&mut self, lid: &str, phone: &str) {
-        let retired = |binding: &ContactHashBinding| {
+        // The device notification still needs to refresh this LID when its
+        // former phone appears on the wire.
+        self.remove_bindings(|binding| {
             binding.lid.as_ref() == lid && binding.phone() == Some(phone)
-        };
-        self.remove_bindings(retired);
-        if self.device_lid.as_deref() == Some(lid) {
-            self.device_lid = self
-                .unique_binding()
-                .ok()
-                .flatten()
-                .map(|binding| Arc::clone(&binding.lid));
-        }
+        });
     }
 
     fn remove_picture_phone(&mut self, phone: &str) {
@@ -561,6 +555,13 @@ mod tests {
             learning_source: "usync".into(),
         };
         assert!(cache.picture_phone_retired(&durable).await.unwrap());
+        assert_eq!(
+            cache
+                .lid_for_contact_hash(wacore::crypto::contact_notification_hash(old))
+                .await
+                .as_deref(),
+            Some(lid)
+        );
         assert!(matches!(
             cache.picture_hash_match(wacore::crypto::contact_notification_hash(new)).await,
             PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == owner
@@ -757,7 +758,7 @@ mod tests {
             PictureHashMatch::Candidate(binding) if binding.lid == first));
         assert_eq!(
             cache.lid_for_contact_hash(hash).await.as_deref(),
-            Some(first.as_ref())
+            Some(second.as_ref())
         );
     }
 }
