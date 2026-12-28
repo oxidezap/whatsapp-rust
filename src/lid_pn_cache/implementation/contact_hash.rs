@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::store::cache::CacheResult;
 use wacore::store::traits::LidPnMappingEntry;
+#[cfg(test)]
+mod notification_tests;
 mod phone_witness;
 use phone_witness::PhoneWitness;
 pub(super) use phone_witness::PhoneWitnesses;
@@ -565,42 +567,6 @@ mod tests {
         assert!(matches!(
             cache.picture_hash_match(wacore::crypto::contact_notification_hash(new)).await,
             PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == owner
-        ));
-    }
-
-    #[tokio::test]
-    async fn picture_hash_recovers_when_many_competing_aliases_retire() {
-        let cache = LidPnCache::new();
-        let hash = [4, 5, 6];
-        let key = pack_contact_hash(hash);
-        let first: Arc<str> = "111111111111111".into();
-        cache.remember_contact_hash(key, &first, None).await;
-        let competing: Vec<(Arc<str>, Arc<str>)> = (0..6)
-            .map(|i| {
-                (
-                    format!("test-lid-{i}").into(),
-                    format!("test-pn-{i}").into(),
-                )
-            })
-            .collect();
-        for (lid, phone) in &competing {
-            cache
-                .remember_contact_hash(key, lid, Some((phone, None)))
-                .await;
-        }
-        assert!(matches!(
-            cache.picture_hash_match(hash).await,
-            PictureHashMatch::Ambiguous
-        ));
-
-        let mut entry = cache.contact_hash_to_lid.get(&key).await.unwrap();
-        for (lid, phone) in &competing {
-            entry.remove_phone(lid, phone);
-        }
-        cache.contact_hash_to_lid.insert(key, entry).await;
-        assert!(matches!(
-            cache.picture_hash_match(hash).await,
-            PictureHashMatch::Candidate(binding) if binding.lid == first
         ));
     }
 
