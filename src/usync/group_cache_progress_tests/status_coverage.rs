@@ -52,7 +52,7 @@ fn invalid_signed_row(user: &Jid) -> wacore_binary::Node {
 }
 
 async fn reply(
-    client: &Client,
+    client: &Arc<Client>,
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
     frame: usize,
     rows: Vec<wacore_binary::Node>,
