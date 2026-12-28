@@ -58,7 +58,7 @@ impl Client {
         source: LearningSource,
         kind: LearnKind,
         read_failure: RecordReadFailure,
-        guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        guard: &LidPnMutationGuard<'_>,
     ) -> Result<BatchRecordOutcome, MappingLearningError> {
         let cap = mappings.len();
         let mut deduped = std::collections::HashMap::with_capacity(cap);
