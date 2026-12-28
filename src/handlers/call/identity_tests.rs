@@ -428,29 +428,64 @@ async fn terminate_cancels_a_voice_chat_waiting_on_identity() {
     terminate_during_learning(true).await;
 }
 
-async fn terminate_during_learning(announcement: bool) {
-    let client = create_test_client().await;
-    let (handler, events) = ChannelEventHandler::new();
-    let _subscription = client.subscribe_handler(handler);
-    let guard = client.lid_pn_cache.lock_mutation().await;
+fn identity_offer(reason: Option<&str>) -> Arc<OwnedNodeRef> {
     let mut action = NodeBuilder::new("offer")
         .attr("call-id", "CALL-IDENTITY-TEST")
         .attr("call-creator", Jid::lid(LID))
         .attr("caller_pn", Jid::pn(PN));
-    if announcement {
+    if let Some(reason) = reason {
         action = action
             .attr("lightweight", "1")
             .attr("joinable", "0")
-            .attr("group-jid", Jid::new("123", Server::Group));
+            .attr("group-jid", Jid::new("123", Server::Group))
+            .children([NodeBuilder::new("silence").attr("reason", reason).build()]);
     }
-    let node = node_to_owned_ref(
+    node_to_owned_ref(
         &NodeBuilder::new("call")
             .attr("from", Jid::lid(LID))
             .attr("id", "STANZA-IDENTITY-TEST")
             .attr("t", "1766847151")
             .children([action.build()])
             .build(),
+    )
+}
+
+#[tokio::test]
+async fn cancelling_an_overlapping_wave_preserves_the_initial_announcement() {
+    let client = create_test_client().await;
+    let (handler, events) = ChannelEventHandler::new();
+    let _subscription = client.subscribe_handler(handler);
+    let guard = client.lid_pn_cache.lock_mutation().await;
+    let mut init_ack = false;
+    let mut wave_ack = false;
+    let mut init = Box::pin(CallHandler.handle(
+        client.clone(),
+        identity_offer(Some("vc_init")),
+        &mut init_ack,
+    ));
+    let mut wave = Box::pin(CallHandler.handle(
+        client.clone(),
+        identity_offer(Some("vc_wave")),
+        &mut wave_ack,
+    ));
+    assert!(futures::poll!(init.as_mut()).is_pending());
+    assert!(futures::poll!(wave.as_mut()).is_pending());
+    drop(wave);
+    drop(guard);
+    assert!(init.await);
+    assert!(
+        matches!(events.try_recv().as_deref(), Ok(Event::IncomingCall(call)) if call.silence_reason.as_deref() == Some("vc_init"))
     );
+    assert!(events.try_recv().is_err());
+    assert_eq!(client.memory_report().await.pending_call_offers, 0);
+}
+
+async fn terminate_during_learning(announcement: bool) {
+    let client = create_test_client().await;
+    let (handler, events) = ChannelEventHandler::new();
+    let _subscription = client.subscribe_handler(handler);
+    let guard = client.lid_pn_cache.lock_mutation().await;
+    let node = identity_offer(announcement.then_some("vc_init"));
     let mut cancelled = false;
     let mut handling = Box::pin(CallHandler.handle(client.clone(), node, &mut cancelled));
     assert!(futures::poll!(handling.as_mut()).is_pending());

@@ -3755,15 +3755,15 @@ impl CallRegistry {
         generation: u64,
     ) -> Option<CallPhase> {
         let removed = {
+            let mut ringing = self.ringing_calls();
             let mut map = self.active_calls();
-            if map.get(call_id).is_some_and(|e| e.generation == generation) {
-                map.remove(call_id)
-            } else {
-                None
+            map.get(call_id).filter(|e| e.generation == generation)?;
+            if ringing.get(call_id) == Some(&RingingOfferState::LobbyJoining(generation)) {
+                ringing.remove(call_id);
             }
+            map.remove(call_id)
         };
-        // `removed` drops here, off-lock: the media-task abort and on_terminal hook run without the
-        // registry mutex held.
+        // Drop the media session and run its terminal hook off-lock.
         removed.map(|entry| entry.session.phase())
     }
 

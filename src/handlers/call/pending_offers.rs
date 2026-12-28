@@ -94,10 +94,15 @@ impl StaleOfferClaims {
     }
 }
 
+struct Delivery {
+    alive: Arc<AtomicBool>,
+    handlers: usize,
+}
+
 #[derive(Default)]
 struct PendingOffersInner {
     // A silent wave and a ringing offer may be in flight under the same id.
-    entries: HashMap<String, [Option<Arc<AtomicBool>>; 2]>,
+    entries: HashMap<String, [Option<Delivery>; 2]>,
     // Only the signal-only handler claims here. VoIP builds claim in the
     // shared ingress on the host's own call state instead.
     #[cfg(not(feature = "voip-control"))]
@@ -119,15 +124,22 @@ impl PendingOffers {
 
     pub(crate) fn register_delivery(&self, call_id: &str, announcement: bool) -> PendingOffer<'_> {
         let slot = usize::from(announcement);
-        let alive = Arc::new(AtomicBool::new(true));
-        {
+        let alive = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let inner = guard.get_or_insert_with(Box::default);
             let slots = inner.entries.entry(call_id.to_owned()).or_default();
-            if let Some(previous) = slots[slot].replace(alive.clone()) {
-                previous.store(false, Ordering::Release);
+            // An invite supersedes its predecessor. Announcements share termination,
+            // but each delivery must survive cancellation of a concurrent wave.
+            if !announcement && let Some(previous) = slots[slot].take() {
+                previous.alive.store(false, Ordering::Release);
             }
-        }
+            let delivery = slots[slot].get_or_insert_with(|| Delivery {
+                alive: Arc::new(AtomicBool::new(true)),
+                handlers: 0,
+            });
+            delivery.handlers += 1;
+            delivery.alive.clone()
+        };
         PendingOffer {
             tracker: self,
             call_id: call_id.to_owned(),
@@ -142,8 +154,8 @@ impl PendingOffers {
         if let Some(inner) = guard.as_mut()
             && let Some(slots) = inner.entries.remove(call_id)
         {
-            for alive in slots.into_iter().flatten() {
-                alive.store(false, Ordering::Release);
+            for delivery in slots.into_iter().flatten() {
+                delivery.alive.store(false, Ordering::Release);
             }
             crate::client::release_after_burst_map(&mut inner.entries);
         }
@@ -190,10 +202,13 @@ impl Drop for PendingOffer<'_> {
         let mut guard = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(inner) = guard.as_mut()
             && let Some(slots) = inner.entries.get_mut(&self.call_id)
-            && slots[self.slot]
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &self.alive))
+            && let Some(delivery) = &mut slots[self.slot]
+            && Arc::ptr_eq(&delivery.alive, &self.alive)
         {
+            delivery.handlers -= 1;
+            if delivery.handlers != 0 {
+                return;
+            }
             slots[self.slot] = None;
             if slots.iter().all(Option::is_none) {
                 inner.entries.remove(&self.call_id);
@@ -215,6 +230,26 @@ mod tests {
         assert!(invite.is_alive() && wave.is_alive());
         pending.terminate("CALL");
         assert!(!invite.is_alive() && !wave.is_alive());
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn overlapping_announcements_live_until_termination_or_the_last_handler_exits() {
+        let pending = PendingOffers::default();
+        let init = pending.register_delivery("CALL", true);
+        let wave = pending.register_delivery("CALL", true);
+        assert!(init.is_alive() && wave.is_alive());
+        drop(wave);
+        assert!(init.is_alive());
+        let later = pending.register_delivery("CALL", true);
+        pending.terminate("CALL");
+        assert!(!init.is_alive() && !later.is_alive());
+
+        let retry = pending.register_delivery("CALL", true);
+        drop((init, later));
+        assert!(retry.is_alive());
+        assert_eq!(pending.len(), 1);
+        drop(retry);
         assert_eq!(pending.len(), 0);
     }
 

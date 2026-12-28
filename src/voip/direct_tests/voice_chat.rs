@@ -333,8 +333,13 @@ async fn lobby_setup_does_not_ring_and_cancellation_before_promotion_leaves_once
                 .unwrap();
             assert!(ended.notices.is_empty());
             assert!(host.call_registry().generation_of("GROUP-CALL").is_none());
+            let registry = host.call_registry();
+            let retry = registry
+                .admit_incoming_offer_if_inactive("GROUP-CALL")
+                .expect("termination must free the lobby slot while setup is stalled");
             drop(lane);
             assert!(join.await.unwrap().is_err());
+            assert!(registry.take_current_ringing_offer("GROUP-CALL", retry));
             assert_eq!(sent_actions(&host), ["lobby"]);
         } else {
             join.abort();
