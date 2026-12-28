@@ -326,7 +326,7 @@ impl CachedMapping {
 impl LidPnCache {
     /// Add or update a mapping: LID direction always, PN direction only
     /// for newer-or-equal `created_at` (WA Web behavior), under the guard.
-    #[cfg(any(test, feature = "bench-harness"))]
+    #[cfg(any(test, feature = "bench-harness", feature = "test-support"))]
     pub async fn add(&self, entry: &LidPnEntry) {
         let guard = self.lock_mutation().await;
         self.add_guarded(entry, &guard).await;

@@ -148,12 +148,9 @@ pub(crate) struct PendingDeviceSync {
     /// identity/binding checks only — no I/O, no callbacks into this
     /// queue, short holds.
     state: std::sync::Mutex<Option<Box<PendingQueueState>>>,
-    /// Terminal seal, set under the lock by [`Self::clear_all`] even
-    /// when no state was ever allocated. Admission checks it under the
-    /// same lock, so work arriving after shutdown is rejected instead
-    /// of resurrecting state a dead client will never flush.
-    sealed: std::sync::atomic::AtomicBool,
-    offline_flush_started: portable_atomic::AtomicU64,
+    // Zero precedes the first flush. A terminal seal wins even against
+    // a late flush from a retired connection, since publication uses fetch_max.
+    offline_phase: portable_atomic::AtomicU64,
 }
 
 enum OfflineTake<'a> {
@@ -166,26 +163,26 @@ impl PendingDeviceSync {
     pub(crate) fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(None),
-            sealed: std::sync::atomic::AtomicBool::new(false),
-            offline_flush_started: portable_atomic::AtomicU64::new(0),
+            offline_phase: portable_atomic::AtomicU64::new(0),
         }
     }
 
+    const SEALED: u64 = u64::MAX;
+
     pub(crate) fn mark_offline_flush_started(&self, generation: u64) {
-        self.offline_flush_started.fetch_max(
-            generation.saturating_add(1),
-            portable_atomic::Ordering::Release,
-        );
+        if let Some(phase) = generation.checked_add(1).filter(|&n| n != Self::SEALED) {
+            self.offline_phase
+                .fetch_max(phase, portable_atomic::Ordering::Release);
+        }
     }
 
     pub(crate) fn offline_flush_started(&self, generation: u64) -> bool {
-        self.offline_flush_started
-            .load(portable_atomic::Ordering::Acquire)
-            == generation.saturating_add(1)
+        let phase = self.offline_phase.load(portable_atomic::Ordering::Acquire);
+        phase != Self::SEALED && phase.checked_sub(1) == Some(generation)
     }
 
     fn is_sealed(&self) -> bool {
-        self.sealed.load(std::sync::atomic::Ordering::SeqCst)
+        self.offline_phase.load(portable_atomic::Ordering::Acquire) == Self::SEALED
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<PendingQueueState>>> {
@@ -779,10 +776,8 @@ impl PendingDeviceSync {
     /// flush this queue.
     pub(crate) fn clear_all(&self) {
         let mut guard = self.lock();
-        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Terminal: drop the whole state so burst-sized tables are
-        // released instead of retained for the process lifetime.
-        // Admission checks the seal first, so no state can resurrect.
+        self.offline_phase
+            .store(Self::SEALED, portable_atomic::Ordering::Release);
         *guard = None;
     }
 
@@ -970,7 +965,11 @@ mod tests {
         let pending = PendingDeviceSync::new();
         let account = Jid::pn("12025550801");
         let user = Jid::pn("12025550811");
+        pending.mark_offline_flush_started(7);
         pending.clear_all();
+        pending.mark_offline_flush_started(8);
+        assert!(!pending.offline_flush_started(7));
+        assert!(!pending.offline_flush_started(8));
 
         assert!(!pending.add_offline(&user, Some(&account), 0, || (Some(account.clone()), 0)));
         assert!(

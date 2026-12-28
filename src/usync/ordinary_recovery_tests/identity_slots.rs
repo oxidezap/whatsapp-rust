@@ -363,16 +363,27 @@ async fn companion_anchor_lock_skips_a_stale_forward_mapping() {
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
     let (client, _transport) = create_iq_test_client().await;
     let (old_pn, lid) = (Jid::pn("12025550199"), Jid::lid("100000000000199"));
-    for pn in [&old_pn, &Jid::pn("12025550200")] {
-        client
-            .lid_pn_cache
-            .add(&LidPnEntry::new(
+    let cache = &client.lid_pn_cache;
+    let guard = cache.lock_mutation().await;
+    cache
+        .add_guarded(
+            &LidPnEntry::new(
                 lid.user.as_str(),
-                pn.user.as_str(),
+                old_pn.user.as_str(),
                 LearningSource::Usync,
-            ))
-            .await;
-    }
+            ),
+            &guard,
+        )
+        .await;
+    // A live number change retires the old phone. Only a reverse-only read
+    // leaves the conflicting forward row this test exercises.
+    cache
+        .restore_reverse_guarded(
+            &LidPnEntry::new(lid.user.as_str(), "12025550200", LearningSource::Usync),
+            &guard,
+        )
+        .await;
+    drop(guard);
     assert_eq!(
         client.device_list_identity_alias(&old_pn).await,
         Some(lid.clone()),

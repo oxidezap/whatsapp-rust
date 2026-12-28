@@ -310,7 +310,6 @@ pub struct LidPnCache {
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
-    device_recovery_config: CacheEntryConfig,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
 }
@@ -456,7 +455,6 @@ impl LidPnCache {
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
-                device_recovery_config: config.clone(),
                 topology: std::sync::OnceLock::new(),
             },
             None => Self {
@@ -471,7 +469,6 @@ impl LidPnCache {
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
-                device_recovery_config: config.clone(),
                 topology: std::sync::OnceLock::new(),
             },
         }
@@ -646,6 +643,9 @@ impl LidPnCache {
         self.lid_to_entry.run_pending_tasks().await;
         self.pn_to_entry.run_pending_tasks().await;
         self.contact_hash_to_lid.run_pending_tasks().await;
+        if let Some(phones) = self.unresolved_device_phones() {
+            phones.run_pending_tasks().await;
+        }
         if let Some(cache) = &self.persisted {
             cache.run_pending_tasks().await;
         }

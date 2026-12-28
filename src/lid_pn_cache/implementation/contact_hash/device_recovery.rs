@@ -21,7 +21,7 @@ impl LidPnCache {
                 .unwrap_or_else(|error| error.into_inner())
                 .get_or_insert_default()
                 .unresolved_device_phones
-                .get_or_insert_with(|| Arc::new(self.device_recovery_config.build_with_tti())),
+                .get_or_insert_with(|| Arc::new(self.contact_hash_to_lid.empty_sibling())),
         );
         phones.insert(key, phone).await;
     }
@@ -144,5 +144,27 @@ mod tests {
             bytes.push(stats.bytes);
         }
         assert_eq!(bytes[1] - bytes[0], 5);
+    }
+
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn maintenance_expires_unresolved_phones_on_the_contact_clock() {
+        use crate::cache_config::CacheEntryConfig;
+        use std::time::Duration;
+        use wacore::time::{Instant, VirtualClock};
+
+        let idle = Duration::from_secs(30);
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let mut cache = LidPnCache::with_config(&CacheEntryConfig::new(Some(idle), u64::MAX), None);
+        cache.contact_hash_to_lid = cache.contact_hash_to_lid.with_clock(Some(clock.clone()));
+        for phone in ["12025550111", "12025550112"] {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(phone.into(), &guard).await;
+            drop(guard);
+            assert_eq!(cache.contact_hash_stats().await.entries, 1);
+            clock.advance(idle).unwrap();
+            cache.run_pending_tasks().await;
+            assert_eq!(cache.contact_hash_stats().await.entries, 0);
+        }
     }
 }

@@ -10222,13 +10222,13 @@ async fn adv_review_round3_ambiguous_reset_aliases_do_not_prove_the_counterpart(
                 .evict_reverse_for_tests(&old_lid.user)
                 .await;
         } else if case == "conflicting_reverse" {
+            let guard = client.lid_pn_cache.lock_mutation().await;
             client
                 .lid_pn_cache
-                .add(&LidPnEntry::new(
-                    old_lid.user.as_str(),
-                    "12025550180",
-                    LearningSource::Usync,
-                ))
+                .restore_reverse_guarded(
+                    &LidPnEntry::new(old_lid.user.as_str(), "12025550180", LearningSource::Usync),
+                    &guard,
+                )
                 .await;
         }
         assert_eq!(
