@@ -58,6 +58,12 @@ impl LidPnCache {
         &self,
         durable: &LidPnMappingEntry,
     ) -> StoreResult<bool> {
+        if self
+            .is_retired_phone_pair(&durable.phone_number, &durable.lid)
+            .await
+        {
+            return Ok(true);
+        }
         self.reverse_phone_evidence(&durable.lid, &durable.phone_number, durable.updated_at)
             .await
             .map(|evidence| matches!(evidence, ReversePhoneEvidence::Retired))

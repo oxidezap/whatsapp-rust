@@ -1,25 +1,31 @@
 use super::*;
 
 impl LidPnCache {
-    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
+    pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
         self.pn_to_entry
             .get(phone)
             .await
-            .is_some_and(|entry| entry.lid.as_ref() == lid && entry.is_retired_phone_observation())
+            .filter(|entry| entry.is_retired_phone_observation())
+            .map(|entry| entry.lid.clone())
+    }
+
+    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
+        self.retired_phone_owner(phone).await.as_deref() == Some(lid)
     }
 
     pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
         if let Some(previous) = self.pn_to_entry.get(phone).await
             && previous.lid == current.lid
-            && previous
-                .picture_correction_time()
-                .is_some_and(|rank| rank <= current.created_at)
+            && previous.created_at <= current.created_at
         {
             // Keep the former owner for migration admission. Its observation
             // can no longer attest current ownership or be retried as a write.
             let _identity_change = self.identity_continuity.changing([phone]);
             self.invalidate_persisted(phone, Some(&previous)).await;
             previous.retire_phone_observation();
+            if self.has_custom_store() {
+                self.pn_to_entry.suppress_key(phone);
+            }
             if let Some(topology) = self.topology.get() {
                 topology.record([phone]);
             }

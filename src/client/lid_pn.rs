@@ -1592,6 +1592,7 @@ impl Client {
                     .backend()
                     .get_pn_mapping(&to.user)
                     .await
+                && self.lid_pn_cache.phone_alias_retired(&entry).await.ok() == Some(false)
                 && (resolved.server.is_pn_family()
                     || (entry.lid != resolved.user.as_str()
                         && self
@@ -1819,6 +1820,9 @@ impl Client {
         check_durable_pn_for_warm_pair: bool,
         _guard: Option<&crate::lid_pn_cache::LidPnMutationGuard<'_>>,
     ) -> wacore::store::error::Result<bool> {
+        if self.lid_pn_cache.is_retired_phone_pair(pn, lid).await {
+            return Ok(false);
+        }
         let forward = self.lid_pn_cache.get_current_lid(pn).await;
         let reverse = self.lid_pn_cache.get_phone_number(lid).await;
         if forward.as_deref().is_some_and(|current| current != lid)

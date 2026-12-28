@@ -234,7 +234,8 @@ mod tests {
                 ))
                 .await;
         }
-        assert_eq!(cache.get_current_lid(old).await.as_deref(), Some(lid));
+        assert!(cache.get_current_lid(old).await.is_none());
+        assert_eq!(cache.retired_phone_owner(old).await.as_deref(), Some(lid));
         adapter
             .persist_contact_lid_pn_mappings(vec![(lid.into(), old.into())])
             .await
@@ -247,6 +248,38 @@ mod tests {
             .await
             .unwrap();
         assert!(cache.get_phone_number(lid).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_retired_forward_row_does_not_block_a_new_contact_claim() {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let old = "111111111111111";
+        let new = "111111111111112";
+        let phone = "12025550111";
+        client
+            .add_lid_pn_mapping(old, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        client
+            .add_lid_pn_mapping(old, "12025550112", LearningSource::Usync)
+            .await
+            .unwrap();
+        let cache = &client.lid_pn_cache;
+        assert_eq!(cache.retired_phone_owner(phone).await.as_deref(), Some(old));
+
+        persist_contact_observations(&client, vec![(new.into(), phone.into())])
+            .await
+            .unwrap();
+        let stored = client
+            .persistence_manager
+            .backend()
+            .get_pn_mapping(phone)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.lid, new);
+        assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(new));
     }
 
     #[tokio::test]

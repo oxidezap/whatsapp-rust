@@ -62,7 +62,11 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
         ))
         .await;
     cache.evict_reverse_for_tests(lid).await;
-    assert_eq!(cache.get_current_lid(old_phone).await.as_deref(), Some(lid));
+    assert!(cache.get_current_lid(old_phone).await.is_none());
+    assert_eq!(
+        cache.retired_phone_owner(old_phone).await.as_deref(),
+        Some(lid)
+    );
     assert!(
         client
             .confirmed_phone_entry(lid, old_phone)
@@ -107,9 +111,7 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
             &guard,
         )
         .await;
-    assert!(
-        matches!(resume, RecordOutcome::Written { entry, work: MigrationWork::MigrationOnly } if entry.created_at == 1)
-    );
+    assert!(matches!(resume, RecordOutcome::Skipped));
 }
 
 #[tokio::test]

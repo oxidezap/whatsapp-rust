@@ -213,6 +213,12 @@ impl Client {
         let (write, needs_usync) = lid_pn_write_policy(source, lid_unseen, exact);
 
         if write {
+            let discovery = current_lid.is_none()
+                && self
+                    .lid_pn_cache
+                    .retired_phone_owner(phone_number)
+                    .await
+                    .is_none();
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
                 match self
@@ -231,14 +237,14 @@ impl Client {
             } else {
                 self.lid_pn_cache.restore_guarded(&entry, guard).await;
             }
-            if current_lid.is_none() {
+            if discovery {
                 self.lid_pn_cache
                     .set_migration_pending(phone_number, lid, true)
                     .await;
             }
             return RecordOutcome::Written {
                 entry,
-                work: if current_lid.is_none() {
+                work: if discovery {
                     MigrationWork::Full
                 } else {
                     MigrationWork::None

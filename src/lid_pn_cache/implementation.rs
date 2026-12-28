@@ -647,6 +647,7 @@ impl LidPnCache {
         self.pn_to_entry
             .get(phone)
             .await
+            .filter(|entry| !entry.is_retired_phone_observation())
             .map(|e| CompactString::from(&*e.lid))
     }
 
@@ -659,7 +660,11 @@ impl LidPnCache {
         &self,
         phone: &str,
     ) -> Option<(CompactString, bool, bool)> {
-        let entry = self.pn_to_entry.get(phone).await?;
+        let entry = self
+            .pn_to_entry
+            .get(phone)
+            .await
+            .filter(|entry| !entry.is_retired_phone_observation())?;
         let (persisted, value_pending) = match &self.persisted {
             Some(cache) => cache.get(phone).await.map_or((false, false), |stored| {
                 let matches = stored.lid.as_ref() == &*entry.lid;
@@ -889,7 +894,18 @@ impl LidPnCache {
 
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
-        self.pn_to_entry.get(phone).await.map(|e| e.to_entry())
+        self.phone_routing_evidence(phone).await.0
+    }
+
+    pub(crate) async fn phone_routing_evidence(
+        &self,
+        phone: &str,
+    ) -> (Option<LidPnEntry>, Option<Arc<str>>) {
+        match self.pn_to_entry.get(phone).await {
+            Some(entry) if entry.is_retired_phone_observation() => (None, Some(entry.lid.clone())),
+            Some(entry) => (Some(entry.to_entry()), None),
+            None => (None, None),
+        }
     }
 
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
@@ -925,6 +941,12 @@ impl LidPnCache {
             } => (!preserve_lid, live_pn_created_at, false),
         };
         let previous_pn = self.pn_to_entry.get(&*entry.phone_number).await;
+        if previous_pn.as_ref().is_some_and(|previous| {
+            previous.lid == entry.lid && previous.is_retired_phone_observation()
+        }) && !(live && super::is_live_phone_authority(entry.learning_source))
+        {
+            return;
+        }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
         // A live PN row wins a tie until a newer snapshot row supersedes it.
         let prefer_live_pn = previous_pn

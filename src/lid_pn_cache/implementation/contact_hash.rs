@@ -444,7 +444,9 @@ impl LidPnCache {
         )?;
         Ok(
             by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
-                || by_phone.is_some_and(|entry| entry.lid.as_ref() != lid)
+                || by_phone.is_some_and(|entry| {
+                    entry.lid.as_ref() != lid && !entry.is_retired_phone_observation()
+                })
                 || self.retained_phone_conflicts(lid, phone)
                 || self.retained_phone_owner_conflicts(lid, phone),
         )
