@@ -242,6 +242,7 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
         NodeBuilder::new("call")
             .attr("from", peer())
             .attr("id", "END")
+            .attr("t", "1766847152")
             .children([NodeBuilder::new("terminate")
                 .attr("call-id", "GROUP-CALL")
                 .attr("call-creator", peer())
@@ -249,6 +250,12 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
             .build(),
     )
     .await;
+    assert!(
+        host.state
+            .voice_chats
+            .get("GROUP-CALL", &peer(), host.state.epoch())
+            .is_none()
+    );
     answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
     assert!(join.await.unwrap().is_err());
     assert!(!sent_actions(&host).contains(&"accept".to_owned()));
