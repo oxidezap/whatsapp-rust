@@ -226,7 +226,7 @@
     "wacore/src/reporting_token.rs": 2478,
     "wacore/src/runtime.rs": 886,
     "wacore/src/send/classify.rs": 882,
-    "wacore/src/send/dm.rs": 993,
+    "wacore/src/send/dm.rs": 962,
     "wacore/src/send/encrypt.rs": 2182,
     "wacore/src/send/group.rs": 1143,
     "wacore/src/send/tests.rs": 9426,
