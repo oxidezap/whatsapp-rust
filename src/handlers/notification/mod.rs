@@ -175,7 +175,7 @@ async fn handle_notification_scoped(
         }
         Some(NotificationType::Status) => handle_status_notification(client, nr),
         Some(NotificationType::Contacts) => {
-            Box::pin(handle_contacts_notification(client, nr)).await
+            return Box::pin(handle_contacts_notification(client, nr, scope)).await;
         }
         Some(NotificationType::WGp2) => {
             return Box::pin(handle_group_notification(client, Arc::clone(&node), scope)).await;

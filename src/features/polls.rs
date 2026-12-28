@@ -223,11 +223,11 @@ impl<'a> Polls<'a> {
             &chat,
             crate::MessageId::new(poll_msg_id)?,
             Some(poll_creator_jid),
-            own.is_same_user_as(poll_creator_jid)
-                || self
-                    .client
-                    .lid()
-                    .is_some_and(|lid| lid.is_same_user_as(poll_creator_jid)),
+            super::events::creator_is_own_address(
+                poll_creator_jid,
+                &own,
+                self.client.lid().as_ref(),
+            ),
         )?;
         self.vote(
             &PollRef::new(message, poll_creator_jid, &secret)?,

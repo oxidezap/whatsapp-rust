@@ -11,7 +11,7 @@ use wacore_binary::NodeContentRef;
 use wacore_binary::NodeRef;
 
 mod picture_target;
-use picture_target::resolve_picture_target;
+use picture_target::resolve_contact_target;
 
 /// Handle profile picture change notifications.
 ///
@@ -47,7 +47,7 @@ pub(super) async fn handle_picture(
         .map(|child| (child, false))
         .or_else(|| node.get_optional_child("delete").map(|child| (child, true)));
     let (jid, author, removed, picture_id) = if let Some((child, removed)) = child {
-        let jid = match resolve_picture_target(client, scope, &from, child).await {
+        let jid = match resolve_contact_target(client, scope, Some(&from), child).await {
             Ok(Some(jid)) => jid,
             Ok(None) => return true,
             Err(()) => return false,
@@ -218,7 +218,11 @@ pub(crate) async fn learn_contact_modify_mappings(
 ///   changed phone number. Creates LID-PN mappings when LID attrs present.
 /// - `<sync after="..."/>` — server requests full contact re-sync.
 /// - `<add .../>` or `<remove .../>` — lightweight roster changes (ACK only).
-pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
+pub(super) async fn handle_contacts_notification(
+    client: &Arc<Client>,
+    node: &NodeRef<'_>,
+    scope: crate::client::NotificationScope<'_>,
+) -> bool {
     let timestamp = notification_timestamp(node, || client.runtime.wall_time_utc());
 
     let Some(child) = node.children().and_then(|children| children.first()) else {
@@ -226,18 +230,15 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
             target: "Client/Contacts",
             "Ignoring contacts notification without child action"
         );
-        return;
+        return true;
     };
 
     match child.tag.as_ref() {
         "update" => {
-            let Some(jid) = child.attrs().optional_jid("jid") else {
-                // WA Web: when no jid, tries hash-based lookup against local contacts
-                // (first 4 chars of contact userhash). If no match, it's a no-op.
-                // We don't maintain a userhash index, so just ack and move on.
-                debug!(target: "Client/Contacts", "contacts update with hash but no jid, ignoring (hash={:?})",
-                    child.attrs().optional_string("hash"));
-                return;
+            let jid = match resolve_contact_target(client, scope, None, child).await {
+                Ok(Some(jid)) if scope.is_current(client) => jid,
+                Ok(None) => return true,
+                Ok(Some(_)) | Err(()) => return false,
             };
 
             debug!(target: "Client/Contacts", "Contact updated for {}", jid.observe());
@@ -253,11 +254,11 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
             let mut child_attrs = child.attrs();
             let Some(old_jid) = child_attrs.optional_jid("old") else {
                 warn!(target: "Client/Contacts", "contacts modify missing 'old' attribute");
-                return;
+                return true;
             };
             let Some(new_jid) = child_attrs.optional_jid("new") else {
                 warn!(target: "Client/Contacts", "contacts modify missing 'new' attribute");
-                return;
+                return true;
             };
             let old_lid = child_attrs.optional_jid("old_lid");
             let new_lid = child_attrs.optional_jid("new_lid");
@@ -321,6 +322,7 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
             );
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -354,7 +356,7 @@ mod tests {
                 .children([NodeBuilder::new("sync").attr("after", raw.as_str()).build()])
                 .build();
 
-            handle_contacts_notification(&client, &node.as_node_ref()).await;
+            assert!(dispatch_profile(&client, &node).await);
             drop(sub);
 
             let events = collector.events();
@@ -400,7 +402,7 @@ mod tests {
                 .children([sync_child])
                 .build();
 
-            handle_contacts_notification(&client, &node.as_node_ref()).await;
+            assert!(dispatch_profile(&client, &node).await);
             drop(sub);
 
             let events = collector.events();
@@ -414,6 +416,89 @@ mod tests {
         }
     }
 
+    mod contact_hash_tests;
+
+    fn contact_updates(events: &[Arc<Event>]) -> Vec<ContactUpdated> {
+        events
+            .iter()
+            .filter_map(|event| match event.as_ref() {
+                Event::ContactUpdated(update) => Some(update.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn contacts_update(client: &Arc<Client>, child: wacore_binary::Node) {
+        let node = NodeBuilder::new("notification")
+            .attr("type", "contacts")
+            .attr("from", "s.whatsapp.net")
+            .attr("t", "1700000000")
+            .attr("id", "contacts-update")
+            .children([child])
+            .build();
+        assert!(dispatch_profile(client, &node).await);
+    }
+
+    #[tokio::test]
+    async fn hash_only_contacts_update_uses_the_resolved_contact() {
+        let client = create_test_client().await;
+        client
+            .add_lid_pn_mapping("111111111111111", "100000000000001", LearningSource::Usync)
+            .await
+            .unwrap();
+        let collector = Arc::new(TestEventCollector::default());
+        let sub = client.subscribe_handler(collector.clone());
+
+        contacts_update(
+            &client,
+            NodeBuilder::new("update").attr("hash", "s7oK").build(),
+        )
+        .await;
+        drop(sub);
+
+        let updates = contact_updates(&collector.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid.user.as_str(), "111111111111111");
+        assert!(updates[0].jid.is_lid());
+    }
+
+    #[tokio::test]
+    async fn unknown_contacts_update_hash_emits_nothing() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let sub = client.subscribe_handler(collector.clone());
+
+        contacts_update(
+            &client,
+            NodeBuilder::new("update").attr("hash", "s7oK").build(),
+        )
+        .await;
+        contacts_update(&client, NodeBuilder::new("update").build()).await;
+        drop(sub);
+
+        assert!(contact_updates(&collector.events()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn contacts_update_with_jid_keeps_that_contact() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let sub = client.subscribe_handler(collector.clone());
+
+        contacts_update(
+            &client,
+            NodeBuilder::new("update")
+                .attr("jid", "333333333333333@lid")
+                .build(),
+        )
+        .await;
+        drop(sub);
+
+        let updates = contact_updates(&collector.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid.user.as_str(), "333333333333333");
+    }
+
     fn picture_updates(events: &[Arc<Event>]) -> Vec<PictureUpdate> {
         events
             .iter()
@@ -424,7 +509,7 @@ mod tests {
             .collect()
     }
 
-    async fn dispatch_picture(client: &Arc<Client>, node: &wacore_binary::Node) -> bool {
+    async fn dispatch_profile(client: &Arc<Client>, node: &wacore_binary::Node) -> bool {
         super::super::NotificationHandler::handle_scoped(
             client,
             crate::test_utils::node_to_owned_ref(node),
@@ -453,7 +538,7 @@ mod tests {
             .attr("id", "PIC1")
             .children([NodeBuilder::new("set").attr("hash", "s7oK").build()])
             .build();
-        assert!(dispatch_picture(&client, &node).await);
+        assert!(dispatch_profile(&client, &node).await);
 
         let updates = picture_updates(&events.events());
         assert_eq!(updates.len(), 1);
@@ -529,7 +614,7 @@ mod tests {
                 .build();
             if attempt == 0 {
                 gate_enabled.store(true, Ordering::Release);
-                let notification = dispatch_picture(&client, &node);
+                let notification = dispatch_profile(&client, &node);
                 let concurrent_write = async {
                     tokio::time::timeout(std::time::Duration::from_secs(5), reading.recv())
                         .await
@@ -548,7 +633,7 @@ mod tests {
                 let (ack, ()) = tokio::join!(notification, concurrent_write);
                 assert!(ack);
             } else {
-                assert!(dispatch_picture(&client, &node).await);
+                assert!(dispatch_profile(&client, &node).await);
             }
         }
 
@@ -574,7 +659,7 @@ mod tests {
             .attr("id", "PIC2")
             .children([NodeBuilder::new("delete").attr("hash", "s7oK").build()])
             .build();
-        assert!(dispatch_picture(&client, &node).await);
+        assert!(dispatch_profile(&client, &node).await);
 
         assert!(picture_updates(&events.events()).is_empty());
     }
@@ -627,10 +712,10 @@ mod tests {
                 .build()])
             .build();
 
-        assert!(!dispatch_picture(&client, &node).await);
+        assert!(!dispatch_profile(&client, &node).await);
         assert!(picture_updates(&events.events()).is_empty());
         failed.store(false, Ordering::Release);
-        assert!(dispatch_picture(&client, &node).await);
+        assert!(dispatch_profile(&client, &node).await);
 
         let updates = picture_updates(&events.events());
         assert_eq!(updates.len(), 1);
@@ -655,7 +740,7 @@ mod tests {
                 .attr("id", "9")
                 .build()])
             .build();
-        assert!(dispatch_picture(&client, &node).await);
+        assert!(dispatch_profile(&client, &node).await);
 
         let updates = picture_updates(&events.events());
         assert_eq!(updates.len(), 1);

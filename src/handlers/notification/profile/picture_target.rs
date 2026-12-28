@@ -5,28 +5,29 @@ use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash}
 use wacore::store::error::Result as StoreResult;
 use wacore_binary::{Jid, NodeRef};
 
-pub(super) async fn resolve_picture_target(
+pub(super) async fn resolve_contact_target(
     client: &Client,
     scope: NotificationScope<'_>,
-    from: &Jid,
+    fallback: Option<&Jid>,
     child: &NodeRef<'_>,
 ) -> Result<Option<Jid>, ()> {
     let mut attrs = child.attrs();
-    if let Some(jid) = attrs.optional_jid("jid") {
-        return Ok(Some(jid));
+    // WAWebHandleContactNotification checks attribute presence before parsing the JID.
+    if child.get_attr("jid").is_some() {
+        return Ok(attrs.optional_jid("jid"));
     }
     let Some(hash) = attrs.optional_string("hash") else {
-        return Ok(Some(from.clone()));
+        return Ok(fallback.cloned());
     };
     let Some(hash) = parse_contact_notification_hash(&hash) else {
-        log::debug!(target: "Client/Picture", "Ignoring unusable contact hash");
+        log::debug!(target: "Client/ContactHash", "Ignoring unusable contact hash");
         return Ok(None);
     };
-    resolve_picture_hash(client, scope, hash).await
+    resolve_contact_hash(client, scope, hash).await
 }
 
 #[inline(never)]
-fn resolve_picture_hash<'a>(
+fn resolve_contact_hash<'a>(
     client: &'a Client,
     scope: NotificationScope<'a>,
     hash: [u8; 3],
@@ -65,11 +66,11 @@ async fn resolve_durable_picture_target(client: &Client, hash: [u8; 3]) -> Resul
     match lookup.await {
         Ok(Ok(ColdTarget::Stable(target))) => Ok(target),
         Ok(Err(_)) => {
-            log::warn!(target: "Client/Picture", "Contact hash lookup failed in storage");
+            log::warn!(target: "Client/ContactHash", "Contact hash lookup failed in storage");
             Err(())
         }
         Err(_) => {
-            log::warn!(target: "Client/Picture", "Contact hash lookup timed out");
+            log::warn!(target: "Client/ContactHash", "Contact hash lookup timed out");
             Err(())
         }
         Ok(Ok(ColdTarget::MappingChanged)) => Err(()),
@@ -461,9 +462,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(resolve_picture_hash(&client, scope, hash).await, Ok(None));
+            assert_eq!(resolve_contact_hash(&client, scope, hash).await, Ok(None));
             cache.evict_reverse_for_tests(lid).await;
-            assert_eq!(resolve_picture_hash(&client, scope, hash).await, Ok(None));
+            assert_eq!(resolve_contact_hash(&client, scope, hash).await, Ok(None));
         }
     }
 
@@ -505,11 +506,11 @@ mod tests {
         );
         for _ in 0..2 {
             assert_eq!(
-                resolve_picture_hash(&client, scope, contact_notification_hash(current)).await,
+                resolve_contact_hash(&client, scope, contact_notification_hash(current)).await,
                 Ok(Some(Jid::lid(lid)))
             );
             assert_eq!(
-                resolve_picture_hash(&client, scope, contact_notification_hash(old)).await,
+                resolve_contact_hash(&client, scope, contact_notification_hash(old)).await,
                 Ok(None)
             );
             client.lid_pn_cache.evict_reverse_for_tests(lid).await;
@@ -556,7 +557,7 @@ mod tests {
             &shutdown,
         );
         assert_eq!(
-            resolve_picture_hash(&client, scope, contact_notification_hash(phone)).await,
+            resolve_contact_hash(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(new_lid)))
         );
         let cache = &client.lid_pn_cache;
@@ -572,7 +573,7 @@ mod tests {
             ))
             .await;
         assert_eq!(
-            resolve_picture_hash(&client, scope, contact_notification_hash(phone)).await,
+            resolve_contact_hash(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(new_lid)))
         );
     }
@@ -617,7 +618,7 @@ mod tests {
             &shutdown,
         );
         assert_eq!(
-            resolve_picture_hash(&client, scope, contact_notification_hash(phone)).await,
+            resolve_contact_hash(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(durable_lid))),
         );
     }
@@ -656,7 +657,7 @@ mod tests {
             client.connection_generation.load(Ordering::Acquire),
             &shutdown,
         );
-        let mut target = std::pin::pin!(resolve_picture_hash(
+        let mut target = std::pin::pin!(resolve_contact_hash(
             &client,
             scope,
             contact_notification_hash(phone),
@@ -676,7 +677,7 @@ mod tests {
         assert_eq!(target.await, Ok(Some(Jid::lid(lid))));
 
         guard.mark_write();
-        let mut target = std::pin::pin!(resolve_picture_hash(
+        let mut target = std::pin::pin!(resolve_contact_hash(
             &client,
             scope,
             contact_notification_hash(phone),
@@ -726,7 +727,7 @@ mod tests {
             &shutdown,
         );
         assert_eq!(
-            resolve_picture_hash(&client, scope, hash).await,
+            resolve_contact_hash(&client, scope, hash).await,
             Ok(Some(Jid::lid(lid)))
         );
     }
