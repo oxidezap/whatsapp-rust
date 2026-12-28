@@ -86,3 +86,14 @@ fn partition_dm_devices_keeps_recipient_when_digits_match_the_other_namespace() 
             .any(|d| d.user == own_lid.user && d.server.is_lid_family() && d.device == 0)
     );
 }
+
+#[test]
+fn forced_distribution_and_phash_keep_the_other_namespace() {
+    let own = Jid::lid_device("15550001111", 3);
+    let peer = Jid::pn_device(own.user.as_str(), 3);
+    let mut devices = vec![own.clone(), peer.clone()];
+    retain_skdm_distribution_targets(&mut devices, &own);
+    assert_eq!(devices, [peer.clone()]);
+    let hash_set = build_group_phash_set(&devices, &own);
+    assert!(hash_set.contains(&own) && hash_set.contains(&peer));
+}

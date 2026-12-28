@@ -1,15 +1,13 @@
 //! Group stanza preparation, phash/stale-device helpers and sender-key distribution.
 
 use super::*;
+use crate::types::jid::{same_account_user, same_user_device};
 
 /// Retain devices that may receive a sender-key distribution. Reuses the
 /// caller's allocation and centralizes the exact-sender/hosted exclusions used
 /// by both normal and targeted sends.
 pub fn retain_skdm_distribution_targets(devices: &mut Vec<Jid>, own_sending_jid: &Jid) {
-    devices.retain(|device| {
-        !((device.user == own_sending_jid.user && device.device == own_sending_jid.device)
-            || device.is_hosted())
-    });
+    devices.retain(|device| !device.is_hosted() && !same_user_device(device, own_sending_jid));
 }
 
 /// Result of `prepare_group_stanza` — carries the stanza node and the exact
@@ -402,15 +400,12 @@ async fn prepare_group_stanza_inner(
         } else {
             None
         };
-        let own_check_user = own_pn_mapping
-            .map(|pn| pn.user.as_str())
-            .unwrap_or(own_base_jid.user.as_str());
-
-        if !jids_to_resolve.iter().any(|p| p.user == own_check_user) {
-            jids_to_resolve.push(match own_pn_mapping {
-                Some(pn) => pn.to_non_ad(),
-                None => own_base_jid.clone(),
-            });
+        let own_lookup = own_pn_mapping.unwrap_or(&own_base_jid);
+        if !jids_to_resolve
+            .iter()
+            .any(|p| same_account_user(p, own_lookup))
+        {
+            jids_to_resolve.push(own_lookup.to_non_ad());
         }
 
         crate::types::jid::sort_dedup_by_user(&mut jids_to_resolve);
@@ -1007,10 +1002,7 @@ fn retain_reportable_sender_key_devices(devices: &mut Vec<Jid>, encrypted: &[Jid
 /// order here is irrelevant.
 pub(crate) fn build_group_phash_set(devices: &[Jid], own_sending_jid: &Jid) -> Vec<Jid> {
     let mut set: Vec<Jid> = devices.iter().filter(|d| !d.is_hosted()).cloned().collect();
-    if !set
-        .iter()
-        .any(|d| d.user == own_sending_jid.user && d.device == own_sending_jid.device)
-    {
+    if !set.iter().any(|d| same_user_device(d, own_sending_jid)) {
         set.push(own_sending_jid.clone());
     }
     crate::types::jid::sort_dedup_by_device(&mut set);

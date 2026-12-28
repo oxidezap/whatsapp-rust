@@ -172,10 +172,7 @@ pub(crate) fn is_own_account_jid(jid: &Jid, own_pn: Option<&Jid>, own_lid: Optio
         || own_lid.is_some_and(|lid| same_account_user(jid, lid))
 }
 
-#[inline(never)]
-pub(crate) fn same_user_device(left: &Jid, right: &Jid) -> bool {
-    left.device == right.device && same_account_user(left, right)
-}
+pub(crate) use wacore::types::jid::same_user_device;
 
 #[cfg(test)]
 mod account_tests;
@@ -3764,14 +3761,9 @@ impl Client {
                         // optional roster can still establish a departure.
                         let deadline = self.runtime.sleep(crate::send::OWNED_MARKING_WAIT * 5 / 6);
                         let devices = self.skdm_device_map(&group_jid).await;
-                        let tracked_lid = resolved_jid.is_lid()
-                            && devices
-                                .device_has_key(&resolved_jid.user, resolved_jid.device())
-                                .is_some();
-                        let tracked = tracked_lid
-                            || devices
-                                .device_has_key(&info.requester.user, info.requester.device())
-                                .is_some();
+                        let tracked_lid =
+                            resolved_jid.is_lid() && devices.key_status(&resolved_jid).is_some();
+                        let tracked = tracked_lid || devices.key_status(&info.requester).is_some();
                         let groups = self.groups();
                         let member = async {
                             match groups.retry_membership_hint(&info.chat).await {

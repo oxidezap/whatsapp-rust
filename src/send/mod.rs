@@ -2884,7 +2884,7 @@ impl Client {
                 // warm only when it AND its primary (device 0) hold the key, so a
                 // forgotten primary redistributes the whole user while a forgotten
                 // companion redistributes only itself.
-                !is_warm(&device.user, device.device)
+                !is_warm(device)
             })
             .cloned()
             .collect();
@@ -2949,7 +2949,7 @@ impl Client {
                     devices.retain(|device| {
                         !(device.is_hosted()
                             || crate::retry::same_user_device(device, own_sending_jid)
-                            || cached_map.device_and_primary_warm(&device.user, device.device))
+                            || cached_map.device_and_primary_warm(device))
                     });
                 }
                 log::debug!(

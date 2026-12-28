@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use portable_atomic::AtomicU64;
 
@@ -12,18 +12,8 @@ use crate::cache_config::CacheEntryConfig;
 use wacore::stats::hash_table_bytes;
 use wacore_binary::Jid;
 
-/// One tracked device of a user: which device it is, and whether it holds the
-/// group's sender key.
-///
-/// `has_key` is an [`AtomicBool`] so `markForgetSenderKey` can flip one device
-/// cold in place, matching WA Web's per-device participant-record update,
-/// instead of invalidating the whole group and forcing the next send to re-read
-/// and re-parse every row from the DB.
-#[derive(Debug)]
-struct DeviceWarmState {
-    device_id: u16,
-    has_key: AtomicBool,
-}
+mod device;
+use device::DeviceWarmState;
 
 #[derive(Debug)]
 enum DeviceBucket<Many> {
@@ -53,25 +43,16 @@ impl StoredDevices {
 }
 
 impl BuildingDevices {
-    fn record(&mut self, device_id: u16, has_key: bool) {
-        if let Some(existing) = device_state(self.as_slice(), device_id) {
-            // PN/LID aliases can repeat (user, device). A conflicting row
-            // counts as cold regardless of the order returned by the backend.
-            if !has_key {
-                existing.has_key.store(false, Ordering::Relaxed);
-            }
+    fn record(&mut self, jid: &Jid, has_key: bool) {
+        if let Some(existing) = device_state(self.as_slice(), jid.device) {
+            existing.record(jid, has_key);
             return;
         }
-
-        let state = DeviceWarmState {
-            device_id,
-            has_key: AtomicBool::new(has_key),
-        };
+        let state = DeviceWarmState::new(jid, has_key);
         match self {
-            Self::One(existing) => {
-                let first = DeviceWarmState {
-                    device_id: existing.device_id,
-                    has_key: AtomicBool::new(*existing.has_key.get_mut()),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Many(Vec::new())) else {
+                    unreachable!()
                 };
                 let mut states = Vec::with_capacity(4);
                 states.extend([first, state]);
@@ -146,23 +127,21 @@ impl SenderKeyDeviceMap {
 
         for (jid_str, has_key) in rows {
             match jid_str.parse::<Jid>() {
-                Ok(jid) => {
+                Ok(jid) if jid.server.is_lid_family() || jid.server.is_pn_family() => {
                     // `Box<str>: Borrow<str>`, so the repeat rows of a user
                     // that already has an entry cost a lookup instead of a
                     // fresh allocation per device.
                     match by_user.get_mut(jid.user.as_str()) {
-                        Some(states) => states.record(jid.device, *has_key),
+                        Some(states) => states.record(&jid, *has_key),
                         None => {
                             by_user.insert(
                                 Box::from(jid.user.as_str()),
-                                BuildingDevices::One(DeviceWarmState {
-                                    device_id: jid.device,
-                                    has_key: AtomicBool::new(*has_key),
-                                }),
+                                BuildingDevices::One(DeviceWarmState::new(&jid, *has_key)),
                             );
                         }
                     }
                 }
+                Ok(_) => continue,
                 Err(e) => {
                     log::warn!("Skipping malformed device JID '{}': {}", jid_str, e);
                 }
@@ -193,57 +172,44 @@ impl SenderKeyDeviceMap {
         self.devices.is_empty()
     }
 
-    /// A known cold device is distinct from an untracked device on retry.
+    #[cfg(test)]
     pub fn device_has_key(&self, user: &str, device: u16) -> Option<bool> {
-        Some(
-            device_state(self.devices.get(user)?.as_slice(), device)?
-                .has_key
-                .load(Ordering::Relaxed),
-        )
+        Some(device_state(self.devices.get(user)?.as_slice(), device)?.unambiguous_mark())
     }
 
-    /// WA Web warm gate (ParticipantStore.js): a device is warm only when it AND
-    /// its primary (device 0) hold the key. Resolves the per-user inner map once
-    /// so the two device lookups share a single outer (user-string) hash instead
-    /// of re-hashing the user per call. A missing entry counts as cold.
-    pub fn device_and_primary_warm(&self, user: &str, device: u16) -> bool {
-        Self::bucket_device_and_primary_warm(self.devices.get(user), device)
+    pub fn key_status(&self, jid: &Jid) -> Option<bool> {
+        device_state(self.devices.get(jid.user.as_str())?.as_slice(), jid.device)?.get(jid)
     }
 
-    pub(crate) fn consecutive_warm_device_lookup<'a>(&'a self) -> impl FnMut(&'a str, u16) -> bool {
+    pub fn device_and_primary_warm(&self, jid: &Jid) -> bool {
+        Self::bucket_device_and_primary_warm(self.devices.get(jid.user.as_str()), jid)
+    }
+
+    pub(crate) fn consecutive_warm_device_lookup<'a>(&'a self) -> impl FnMut(&'a Jid) -> bool {
         let mut previous: Option<(&str, Option<&StoredDevices>)> = None;
-        move |user, device| {
+        move |jid| {
+            let user = jid.user.as_str();
             let bucket = match previous {
-                Some((last, bucket)) if device != 0 && last == user => bucket,
+                Some((last, bucket)) if last == user => bucket,
                 _ => {
                     let bucket = self.devices.get(user);
                     previous = Some((user, bucket));
                     bucket
                 }
             };
-            Self::bucket_device_and_primary_warm(bucket, device)
+            Self::bucket_device_and_primary_warm(bucket, jid)
         }
     }
 
-    fn bucket_device_and_primary_warm(bucket: Option<&StoredDevices>, device: u16) -> bool {
-        let states = match bucket {
-            Some(DeviceBucket::One(state)) => {
-                return device == 0
-                    && state.device_id == 0
-                    && state.has_key.load(Ordering::Relaxed);
-            }
-            Some(DeviceBucket::Many(states)) => states,
-            None => return false,
-        };
-        // Sorted by device id, so the primary is the first entry when it is
-        // present at all — the check every warm device pays is a single load.
-        let primary_warm = states
+    fn bucket_device_and_primary_warm(bucket: Option<&StoredDevices>, jid: &Jid) -> bool {
+        let Some(bucket) = bucket else { return false };
+        let states = bucket.as_slice();
+        states
             .first()
-            .is_some_and(|state| state.device_id == 0 && state.has_key.load(Ordering::Relaxed));
-        primary_warm
-            && (device == 0
-                || device_state(states, device)
-                    .is_some_and(|state| state.has_key.load(Ordering::Relaxed)))
+            .is_some_and(|state| state.device_id == 0 && state.get(jid) == Some(true))
+            && (jid.device == 0
+                || device_state(states, jid.device)
+                    .is_some_and(|state| state.get(jid) == Some(true)))
     }
 
     /// Estimated bytes retained beyond this struct, including the hash table,
@@ -689,7 +655,7 @@ fn flip_devices_cold(map: &SenderKeyDeviceMap, devices: &mut dyn Iterator<Item =
     for jid in devices {
         if let Some(states) = map.devices.get(jid.user.as_str())
             && let Some(state) = device_state(states.as_slice(), jid.device)
-            && state.has_key.swap(false, Ordering::Relaxed)
+            && state.forget(jid)
         {
             changed = true;
         }
@@ -831,8 +797,8 @@ mod tests {
         assert_eq!(map.device_has_key("111", 5), Some(false));
         assert_eq!(map.device_has_key("111", 0), Some(true));
         assert_eq!(map.device_has_key("222", 0), Some(true));
-        assert!(!map.device_and_primary_warm("111", 5));
-        assert!(map.device_and_primary_warm("222", 0));
+        assert!(!map.device_and_primary_warm(&Jid::lid_device("111", 5)));
+        assert!(map.device_and_primary_warm(&Jid::lid_device("222", 0)));
         // Same Arc, advanced generation: the warm memo detects the change.
         assert!(Arc::ptr_eq(&map0, &map));
         assert_ne!(map.generation(), gen_before);
@@ -899,14 +865,17 @@ mod tests {
             ("111:2@lid".to_owned(), true),
             ("222:0@lid".to_owned(), true),
         ]);
+        let a = Jid::lid_device("111", 2);
+        let b = Jid::lid("222");
+        let c = Jid::lid("111");
         let mut is_warm = map.consecutive_warm_device_lookup();
 
-        assert!(is_warm("111", 2));
+        assert!(is_warm(&a));
         let primary = device_state(map.devices.get("111").unwrap().as_slice(), 0).unwrap();
-        primary.has_key.store(false, Ordering::Relaxed);
-        assert!(!is_warm("111", 2));
-        assert!(is_warm("222", 0));
-        assert!(!is_warm("111", 0));
+        assert!(primary.forget(&Jid::lid("111")));
+        assert!(!is_warm(&a));
+        assert!(is_warm(&b));
+        assert!(!is_warm(&c));
     }
 
     #[test]
@@ -923,39 +892,29 @@ mod tests {
         ]);
 
         // Device and its primary both warm.
-        assert!(m.device_and_primary_warm("111", 5));
-        assert!(m.device_and_primary_warm("111", 0));
+        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 5)));
+        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 0)));
         // Secondary is warm but the primary is cold: the whole user is cold.
-        assert!(!m.device_and_primary_warm("222", 7));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("222", 7)));
         // The primary itself when cold.
-        assert!(!m.device_and_primary_warm("222", 0));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("222", 0)));
         // Secondary present but the primary row is absent: absent counts as cold.
-        assert!(!m.device_and_primary_warm("333", 9));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("333", 9)));
         // A user the map never saw is cold.
-        assert!(!m.device_and_primary_warm("999", 0));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("999", 0)));
     }
 
-    /// The warm gate reads the primary off the front of the slice, so the sort
-    /// is load-bearing: rows arrive in whatever order the DB hands them, and an
-    /// unsorted slice would report a user with a warm primary as cold and
-    /// redistribute their sender key on every single send.
-    /// The index keys on the parsed jid's user and device, so rows differing
-    /// only in server collapse onto one slot — the shape an addressing-mode
-    /// migration leaves behind, with the same member stored under both
-    /// `@s.whatsapp.net` and `@lid`. Whichever order they arrive in, the
-    /// collapse must land cold: a spurious redistribution costs one SKDM,
-    /// while a spurious warm reading skips a distribution the device needed
-    /// and leaves it unable to read the message.
+    /// Duplicate spellings of the same address must agree before a send can skip it.
     #[test]
     fn conflicting_duplicate_rows_collapse_to_cold() {
         for rows in [
             [
                 ("111:0@lid".to_string(), true),
-                ("111:0@s.whatsapp.net".to_string(), false),
+                ("111@lid".to_string(), false),
             ],
             [
                 ("111:0@lid".to_string(), false),
-                ("111:0@s.whatsapp.net".to_string(), true),
+                ("111@lid".to_string(), true),
             ],
         ] {
             let m = SenderKeyDeviceMap::from_db_rows(&rows);
@@ -964,17 +923,17 @@ mod tests {
                 Some(false),
                 "conflicting rows {rows:?} must read cold"
             );
-            assert!(!m.device_and_primary_warm("111", 0));
+            assert!(!m.device_and_primary_warm(&Jid::lid_device("111", 0)));
         }
 
         // Agreeing duplicates keep their value — the collapse must not turn a
         // genuinely warm device cold and redistribute on every send.
         let m = SenderKeyDeviceMap::from_db_rows(&[
             ("111:0@lid".to_string(), true),
-            ("111:0@s.whatsapp.net".to_string(), true),
+            ("111@lid".to_string(), true),
         ]);
         assert_eq!(m.device_has_key("111", 0), Some(true));
-        assert!(m.device_and_primary_warm("111", 0));
+        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 0)));
     }
 
     #[test]
@@ -987,12 +946,12 @@ mod tests {
             ("222:0@lid".to_string(), false),
         ]);
 
-        assert!(m.device_and_primary_warm("111", 9));
-        assert!(m.device_and_primary_warm("111", 5));
-        assert!(m.device_and_primary_warm("111", 0));
+        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 9)));
+        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 5)));
+        assert!(m.device_and_primary_warm(&Jid::lid_device("111", 0)));
         // Primary cold, and it is not the first row of its user either.
-        assert!(!m.device_and_primary_warm("222", 3));
-        assert!(!m.device_and_primary_warm("222", 0));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("222", 3)));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("222", 0)));
         // Every device is still individually addressable after the reorder.
         assert_eq!(m.device_has_key("111", 9), Some(true));
         assert_eq!(m.device_has_key("222", 3), Some(true));
@@ -1009,8 +968,8 @@ mod tests {
             ("111:9@lid".to_string(), true),
         ]);
 
-        assert!(!m.device_and_primary_warm("111", 5));
-        assert!(!m.device_and_primary_warm("111", 9));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("111", 5)));
+        assert!(!m.device_and_primary_warm(&Jid::lid_device("111", 9)));
         assert_eq!(m.device_has_key("111", 5), Some(true));
     }
 
@@ -1045,11 +1004,12 @@ mod tests {
                 .values()
                 .all(|bucket| matches!(bucket, DeviceBucket::One(_)))
         );
-        assert_eq!(map.device_has_key("12345", 0), Some(false));
-        assert!(!map.device_and_primary_warm("12345", 0));
-        assert!(!map.device_and_primary_warm("23456", 5));
-        assert!(map.device_and_primary_warm("34567", 0));
-        assert!(!map.device_and_primary_warm("34567", 5));
+        assert_eq!(map.key_status(&Jid::pn("12345")), Some(false));
+        assert!(map.device_and_primary_warm(&Jid::lid("12345")));
+        assert!(!map.device_and_primary_warm(&Jid::pn("12345")));
+        assert!(!map.device_and_primary_warm(&Jid::lid_device("23456", 5)));
+        assert!(map.device_and_primary_warm(&Jid::lid_device("34567", 0)));
+        assert!(!map.device_and_primary_warm(&Jid::lid_device("34567", 5)));
         assert_eq!(
             map.retained_bytes(),
             hash_table_bytes(

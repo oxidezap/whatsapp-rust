@@ -15,8 +15,14 @@ const SIGNAL_DEVICE_ID: DeviceId = DeviceId::new(0);
 #[inline]
 pub fn same_account_user(left: &Jid, right: &Jid) -> bool {
     !left.user.is_empty()
+        && left.integrator == right.integrator
         && left.server.user_server() == right.server.user_server()
         && left.user == right.user
+}
+
+#[inline]
+pub fn same_user_device(left: &Jid, right: &Jid) -> bool {
+    left.device == right.device && same_account_user(left, right)
 }
 
 /// Recover the ordinary name only for a recognized PN/LID status session.
