@@ -48,10 +48,8 @@ impl Client {
                     .lid_pn_cache
                     .mapping_writes_unchanged_for(epoch, users.iter().copied())
         };
-        let Ok((cached, reverse)) = futures::try_join!(
-            self.lid_pn_cache.get_entry_by_phone_checked(pn),
-            self.lid_pn_cache.get_phone_number_checked(lid),
-        ) else {
+        let Ok((cached, reverse)) = self.lid_pn_cache.get_pair_entries_checked(pn, lid).await
+        else {
             return PairVerdict::Unknown;
         };
         let cached_precedence = if let Some(entry) = &cached
@@ -131,11 +129,11 @@ impl Client {
             let Ok(owner_forward) = backend.get_pn_mapping(&owner.phone_number).await else {
                 return PairVerdict::Unknown;
             };
-            let Ok((current, reverse)) = futures::try_join!(
-                self.lid_pn_cache
-                    .get_entry_by_phone_checked(&owner.phone_number),
-                self.lid_pn_cache.get_phone_number_checked(lid),
-            ) else {
+            let Ok((current, reverse)) = self
+                .lid_pn_cache
+                .get_pair_entries_checked(&owner.phone_number, lid)
+                .await
+            else {
                 return PairVerdict::Unknown;
             };
             if !cache_unchanged(&[pn, lid, owner.phone_number.as_str()]) {

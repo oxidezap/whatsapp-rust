@@ -2214,33 +2214,22 @@ impl Client {
 
         // Index only the requested users. The same digits can belong to both
         // a phone number and a LID, including on their hosted servers.
-        let phone_count = requested.iter().filter(|j| j.server.is_pn_family()).count();
-        let mut phones = std::collections::HashSet::with_capacity(phone_count);
-        let mut lids = std::collections::HashSet::with_capacity(requested.len() - phone_count);
+        let mut pending = std::collections::HashSet::with_capacity(requested.len());
         for user in requested {
-            match user.server.user_server() {
-                Server::Pn => phones.insert(&user.user),
-                Server::Lid => lids.insert(&user.user),
-                _ => continue,
-            };
+            let server = user.server.user_server();
+            if matches!(server, Server::Pn | Server::Lid) {
+                pending.insert((server, &user.user));
+            }
         }
         for device in devices {
-            match device.server.user_server() {
-                Server::Pn => phones.remove(&device.user),
-                Server::Lid => lids.remove(&device.user),
-                _ => continue,
-            };
-            if phones.is_empty() && lids.is_empty() {
+            pending.remove(&(device.server.user_server(), &device.user));
+            if pending.is_empty() {
                 return Vec::new();
             }
         }
         requested
             .iter()
-            .filter(|j| match j.server.user_server() {
-                Server::Pn => phones.contains(&j.user),
-                Server::Lid => lids.contains(&j.user),
-                _ => false,
-            })
+            .filter(|user| pending.contains(&(user.server.user_server(), &user.user)))
             .cloned()
             .collect()
     }

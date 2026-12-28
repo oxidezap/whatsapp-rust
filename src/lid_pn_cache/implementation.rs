@@ -829,12 +829,12 @@ impl LidPnCache {
     pub(crate) async fn get_phone_number_checked(
         &self,
         lid: &str,
-    ) -> crate::cache_store::CacheResult<Option<String>> {
+    ) -> crate::cache_store::CacheResult<Option<Arc<str>>> {
         Ok(self
             .lid_to_entry
             .get_checked(lid)
             .await?
-            .map(|entry| entry.phone_number.to_string()))
+            .map(|entry| Arc::clone(&entry.phone_number)))
     }
 
     pub(crate) async fn get_phone_number_compact(&self, lid: &str) -> Option<CompactString> {
@@ -926,15 +926,17 @@ impl LidPnCache {
         self.pn_to_entry.get(phone).await.map(|e| e.to_entry())
     }
 
-    pub(crate) async fn get_entry_by_phone_checked(
+    #[inline(never)]
+    pub(crate) async fn get_pair_entries_checked(
         &self,
         phone: &str,
-    ) -> crate::cache_store::CacheResult<Option<LidPnEntry>> {
-        Ok(self
-            .pn_to_entry
-            .get_checked(phone)
-            .await?
-            .map(|entry| entry.to_entry()))
+        lid: &str,
+    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>)> {
+        let (forward, reverse) = futures::try_join!(
+            self.pn_to_entry.get_checked(phone),
+            self.get_phone_number_checked(lid),
+        )?;
+        Ok((forward.map(|entry| entry.to_entry()), reverse))
     }
 
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
