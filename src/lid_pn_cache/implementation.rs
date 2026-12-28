@@ -921,7 +921,8 @@ impl LidPnCache {
         } else {
             Cow::Borrowed(entry)
         };
-        let ranked_alias = super::is_ranked_historical_alias(&entry);
+        let ranked_alias =
+            super::is_ranked_historical_alias(entry.learning_source, entry.created_at);
         let reverse_only = match write {
             MappingWrite::Restore { reverse_only } => reverse_only,
             MappingWrite::WarmUp { owner, .. } => !owner,

@@ -269,8 +269,7 @@ impl Client {
 
         let resume_migration = already_saved
             && durable_forward.is_some_and(|row| row.lid == lid)
-            && (cache.persisted_pair_state(phone, lid).await
-                == PersistedPairState::RegistryPending
+            && (cache.persisted_pair_state(phone, lid).await != PersistedPairState::Persisted
                 || cache.has_pending_discovery_migration(phone, lid).await);
         let retry_confirmation = retry.is_some();
         let entry = retry
@@ -299,6 +298,6 @@ impl Client {
     }
 }
 
-fn mapping_read_error(error: wacore::store::error::StoreError) -> MappingLearningError {
+pub(super) fn mapping_read_error(error: wacore::store::error::StoreError) -> MappingLearningError {
     MappingLearningError::StoreRead(MappingStoreError::new(error))
 }

@@ -1,5 +1,5 @@
 use crate::client::{Client, DurablePhoneMatch, NotificationScope};
-use crate::lid_pn_cache::PictureHashMatch;
+use crate::lid_pn_cache::{LearningSource, PictureHashMatch, is_ranked_historical_alias};
 use std::time::Duration;
 use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash};
 use wacore::store::error::Result as StoreResult;
@@ -235,7 +235,22 @@ async fn read_durable_phone_candidates(
         let lid = match client.read_durable_phone_hash_owner(&phone).await? {
             DurablePhoneMatch::Unsettled => return Ok(DurableHashMatch::Unsettled),
             DurablePhoneMatch::Missing => continue,
-            DurablePhoneMatch::Stored(row) => row.lid,
+            DurablePhoneMatch::Stored(row) => {
+                if is_ranked_historical_alias(
+                    LearningSource::parse(&row.learning_source),
+                    row.updated_at,
+                ) && client
+                    .lid_pn_cache
+                    .confirmed_phone_entry(&row.lid, &phone)
+                    .await
+                    .is_none_or(|entry| entry.created_at < row.updated_at)
+                {
+                    // A surviving reverse alias can answer routing lookups but
+                    // cannot identify a picture's subject without confirmation.
+                    continue;
+                }
+                row.lid
+            }
             DurablePhoneMatch::Live(lid) => lid.to_string(),
         };
         if !matches!(selected, DurableHashMatch::Missing) {
@@ -252,6 +267,64 @@ async fn read_durable_phone_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_promoted_historical_alias_needs_live_confirmation_for_a_phone_picture() {
+        use crate::lid_pn_cache::LidPnEntry;
+        use crate::test_utils::{create_test_client_with_backend, wait_for_lid_pn_startup};
+        use wacore::store::InMemoryBackend;
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client =
+            create_test_client_with_backend(std::sync::Arc::new(InMemoryBackend::new())).await;
+        wait_for_lid_pn_startup(&client).await;
+        let owner = "111111111111111";
+        let alias = "111111111111112";
+        let phone = "12025550111";
+        let backend = client.persistence_manager.backend();
+        for (lid, number, rank, source) in [
+            (owner, phone, 0, LearningSource::MigrationSyncOld),
+            (alias, phone, -1, LearningSource::MigrationSyncOld),
+            (owner, "12025550112", 2, LearningSource::Usync),
+        ] {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: number.into(),
+                    created_at: rank,
+                    updated_at: rank,
+                    learning_source: source.as_str().into(),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
+            alias
+        );
+        assert!(matches!(
+            read_durable_picture_target(&client, contact_notification_hash(phone))
+                .await
+                .unwrap(),
+            DurableHashMatch::Missing
+        ));
+        assert!(
+            matches!(read_durable_picture_target(&client, contact_notification_hash(alias)).await.unwrap(), DurableHashMatch::Unique { lid, phone: None } if lid == alias)
+        );
+
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                alias,
+                phone,
+                3,
+                LearningSource::Usync,
+            ))
+            .await;
+        assert!(
+            matches!(read_durable_picture_target(&client, contact_notification_hash(phone)).await.unwrap(), DurableHashMatch::Unique { lid, .. } if lid == alias)
+        );
+    }
 
     #[tokio::test]
     async fn a_retired_durable_phone_does_not_make_the_other_alias_ambiguous() {

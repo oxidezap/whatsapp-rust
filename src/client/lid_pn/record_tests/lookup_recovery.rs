@@ -1,6 +1,99 @@
 use super::*;
 
 #[tokio::test]
+async fn a_failed_durable_adoption_cannot_be_satisfied_by_a_later_verdict() {
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.fail_before_method = Some(("get_pn_mapping", failing.clone()));
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
+    wait_for_lid_pn_startup(&client).await;
+    let old = "111111111111111";
+    let durable = "111111111111112";
+    let phone = "12025550111";
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            old,
+            phone,
+            1,
+            LearningSource::Other,
+        ))
+        .await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: durable.into(),
+            phone_number: phone.into(),
+            created_at: 2,
+            updated_at: 2,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+
+    failing.store(true, Ordering::Relaxed);
+    {
+        let guard = client.lid_pn_cache.lock_mutation().await;
+        assert!(matches!(
+            client.record_durable_adoption(durable, phone, &guard).await,
+            RecordOutcome::Failed(MappingLearningError::StoreRead(_))
+        ));
+    }
+    failing.store(false, Ordering::Relaxed);
+    assert_eq!(
+        client.pair_verdict(phone, durable).await,
+        PairVerdict::Current
+    );
+    assert_eq!(
+        client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
+        Some(old)
+    );
+}
+
+#[tokio::test]
+async fn historical_retry_resumes_a_durable_registry_move_with_cache_disabled() {
+    use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    probe.fail_before_method = Some(("delete_devices", failing.clone()));
+    let config = crate::cache_config::CacheConfig::default()
+        .with_lid_pn_cache(crate::cache_config::CacheEntryConfig::new(None, 0));
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        Arc::new(probe),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let phone = "12025550111";
+    let lid = "111111111111111";
+    let source = LearningSource::MigrationSyncOld;
+    let backend = client.persistence_manager.backend();
+    backend
+        .update_device_list_with_account_type(
+            DeviceListRecord {
+                user: phone.into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 10,
+                phash: None,
+                raw_id: Some(1),
+            },
+            DeviceAccountTypeUpdate::Store(waproto::whatsapp::ADVEncryptionType::HOSTED),
+        )
+        .await
+        .unwrap();
+
+    client.add_lid_pn_mapping(lid, phone, source).await.unwrap();
+    assert!(backend.get_lid_mapping(lid).await.unwrap().is_some());
+    assert!(backend.get_devices(phone).await.unwrap().is_some());
+    failing.store(false, Ordering::Relaxed);
+    client.add_lid_pn_mapping(lid, phone, source).await.unwrap();
+    assert!(backend.get_devices(phone).await.unwrap().is_none());
+    assert!(backend.get_devices(lid).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn tied_warm_up_recovers_the_device_hash_after_a_phone_read_failure() {
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));

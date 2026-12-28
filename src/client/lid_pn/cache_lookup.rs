@@ -1,3 +1,4 @@
+use super::learning_policy::mapping_read_error;
 use super::{
     Client, Jid, LidPnEntry, LidPnMappingEntry, MigrationWork, RecordOutcome, mapping_to_entry,
 };
@@ -245,13 +246,15 @@ impl Client {
         phone: &str,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
-        let Ok(Some(mut row)) = self
+        let mut row = match self
             .persistence_manager
             .backend()
             .get_pn_mapping(phone)
             .await
-        else {
-            return RecordOutcome::Skipped;
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return RecordOutcome::Skipped,
+            Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
         };
         if row.lid != lid {
             return RecordOutcome::Skipped;

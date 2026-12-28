@@ -6273,6 +6273,8 @@ impl Client {
                         "Failed to adopt durable LID mapping for {}: {e:?}",
                         to.observe()
                     );
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    return Ok(true);
                 }
             }
             self.ensure_cold_lid_scope_ref_current(scope)?;
@@ -6280,16 +6282,21 @@ impl Client {
             // learn landed, or a reread failed): the wire
             // must not keep the retired LID, so re-resolve
             // from the server instead.
-            let verdict = self.pair_verdict(&to.user, &newer).fuse();
-            futures::pin_mut!(verdict);
-            let verdict = futures::select_biased! {
+            let adopted = async {
+                self.pair_verdict(&to.user, &newer).await == crate::client::PairVerdict::Current
+                    && self.lid_pn_cache.get_current_lid(&to.user).await.as_deref()
+                        == Some(newer.as_str())
+            }
+            .fuse();
+            futures::pin_mut!(adopted);
+            let adopted = futures::select_biased! {
                 error = self.wait_cold_lid_scope_retired(scope).fuse() => {
                     return Err(error);
                 }
-                verdict = verdict.as_mut() => verdict,
+                adopted = adopted.as_mut() => adopted,
             };
             self.ensure_cold_lid_scope_ref_current(scope)?;
-            if verdict != crate::client::PairVerdict::Current {
+            if !adopted {
                 return Ok(true);
             }
         }

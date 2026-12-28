@@ -18,8 +18,8 @@ pub(crate) fn is_stale_source(source: LearningSource) -> bool {
     )
 }
 
-pub(crate) fn is_ranked_historical_alias(entry: &LidPnEntry) -> bool {
-    entry.created_at < 0 && is_stale_source(entry.learning_source)
+pub(crate) fn is_ranked_historical_alias(source: LearningSource, rank: i64) -> bool {
+    rank < 0 && is_stale_source(source)
 }
 
 pub(crate) fn is_live_phone_authority(source: LearningSource) -> bool {
