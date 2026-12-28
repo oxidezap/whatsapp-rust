@@ -12,7 +12,9 @@ async fn publish_sender(client: &Client, phone: &Jid, lid: &Jid) {
     }
 }
 
-async fn refresh_reply_id(transport: &crate::transport::mock::CapturingMockTransport) -> String {
+async fn refresh_reply_id(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+) -> String {
     decode_sent_iq(transport, 0)
         .await
         .get()
