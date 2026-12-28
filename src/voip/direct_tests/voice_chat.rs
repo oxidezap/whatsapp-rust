@@ -1,0 +1,284 @@
+use super::*;
+
+fn voice_offer(joinable: bool, silent: bool) -> Node {
+    voice_offer_for("GROUP-CALL", Some(joinable), silent)
+}
+
+pub(super) fn voice_offer_for(call_id: &str, joinable: Option<bool>, silent: bool) -> Node {
+    let group = group_offer_node();
+    let mut children = group
+        .get_optional_child("offer")
+        .unwrap()
+        .children()
+        .unwrap()
+        .to_vec();
+    if silent {
+        children.push(
+            NodeBuilder::new("silence")
+                .attr("reason", "vc_wave")
+                .build(),
+        );
+    }
+    let mut offer = NodeBuilder::new("offer")
+        .attr("call-id", call_id)
+        .attr("call-creator", peer())
+        .attr("group-jid", Jid::new("123", Server::Group))
+        .attr("lightweight", "1");
+    if let Some(joinable) = joinable {
+        offer = offer.attr("joinable", if joinable { "1" } else { "0" });
+    }
+    NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "STANZA")
+        .attr("t", "1766847151")
+        .children([offer.children(children).build()])
+        .build()
+}
+
+#[tokio::test]
+async fn voice_chat_announcements_do_not_claim_or_replace_a_ringing_invite() {
+    let host = Host::new();
+    for (joinable, silent) in [(false, false), (true, true)] {
+        let result =
+            direct::ingest_call(host.clone(), &voice_offer(joinable, silent).as_node_ref())
+                .await
+                .unwrap();
+        assert!(result.call.unwrap().is_voice_chat_announcement());
+        assert!(result.notices.is_empty());
+        assert!(!host.call_registry().is_ringing("GROUP-CALL"));
+    }
+    assert_eq!(
+        host.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.tag == "receipt")
+            .count(),
+        2
+    );
+    let invite = direct::ingest_call(
+        host.clone(),
+        &voice_offer_for("GROUP-CALL", None, false).as_node_ref(),
+    )
+    .await
+    .unwrap()
+    .call
+    .unwrap();
+    assert!(!invite.is_voice_chat_announcement());
+    let generation = invite.ringing_generation().unwrap();
+    let result = direct::ingest_call(host.clone(), &voice_offer(false, true).as_node_ref())
+        .await
+        .unwrap();
+    assert!(matches!(result.ack, direct::AckOwnership::Host));
+    let wave = result.call.unwrap();
+    let event = serde_json::to_value(&wave).unwrap();
+    assert_eq!(event["silence_reason"], "vc_wave");
+    assert_eq!(event["is_lightweight"], true);
+    assert!(direct::reject(&*host, &wave).await.is_err());
+    assert_eq!(
+        host.call_registry()
+            .ringing_group_generation("GROUP-CALL", &peer()),
+        Some(generation)
+    );
+    direct::reject(&*host, &invite).await.unwrap();
+    assert!(!host.call_registry().is_ringing("GROUP-CALL"));
+}
+
+pub(super) fn lobby_reply(id: &str, call_id: &str, media: &str) -> Node {
+    let update = pid_gap_update("S", 7, Some("3"), true, false);
+    let update = update.get_optional_child("group_update").unwrap();
+    let mut info = update.get_optional_child("group_info").unwrap().clone();
+    info.attrs.insert("call-id", call_id.to_owned());
+    info.attrs.insert("call-creator", peer());
+    info.attrs
+        .insert("group-jid", Jid::new("123", Server::Group));
+    info.attrs.insert("media", media.to_owned());
+    NodeBuilder::new("ack")
+        .attr("id", id)
+        .attr("class", "call")
+        .attr("type", "lobby")
+        .children([info, update.get_optional_child("relay").unwrap().clone()])
+        .build()
+}
+
+#[tokio::test]
+async fn voice_chat_lobby_rejects_unrelated_or_video_rosters_before_answering() {
+    for (call_id, media, group) in [
+        ("OTHER", "audio", "123"),
+        ("GROUP-CALL", "video", "123"),
+        ("GROUP-CALL", "audio", "456"),
+    ] {
+        let host = Host::new();
+        ingest(&host, voice_offer(false, true)).await;
+        let join = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                direct::join_voice_chat(
+                    host,
+                    "GROUP-CALL",
+                    &peer(),
+                    Some(&Jid::new(group, Server::Group)),
+                    pcm(),
+                )
+                .await
+            })
+        };
+        if group == "123" {
+            answer_next_call_request(&host, "lobby", |id| lobby_reply(id, call_id, media)).await;
+        }
+        assert!(join.await.unwrap().is_err());
+        assert!(!sent_actions(&host).contains(&"accept".to_owned()));
+        host.assert_empty();
+    }
+}
+
+#[tokio::test]
+async fn voice_chat_lobby_can_join_without_an_invite_and_releases_failed_setup() {
+    for fail in [false, true] {
+        let host = Host::new();
+        ingest(&host, voice_offer(false, true)).await;
+        host.backend.fail_open.store(fail, Ordering::Relaxed);
+        let join = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+            })
+        };
+        answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
+        let result = join.await.unwrap();
+        if fail {
+            assert!(result.is_err());
+        } else {
+            let handle = result.expect("voice chat join");
+            assert!(sent_actions(&host).contains(&"accept".to_owned()));
+            handle
+                .wave_participant(&Jid::new("999999", Server::Lid))
+                .await
+                .expect("wave");
+            handle.wave_all().await.expect("wave all");
+            let reasons = host
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|node| {
+                    let offer = node.get_optional_child("offer")?;
+                    assert_eq!(offer.attrs.get("lightweight")?.as_str(), "1");
+                    assert!(offer.get_optional_child("video").is_none());
+                    Some(
+                        offer
+                            .get_optional_child("silence")?
+                            .attrs
+                            .get("reason")?
+                            .as_str()
+                            .into_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reasons, ["vc_wave", "vc_wave_all"]);
+            handle.hangup_local().await;
+        }
+        assert!(!host.call_registry().is_ringing("GROUP-CALL"));
+        host.assert_empty();
+    }
+}
+
+#[tokio::test]
+async fn voice_chat_lobby_does_not_displace_an_invite_that_arrived_during_the_query() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let join = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+        })
+    };
+    wait_for("lobby", || {
+        sent_actions(&host)
+            .contains(&"lobby".to_owned())
+            .then_some(())
+    })
+    .await;
+    let invite = direct::ingest_call(host.clone(), &voice_offer(true, false).as_node_ref())
+        .await
+        .unwrap()
+        .call
+        .unwrap();
+    answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
+    assert!(join.await.unwrap().is_err());
+    assert_eq!(
+        host.call_registry()
+            .ringing_group_generation("GROUP-CALL", &peer()),
+        invite.ringing_generation()
+    );
+    direct::reject(&*host, &invite).await.unwrap();
+    host.assert_empty();
+}
+
+#[tokio::test]
+async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request() {
+    let host = Host::new();
+    assert!(
+        direct::join_voice_chat(host.clone(), "GROUP-CALL", &peer(), None, pcm())
+            .await
+            .is_err()
+    );
+    assert!(sent_actions(&host).is_empty());
+    ingest(&host, voice_offer(false, true)).await;
+    let join = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+        })
+    };
+    wait_for("lobby", || {
+        sent_actions(&host)
+            .contains(&"lobby".to_owned())
+            .then_some(())
+    })
+    .await;
+    ingest(
+        &host,
+        NodeBuilder::new("call")
+            .attr("from", peer())
+            .attr("id", "END")
+            .children([NodeBuilder::new("terminate")
+                .attr("call-id", "GROUP-CALL")
+                .attr("call-creator", peer())
+                .build()])
+            .build(),
+    )
+    .await;
+    answer_next_call_request(&host, "lobby", |id| lobby_reply(id, "GROUP-CALL", "audio")).await;
+    assert!(join.await.unwrap().is_err());
+    assert!(!sent_actions(&host).contains(&"accept".to_owned()));
+    host.assert_empty();
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_voice_chat_join_leaves_once() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let join = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::join_voice_chat(host, "GROUP-CALL", &peer(), None, pcm()).await
+        })
+    };
+    wait_for("lobby", || {
+        sent_actions(&host)
+            .contains(&"lobby".to_owned())
+            .then_some(())
+    })
+    .await;
+    join.abort();
+    assert!(join.await.is_err());
+    wait_for("leave", || {
+        sent_actions(&host)
+            .contains(&"terminate".to_owned())
+            .then_some(())
+    })
+    .await;
+    assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
+    host.assert_empty();
+}

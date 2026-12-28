@@ -17,6 +17,8 @@ use wacore_binary::{Jid, Node};
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::StaleOfferClaims;
 
+pub(super) mod announcements;
+
 const ANSWER_TRANSITION_LANES: usize = 16;
 
 /// Encryption results retain the full rung device set even when some devices cannot be encrypted.
@@ -145,6 +147,7 @@ pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;
 /// Session state shared by call builders and inbound signaling on one host.
 pub struct DirectCallState {
     epoch: portable_atomic::AtomicU64,
+    pub(crate) voice_chats: announcements::Announcements,
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
     pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
@@ -164,6 +167,7 @@ impl DirectCallState {
     pub fn new(registry: Arc<CallRegistry>) -> Self {
         Self {
             epoch: portable_atomic::AtomicU64::new(0),
+            voice_chats: Default::default(),
             call_registry: registry,
             pending_outgoing_calls: Arc::new(Mutex::new(HashMap::new())),
             answer_transition_locks: OnceLock::new(),
@@ -312,7 +316,7 @@ pub async fn group_call_by_id(
     super::facade::call_group_by_id_direct(host, group_jid, audio, video).await
 }
 
-/// Start a lightweight, audio-only voice chat in `group_jid`.
+/// Start a lightweight, audio-only voice chat in `group_jid`. The whole-group format is experimental.
 ///
 /// When `targets` is `None`, computes `phashV1` over the group's members instead of listing their devices.
 /// When `targets` is `Some(list)`, sends a group-bound lightweight offer targeting those users.
@@ -328,7 +332,7 @@ pub async fn voice_chat(
     super::facade::call_voice_chat_direct(host, group_jid, targets, audio).await
 }
 
-/// Query an ongoing group call / voice chat lobby (`<lobby query="1"/>`) without joining it.
+/// Experimental lobby query. The client exposes the action but delegates encoding to its native stack.
 pub async fn query_lobby(
     host: &dyn DirectCallHost,
     call_id: &str,
@@ -337,11 +341,10 @@ pub async fn query_lobby(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
-    super::facade::send_lobby_request(host, call_id, call_creator, true).await
+    super::facade::send_lobby_request(host, call_id, call_creator, None).await
 }
 
-/// Join an ongoing voice chat directly via `<lobby/>` followed by active-group `<accept>`,
-/// without waiting for a manual ring/invite offer.
+/// Experimental join without a ringing invitation. The lobby exchange needs a client fixture.
 pub async fn join_voice_chat(
     host: Arc<dyn DirectCallHost>,
     call_id: &str,
@@ -395,6 +398,7 @@ pub fn disconnect(host: &dyn DirectCallHost) {
             .epoch
             .fetch_add(1, portable_atomic::Ordering::AcqRel);
     }
+    host.call_state().voice_chats.clear();
     host.call_state().call_registry.abort_all();
     super::facade::drain_direct_pending(host);
 }
@@ -418,6 +422,9 @@ pub async fn reject(
     host: &dyn DirectCallHost,
     incoming: &wacore::types::call::IncomingCall,
 ) -> Result<(), CallError> {
+    if incoming.is_voice_chat_announcement() {
+        return Err(CallError::NotAnOffer);
+    }
     super::direct_control::reject(
         host,
         incoming.action.call_id(),

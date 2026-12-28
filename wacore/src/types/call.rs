@@ -460,7 +460,10 @@ impl Serialize for IncomingCall {
         use serde::ser::SerializeStruct;
 
         let terminate_reason = self.offer_state.terminate_reason();
+        let voice = serializer.is_human_readable() && self.is_lightweight;
         let len = 4
+            + usize::from(voice)
+            + usize::from(voice && self.silence_reason.is_some())
             + usize::from(self.notify.is_some())
             + usize::from(self.platform.is_some())
             + usize::from(self.version.is_some())
@@ -517,6 +520,12 @@ impl Serialize for IncomingCall {
         }
         if self.group.is_some() {
             state.serialize_field("group", &self.group)?;
+        }
+        if voice {
+            state.serialize_field("is_lightweight", &true)?;
+            if let Some(reason) = &self.silence_reason {
+                state.serialize_field("silence_reason", reason)?;
+            }
         }
         state.end()
     }

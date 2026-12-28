@@ -107,46 +107,9 @@ pub(crate) fn needs_group_host(host: &dyn DirectCallHost, call: &IncomingCall) -
         || host.call_registry().is_group_call(call.action.call_id())
 }
 
-/// The action the parser dispatches: the first child with a recognized action tag, skipping
-/// unknown children before it.
-fn dispatched_action<'a>(nr: &'a NodeRef<'_>) -> Option<(&'a str, CallActionTag)> {
-    nr.children()?.iter().find_map(|child| {
-        CallActionTag::try_from(child.tag.as_ref())
-            .ok()
-            .map(|tag| (child.tag.as_ref(), tag))
-    })
-}
-
-/// The action child whose ack must be typed, if the dispatched action is one. A typed child
-/// trailing some other action is never applied, so it must not decide the ack either.
-fn typed_control_type<'a>(nr: &'a NodeRef<'_>) -> Option<&'a str> {
-    dispatched_action(nr)
-        .filter(|(_, tag)| {
-            matches!(
-                tag,
-                CallActionTag::WaitingRoomUpdate
-                    | CallActionTag::RaiseHand
-                    | CallActionTag::ScreenShare
-                    | CallActionTag::GroupUpdate
-            )
-        })
-        .map(|(name, _)| name)
-}
-
-/// Whether the stanza is an `<enc_rekey>`. It is receipt-bearing: WA Web never acks it, and
-/// answers with a receipt (or an `enc_rekey_retry` receipt) once it has tried to decrypt the
-/// epoch (`WAWebHandleVoipCall` ENC_REKEY branch returns NO_ACK). One that fails to parse gets
-/// nothing at all, as its `parseCallNode` failure also returns NO_ACK.
-fn is_enc_rekey(nr: &NodeRef<'_>) -> bool {
-    dispatched_action(nr).is_some_and(|(_, tag)| tag == CallActionTag::EncRekey)
-}
-
-/// Whether the engine, not the host, acknowledges this stanza whatever it turns out to contain.
-pub(crate) fn engine_owns_ack(nr: &NodeRef<'_>) -> bool {
-    typed_control_type(nr).is_some()
-        || is_enc_rekey(nr)
-        || dispatched_action(nr).is_some_and(|(_, tag)| tag == CallActionTag::VideoState)
-}
+mod ack;
+pub(crate) use ack::engine_owns_ack;
+use ack::{is_enc_rekey, typed_control_type};
 
 /// Apply one received `<call>` stanza.
 ///
@@ -334,6 +297,9 @@ pub(crate) async fn ingest_stanza_observed(
         );
         return out;
     }
+    if is_terminate {
+        host.call_state().voice_chats.end(&call, epoch);
+    }
     // Diagnostic: every recognized <call> action we receive (offer/accept/reject/
     // terminate/transport/relaylatency...). Lets us see whether the caller actually gets a
     // peer device's <accept> (which drives the sibling dismiss).
@@ -347,13 +313,18 @@ pub(crate) async fn ingest_stanza_observed(
     // Bypass both stale missed-call accounting and the ringing registry. A wave may
     // arrive on either side of a joinable invite with exactly the same call id.
     if call.is_voice_chat_announcement() {
-        // WAWebHandleVoipCall routes offers through its receipt handler before
-        // deciding whether to ring. The receipt owns the acknowledgement.
-        out.ack = AckOwnership::Engine;
+        // The receipt is separate from the delivery ack, which remains with the host.
         if let Err(error) = send_offer_receipt(&*host, &call).await {
             warn!("call: failed to send voice chat receipt: {error}");
         }
+        if let Err(error) = learn_offer_identity(&*host, &call).await
+            && identity_failure == IdentityFailure::DropOffer
+        {
+            out.identity_error = Some(error);
+            return out;
+        }
         if !call.is_stale_offer() && live() {
+            host.call_state().voice_chats.announce(&call, epoch);
             out.call = Some(call);
         }
         return out;
@@ -946,28 +917,7 @@ pub(crate) async fn ingest_stanza_observed(
     }
     let mut replayed = false;
     if let Some(attempt) = group_offer_attempt.as_mut() {
-        // What this delivery drained at admission, then anything a cancelled delivery of the same
-        // generation put back meanwhile.
-        loop {
-            if !attempt.replaying {
-                attempt.drain_for_replay();
-                answer_discarded_initial_rekeys(&*host, std::mem::take(&mut attempt.discarded))
-                    .await;
-            }
-            if !attempt.replaying {
-                break;
-            }
-            replayed = true;
-            out.controls
-                .extend(replay_initial_group_controls(&host, attempt).await);
-            attempt.end_replay();
-            if !host
-                .call_registry()
-                .is_current(&attempt.call_id, attempt.generation)
-            {
-                break;
-            }
-        }
+        replayed = attempt.replay_pending(&host, &mut out.controls).await;
     }
     // A group offer rings only while its own generation does: `is_ringing` above reads the
     // call-id marker, which a same-id replacement may own by now. Replay can also end the call it
@@ -1034,6 +984,35 @@ impl GroupOfferAttempt {
             controls: std::collections::VecDeque::new(),
             discarded: Vec::new(),
         }
+    }
+
+    pub(super) async fn replay_pending(
+        &mut self,
+        host: &Arc<dyn DirectCallHost>,
+        controls: &mut Vec<IncomingCall>,
+    ) -> bool {
+        let mut replayed = false;
+        // What this delivery drained at admission, then anything a cancelled delivery of the same
+        // generation put back meanwhile.
+        loop {
+            if !self.replaying {
+                self.drain_for_replay();
+                answer_discarded_initial_rekeys(&**host, std::mem::take(&mut self.discarded)).await;
+            }
+            if !self.replaying {
+                break;
+            }
+            replayed = true;
+            controls.extend(replay_initial_group_controls(host, self).await);
+            self.end_replay();
+            if !host
+                .call_registry()
+                .is_current(&self.call_id, self.generation)
+            {
+                break;
+            }
+        }
+        replayed
     }
 
     /// Mark a replay pending, then drain the controls buffered ahead of this generation. The
