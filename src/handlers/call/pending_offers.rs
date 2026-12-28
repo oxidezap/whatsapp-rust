@@ -263,12 +263,13 @@ impl PendingOffer<'_> {
         }
         let next = match bus.try_dispatch_guaranteed(event) {
             GuaranteedDispatch::Accepted => Dispatch::Closed,
-            GuaranteedDispatch::Full => Dispatch::Open,
+            GuaranteedDispatch::Full => {
+                client.spawn_detached_retained_drain();
+                Dispatch::Open
+            }
             GuaranteedDispatch::Retained(seq) => {
                 // An unrelated overflow can end the router section without a drain.
-                if bus.captured_contains(seq) {
-                    client.spawn_detached_retained_drain(seq);
-                }
+                client.spawn_detached_retained_drain();
                 Dispatch::Retained(seq)
             }
         };

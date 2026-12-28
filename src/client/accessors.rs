@@ -109,19 +109,18 @@ impl Client {
 
     /// Dispatch a terminal event that must not sit retained behind a
     /// full mailbox on an idle connection: if it queues, a detached
-    /// drain retries until its sequence leaves the capture queue.
+    /// drain retries until the capture queue empties.
     pub(crate) fn dispatch_guaranteed_detached(&self, event: Event) {
         let _section = self.core.event_bus.begin_guaranteed_section();
-        let Some(target) = self.core.event_bus.dispatch_captured_seq(event) else {
-            return;
-        };
-        if !self.core.event_bus.captured_contains(target) {
-            return;
+        if self.core.event_bus.dispatch_captured_seq(event).is_some() {
+            self.spawn_detached_retained_drain();
         }
-        self.spawn_detached_retained_drain(target);
     }
 
-    pub(crate) fn spawn_detached_retained_drain(&self, target: u64) {
+    pub(crate) fn spawn_detached_retained_drain(&self) {
+        let Some(mut drain) = self.core.event_bus.claim_retained_drain() else {
+            return;
+        };
         let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
@@ -135,10 +134,7 @@ impl Client {
                     // Upgrade only to prove the host still owns the client;
                     // holding it across the drain would keep the client
                     // alive past its last host Arc and block its drop.
-                    if client.upgrade().is_none()
-                        || shutdown.is_fired()
-                        || bus.oldest_captured_seq().is_none_or(|seq| seq > target)
-                    {
+                    if client.upgrade().is_none() || shutdown.is_fired() || !drain.has_work() {
                         return;
                     }
                     let mut section = bus.begin_retained_drain_section();
@@ -150,6 +146,9 @@ impl Client {
                         false,
                     )
                     .await;
+                    if !drain.has_work() {
+                        return;
+                    }
                     runtime.sleep(Duration::from_millis(50)).await;
                 }
             }))
@@ -306,7 +305,7 @@ impl Client {
         if section.target_seq().is_some_and(|own| target <= own) {
             return;
         }
-        self.spawn_detached_retained_drain(target);
+        self.spawn_detached_retained_drain();
     }
 
     /// Outcome variant: `Waiting` is shutdown, reconnect or timeout

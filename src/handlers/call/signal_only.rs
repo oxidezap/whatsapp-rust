@@ -235,7 +235,10 @@ mod tests {
             "an overflow retry must not partially deliver"
         );
         drop((subscription, mailbox));
-        let _ = bus.begin_retained_drain_section().drain().await;
+        crate::test_utils::poll_until("abandoned queue drains after unsubscribe", || {
+            bus.captured_pending() == 0
+        })
+        .await;
         // A retained event is still owed to the full mailbox. An overlapping
         // copy must neither dispatch again nor ACK ahead of the original.
         let (live, events) = ChannelEventHandler::with_capacity(1);

@@ -703,7 +703,7 @@ struct HandlerSnapshot {
 }
 
 mod dispatch;
-pub use dispatch::GuaranteedDispatch;
+pub use dispatch::{DetachedDrain, GuaranteedDispatch};
 
 /// One event a bounded handler refused while a guaranteed section was open,
 /// retained with exactly the handlers that have not accepted it yet. Retrying
@@ -730,14 +730,11 @@ enum DrainerState {
     Draining,
 }
 
-/// Capture machinery behind a pointer that stays `None` until a guaranteed
-/// section opens or a refusal is retained, and is taken back when the last
-/// section finishes with an empty queue, so an idle bus allocates no capture
-/// storage at all. The sequence counter itself lives on the inner bus: it
-/// must stay monotonic across the box being freed and rebuilt, because
-/// producers hold sequence targets outside any section's lifetime.
+/// Idle buses release this allocation. Sequence numbers live on the bus
+/// because a producer may still hold a target after the queue empties.
 struct CaptureState {
     reserved: u16,
+    detached: bool,
     queue: std::collections::VecDeque<CapturedEvent>,
     drained_seq: Option<u64>,
     drainer: DrainerState,
@@ -760,6 +757,7 @@ impl Default for CaptureState {
     fn default() -> Self {
         Self {
             reserved: 0,
+            detached: false,
             queue: std::collections::VecDeque::new(),
             drained_seq: None,
             drainer: DrainerState::Idle,
@@ -771,10 +769,9 @@ impl Default for CaptureState {
 }
 
 impl CaptureState {
-    /// Nothing retained, no section still owing an outcome, no overflow
-    /// evidence left to report: the box can go back.
     fn is_idle(&self) -> bool {
         self.queue.is_empty()
+            && !self.detached
             && self.active_starts.is_empty()
             && self.overflow.is_empty()
             && self.drainer == DrainerState::Idle
