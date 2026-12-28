@@ -682,6 +682,18 @@ impl Client {
         self.dispatch_guaranteed_detached(Event::OfflineSyncCompleted(
             OfflineSyncCompleted::builder().count(count).build(),
         ));
+        if let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) {
+            let shutdown = self.connection_shutdown_signal();
+            self.runtime.spawn_detached(Box::pin(async move {
+                // WA Web: OFFLINE_DEVICE_SYNC_DELAY = 2000ms.
+                futures::select_biased! {
+                    _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {},
+                    _ = client.runtime.sleep(Duration::from_secs(2)).fuse() => {
+                        client.flush_after_offline_delivery(generation).await;
+                    }
+                }
+            }));
+        }
         // Notified last, so a waiter that wakes on it can already see the
         // event: the notifier is the coarser signal and firing it first left a
         // window where the drain looked finished and its event had not been

@@ -414,6 +414,12 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
         .offline_sync_metrics
         .active
         .store(true, Ordering::Release);
+    client
+        .offline_sync_finish_started
+        .store(0, Ordering::Release);
+    client
+        .offline_sync_completed
+        .store(false, Ordering::Release);
     let shutdown = client.connection_shutdown_signal();
     let scope = crate::client::NotificationScope::new(
         client.connection_generation.load(Ordering::Acquire),
@@ -425,12 +431,18 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
         .unwrap()
         .unwrap();
     client
-        .offline_sync_metrics
-        .active
-        .store(false, Ordering::Release);
-    client
-        .flush_after_offline_delivery(scope.generation())
+        .complete_offline_sync_for_generation(0, scope.generation())
         .await;
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !client
+            .pending_device_sync
+            .offline_flush_started(scope.generation())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     socket.fail_next_sends(1);
     release.send(()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -440,6 +452,38 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
     })
     .await
     .unwrap();
+    client.notify_connection_shutdown();
+}
+
+#[tokio::test]
+async fn recovered_contact_uses_the_replacement_connections_completed_drain() {
+    let (client, _) = crate::test_utils::create_iq_test_client().await;
+    let binding = client.device_sync_account_and_revision();
+    let retired_generation = client.connection_generation.load(Ordering::Acquire);
+    client.cleanup_connection_state().await;
+    let socket = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    crate::test_utils::install_iq_test_socket(&client, socket.clone());
+    client.reset_connection_shutdown();
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let current_generation = client.connection_generation.load(Ordering::Acquire);
+    assert_ne!(current_generation, retired_generation);
+    client
+        .flush_after_offline_delivery(current_generation)
+        .await;
+
+    let user = Jid::lid("111111111111111");
+    client
+        .schedule_unknown_device_sync_bound(user.clone(), true, binding.0.clone(), binding.1)
+        .await;
+    socket.fail_next_sends(1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.flush_recovered_offline_contact(&user, &binding),
+    )
+    .await
+    .unwrap();
+    assert_eq!(socket.failed_sends(), 1);
+    assert!(client.pending_device_sync.queued_binding().is_some());
     client.notify_connection_shutdown();
 }
 

@@ -40,6 +40,21 @@ fn spawn_pending_device_sync_flush(client: std::sync::Arc<Client>) {
     }));
 }
 
+fn spawn_offline_device_followups(
+    client: std::sync::Arc<Client>,
+    users: Vec<Jid>,
+    binding: (Option<Jid>, u64),
+) {
+    let runtime = std::sync::Arc::clone(&client.runtime);
+    runtime.spawn_detached(Box::pin(async move {
+        for user in users {
+            client
+                .flush_recovered_offline_contact(&user, &binding)
+                .await;
+        }
+    }));
+}
+
 /// Settles a retained-cleanup drain on drop: finished work leaves
 /// the in-flight set, unfinished work (error or cancellation
 /// mid-drain) is re-retained, so cleanup whose roster already
@@ -8168,10 +8183,12 @@ impl Client {
         self: &std::sync::Arc<Self>,
         user: &Jid,
         binding: &(Option<Jid>, u64),
-        generation: u64,
     ) {
         // The normal flush owns the initial drain. A later recovery can take
         // only its own entry, leaving other contacts to their scheduled retry.
+        let generation = self
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         if self.pending_device_sync.offline_flush_started(generation) {
             self.flush_pending_device_sync_scoped(generation, Some((user, binding)))
                 .await;
@@ -8313,13 +8330,20 @@ impl Client {
             if !scope.is_live(self) {
                 return;
             }
-            self.pending_device_sync.complete_offline_chunk(
+            let followups = self.pending_device_sync.complete_offline_chunk(
                 &guard.0[deferred..chunk_end],
                 &resolved,
                 epoch,
                 queued_revision,
             );
             deferred += retire_chunk(&mut guard.0, deferred, chunk_end, &resolved);
+            if !followups.is_empty() {
+                spawn_offline_device_followups(
+                    self.clone(),
+                    followups,
+                    (queued_account.clone(), queued_revision),
+                );
+            }
         }
         if guard.0.is_empty() {
             guard.3 = true;

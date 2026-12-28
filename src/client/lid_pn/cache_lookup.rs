@@ -192,9 +192,7 @@ impl Client {
                     .await;
             }
             if is_offline {
-                client
-                    .flush_recovered_offline_contact(&jid, &binding, generation)
-                    .await;
+                client.flush_recovered_offline_contact(&jid, &binding).await;
             }
         }));
     }
