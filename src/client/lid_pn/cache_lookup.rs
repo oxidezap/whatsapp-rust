@@ -180,9 +180,28 @@ impl Client {
             let jid = Jid::lid(lid.as_ref());
             client.record_hashed_device_update(&jid).await;
             if scope.is_current(&client) {
+                let offline = || {
+                    client
+                        .offline_sync_metrics
+                        .active
+                        .load(std::sync::atomic::Ordering::Acquire)
+                };
+                let queue_offline = is_offline && offline();
                 client
-                    .schedule_unknown_device_sync_bound(jid, is_offline, binding.0, binding.1)
+                    .schedule_unknown_device_sync_bound(
+                        jid,
+                        queue_offline,
+                        binding.0.clone(),
+                        binding.1,
+                    )
                     .await;
+                if queue_offline
+                    && !offline()
+                    && scope.is_current(&client)
+                    && client.device_sync_account_and_revision() == binding
+                {
+                    client.flush_pending_device_sync().await;
+                }
             }
         }));
     }
@@ -194,35 +213,28 @@ impl Client {
         binding: &(Option<Jid>, u64),
     ) -> Option<Arc<str>> {
         let cache = &self.lid_pn_cache;
-        let read = scope.run(
+        let admit = scope.run(
             self,
             wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), async {
-                let snapshot = cache.await_picture_mapping_snapshot().await;
-                self.read_durable_phone_hash_owner(phone)
-                    .await
-                    .map(|owner| (snapshot, owner))
+                loop {
+                    let snapshot = cache.await_picture_mapping_snapshot().await;
+                    let owner = self.read_durable_phone_hash_owner(phone).await?;
+                    let guard = cache.lock_mutation().await;
+                    if snapshot
+                        == (
+                            cache.mutation_generation(),
+                            cache.durable_mapping_generation(),
+                        )
+                    {
+                        return Ok::<_, StoreError>((guard, owner));
+                    }
+                    drop(guard);
+                    crate::lid_pn_cache::yield_once().await;
+                }
             }),
         );
-        let (snapshot, owner) = read.await?.ok()?.ok()?;
-        let guard = scope
-            .run(
-                self,
-                wacore::runtime::timeout(
-                    &*self.runtime,
-                    Duration::from_secs(5),
-                    cache.lock_mutation(),
-                ),
-            )
-            .await?
-            .ok()?;
-        if !scope.is_current(self)
-            || &self.device_sync_account_and_revision() != binding
-            || snapshot
-                != (
-                    cache.mutation_generation(),
-                    cache.durable_mapping_generation(),
-                )
-        {
+        let (guard, owner) = admit.await?.ok()?.ok()?;
+        if !scope.is_current(self) || &self.device_sync_account_and_revision() != binding {
             return None;
         }
         let lid = match owner {
@@ -230,7 +242,9 @@ impl Client {
                 row.created_at = row.updated_at;
                 let entry = mapping_to_entry(row);
                 cache.restore_guarded(&entry, &guard).await;
-                cache.forget_unresolved_phone(phone, &guard).await;
+                cache
+                    .forget_unresolved_phone(phone, &entry.lid, &guard)
+                    .await;
                 entry.lid
             }
             DurablePhoneMatch::Live(lid) => lid,

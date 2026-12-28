@@ -323,6 +323,178 @@ async fn retired_connection_cancels_a_parked_device_owner_read() {
 }
 
 #[tokio::test]
+async fn device_recovery_retries_when_another_mapping_changes_during_the_read() {
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let (entered, observed) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    probe.gate_method = "get_pn_mapping";
+    probe.entered = Some(entered);
+    probe.gate = Some(gate);
+    probe.gate_once = true;
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let worker = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let shutdown = client.connection_shutdown_signal();
+            let scope = crate::client::NotificationScope::new(
+                client.connection_generation.load(Ordering::Acquire),
+                &shutdown,
+            );
+            client
+                .recover_device_phone_hash(phone, scope, &client.device_sync_account_and_revision())
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            "111111111111112",
+            "12025550112",
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    release.send(()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some(lid)
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_finishing_after_the_offline_drain_schedules_online() {
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let (entered, observed) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    probe.gate_method = "get_pn_mapping";
+    probe.entered = Some(entered);
+    probe.gate = Some(gate);
+    probe.gate_once = true;
+    let (client, socket) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    wait_for_lid_pn_startup(&client).await;
+    let phone = "12025550111";
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: "111111111111111".into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let before = socket.sent_count();
+    client
+        .offline_sync_metrics
+        .active
+        .store(true, Ordering::Release);
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    client.schedule_device_phone_hash_recovery(scope, phone.into(), true);
+    tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .offline_sync_metrics
+        .active
+        .store(false, Ordering::Release);
+    client.flush_pending_device_sync().await;
+    release.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while socket.sent_count() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(client.pending_device_sync.queued_binding().is_none());
+    client.notify_connection_shutdown();
+}
+
+#[tokio::test]
+async fn failed_device_route_publication_keeps_the_phone_hint_until_recovery() {
+    let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        Arc::new(InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let phone = "12025550111";
+    let lid = "111111111111111";
+    let hash = wacore::crypto::contact_notification_hash(phone);
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    {
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(phone.into(), &guard).await;
+    }
+    store.fail_set.store(true, Ordering::Relaxed);
+    assert_eq!(
+        client.resolve_device_contact_hash(hash).await.as_deref(),
+        Some(lid)
+    );
+    assert!(cache.lid_for_contact_hash(hash).await.is_none());
+    assert_eq!(
+        cache.unresolved_phone_for_hash(hash).await.as_deref(),
+        Some(phone)
+    );
+    store.fail_set.store(false, Ordering::Relaxed);
+    assert_eq!(
+        client.resolve_device_contact_hash(hash).await.as_deref(),
+        Some(lid)
+    );
+    assert!(cache.unresolved_phone_for_hash(hash).await.is_none());
+    assert_eq!(cache.lid_for_contact_hash(hash).await.as_deref(), Some(lid));
+}
+
+#[tokio::test]
 async fn best_effort_batch_keeps_other_pairs_when_a_replay_cannot_read_its_owner() {
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));

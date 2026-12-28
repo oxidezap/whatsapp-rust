@@ -369,7 +369,7 @@ impl LidPnCache {
             .unwrap_or_else(|error| error.into_inner());
         let aux = slot.as_mut()?;
         let startup = aux.startup.take();
-        if aux.picture.is_none() {
+        if aux.picture.is_none() && aux.unresolved_device_phones.is_none() {
             *slot = None;
         }
         startup.map(|writes| *writes)

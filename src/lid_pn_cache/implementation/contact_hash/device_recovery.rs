@@ -54,10 +54,20 @@ impl LidPnCache {
     pub(crate) async fn forget_unresolved_phone(
         &self,
         phone: &str,
+        lid: &str,
         _guard: &LidPnMutationGuard<'_>,
     ) {
         let key = contact_hash_key(phone);
-        if let Some(phones) = self.unresolved_device_phones()
+        if self
+            .contact_hash_to_lid
+            .get(&key)
+            .await
+            .is_some_and(|entry| {
+                entry
+                    .device()
+                    .is_some_and(|route| route.names_phone(phone) && route.lid().as_ref() == lid)
+            })
+            && let Some(phones) = self.unresolved_device_phones()
             && phones
                 .get(&key)
                 .await
@@ -72,6 +82,25 @@ impl LidPnCache {
 mod tests {
     use super::*;
     use wacore::crypto::contact_notification_hash;
+
+    #[tokio::test]
+    async fn finishing_startup_keeps_the_only_pending_phone_hint() {
+        let cache = LidPnCache::new();
+        let phone = "12025550111";
+        let startup = cache.warm_up_guard();
+        {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(phone.into(), &guard).await;
+        }
+        drop(startup);
+        assert_eq!(
+            cache
+                .unresolved_phone_for_hash(contact_notification_hash(phone))
+                .await
+                .as_deref(),
+            Some(phone)
+        );
+    }
 
     #[tokio::test]
     async fn verified_picture_entries_leave_device_retry_hints_available() {
