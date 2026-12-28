@@ -48,24 +48,29 @@ async fn dm_alias_memo_revalidates_a_durable_remap() {
         .unwrap();
     assert!(Arc::ptr_eq(&first, &repeat));
 
-    let previous_topology = client.device_topology.current();
-    durable_roster.devices = [
-        wacore::store::traits::DeviceInfo::new(0, None),
-        wacore::store::traits::DeviceInfo::new(9, None),
-    ]
-    .into();
-    client
-        .persistence_manager
-        .backend()
-        .update_device_list(durable_roster)
-        .await
-        .unwrap();
-    assert_eq!(client.device_topology.current(), previous_topology);
-    let updated = client
-        .resolve_dm_devices_memoized(&phone, &phone, &own, None, freshness)
-        .await
-        .unwrap();
-    assert_eq!(device_ids_of(updated.devices(), &phone.user), [0, 9]);
+    for companion in [9, 11] {
+        let previous_topology = client.device_topology.current();
+        durable_roster.devices = [
+            wacore::store::traits::DeviceInfo::new(0, None),
+            wacore::store::traits::DeviceInfo::new(companion, None),
+        ]
+        .into();
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(durable_roster.clone())
+            .await
+            .unwrap();
+        assert_eq!(client.device_topology.current(), previous_topology);
+        let updated = client
+            .resolve_dm_devices_memoized(&phone, &phone, &own, None, freshness)
+            .await
+            .unwrap();
+        assert_eq!(
+            device_ids_of(updated.devices(), &phone.user),
+            [0, companion]
+        );
+    }
 
     let topology = client.device_topology.current();
     client
@@ -136,24 +141,26 @@ async fn group_alias_memo_revalidates_a_durable_remap() {
         .unwrap();
     assert!(Arc::ptr_eq(&first, &repeat));
 
-    let previous_topology = client.device_topology.current();
-    durable_roster.devices = [
-        wacore::store::traits::DeviceInfo::new(0, None),
-        wacore::store::traits::DeviceInfo::new(9, None),
-    ]
-    .into();
-    client
-        .persistence_manager
-        .backend()
-        .update_device_list(durable_roster)
-        .await
-        .unwrap();
-    assert_eq!(client.device_topology.current(), previous_topology);
-    let updated = client
-        .resolve_group_devices_memoized(&group, &info, &own)
-        .await
-        .unwrap();
-    assert_eq!(device_ids_of(updated.devices(), &peer.user), [0, 9]);
+    for companion in [9, 11] {
+        let previous_topology = client.device_topology.current();
+        durable_roster.devices = [
+            wacore::store::traits::DeviceInfo::new(0, None),
+            wacore::store::traits::DeviceInfo::new(companion, None),
+        ]
+        .into();
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(durable_roster.clone())
+            .await
+            .unwrap();
+        assert_eq!(client.device_topology.current(), previous_topology);
+        let updated = client
+            .resolve_group_devices_memoized(&group, &info, &own)
+            .await
+            .unwrap();
+        assert_eq!(device_ids_of(updated.devices(), &peer.user), [0, companion]);
+    }
 
     let topology = client.device_topology.current();
     client
@@ -410,5 +417,94 @@ async fn alias_memos_keep_local_removal_when_the_durable_write_fails() {
 
         assert_eq!(read_devices().await, [0]);
         assert_eq!(read_devices().await, [0]);
+    }
+}
+
+#[tokio::test]
+async fn group_alias_memo_proof_stops_when_the_paired_sender_changes() {
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    for warm in [false, true] {
+        let (mut backend, _) = ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, parked) = async_channel::bounded(1);
+        backend.gate_method = "get_devices_batch";
+        backend.gate_once = true;
+        // On a miss the paired sender's roster loads before the memo proof.
+        backend.gate_skip = usize::from(!warm);
+        backend.gate_enabled = Some(Arc::clone(&enabled));
+        backend.gate = Some(gate);
+        backend.entered = Some(entered);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let own = dm_own_jid();
+        for command in [
+            DeviceCommand::SetId(Some(own.clone())),
+            DeviceCommand::SetLid(Some(Jid::lid("100000000000226"))),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        let peer = Jid::pn("15550103226");
+        let lid = "100000000000227";
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lid,
+                peer.user.as_str(),
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        setup_device_record(&client, lid, &[0, 7]).await;
+        save_memo_roster(&client, lid).await;
+        setup_device_record(&client, &peer.user, &[0, 3]).await;
+        setup_device_record(&client, &own.user, &[own.device]).await;
+        let group = Jid::group("120363000000000226");
+        let info = Arc::new(GroupRoutingInfo::new(
+            vec![peer.clone(), own.clone()],
+            AddressingMode::Pn,
+        ));
+        if warm {
+            let roster = client
+                .resolve_group_devices_memoized(&group, &info, &own)
+                .await
+                .unwrap();
+            assert_eq!(device_ids_of(roster.devices(), &peer.user), [0, 7]);
+        }
+
+        enabled.store(true, Ordering::Release);
+        let resolving = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .resolve_group_devices_memoized(&group, &info, &own)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000228"))))
+            .await;
+        let result = tokio::time::timeout(Duration::from_secs(5), resolving)
+            .await
+            .expect("the sender change cancels the parked alias proof")
+            .unwrap();
+        assert!(matches!(
+            result.err().unwrap().kind(),
+            crate::usync::DeviceSyncErrorKind::StaleDeviceResponse
+        ));
+        assert_eq!(transport.sent_count(), 0);
     }
 }

@@ -705,10 +705,17 @@ impl Client {
                 crate::cache::Freshness::CachePreferred,
             )
             .await?;
-        if !complete
-            || (!aliases.is_empty() && !self.alias_rosters_are_current(&aliases, None).await?)
-        {
+        if !complete {
             return Ok(Arc::new(devices));
+        }
+        if !aliases.is_empty() {
+            let mut proof = self.alias_rosters_are_current(&aliases, None);
+            if !self
+                .race_group_sender_retirement(sender_revision, proof.as_mut())
+                .await?
+            {
+                return Ok(Arc::new(devices));
+            }
         }
 
         // Member identifiers in both namespaces, so the scoped-invalidation
@@ -786,7 +793,7 @@ impl Client {
                 changed.await;
             }
         });
-        std::future::poll_fn(|cx| {
+        let result = std::future::poll_fn(|cx| {
             if retired.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(
                     crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into()
@@ -794,7 +801,11 @@ impl Client {
             }
             operation.as_mut().poll(cx)
         })
-        .await
+        .await?;
+        if self.persistence_manager.group_sender_revision() != revision {
+            return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        Ok(result)
     }
 
     /// An alias proof also depends on the source roster. A local topology
@@ -1080,14 +1091,11 @@ impl Client {
         // mapping caches can be written by OTHER processes (e.g. a shared
         // Redis across pods), which this process's topology tracker cannot
         // observe, so the memo's freshness contract does not hold there.
-        // Sample the stamp before the registry reads so racing writes
-        // invalidate the eventual memo rather than being marked as observed.
-        let generation = (freshness == crate::cache::Freshness::CachePreferred
+        let memoize = freshness == crate::cache::Freshness::CachePreferred
             && self.device_memos_enabled
-            && matches!(recipient_roster, DmRecipientRoster::MappingAware))
-        .then(|| self.device_topology.current());
+            && matches!(recipient_roster, DmRecipientRoster::MappingAware);
 
-        if generation.is_some()
+        if memoize
             && let Some(memo) = self.dm_devices_memo.get(recipient_bare).await
             && memo.own_pn == *own_jid
             && memo.own_lid.as_ref() == own_lid
@@ -1104,10 +1112,7 @@ impl Client {
         {
             // Re-read after the awaits above: a device-list update can land
             // while the memo is being loaded, and validating the hit against
-            // the pre-await snapshot would serve the pre-write fan-out, which
-            // is exactly the missed-device case this memo must never cause.
-            // The store below deliberately keeps the earlier snapshot, so a
-            // racing write leaves the stored entry stale by its own stamp.
+            // the pre-await snapshot could serve the pre-write fan-out.
             use std::sync::atomic::Ordering;
             let memo_generation = memo.generation.load(Ordering::Acquire);
             let observed = self.device_topology.current();
@@ -1129,6 +1134,9 @@ impl Client {
             }
         }
 
+        // The old memo's proof can publish a durable replacement. Sample
+        // after that repair and before recomputing from the roster.
+        let generation = memoize.then(|| self.device_topology.current());
         let (devices, authority) = self
             .resolve_dm_devices_uncached(
                 to,
