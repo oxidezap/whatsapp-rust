@@ -17499,7 +17499,7 @@ mod tests {
         client
             .update_device_list(DeviceListRecord {
                 user: user.user.as_str().into(),
-                devices: vec![DeviceInfo::new(0, None), DeviceInfo::new(7, None)],
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, None)].into(),
                 timestamp: 2,
                 phash: None,
                 raw_id: Some(1),
