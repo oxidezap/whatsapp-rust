@@ -179,6 +179,12 @@ async fn historical_alias_keeps_the_incumbent_phone_owner_after_restart() {
 
 #[tokio::test]
 async fn historical_retry_saves_the_confirmed_live_owner_after_reverse_eviction() {
+    for observed_at in [1, 2] {
+        retry_confirmed_live_owner_after_reverse_eviction(observed_at).await;
+    }
+}
+
+async fn retry_confirmed_live_owner_after_reverse_eviction(observed_at: i64) {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
     let old_lid = "111111111111111";
@@ -200,7 +206,7 @@ async fn historical_retry_saves_the_confirmed_live_owner_after_reverse_eviction(
         .add(&LidPnEntry::with_timestamp(
             live_lid,
             phone,
-            2,
+            observed_at,
             LearningSource::Usync,
         ))
         .await;
@@ -215,6 +221,76 @@ async fn historical_retry_saves_the_confirmed_live_owner_after_reverse_eviction(
     assert_eq!(row.lid, live_lid);
     assert_eq!(row.created_at, 2);
     assert_eq!(row.learning_source, "usync");
+    client.warm_up_lid_pn_cache().await.unwrap();
+    assert_eq!(
+        cache.get_current_lid(phone).await.as_deref(),
+        Some(live_lid)
+    );
+}
+
+#[tokio::test]
+async fn historical_replay_does_not_break_a_tie_between_two_durable_claims() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let incumbent = "111111111111111";
+    let other = "111111111111112";
+    let phone = "12025550111";
+    let backend = client.persistence_manager.backend();
+    for lid in [other, incumbent] {
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            other,
+            phone,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    let replay = client
+        .record_lid_pn_in_memory(other, phone, LearningSource::MigrationSyncOld)
+        .await;
+    assert!(matches!(replay, RecordOutcome::Skipped));
+    assert_eq!(
+        backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
+        incumbent
+    );
+}
+
+#[tokio::test]
+async fn historical_replay_resumes_migration_for_a_durable_phone_owner() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let source = LearningSource::MigrationSyncOld;
+    client.add_lid_pn_mapping(lid, phone, source).await.unwrap();
+    let cache = &client.lid_pn_cache;
+    for _ in 0..2 {
+        cache.set_migration_pending(phone, lid, true).await;
+        assert!(matches!(
+            client.record_lid_pn_in_memory(lid, phone, source).await,
+            RecordOutcome::Written {
+                work: MigrationWork::MigrationOnly,
+                ..
+            }
+        ));
+    }
+    cache.set_migration_pending(phone, lid, false).await;
+    assert!(matches!(
+        client.record_lid_pn_in_memory(lid, phone, source).await,
+        RecordOutcome::Skipped
+    ));
 }
 
 #[tokio::test]

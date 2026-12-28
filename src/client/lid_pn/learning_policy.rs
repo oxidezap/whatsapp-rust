@@ -2,7 +2,7 @@ use super::{
     Client, LearningSource, LidPnEntry, MappingLearningError, MappingStoreError, MigrationWork,
     RecordOutcome, mapping_to_entry,
 };
-use crate::lid_pn_cache::{LidPnMutationGuard, PicturePhoneOwner};
+use crate::lid_pn_cache::{LidPnMutationGuard, PersistedPairState, PicturePhoneOwner};
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
 /// `switch (learningSource)` (`WAWebDBCreateLidPnMappings`). The learning
@@ -90,17 +90,31 @@ impl Client {
         if let Some(stored_owner) = stored_owner
             && let Some(entry) = &forward
             && entry.lid.as_ref() == lid
-            && entry.created_at > stored_owner.updated_at
+            && entry.created_at >= stored_owner.updated_at
+            && (entry.created_at > stored_owner.updated_at || durable_reverse.is_none())
             && matches!(
                 cache.picture_phone_owner(stored_owner).await,
                 Ok(PicturePhoneOwner::Cached { lid: owner, observed_at })
                     if owner.as_ref() == lid && observed_at == entry.created_at
             )
         {
-            cache.rewarm_guarded(entry, guard).await;
+            let mut entry = entry.clone();
+            if entry.created_at == stored_owner.updated_at {
+                // A confirmed but unsaved correction can break the tie.
+                // Persist an order that survives either store's tie policy.
+                let Some(rank) = stored_owner
+                    .created_at
+                    .max(stored_owner.updated_at)
+                    .checked_add(1)
+                else {
+                    return RecordOutcome::NeedsUsync;
+                };
+                entry.created_at = rank;
+            }
+            cache.rewarm_guarded(&entry, guard).await;
             cache.set_migration_pending(phone, lid, true).await;
             return RecordOutcome::Written {
-                entry: entry.clone(),
+                entry,
                 work: MigrationWork::Full,
             };
         }
@@ -133,19 +147,28 @@ impl Client {
             };
         }
 
+        let resume_migration = already_saved
+            && durable_forward.is_some_and(|row| row.lid == lid)
+            && (cache.persisted_pair_state(phone, lid).await
+                == PersistedPairState::RegistryPending
+                || cache.has_pending_discovery_migration(phone, lid).await);
         let entry = forward
             .filter(|entry| entry.lid.as_ref() == lid)
             .or(reverse)
             .or_else(|| durable_reverse.map(mapping_to_entry))
             .unwrap_or_else(|| LidPnEntry::with_timestamp(lid, phone, 0, source));
         cache.restore_guarded(&entry, guard).await;
-        if already_saved {
+        if already_saved && !resume_migration {
             return RecordOutcome::Skipped;
         }
         cache.set_migration_pending(phone, lid, true).await;
         RecordOutcome::Written {
             entry,
-            work: MigrationWork::Full,
+            work: if already_saved {
+                MigrationWork::MigrationOnly
+            } else {
+                MigrationWork::Full
+            },
         }
     }
 }

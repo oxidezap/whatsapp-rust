@@ -716,6 +716,14 @@ impl LidPnCache {
         }
     }
 
+    pub(crate) async fn has_pending_discovery_migration(&self, phone: &str, lid: &str) -> bool {
+        self.pn_to_entry
+            .get(phone)
+            .await
+            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
+            || self.migration_pending_marker(phone, lid).await
+    }
+
     /// Skip re-recording only when durably persisted AND resolvable both
     /// ways, so the reverse lookup (no backend fallback) never goes cold.
     pub(crate) async fn can_skip_relearn(&self, phone: &str, lid: &str) -> bool {
@@ -745,15 +753,9 @@ impl LidPnCache {
                 _ => (false, false),
             },
         };
-        let migration_pending = self
-            .pn_to_entry
-            .get(phone)
-            .await
-            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
-            || self.migration_pending_marker(phone, lid).await;
         persisted
             && !pending
-            && !migration_pending
+            && !self.has_pending_discovery_migration(phone, lid).await
             && self
                 .lid_to_entry
                 .get(lid)
