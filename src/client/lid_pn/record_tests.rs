@@ -390,6 +390,50 @@ async fn active_blocklist_learning_can_replace_a_retained_phone_owner() {
 }
 
 #[tokio::test]
+async fn fresh_phone_corrections_advance_an_existing_effective_rank() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let phone = "12025550111";
+    let old = "111111111111111";
+    let rank = client.runtime.wall_time_secs() + 60;
+    let cache = &client.lid_pn_cache;
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: old.into(),
+            phone_number: phone.into(),
+            created_at: rank,
+            updated_at: rank,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            old,
+            phone,
+            rank,
+            LearningSource::Usync,
+        ))
+        .await;
+
+    for (offset, (lid, source)) in [
+        ("111111111111112", LearningSource::Usync),
+        ("111111111111113", LearningSource::BlocklistActive),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.add_lid_pn_mapping(lid, phone, source).await.unwrap();
+        assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(lid));
+        let owner = backend.get_pn_mapping(phone).await.unwrap().unwrap();
+        assert_eq!(owner.lid, lid);
+        assert_eq!(owner.updated_at, rank + offset as i64 + 1);
+        cache.clear().await;
+    }
+}
+
+#[tokio::test]
 async fn historical_replay_does_not_break_a_tie_between_two_durable_claims() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
@@ -564,6 +608,26 @@ async fn durable_adoption_overrides_an_older_retained_owner() {
         matches!(recorded, RecordOutcome::Written { entry, .. } if entry.lid.as_ref() == current && entry.created_at == 2)
     );
     assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(current));
+    assert!(cache.retained_phone_owner_conflicts(current, phone));
+    cache
+        .mark_persisted(&Arc::from(phone), &Arc::from(current))
+        .await;
+    let retry = client
+        .record_lid_pn_in_memory_guarded(
+            current,
+            phone,
+            LearningSource::Usync,
+            LearnKind::ResumeCurrent,
+            &guard,
+        )
+        .await;
+    assert!(matches!(
+        retry,
+        RecordOutcome::Written {
+            work: MigrationWork::MigrationOnly,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

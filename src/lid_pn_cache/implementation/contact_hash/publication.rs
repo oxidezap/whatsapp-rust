@@ -86,11 +86,18 @@ impl LidPnCache {
     }
 
     pub(crate) fn retained_phone_owner_conflicts(&self, lid: &str, phone: &str) -> bool {
-        !self.has_custom_store()
-            && self
-                .picture_state_if_initialized()
-                .and_then(|state| state.witnesses.phone_owner(phone, i64::MIN))
-                .is_some_and(|(owner, _)| owner.as_ref() != lid)
+        self.retained_phone_owner_rank(phone)
+            .is_some_and(|(owner, _)| owner.as_ref() != lid)
+    }
+
+    pub(crate) fn retained_phone_owner_rank(&self, phone: &str) -> Option<(Arc<str>, i64)> {
+        if self.has_custom_store() {
+            return None;
+        }
+        self.picture_state_if_initialized()?
+            .witnesses
+            .phone_owner(phone, i64::MIN)
+            .map(|(owner, observation)| (owner, observation.at))
     }
 
     pub(crate) async fn picture_aliases_agree(
