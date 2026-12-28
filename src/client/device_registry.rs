@@ -5403,7 +5403,7 @@ mod tests {
             .await
             .expect("resolve should succeed");
         assert!(
-            std::sync::Arc::ptr_eq(&stale, &first),
+            Arc::ptr_eq(&stale, &first),
             "same Arc + same generation must be a memo hit"
         );
 
@@ -5475,7 +5475,7 @@ mod tests {
             .await
             .expect("resolve");
         assert!(
-            std::sync::Arc::ptr_eq(&stale, &first),
+            Arc::ptr_eq(&stale, &first),
             "non-member changes must re-stamp, not recompute"
         );
 
@@ -7835,7 +7835,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("15551234567:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         let elem = make_device_element(3, Some(5));
@@ -7879,7 +7879,7 @@ mod tests {
         ]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         // Re-add device 3 (already exists) — should NOT invalidate cache
@@ -9806,7 +9806,7 @@ mod tests {
         let map = SenderKeyDeviceMap::from_db_rows(&[(format!("{user}:5@s.whatsapp.net"), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         client.patch_device_remove(user, 5).await;
@@ -9814,7 +9814,7 @@ mod tests {
         let reloaded = client
             .sender_key_device_cache
             .get_or_init(group, async {
-                std::sync::Arc::new(SenderKeyDeviceMap::from_db_rows(
+                Arc::new(SenderKeyDeviceMap::from_db_rows(
                     &client
                         .persistence_manager
                         .get_sender_key_devices(group)
@@ -9947,7 +9947,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("99999999999:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         let elem = make_device_element(3, Some(5));
@@ -9974,7 +9974,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("99999999999:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         client.patch_device_remove("15551234567", 5).await;
@@ -10391,11 +10391,11 @@ mod tests {
     /// returns Ok: the durable row is the truth from here on.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_shadow_and_records_topology_once() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -10403,7 +10403,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "single_publish_cache_failure",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -10450,11 +10450,11 @@ mod tests {
     /// advance, and reads see the committed LID roster.
     #[tokio::test]
     async fn migration_cache_failure_evicts_stale_lid_and_records_both_aliases() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -10462,7 +10462,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "migration_cache_failure",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -10555,11 +10555,11 @@ mod tests {
     /// companions; with eviction itself failing it returns Err.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_alias_shadow() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -10567,7 +10567,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "single_publish_alias_shadow",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -10722,11 +10722,11 @@ mod tests {
             (false, false, 0usize),
             (true, true, 1usize),
         ] {
-            let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+            let store = Arc::new(crate::test_utils::FailingCacheStore::default());
             let config = crate::cache_config::CacheConfig {
                 cache_stores: crate::cache_config::CacheStores {
                     device_registry_cache: Some(
-                        store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                        store.clone() as Arc<dyn crate::cache_store::CacheStore>
                     ),
                     ..Default::default()
                 },
@@ -10735,8 +10735,8 @@ mod tests {
             let (mut probe, _dropped) = ProbeBackend::new();
             probe.fail_device_lists_after = Some(backend_after);
             let (client, _transport) = create_iq_test_client_with_runtime_and_config(
-                std::sync::Arc::new(probe),
-                std::sync::Arc::new(crate::runtime_impl::TokioRuntime),
+                Arc::new(probe),
+                Arc::new(crate::runtime_impl::TokioRuntime),
                 config,
             )
             .await;
@@ -10911,11 +10911,11 @@ mod tests {
     /// ride the retained stale entry.
     #[tokio::test]
     async fn guarded_invalidate_records_topology_once_when_cache_delete_fails() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -10923,7 +10923,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "guarded_invalidate_topology",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;

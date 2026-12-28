@@ -15,7 +15,7 @@ use wacore::iq::prekeys::{OneTimePreKeyNode, SignedPreKeyNode};
 use wacore::libsignal::protocol::{PreKeyBundle, PublicKey};
 use wacore::protocol::ProtocolNode;
 use wacore::protocol::retry::{MAX_RETRY_COUNT, MIN_RETRY_FOR_BASE_KEY_CHECK};
-use wacore::types::jid::JidExt;
+use wacore::types::jid::{JidExt, same_account_user};
 use wacore_binary::JidExt as _;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeContent, OwnedNodeRef};
@@ -168,52 +168,17 @@ impl std::fmt::Debug for RetryReceiptError {
 
 #[inline(never)]
 pub(crate) fn is_own_account_jid(jid: &Jid, own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
-    own_pn.is_some_and(|pn| jid.is_same_user_as(pn))
-        || own_lid.is_some_and(|lid| jid.is_same_user_as(lid))
+    own_pn.is_some_and(|pn| same_account_user(jid, pn))
+        || own_lid.is_some_and(|lid| same_account_user(jid, lid))
 }
 
 #[inline(never)]
 pub(crate) fn same_user_device(left: &Jid, right: &Jid) -> bool {
-    left.device == right.device && left.is_same_user_as(right)
+    left.device == right.device && same_account_user(left, right)
 }
 
 #[cfg(test)]
-#[test]
-fn group_history_retry_audience_requires_opt_in() {
-    let opted: Jid = "10001@s.whatsapp.net".parse().unwrap();
-    let other: Jid = "10002@s.whatsapp.net".parse().unwrap();
-    let own: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
-    let peer: Jid = "10003:2@s.whatsapp.net".parse().unwrap();
-    let metadata = {
-        let mut proto = wa::message::MessageHistoryMetadata::default();
-        proto.history_receivers = vec![opted.to_string()];
-        proto
-    };
-    assert!(history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&opted),
-        Some(&own),
-        None
-    ));
-    assert!(!history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&other),
-        Some(&own),
-        None
-    ));
-    assert!(history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&peer),
-        Some(&own),
-        None
-    ));
-    assert!(!history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&own),
-        Some(&own),
-        None
-    ));
-}
+mod account_tests;
 
 #[cfg(test)]
 #[test]

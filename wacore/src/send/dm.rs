@@ -4,12 +4,7 @@ use super::*;
 use std::future::Future;
 
 fn dm_sender_address<'a>(jid: &Jid, own_jid: &'a Jid, own_lid: Option<&'a Jid>) -> Option<&'a Jid> {
-    // Hosted devices share their account's namespace. Equal digits across PN and LID do not.
-    let matches = |own: &&Jid| {
-        !jid.user.is_empty()
-            && jid.server.user_server() == own.server.user_server()
-            && jid.user == own.user
-    };
+    let matches = |own: &&Jid| crate::types::jid::same_account_user(jid, own);
     Some(own_jid)
         .filter(matches)
         .or_else(|| own_lid.filter(matches))
