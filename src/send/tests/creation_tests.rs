@@ -552,3 +552,68 @@ async fn malformed_raw_inputs_fail_before_wire_and_debug_has_negative_controls()
     assert_redacted(&poll, "CreatedPoll");
     assert_redacted(&event, "CreatedEvent");
 }
+
+#[tokio::test]
+async fn raw_vote_and_response_compare_creator_in_its_own_namespace() {
+    let fixture = GroupSendFixture::new().await;
+    let own_pn = fixture.client.pn().unwrap().to_non_ad();
+    let own_lid = fixture.client.lid().unwrap().to_non_ad();
+    let secret = MessageSecret::from_bytes([7; 32]);
+    // (creator, expected from_me)
+    let cases = [
+        (Jid::pn(own_lid.user.as_str()), false),
+        (Jid::lid(own_pn.user.as_str()), false),
+        (own_pn.clone(), true),
+        (own_lid.clone(), true),
+    ];
+    for (creator, expected) in &cases {
+        let vote = fixture
+            .client
+            .polls()
+            .vote_raw(
+                &fixture.group,
+                "3EB0POLLRAWTEST",
+                creator,
+                &secret,
+                &["Yes".to_owned()],
+            )
+            .await
+            .unwrap();
+        let vote_key = vote
+            .message
+            .poll_update_message
+            .as_option()
+            .unwrap()
+            .poll_creation_message_key
+            .as_option()
+            .unwrap();
+        assert_eq!(vote_key.from_me, Some(*expected), "poll creator {creator}");
+
+        let response = fixture
+            .client
+            .events()
+            .respond_raw(
+                &fixture.group,
+                "3EB0EVENTRAWTEST",
+                creator,
+                &secret,
+                EventResponseType::Going,
+                None,
+            )
+            .await
+            .unwrap();
+        let response_key = response
+            .message
+            .enc_event_response_message
+            .as_option()
+            .unwrap()
+            .event_creation_message_key
+            .as_option()
+            .unwrap();
+        assert_eq!(
+            response_key.from_me,
+            Some(*expected),
+            "event creator {creator}"
+        );
+    }
+}

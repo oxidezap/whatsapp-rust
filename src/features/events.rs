@@ -162,11 +162,7 @@ impl<'a> Events<'a> {
             &chat,
             crate::MessageId::new(event_msg_id)?,
             Some(event_creator_jid),
-            own.is_same_user_as(event_creator_jid)
-                || self
-                    .client
-                    .lid()
-                    .is_some_and(|lid| lid.is_same_user_as(event_creator_jid)),
+            creator_is_own_address(event_creator_jid, &own, self.client.lid().as_ref()),
         )?;
         self.respond(
             &EventRef::new(message, event_creator_jid, &secret)?,
@@ -187,6 +183,22 @@ impl<'a> Events<'a> {
             Some(lid) => lid.to_non_ad(),
             None => own_pn.clone(),
         }
+    }
+}
+
+/// Whether `creator` is one of our own addresses.
+///
+/// Phone numbers and LIDs are separate namespaces, so the user part alone is
+/// not enough: a creator whose phone number shares digits with our LID, or
+/// whose LID shares digits with our phone number, is someone else.
+pub(super) fn creator_is_own_address(creator: &Jid, own_pn: &Jid, own_lid: Option<&Jid>) -> bool {
+    if creator.user.is_empty() {
+        return false;
+    }
+    if creator.server.is_lid_family() {
+        own_lid.is_some_and(|lid| !lid.user.is_empty() && creator.user == lid.user)
+    } else {
+        creator.user == own_pn.user
     }
 }
 
