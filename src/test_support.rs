@@ -71,6 +71,8 @@
 
 mod session;
 pub(crate) use session::seed_peer_session;
+#[cfg(test)]
+pub(crate) use session::seed_peer_session_with_identity;
 
 #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
 mod call;

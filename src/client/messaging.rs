@@ -84,8 +84,7 @@ impl Client {
                 let epoch = admission
                     .account_binding
                     .as_ref()
-                    .expect("binding checked present")
-                    .epoch;
+                    .and_then(AccountBinding::pending_sync_epoch);
                 let enqueue = socket.enqueue_send_observed(plaintext, observer);
                 let retired = admission.wait_account_binding_retired();
                 futures::pin_mut!(enqueue, retired);
@@ -101,7 +100,7 @@ impl Client {
                     if admission.ensure_current().is_err() {
                         return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
                     }
-                    let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
+                    let mut admit = || {
                         let snapshot = self.persistence_manager.lock_published_snapshot();
                         if !admission.account_binding_matches(&snapshot) {
                             return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
@@ -110,8 +109,14 @@ impl Client {
                             .as_mut()
                             .poll(cx)
                             .map(|result| result.map_err(ClientError::from))
-                    });
-                    admitted.unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration)))
+                    };
+                    match epoch {
+                        Some(epoch) => self
+                            .pending_device_sync
+                            .admit_under_epoch(epoch, admit)
+                            .unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration))),
+                        None => admit(),
+                    }
                 })
                 .await?
             }
@@ -675,25 +680,30 @@ impl Client {
         expected: wacore_binary::CompactString,
         jid: Jid,
         invalidate_group_cache: bool,
-        dm_devices: Option<Arc<wacore::send::ResolvedDmDevices>>,
+        dm_devices: Option<crate::send::DmSentFanout>,
         dm_unreached: Vec<Jid>,
     ) {
+        let (devices, primary) = dm_devices.map(|send| (send.devices, send.primary)).unzip();
         let mut waiters = self.response_waiters_guard();
         // Stamped with the sweep epoch under the lock the insert already holds:
         // a deadline derived from the instant the send started would already be
         // stale here when preparation is slow, and a wall clock can jump.
         let registered_epoch = waiters.current_epoch();
-        waiters.insert(
-            message_id.to_string(),
-            ResponseWaiter::Phash(PhashWaiter {
-                expected,
-                jid,
-                invalidate_group_cache,
-                dm_devices,
-                ack_devices: dm_unreached,
-                registered_epoch,
-            }),
-        );
+        let waiter = PhashWaiter {
+            expected,
+            jid,
+            invalidate_group_cache,
+            dm_devices: devices,
+            ack_devices: dm_unreached,
+            registered_epoch,
+        };
+        let waiter = match primary.flatten() {
+            Some(primary) => {
+                ResponseWaiter::PhonePhash(Box::new(PhonePhashWaiter { waiter, primary }))
+            }
+            None => ResponseWaiter::Phash(waiter),
+        };
+        waiters.insert(message_id.to_string(), waiter);
     }
 
     /// Register the SKDM recipients of a status stanza until its ack lands.

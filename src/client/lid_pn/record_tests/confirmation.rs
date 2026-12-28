@@ -318,6 +318,7 @@ async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
             vec![entry],
             &[MigrationWork::Full],
             MappingCardinality::Single,
+            None,
             &guard,
         )
         .await

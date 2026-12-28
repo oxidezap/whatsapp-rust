@@ -967,7 +967,42 @@ impl Client {
             let _ = tx.send(outcome);
         });
 
-        let (timeout, send_fn): (Duration, IqSendFuture<'_>) = match prepared {
+        let (timeout, send_fn) = self.prepare_stream_send(&req_id, prepared, attributes, scope);
+
+        let send = self.send_and_wait_for(
+            req_id,
+            timeout,
+            send_fn,
+            None,
+            ResponseWaiter::Stream(sink),
+            rx,
+        );
+        let result = match scope {
+            Some(scope) => {
+                let shutdown = wacore::runtime::wait_for_shutdown(&scope.shutdown);
+                futures::pin_mut!(send, shutdown);
+                futures::select_biased! {
+                    result = send.fuse() => result,
+                    _ = shutdown.fuse() => Err(IqError::NotConnected),
+                }
+            }
+            None => send.await,
+        }
+        .and_then(|outcome| outcome);
+        record_iq_outcome(&result);
+        result
+    }
+
+    // Share scoped transport admission across all streaming response types.
+    #[inline(never)]
+    fn prepare_stream_send<'a>(
+        &'a self,
+        req_id: &str,
+        prepared: PreparedIq,
+        attributes: IqAttributes,
+        scope: Option<&'a crate::client::BoundConnection<'_>>,
+    ) -> (Duration, IqSendFuture<'a>) {
+        match prepared {
             PreparedIq::Encoded(buf) => (
                 DEFAULT_IQ_TIMEOUT,
                 Box::pin(async move {
@@ -997,7 +1032,7 @@ impl Client {
                 let iq = *iq;
                 let timeout = iq.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
                 let node = with_iq_attributes(
-                    RequestUtils::build_iq_node_with_id(iq, req_id.as_str().into()),
+                    RequestUtils::build_iq_node_with_id(iq, req_id.into()),
                     attributes,
                 );
                 (
@@ -1027,30 +1062,7 @@ impl Client {
                     }),
                 )
             }
-        };
-
-        let send = self.send_and_wait_for(
-            req_id,
-            timeout,
-            send_fn,
-            None,
-            ResponseWaiter::Stream(sink),
-            rx,
-        );
-        let result = match scope {
-            Some(scope) => {
-                let shutdown = wacore::runtime::wait_for_shutdown(&scope.shutdown);
-                futures::pin_mut!(send, shutdown);
-                futures::select_biased! {
-                    result = send.fuse() => result,
-                    _ = shutdown.fuse() => Err(IqError::NotConnected),
-                }
-            }
-            None => send.await,
         }
-        .and_then(|outcome| outcome);
-        record_iq_outcome(&result);
-        result
     }
 
     /// Non-generic tail of [`Client::execute`]: sends the already-prepared IQ

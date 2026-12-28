@@ -306,7 +306,7 @@ pub struct LidPnCache {
     mapping_aux: std::sync::Mutex<Option<Box<MappingAux>>>,
     /// Bit 0: startup finished; bits 1..: direction-write seqlock (no retained cost).
     startup_and_generation: portable_atomic::AtomicU32,
-    pub(crate) identity_continuity: wacore::store::signal_cache::IdentityContinuity,
+    mapping_writes: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
@@ -433,14 +433,6 @@ impl LidPnCache {
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
     ) -> Self {
-        // Eviction and external writers can change resolution without add().
-        // Historical sends cannot prove alias continuity in those configurations.
-        let identity_continuity =
-            if store.is_none() && config.timeout.is_none() && config.capacity == u64::MAX {
-                wacore::store::signal_cache::IdentityContinuity::default()
-            } else {
-                wacore::store::signal_cache::IdentityContinuity::unavailable()
-            };
         match store {
             Some(s) => Self {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
@@ -450,7 +442,7 @@ impl LidPnCache {
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 mapping_aux: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
-                identity_continuity,
+                mapping_writes: Default::default(),
                 // Always in-memory: tracks per-process persist state, never the
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
@@ -465,7 +457,7 @@ impl LidPnCache {
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 mapping_aux: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
-                identity_continuity,
+                mapping_writes: Default::default(),
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
@@ -528,8 +520,39 @@ impl LidPnCache {
     /// before directions are visible and constant when continuity is
     /// unavailable; freshness comes from re-resolving mappings.
     pub(crate) fn mapping_generation(&self) -> u64 {
-        self.identity_continuity.write_generation()
+        if self.is_unbounded_local() {
+            self.mapping_writes.write_generation()
+        } else {
+            u64::MAX
+        }
     }
+    pub(crate) fn mapping_write_snapshot(&self) -> Option<u64> {
+        self.mapping_writes.snapshot()
+    }
+
+    pub(crate) fn mapping_writes_unchanged_for<'a>(
+        &self,
+        snapshot: Option<u64>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        self.mapping_writes.unchanged_for(snapshot, users)
+    }
+
+    /// Eviction and external writers can change a mapping without a local write.
+    pub(crate) fn mapping_history_snapshot(&self) -> Option<u64> {
+        self.is_unbounded_local()
+            .then(|| self.mapping_write_snapshot())
+            .flatten()
+    }
+
+    pub(crate) fn mapping_history_unchanged_for<'a>(
+        &self,
+        snapshot: Option<u64>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        self.is_unbounded_local() && self.mapping_writes_unchanged_for(snapshot, users)
+    }
+
     /// Direction-write seqlock: odd while rows land, even once visible.
     pub(crate) fn mutation_generation(&self) -> u64 {
         u64::from(self.startup_and_generation.load(Ordering::Acquire) >> 1)
@@ -553,7 +576,7 @@ impl LidPnCache {
     pub(crate) async fn evict_reverse_for_tests(&self, lid: &str) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _change = self.identity_continuity.changing([lid]);
+        let _change = self.mapping_writes.changing([lid]);
         self.lid_to_entry.invalidate(lid).await;
     }
 
@@ -561,7 +584,7 @@ impl LidPnCache {
     pub(crate) async fn evict_forward_for_tests(&self, pn: &str) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _change = self.identity_continuity.changing([pn]);
+        let _change = self.mapping_writes.changing([pn]);
         self.pn_to_entry.invalidate(pn).await;
     }
 
@@ -595,7 +618,7 @@ impl LidPnCache {
                 v.heap_bytes()
             })
             .await;
-        lid.bytes += self.identity_continuity.estimated_heap_bytes() as u64;
+        lid.bytes += self.mapping_writes.estimated_heap_bytes() as u64;
         let mut inline_persisted = 0;
         let pn = self
             .pn_to_entry
@@ -667,6 +690,17 @@ impl LidPnCache {
             .await
             .filter(|entry| !entry.is_retired_phone_observation())
             .map(|e| CompactString::from(&*e.lid))
+    }
+
+    pub(crate) async fn get_current_lid_checked(
+        &self,
+        phone: &str,
+    ) -> crate::cache_store::CacheResult<Option<CompactString>> {
+        Ok(self
+            .pn_to_entry
+            .get_checked(phone)
+            .await?
+            .map(|entry| CompactString::from(entry.lid.as_ref())))
     }
 
     /// Current LID, whether the pair is durably persisted, and
@@ -826,6 +860,17 @@ impl LidPnCache {
             .map(|e| e.phone_number.to_string())
     }
 
+    pub(crate) async fn get_phone_number_checked(
+        &self,
+        lid: &str,
+    ) -> crate::cache_store::CacheResult<Option<Arc<str>>> {
+        Ok(self
+            .lid_to_entry
+            .get_checked(lid)
+            .await?
+            .map(|entry| Arc::clone(&entry.phone_number)))
+    }
+
     pub(crate) async fn get_phone_number_compact(&self, lid: &str) -> Option<CompactString> {
         self.lid_to_entry
             .get(lid)
@@ -932,6 +977,29 @@ impl LidPnCache {
         }
     }
 
+    #[inline(never)]
+    pub(crate) async fn get_pair_entries_checked(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
+        let (forward, reverse) = futures::try_join!(
+            self.pn_to_entry.get_checked(phone),
+            self.get_phone_number_checked(lid),
+        )?;
+        if let Some(entry) = &forward
+            && entry.is_retired_phone_observation()
+        {
+            let mut historical = entry.to_entry();
+            historical.created_at = self
+                .last_active_rank(entry)
+                .await
+                .unwrap_or(entry.created_at);
+            return Ok((Some(historical), reverse, Some(entry.created_at)));
+        }
+        Ok((forward.map(|entry| entry.to_entry()), reverse, None))
+    }
+
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
         if is_lid {
             self.get_entry_by_lid(user).await
@@ -1036,9 +1104,23 @@ impl LidPnCache {
                 .as_ref()
                 .is_none_or(|existing| existing.lid != entry.lid);
         let mapping_changed = reverse_changed || forward_changed;
-        if mapping_changed {
+        let _mapping_change = mapping_changed.then(|| {
+            let change = self.mapping_writes.changing(
+                [
+                    Some(&*entry.lid),
+                    Some(&*entry.phone_number),
+                    previous_pn.as_ref().map(|previous| &*previous.lid),
+                    previous_lid
+                        .as_ref()
+                        .map(|previous| &*previous.phone_number),
+                ]
+                .into_iter()
+                .flatten(),
+            );
             guard.mark_write();
-        }
+            change
+        });
+
         // A durable marker belongs to the current reciprocal pair. Rebinding
         // either direction must revoke it before publishing the new cache row,
         // otherwise a concurrent relearn could return before its backend ACK.
@@ -1056,18 +1138,6 @@ impl LidPnCache {
             let owner = self.pn_to_entry.get(&**phone).await;
             self.invalidate_persisted(phone, owner.as_deref()).await;
         }
-        let aliases = [
-            Some(&*entry.lid),
-            Some(&*entry.phone_number),
-            previous_pn.as_ref().map(|previous| &*previous.lid),
-            previous_lid
-                .as_ref()
-                .map(|previous| &*previous.phone_number),
-        ];
-        let _identity_change = mapping_changed.then(|| {
-            self.identity_continuity
-                .changing(aliases.into_iter().flatten())
-        });
         let track_startup = record_topology && !self.startup_finished();
         let confirm_authority = directed
             && previous_pn
@@ -1120,6 +1190,13 @@ impl LidPnCache {
                     .try_insert(shared.lid.clone(), Arc::clone(&shared))
                     .await
                     .is_ok();
+            // A failed replacement invalidates startup protection for its
+            // predecessor. Warm-up must be able to repair that direction.
+            if track_startup && write_lid && !lid_published {
+                self.track_startup_write(|writes| {
+                    writes.lids.remove(&shared.lid);
+                });
+            }
             if lid_published {
                 if directed || durable_owner {
                     self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
@@ -1143,6 +1220,11 @@ impl LidPnCache {
                     .try_insert(shared.phone_number.clone(), Arc::clone(&shared))
                     .await
                     .is_ok();
+            if track_startup && should_update_pn && !pn_published {
+                self.track_startup_write(|writes| {
+                    writes.phones.remove(&shared.phone_number);
+                });
+            }
             if pn_published {
                 if refresh_hash {
                     if hydration {
@@ -1406,7 +1488,7 @@ impl LidPnCache {
     pub async fn clear(&self) {
         let guard = self.lock_mutation().await;
         guard.mark_write();
-        let _identity_change = self.identity_continuity.changing([]);
+        let _identity_change = self.mapping_writes.changing([]);
         self.lid_to_entry.clear().await;
         self.pn_to_entry.clear().await;
         if let Some(cache) = &self.persisted {
@@ -1451,9 +1533,10 @@ mod tests {
             CacheEntryConfig::new(Some(std::time::Duration::from_secs(60)), u64::MAX),
         ] {
             let cache = LidPnCache::with_config(&config, None);
-            assert_eq!(cache.identity_continuity.snapshot(), None);
+            assert_eq!(cache.mapping_history_snapshot(), None);
+            assert!(cache.mapping_write_snapshot().is_some());
         }
-        assert!(LidPnCache::new().identity_continuity.snapshot().is_some());
+        assert!(LidPnCache::new().mapping_history_snapshot().is_some());
     }
 
     #[tokio::test]
@@ -1461,7 +1544,7 @@ mod tests {
         let cache = LidPnCache::new();
         let original = LidPnEntry::new("100000000000001", "15550000001", LearningSource::Usync);
         cache.add(&original).await;
-        let sent = cache.identity_continuity.snapshot();
+        let sent = cache.mapping_history_snapshot();
         let mut replacement = original.clone();
         replacement.lid = "100000000000002".into();
         cache.add(&replacement).await;
@@ -1473,13 +1556,9 @@ mod tests {
             "15550000001",
             "15550000002",
         ] {
-            assert!(!cache.identity_continuity.unchanged_for(sent, [user]));
+            assert!(!cache.mapping_history_unchanged_for(sent, [user]));
         }
-        assert!(
-            cache
-                .identity_continuity
-                .unchanged_for(sent, ["15550000003"])
-        );
+        assert!(cache.mapping_history_unchanged_for(sent, ["15550000003"]));
     }
 
     #[tokio::test]
@@ -1917,8 +1996,8 @@ mod tests {
             assert!(cache.mapping_aux.lock().unwrap().is_none());
             let entry = LidPnEntry::with_timestamp("lid1", "pn1", 10, LearningSource::Usync);
             cache.add(&entry).await;
-            // The custom store keeps bytes and the hash index shares the
-            // identifiers. Only startup provenance owns this mapping object.
+            // The device route also retains the mapping. Isolate the startup owner.
+            cache.evict_contact_hash_for_tests("pn1").await;
             let observed = Arc::downgrade(
                 &cache
                     .mapping_aux
@@ -2536,127 +2615,5 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unbounded_table_resolves_all_four_indexes() {
-        let cache = LidPnCache::new();
-        let entry = LidPnEntry::with_timestamp(
-            "100000012345678".to_string(),
-            "559980000001".to_string(),
-            1000,
-            LearningSource::Usync,
-        );
-        cache.add(&entry).await;
-        cache.mark_persisted(&entry.phone_number, &entry.lid).await;
-
-        assert_eq!(
-            cache.get_current_lid("559980000001").await.as_deref(),
-            Some("100000012345678")
-        );
-        assert_eq!(
-            cache.get_phone_number("100000012345678").await.as_deref(),
-            Some("559980000001")
-        );
-        for user in ["100000012345678", "559980000001"] {
-            let hash = wacore::crypto::contact_notification_hash(user);
-            assert_eq!(
-                cache.lid_for_contact_hash(hash).await.as_deref(),
-                Some("100000012345678")
-            );
-        }
-        assert!(cache.is_persisted("559980000001", "100000012345678").await);
-        assert!(
-            cache
-                .can_skip_relearn("559980000001", "100000012345678")
-                .await
-        );
-        assert_eq!(cache.lid_count().await, 1);
-        assert_eq!(cache.pn_count().await, 1);
-        cache.run_pending_tasks().await;
-        assert_eq!(cache.lid_count().await, 1);
-        assert_eq!(
-            cache.get_current_lid("559980000001").await.as_deref(),
-            Some("100000012345678"),
-            "maintenance must not drop unbounded entries"
-        );
-    }
-
-    #[tokio::test]
-    async fn bounded_table_still_evicts_and_expiring_table_still_expires() {
-        let evicting = LidPnCache::with_config(&CacheEntryConfig::new(None, 1), None);
-        evicting
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000001".to_string(),
-                "15550000001".to_string(),
-                1,
-                LearningSource::Usync,
-            ))
-            .await;
-        evicting
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000002".to_string(),
-                "15550000002".to_string(),
-                2,
-                LearningSource::Usync,
-            ))
-            .await;
-        assert_eq!(
-            evicting.lid_count().await,
-            1,
-            "capacity-1 LID map keeps the managed eviction policy"
-        );
-
-        let expiring = LidPnCache::with_config(
-            &CacheEntryConfig::new(Some(std::time::Duration::from_millis(50)), 1_000),
-            None,
-        );
-        expiring
-            .add(&LidPnEntry::new(
-                "100000000000003".to_string(),
-                "15550000003".to_string(),
-                LearningSource::Usync,
-            ))
-            .await;
-        assert!(expiring.get_current_lid("15550000003").await.is_some());
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert!(
-            expiring.get_current_lid("15550000003").await.is_none(),
-            "idle expiry still applies on the managed path"
-        );
-    }
-
-    #[tokio::test]
-    async fn unbounded_replacement_keeps_pn_winner_rule() {
-        let cache = LidPnCache::new();
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000001".to_string(),
-                "15550000004".to_string(),
-                2000,
-                LearningSource::Usync,
-            ))
-            .await;
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000002".to_string(),
-                "15550000004".to_string(),
-                1000,
-                LearningSource::Other,
-            ))
-            .await;
-        assert_eq!(
-            cache.get_current_lid("15550000004").await.as_deref(),
-            Some("100000000000001"),
-            "an older PN mapping must not displace the winner"
-        );
-        let phone_hash = wacore::crypto::contact_notification_hash("15550000004");
-        assert_eq!(
-            cache.lid_for_contact_hash(phone_hash).await.as_deref(),
-            Some("100000000000001")
-        );
-        assert_eq!(
-            cache.get_phone_number("100000000000002").await.as_deref(),
-            Some("15550000004"),
-            "the losing LID stays resolvable"
-        );
-    }
+    mod index_capacity;
 }

@@ -55,6 +55,7 @@ pub(crate) struct RetainedDeviceCleanup {
     /// roster the invalidation was planned against from a successor
     /// roster that landed since.
     pub(crate) pending_registry_invalidation: Option<RetainedIdentityReset>,
+    pub(crate) sender_revision: Option<u64>,
     /// A drain currently owns this entry. It stays visible while in
     /// flight so a concurrent refresh cannot mistake cleanup in
     /// progress for cleanup completed; only the drain's settle
@@ -104,7 +105,7 @@ struct PendingQueueState {
     /// the queue on rebind and terminal clearing: the state it would
     /// delete belongs to the old account's store.
     cleanup: Vec<RetainedDeviceCleanup>,
-    /// First position of each cleanup user in `cleanup`. The vec
+    /// First position of each cleanup user and sender revision in `cleanup`. The vec
     /// keeps stored order for drains; this index turns the per-entry
     /// merge lookups in retain/settle from scans of the whole vec
     /// into one hash lookup each, so repeated failures over a large
@@ -113,7 +114,7 @@ struct PendingQueueState {
     /// still push a second entry for a user whose first entry is in
     /// flight under another drain; the index keeps pointing at the
     /// first entry, and merges scan past it only in that case.
-    cleanup_index: HashMap<Jid, usize>,
+    cleanup_index: HashMap<(Jid, Option<u64>), usize>,
 }
 
 /// Push the removals `kept` does not have yet, in incoming order.
@@ -317,6 +318,15 @@ impl PendingDeviceSync {
             Some(state) => state.epoch == epoch,
             None => false,
         }
+    }
+
+    pub(crate) fn bound_epoch(&self, account: &Jid, revision: u64) -> u64 {
+        self.lock()
+            .as_deref()
+            .filter(|state| {
+                state.account.as_ref() == Some(account) && state.account_revision == revision
+            })
+            .map_or(0, |state| state.epoch)
     }
 
     /// The queued account and epoch, without allocating state. `None`
@@ -532,7 +542,7 @@ impl PendingDeviceSync {
     /// the cleanup before it may retire the user. A producer whose
     /// account moved is rejected like [`Self::add_offline`]: its
     /// cleanup belongs to the old account's store. Entries for a user
-    /// merge, so repeated failures keep one record per user.
+    /// merge within the same sender revision so different pairings never share debt.
     #[inline(never)]
     pub(crate) fn retain_cleanup(
         &self,
@@ -555,33 +565,41 @@ impl PendingDeviceSync {
         let state = guard.get_or_insert_with(Box::default);
         Self::bind(state, current.as_ref(), current_revision);
         for entry in entries {
-            state.offline.insert(entry.user.clone());
-            match state.cleanup_index.get(&entry.user).copied() {
-                Some(position) => {
-                    let kept = &mut state.cleanup[position];
-                    debug_assert_eq!(kept.user, entry.user, "cleanup index desync");
-                    Self::merge_cleanup_entry(kept, entry);
-                }
-                None => {
-                    state
-                        .cleanup_index
-                        .insert(entry.user.clone(), state.cleanup.len());
-                    state.cleanup.push(entry);
-                }
-            }
+            Self::insert_cleanup(state, entry);
         }
         true
     }
 
-    /// Rebuild `cleanup_index` from `cleanup` after removals shifted
-    /// positions. First position per user wins, matching the merge
-    /// scan this index replaces.
+    fn insert_cleanup(state: &mut PendingQueueState, entry: RetainedDeviceCleanup) {
+        state.offline.insert(entry.user.clone());
+        let key = (entry.user.clone(), entry.sender_revision);
+        let target = match state.cleanup_index.get(&key).copied() {
+            Some(position) if !state.cleanup[position].in_flight => Some(position),
+            Some(_) => state.cleanup.iter().position(|kept| {
+                kept.user == entry.user
+                    && kept.sender_revision == entry.sender_revision
+                    && !kept.in_flight
+            }),
+            None => None,
+        };
+        if let Some(position) = target {
+            Self::merge_cleanup_entry(&mut state.cleanup[position], entry);
+        } else {
+            state
+                .cleanup_index
+                .entry(key)
+                .or_insert(state.cleanup.len());
+            state.cleanup.push(entry);
+        }
+    }
+
+    /// Rebuild the first positions after a drain removes entries.
     fn rebuild_cleanup_index(state: &mut PendingQueueState) {
         state.cleanup_index.clear();
         for (position, entry) in state.cleanup.iter().enumerate() {
             state
                 .cleanup_index
-                .entry(entry.user.clone())
+                .entry((entry.user.clone(), entry.sender_revision))
                 .or_insert(position);
         }
     }
@@ -605,7 +623,10 @@ impl PendingDeviceSync {
     /// leaves the entries for their own binding's flush; the rebind
     /// that supersedes them clears them with the queue.
     /// Whether cleanup is retained for any of `users` under exactly
-    /// this binding, without removing it. Lets a drain skip the
+    /// this account and revision, without removing it. A claimed
+    /// drain also supplies its queue epoch. A foreground refresh
+    /// observes new debt under its live account even if the queue
+    /// was empty when it started. Lets a drain skip the
     /// maintenance/registry waits when nothing is owed, and take the
     /// work only once those waits are done. `users` is the alias
     /// index the caller already built for this drain, passed to all
@@ -618,7 +639,32 @@ impl PendingDeviceSync {
         &self,
         users: &HashSet<Jid>,
         expected_account: Option<&Jid>,
-        expected_epoch: u64,
+        expected_epoch: Option<u64>,
+        expected_revision: u64,
+    ) -> bool {
+        self.has_cleanup_matching(
+            Some(users),
+            expected_account,
+            expected_epoch,
+            expected_revision,
+        )
+    }
+
+    pub(crate) fn has_bound_cleanup(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: Option<u64>,
+        expected_revision: u64,
+    ) -> bool {
+        self.has_cleanup_matching(None, expected_account, expected_epoch, expected_revision)
+    }
+
+    #[inline(never)]
+    fn has_cleanup_matching(
+        &self,
+        users: Option<&HashSet<Jid>>,
+        expected_account: Option<&Jid>,
+        expected_epoch: Option<u64>,
         expected_revision: u64,
     ) -> bool {
         let guard = self.lock();
@@ -626,12 +672,12 @@ impl PendingDeviceSync {
             return false;
         };
         state.account.as_ref() == expected_account
-            && state.epoch == expected_epoch
+            && expected_epoch.is_none_or(|epoch| state.epoch == epoch)
             && state.account_revision == expected_revision
             && state
                 .cleanup
                 .iter()
-                .any(|entry| users.contains(&entry.user))
+                .any(|entry| users.is_none_or(|users| users.contains(&entry.user)))
     }
 
     /// Begin draining retained cleanup for `users` under exactly
@@ -712,34 +758,7 @@ impl PendingDeviceSync {
         }
         for mut entry in remaining {
             entry.in_flight = false;
-            state.offline.insert(entry.user.clone());
-            // The merge target is the first entry for the user that
-            // is not in flight. The index points at the first entry
-            // overall; only when that entry is in flight under
-            // another drain does the scan for a later duplicate run.
-            let target = match state.cleanup_index.get(&entry.user).copied() {
-                Some(position) if !state.cleanup[position].in_flight => Some(position),
-                Some(_) => state
-                    .cleanup
-                    .iter()
-                    .position(|kept| kept.user == entry.user && !kept.in_flight),
-                None => None,
-            };
-            match target {
-                Some(position) => {
-                    let kept = &mut state.cleanup[position];
-                    debug_assert_eq!(kept.user, entry.user, "cleanup index desync");
-                    Self::merge_cleanup_entry(kept, entry);
-                }
-                None => {
-                    let position = state.cleanup.len();
-                    state
-                        .cleanup_index
-                        .entry(entry.user.clone())
-                        .or_insert(position);
-                    state.cleanup.push(entry);
-                }
-            }
+            Self::insert_cleanup(state, entry);
         }
     }
 
@@ -800,80 +819,7 @@ impl PendingDeviceSync {
 mod tests {
     use super::*;
 
-    #[test]
-    fn recovered_contact_does_not_take_other_work_or_duplicate_an_active_claim() {
-        let queue = PendingDeviceSync::new();
-        let recovered = Jid::lid("111111111111111");
-        let other = Jid::lid("111111111111112");
-        let identity = || (None, 0);
-        assert!(queue.add_offline(&recovered, None, 0, identity));
-        assert!(queue.add_offline(&other, None, 0, identity));
-        assert!(!queue.offline_flush_started(7));
-        queue.mark_offline_flush_started(7);
-        assert!(queue.offline_flush_started(7));
-        assert!(!queue.offline_flush_started(8));
-        let (_, epoch, revision) = queue.queued_binding().unwrap();
-        let late = queue
-            .claim_offline_scoped(None, epoch, revision, Some(&recovered), identity)
-            .unwrap();
-        assert_eq!(late.as_slice(), std::slice::from_ref(&recovered));
-        assert!(queue.add_offline(&recovered, None, revision, identity));
-        assert!(!queue.add_offline(&recovered, None, revision, identity));
-        assert_eq!(
-            queue
-                .claim_offline_scoped(None, epoch, revision, None, identity)
-                .unwrap()
-                .as_slice(),
-            std::slice::from_ref(&other)
-        );
-        assert!(
-            queue
-                .complete_offline_chunk(
-                    std::slice::from_ref(&other),
-                    &HashSet::from([other.clone()]),
-                    epoch,
-                    revision,
-                )
-                .is_empty()
-        );
-        let followups = queue.complete_offline_chunk(
-            &late,
-            &HashSet::from([recovered.clone()]),
-            epoch,
-            revision,
-        );
-        assert_eq!(followups.as_slice(), std::slice::from_ref(&recovered));
-        assert_eq!(
-            queue
-                .claim_offline_scoped(None, epoch, revision, Some(&recovered), identity)
-                .unwrap(),
-            [recovered]
-        );
-    }
-
-    #[test]
-    fn draining_a_large_offline_set_releases_capacity_while_a_contact_is_claimed() {
-        let queue = PendingDeviceSync::new();
-        let held = Jid::lid("111111111111111");
-        let identity = || (None, 0);
-        queue.add_offline(&held, None, 0, identity);
-        let (_, epoch, revision) = queue.queued_binding().unwrap();
-        queue
-            .claim_offline_scoped(None, epoch, revision, Some(&held), identity)
-            .unwrap();
-        for n in 0..256 {
-            queue.add_offline(&Jid::lid(format!("11111111112{n:04}")), None, 0, identity);
-        }
-        assert!(queue.lock().as_ref().unwrap().offline.capacity() >= 256);
-        assert_eq!(
-            queue
-                .claim_offline_scoped(None, epoch, revision, None, identity)
-                .unwrap()
-                .len(),
-            256
-        );
-        assert_eq!(queue.lock().as_ref().unwrap().offline.capacity(), 0);
-    }
+    mod offline_claims;
 
     #[test]
     fn stale_scoped_take_preserves_newer_binding_entries() {
@@ -1234,11 +1180,13 @@ mod tests {
         let account_a = Jid::pn("12025550821");
         let account_b = Jid::pn("12025550822");
         let user = Jid::pn("12025550831");
+        let epoch_before_cleanup = pending.bound_epoch(&account_a, 0);
         let entry = |removals: Vec<(u16, Option<u32>)>| RetainedDeviceCleanup {
             user: user.clone(),
             removals,
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         };
         assert!(
@@ -1268,7 +1216,14 @@ mod tests {
         assert_eq!(taken[0].removals, vec![(7, None), (8, None)]);
         // In flight stays visible and is not handed out twice; a
         // concurrent refresh must not read it as completed cleanup.
-        assert!(pending.has_cleanup(&user_set, Some(&account_a), epoch, revision));
+        assert!(pending.has_cleanup(&user_set, Some(&account_a), Some(epoch), revision));
+        assert!(!pending.has_cleanup(
+            &user_set,
+            Some(&account_a),
+            Some(epoch_before_cleanup),
+            revision
+        ));
+        assert!(pending.has_cleanup(&user_set, Some(&account_a), None, revision));
         assert!(
             pending
                 .begin_cleanup(&user_set, Some(&account_a), epoch, revision)
@@ -1294,7 +1249,7 @@ mod tests {
             revision,
             || (Some(account_a.clone()), 0),
         );
-        assert!(!pending.has_cleanup(&user_set, Some(&account_a), epoch, revision));
+        assert!(!pending.has_cleanup(&user_set, Some(&account_a), Some(epoch), revision));
 
         // Rebinding to another account drops retained cleanup with the queue.
         assert!(
@@ -1329,7 +1284,7 @@ mod tests {
         let fresh = PendingDeviceSync::new();
         let account = Jid::pn("12025550861");
         let empty: HashSet<Jid> = HashSet::new();
-        assert!(!fresh.has_cleanup(&empty, Some(&account), 0, 0));
+        assert!(!fresh.has_cleanup(&empty, Some(&account), Some(0), 0));
         assert!(fresh.begin_cleanup(&empty, Some(&account), 0, 0).is_empty());
         fresh.settle_cleanup(&empty, Vec::new(), Some(&account), 0, 0, || {
             (Some(account.clone()), 0)
@@ -1347,6 +1302,7 @@ mod tests {
                 removals: vec![(n as u16, None)],
                 reset: None,
                 pending_registry_invalidation: None,
+                sender_revision: None,
                 in_flight: false,
             })
             .collect();
@@ -1358,7 +1314,7 @@ mod tests {
         for user in users.iter().rev() {
             reversed.insert(user.clone());
         }
-        assert!(pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        assert!(pending.has_cleanup(&reversed, Some(&account), Some(epoch), revision));
         let taken = pending.begin_cleanup(&reversed, Some(&account), epoch, revision);
         let taken_users: Vec<Jid> = taken.iter().map(|entry| entry.user.clone()).collect();
         assert_eq!(
@@ -1377,7 +1333,7 @@ mod tests {
             revision,
             || (Some(account.clone()), 0),
         );
-        assert!(pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        assert!(pending.has_cleanup(&reversed, Some(&account), Some(epoch), revision));
         let retaken = pending.begin_cleanup(&reversed, Some(&account), epoch, revision);
         assert_eq!(retaken.len(), 1);
         assert_eq!(retaken[0].user, users[1]);
@@ -1389,7 +1345,7 @@ mod tests {
             revision,
             || (Some(account.clone()), 0),
         );
-        assert!(!pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        assert!(!pending.has_cleanup(&reversed, Some(&account), Some(epoch), revision));
     }
 
     #[test]
@@ -1404,6 +1360,7 @@ mod tests {
             removals: vec![(device, None)],
             reset: None,
             pending_registry_invalidation: None,
+            sender_revision: None,
             in_flight: false,
         };
         assert!(pending.retain_cleanup(

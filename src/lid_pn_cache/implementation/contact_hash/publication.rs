@@ -30,10 +30,29 @@ impl LidPnCache {
             .get(&contact_hash_key(phone))
             .await?;
         match entry.device()? {
-            DeviceRoute::Phone(route)
+            DeviceRoute::Phone(route) | DeviceRoute::Retired(route, _)
                 if route.phone_number.as_ref() == phone && route.is_retired_phone_observation() =>
             {
                 Some((route.lid.clone(), route.created_at))
+            }
+            _ => None,
+        }
+    }
+
+    // Retirement bars a return of the old owner up to the change time.
+    // A different owner competes with the last active rank of the old pair.
+    pub(in super::super) async fn last_active_rank(&self, entry: &CachedMapping) -> Option<i64> {
+        let binding = self
+            .contact_hash_to_lid
+            .get(&entry.phone_hash_key())
+            .await?;
+        match binding.device()? {
+            DeviceRoute::Retired(row, at)
+                if row.lid == entry.lid
+                    && row.phone_number == entry.phone_number
+                    && row.created_at == entry.created_at =>
+            {
+                Some(*at)
             }
             _ => None,
         }
@@ -50,7 +69,7 @@ impl LidPnCache {
         {
             // Keep the former owner for migration admission. Its observation
             // can no longer attest current ownership or be retried as a write.
-            let _identity_change = self.identity_continuity.changing([phone]);
+            let _identity_change = self.mapping_writes.changing([phone]);
             self.invalidate_persisted(phone, Some(&previous)).await;
             previous.retire_phone_observation();
             let mut entry = previous.to_entry();
@@ -79,7 +98,7 @@ impl LidPnCache {
                 .and_then(ContactHashEntry::device)
                 .is_none_or(|route| route.names_phone(phone) && route.lid() == &retired.lid)
             {
-                self.remember_device_route(key, DeviceRoute::Phone(retired))
+                self.remember_device_route(key, DeviceRoute::Retired(retired, previous.created_at))
                     .await;
             }
             if let Some(topology) = self.topology.get() {

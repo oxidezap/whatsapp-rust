@@ -991,19 +991,13 @@ impl<'a> JidRef<'a> {
 impl PartialEq for Jid {
     #[inline(never)]
     fn eq(&self, other: &Self) -> bool {
-        self.user == other.user
-            && self.server == other.server
+        // Compare the fixed fields before reading a possibly heap-backed user.
+        // An agent distinguishes devices only when this server renders it.
+        self.server == other.server
             && self.device == other.device
             && self.integrator == other.integrator
-            // Equal raw agents are already equal identity agents — the servers
-            // match by the check above, so both sides normalise the same way.
-            // Skipping the lookup in that case is worth it because it is the
-            // overwhelmingly common one: nothing off the wire carries an agent
-            // on the AD servers. Load-bearing on the `self.server == other.server`
-            // above; reordering these would make the shortcut wrong.
-            && (self.agent == other.agent
-                || identity_agent(self.server, self.agent)
-                    == identity_agent(other.server, other.agent))
+            && (self.agent == other.agent || !self.server.renders_agent())
+            && self.user == other.user
     }
 }
 

@@ -81,25 +81,26 @@ pub(super) enum ContactHashEntry {
 pub(super) enum DeviceRoute {
     Lid(Arc<str>),
     Phone(Arc<CachedMapping>),
+    Retired(Arc<CachedMapping>, i64),
 }
 
 impl DeviceRoute {
     fn lid(&self) -> &Arc<str> {
         match self {
             Self::Lid(lid) => lid,
-            Self::Phone(mapping) => &mapping.lid,
+            Self::Phone(mapping) | Self::Retired(mapping, _) => &mapping.lid,
         }
     }
 
     fn names_phone(&self, phone: &str) -> bool {
-        matches!(self, Self::Phone(mapping) if mapping.phone_number.as_ref() == phone)
+        matches!(self, Self::Phone(mapping) | Self::Retired(mapping, _) if mapping.phone_number.as_ref() == phone)
     }
 
     fn heap_bytes(&self) -> usize {
         use wacore::stats::HeapSize;
         match self {
             Self::Lid(lid) => lid.len(),
-            Self::Phone(mapping) => mapping.heap_bytes(),
+            Self::Phone(mapping) | Self::Retired(mapping, _) => mapping.heap_bytes(),
         }
     }
 }

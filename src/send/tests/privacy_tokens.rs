@@ -422,6 +422,22 @@ async fn other_namespace_peer_still_gets_received_token() {
         .persistence_manager
         .process_command(DeviceCommand::SetId(Some(own_pn.with_device(1))))
         .await;
+    // Seed each account at its canonical LID: the peer LID and our PN
+    // have the same bare string, which the registry uses as its storage key.
+    let backend = client.persistence_manager.backend();
+    let own_lid = client.lid().unwrap();
+    for (jid, device) in [(&lid, 0), (&own_lid, 1)] {
+        backend
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: jid.user.as_str().into(),
+                devices: [wacore::store::traits::DeviceInfo::new(device, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+    }
     configure_tokens(&client, &lid, Some(false), true).await;
     client
         .persistence_manager

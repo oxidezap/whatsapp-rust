@@ -97,10 +97,12 @@ impl Client {
                 return RecordOutcome::Skipped;
             }
         }
+        let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
         if !fresh_authority
-            && (self
-                .lid_pn_cache
-                .retained_phone_owner_conflicts(lid, phone_number)
+            && ((current_lid.is_none()
+                && self
+                    .lid_pn_cache
+                    .retained_phone_owner_conflicts(lid, phone_number))
                 || self
                     .lid_pn_cache
                     .is_retired_phone_pair(phone_number, lid)
@@ -112,7 +114,6 @@ impl Client {
                 RecordOutcome::Skipped
             };
         }
-        let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
         let reverse_pn = self.lid_pn_cache.get_phone_number(lid).await;
         let retained_conflict = self
             .lid_pn_cache
@@ -219,6 +220,12 @@ impl Client {
                     .retired_phone_owner(phone_number)
                     .await
                     .is_none();
+            let migration_owed = discovery
+                || self
+                    .lid_pn_cache
+                    .get_current_lid_and_persisted(phone_number)
+                    .await
+                    .is_some_and(|(_, _, pending)| pending);
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
                 match self
@@ -239,14 +246,21 @@ impl Client {
                     .restore_observation_guarded(&entry, guard)
                     .await;
             }
-            if discovery {
+            let migration_owed = migration_owed
+                && self
+                    .lid_pn_cache
+                    .get_current_lid(phone_number)
+                    .await
+                    .as_deref()
+                    == Some(lid);
+            if migration_owed {
                 self.lid_pn_cache
                     .set_migration_pending(phone_number, lid, true)
                     .await;
             }
             return RecordOutcome::Written {
                 entry,
-                work: if discovery {
+                work: if migration_owed {
                     MigrationWork::Full
                 } else {
                     MigrationWork::None
