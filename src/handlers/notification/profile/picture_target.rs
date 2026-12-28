@@ -36,8 +36,9 @@ fn resolve_picture_hash<'a>(
             .run(client, async {
                 match client.lid_pn_cache.picture_hash_match(hash).await {
                     PictureHashMatch::Verified(lid) => Ok(Some(Jid::lid(lid.as_ref()))),
-                    PictureHashMatch::Ambiguous => Ok(None),
-                    PictureHashMatch::Missing | PictureHashMatch::Candidate(_) => {
+                    PictureHashMatch::Missing
+                    | PictureHashMatch::Candidate(_)
+                    | PictureHashMatch::Ambiguous => {
                         resolve_durable_picture_target(client, hash).await
                     }
                 }
@@ -79,21 +80,27 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
     let cache = &client.lid_pn_cache;
     for _ in 0..2 {
         let (generation, durable_generation) = cache.await_picture_mapping_snapshot().await;
-        let mut candidate = match cache.picture_hash_match(hash).await {
+        let (mut candidate, mut ambiguous) = match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
             }
-            PictureHashMatch::Ambiguous => return Ok(ColdTarget::Stable(None)),
-            PictureHashMatch::Candidate(lid) => Some(lid),
-            PictureHashMatch::Missing => None,
+            PictureHashMatch::Ambiguous => (None, true),
+            PictureHashMatch::Candidate(lid) => (Some(lid), false),
+            PictureHashMatch::Missing => (None, false),
         };
         let mut result = read_durable_picture_target(client, hash, candidate.as_ref()).await;
         match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
             }
-            PictureHashMatch::Ambiguous => return Ok(ColdTarget::Stable(None)),
-            PictureHashMatch::Candidate(lid) => candidate = Some(lid),
+            PictureHashMatch::Ambiguous => {
+                candidate = None;
+                ambiguous = true;
+            }
+            PictureHashMatch::Candidate(lid) => {
+                candidate = Some(lid);
+                ambiguous = false;
+            }
             PictureHashMatch::Missing => {}
         }
         if matches!(result, Ok(DurableHashMatch::Missing))
@@ -107,6 +114,14 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
                 Err(error) => result = Err(error),
             }
         }
+        let aliases_agree =
+            if ambiguous && let Ok(DurableHashMatch::Unique { lid, phone }) = &result {
+                cache
+                    .picture_aliases_agree(hash, lid, phone.as_deref())
+                    .await
+            } else {
+                !ambiguous
+            };
         if cache.mutation_generation() == generation
             && cache.durable_mapping_generation() == durable_generation
         {
@@ -117,12 +132,13 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
                     candidate.map(|binding| Jid::lid(binding.lid.as_ref()))
                 }
                 DurableHashMatch::Unique { lid, phone }
-                    if candidate.as_ref().is_none_or(|hint| {
-                        hint.lid.as_ref() == lid
-                            || (!hint.has_lid
-                                && phone.is_some()
-                                && hint.phone() == phone.as_deref())
-                    }) =>
+                    if aliases_agree
+                        && candidate.as_ref().is_none_or(|hint| {
+                            hint.lid.as_ref() == lid
+                                || (!hint.has_lid
+                                    && phone.is_some()
+                                    && hint.phone() == phone.as_deref())
+                        }) =>
                 {
                     Some(Jid::lid(lid))
                 }
@@ -414,6 +430,7 @@ mod tests {
         let cache = &client.lid_pn_cache;
         cache.evict_forward_for_tests(phone).await;
         cache.evict_reverse_for_tests(new_lid).await;
+        client.get_lid_pn_entry_by_user(phone, false).await.unwrap();
         cache
             .add(&LidPnEntry::with_timestamp(
                 "111111111111113",

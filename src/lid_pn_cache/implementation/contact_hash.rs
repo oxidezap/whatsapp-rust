@@ -10,6 +10,7 @@ use wacore::store::traits::LidPnMappingEntry;
 #[cfg(test)]
 mod notification_tests;
 mod phone_witness;
+mod publication;
 use phone_witness::PhoneWitness;
 pub(super) use phone_witness::PhoneWitnesses;
 
@@ -397,29 +398,25 @@ impl LidPnCache {
     ) -> CacheResult<PicturePhoneOwner> {
         let phone = durable.phone_number.as_str();
         let cached = self.pn_to_entry.get_checked(phone).await?;
-        let replacement = cached
-            .as_ref()
-            .and_then(|entry| {
-                self.cached_correction_time(entry)
-                    .map(|at| (&entry.lid, at))
-            })
-            .or_else(|| {
-                if self.has_custom_store() {
-                    return None;
-                }
-                hint.and_then(|hint| {
-                    let witness = hint
-                        .phone
-                        .as_deref()
-                        .filter(|witness| witness.phone.as_ref() == phone)?;
-                    self.picture_state_if_initialized()?
-                        .witnesses
-                        .correction_time(witness)
-                        .map(|at| (&hint.lid, at))
-                })
-            });
-        let Some((replacement, correction_at)) = replacement
+        let indexed = hint.filter(|_| !self.has_custom_store()).and_then(|hint| {
+            let witness = hint
+                .phone
+                .as_deref()
+                .filter(|witness| witness.phone.as_ref() == phone)?;
+            self.picture_state_if_initialized()?
+                .witnesses
+                .correction_time(witness)
+                .map(|at| (&hint.lid, at))
+        });
+        let forward = cached.as_ref().and_then(|entry| {
+            self.cached_correction_time(entry)
+                .map(|at| (&entry.lid, at))
+        });
+        let Some((replacement, correction_at)) = indexed
+            .into_iter()
+            .chain(forward)
             .filter(|(lid, at)| lid.as_ref() != durable.lid.as_str() && *at >= durable.updated_at)
+            .max_by_key(|(_, at)| *at)
         else {
             return Ok(PicturePhoneOwner::Durable);
         };
@@ -667,55 +664,6 @@ impl LidPnCache {
             self.contact_hash_to_lid
                 .insert(key, ContactHashEntry::Device(Arc::clone(lid)))
                 .await;
-        }
-    }
-
-    async fn remember_device_phone(&self, mapping: &CachedMapping) {
-        let key = mapping.phone_hash_key();
-        let entry = match self.contact_hash_to_lid.get(&key).await {
-            Some(ContactHashEntry::Picture(details)) => {
-                let mut details = Arc::unwrap_or_clone(details);
-                details.remove_bindings(|binding| {
-                    binding.lid != mapping.lid
-                        && binding.phone() == Some(mapping.phone_number.as_ref())
-                });
-                details.device_lid = Some(Arc::clone(&mapping.lid));
-                ContactHashEntry::Picture(Arc::new(details))
-            }
-            _ => ContactHashEntry::Device(Arc::clone(&mapping.lid)),
-        };
-        self.contact_hash_to_lid.insert(key, entry).await;
-    }
-
-    pub(super) async fn restore_warm_hashes(
-        &self,
-        durable: &LidPnEntry,
-        previous_lid: Option<Arc<CachedMapping>>,
-        previous_pn: Option<Arc<CachedMapping>>,
-    ) {
-        if let Some(existing) = previous_lid {
-            self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                .await;
-            if let Some(owner) = self.pn_to_entry.get(&*existing.phone_number).await {
-                self.remember_device_phone(&owner).await;
-            }
-        }
-        if let Some(existing) = previous_pn {
-            if self.has_custom_store()
-                && existing.lid != durable.lid
-                && self
-                    .lid_to_entry
-                    .get(&*existing.lid)
-                    .await
-                    .is_some_and(|reverse| reverse.phone_number == existing.phone_number)
-            {
-                self.remember_lid_hash(&existing).await;
-                self.remember_phone_hash(&existing).await;
-            } else {
-                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                    .await;
-                self.remember_device_phone(&existing).await;
-            }
         }
     }
 

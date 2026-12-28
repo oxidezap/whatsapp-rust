@@ -879,6 +879,7 @@ impl LidPnCache {
     ) {
         let live = matches!(write, MappingWrite::Live);
         let replay = matches!(write, MappingWrite::Replay);
+        let hydration = matches!(write, MappingWrite::Restore);
         let (write_lid, live_pn_created_at, record_topology) = match write {
             MappingWrite::Live | MappingWrite::Restore | MappingWrite::Replay => (true, None, true),
             MappingWrite::WarmUp {
@@ -1026,8 +1027,13 @@ impl LidPnCache {
                     .is_ok();
             if pn_published {
                 if refresh_hash {
-                    self.publish_contact_hash(&shared, false, picture_alias && lid_published)
-                        .await;
+                    if hydration {
+                        self.remember_device_hash(shared.phone_hash_key(), &shared.lid)
+                            .await;
+                    } else {
+                        self.publish_contact_hash(&shared, false, picture_alias && lid_published)
+                            .await;
+                    }
                 }
                 if track_startup {
                     self.track_startup_write(|writes| {

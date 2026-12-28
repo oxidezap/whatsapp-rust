@@ -40,6 +40,48 @@ fn picture_targets(events: &TestEventCollector) -> Vec<Jid> {
 }
 
 #[tokio::test]
+async fn a_stale_phone_binding_does_not_veto_a_durable_lid_with_the_same_hash() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let cache = &client.lid_pn_cache;
+    let previous = "111111111111111";
+    let owner: Arc<str> = "111111111111112".into();
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: owner.to_string(),
+            phone_number: phone.into(),
+            created_at: 2,
+            updated_at: 2,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache
+        .remember_contact_hash(pack_contact_hash(hash), &owner, None)
+        .await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            previous,
+            phone,
+            1,
+            LearningSource::PeerLidMessage,
+        ))
+        .await;
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Ambiguous
+    ));
+    assert!(dispatch_picture(&client, hash, "PIC-STALE-CANDIDATE").await);
+    assert_eq!(picture_targets(&events), [Jid::lid(owner.as_ref())]);
+}
+
+#[tokio::test]
 async fn a_cold_picture_lookup_does_not_evict_an_unrelated_device_hash() {
     use crate::cache_config::{CacheConfig, CacheEntryConfig};
     use crate::test_utils::create_iq_test_client_with_runtime_and_config;

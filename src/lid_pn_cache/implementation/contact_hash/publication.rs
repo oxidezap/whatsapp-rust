@@ -1,0 +1,81 @@
+use super::*;
+
+impl LidPnCache {
+    pub(super) async fn remember_device_phone(&self, mapping: &CachedMapping) {
+        let key = mapping.phone_hash_key();
+        let entry = match self.contact_hash_to_lid.get(&key).await {
+            Some(ContactHashEntry::Picture(details)) => {
+                let mut details = Arc::unwrap_or_clone(details);
+                details.remove_bindings(|binding| {
+                    binding.lid != mapping.lid
+                        && binding.phone() == Some(mapping.phone_number.as_ref())
+                });
+                details.device_lid = Some(Arc::clone(&mapping.lid));
+                ContactHashEntry::Picture(Arc::new(details))
+            }
+            _ => ContactHashEntry::Device(Arc::clone(&mapping.lid)),
+        };
+        self.contact_hash_to_lid.insert(key, entry).await;
+    }
+
+    pub(super) async fn restore_warm_hashes(
+        &self,
+        durable: &LidPnEntry,
+        previous_lid: Option<Arc<CachedMapping>>,
+        previous_pn: Option<Arc<CachedMapping>>,
+    ) {
+        if let Some(existing) = previous_lid {
+            self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                .await;
+            if let Some(owner) = self.pn_to_entry.get(&*existing.phone_number).await {
+                self.remember_device_phone(&owner).await;
+            } else {
+                self.remember_device_hash(existing.phone_hash_key(), &existing.lid)
+                    .await;
+            }
+        }
+        if let Some(existing) = previous_pn {
+            if self.has_custom_store()
+                && existing.lid != durable.lid
+                && self
+                    .lid_to_entry
+                    .get(&*existing.lid)
+                    .await
+                    .is_some_and(|reverse| reverse.phone_number == existing.phone_number)
+            {
+                self.remember_lid_hash(&existing).await;
+                self.remember_phone_hash(&existing).await;
+            } else {
+                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                    .await;
+                self.remember_device_phone(&existing).await;
+            }
+        }
+    }
+
+    pub(crate) async fn picture_aliases_agree(
+        &self,
+        hash: [u8; 3],
+        lid: &str,
+        phone: Option<&str>,
+    ) -> bool {
+        let Some(ContactHashEntry::Picture(details)) =
+            self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
+        else {
+            return false;
+        };
+        details
+            .first
+            .iter()
+            .chain(details.others.iter().flat_map(|other| other.iter()))
+            .filter(|binding| {
+                binding
+                    .phone_witness()
+                    .is_none_or(|witness| witness.is_current())
+            })
+            .all(|binding| match binding.phone() {
+                Some(alias) => Some(alias) == phone,
+                None => binding.lid.as_ref() == lid,
+            })
+    }
+}

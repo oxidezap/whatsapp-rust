@@ -1,6 +1,33 @@
 use super::*;
 
 #[tokio::test]
+async fn startup_uses_the_protected_lid_when_the_corrected_phone_row_is_absent() {
+    use super::super::{NS_PN, tests::SharedCacheStore};
+    use crate::cache_config::CacheConfig;
+    use wacore::crypto::contact_notification_hash;
+
+    let lid = "111111111111111";
+    let old = "12025550111";
+    let new = "12025550112";
+    let store = Arc::new(SharedCacheStore::default());
+    let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store.clone()));
+    let durable = LidPnEntry::with_timestamp(lid, old, 1, LearningSource::Usync);
+    cache.add(&durable).await;
+    *store.fail_namespace.lock().unwrap() = Some(NS_PN);
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            new,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    let hash = contact_notification_hash(new);
+    assert!(cache.get_current_lid(new).await.is_none());
+    cache.warm_up([durable]).await;
+    assert_eq!(cache.lid_for_contact_hash(hash).await.as_deref(), Some(lid));
+}
+#[tokio::test]
 async fn warm_up_rebuilds_device_routes_and_retains_a_newer_reciprocal_custom_row() {
     use super::super::tests::SharedCacheStore;
     use crate::cache_config::CacheConfig;
