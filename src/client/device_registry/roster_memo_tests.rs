@@ -330,3 +330,85 @@ async fn alias_memo_rechecks_remaps_and_retries_local_writes_during_the_roster_r
         assert_eq!(device_ids_of(devices.devices(), &phone.user), [0, expected]);
     }
 }
+
+#[tokio::test]
+async fn alias_memos_keep_local_removal_when_the_durable_write_fails() {
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    for group_send in [false, true] {
+        let (mut backend, _) = ProbeBackend::new();
+        let fail_write = Arc::new(AtomicBool::new(false));
+        backend.fail_before_method = Some(("update_device_list", Arc::clone(&fail_write)));
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let own = dm_own_jid();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(own.clone())))
+            .await;
+        let phone = Jid::pn("15550103225");
+        let lid = "100000000000225";
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lid,
+                phone.user.as_str(),
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        setup_device_record(&client, lid, &[0, 7]).await;
+        save_memo_roster(&client, lid).await;
+        setup_device_record(&client, &own.user, &[own.device]).await;
+        let group: Jid = "120363000000000225@g.us".parse().unwrap();
+        let info = Arc::new(GroupRoutingInfo::new(
+            vec![phone.clone(), own.clone()],
+            AddressingMode::Pn,
+        ));
+        let read_devices = async || {
+            if group_send {
+                let devices = client
+                    .resolve_group_devices_memoized(&group, &info, &own)
+                    .await
+                    .unwrap();
+                device_ids_of(devices.devices(), &phone.user)
+            } else {
+                let devices = client
+                    .resolve_dm_devices_memoized(
+                        &phone,
+                        &phone,
+                        &own,
+                        None,
+                        crate::cache::Freshness::CachePreferred,
+                    )
+                    .await
+                    .unwrap();
+                device_ids_of(devices.devices(), &phone.user)
+            }
+        };
+        assert_eq!(read_devices().await, [0, 7]);
+        assert_eq!(read_devices().await, [0, 7]);
+
+        let storage = client.persistence_manager.backend();
+        storage
+            .update_device_list(memo_roster(lid, 8))
+            .await
+            .unwrap();
+        fail_write.store(true, Ordering::Release);
+        assert!(!client.patch_device_remove(lid, 8).await);
+        let saved = storage.get_devices(lid).await.unwrap().unwrap();
+        assert!(saved.devices.iter().any(|device| device.device_id() == 8));
+        let cached = client.device_registry_cache.get(lid).await.unwrap();
+        assert_eq!(cached.devices.len(), 1);
+        assert_eq!(cached.devices[0].device_id(), 0);
+
+        assert_eq!(read_devices().await, [0]);
+        assert_eq!(read_devices().await, [0]);
+    }
+}

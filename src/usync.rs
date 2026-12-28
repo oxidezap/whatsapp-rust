@@ -2357,10 +2357,11 @@ impl Client {
         )
         .await?;
         scope.ensure_current(self)?;
-        if pending.is_empty() {
-            if let Some(evidence) = alias_evidence {
-                evidence.extend(aliases);
-            }
+        let complete = pending.is_empty();
+        if complete && let Some(evidence) = alias_evidence {
+            evidence.append(&mut aliases);
+        }
+        if complete {
             return Ok((all_devices, certain));
         }
         certain &= aliases.is_empty();

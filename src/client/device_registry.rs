@@ -660,7 +660,8 @@ impl Client {
                 let aliases_current = if memo.aliases.is_empty() {
                     true
                 } else {
-                    let mut proof = self.alias_rosters_are_current(&memo.aliases, true);
+                    let mut proof =
+                        self.alias_rosters_are_current(&memo.aliases, Some(memo_generation));
                     let current = self
                         .race_group_sender_retirement(memo.sender_revision, proof.as_mut())
                         .await?;
@@ -705,7 +706,7 @@ impl Client {
             )
             .await?;
         if !complete
-            || (!aliases.is_empty() && !self.alias_rosters_are_current(&aliases, false).await?)
+            || (!aliases.is_empty() && !self.alias_rosters_are_current(&aliases, None).await?)
         {
             return Ok(Arc::new(devices));
         }
@@ -802,12 +803,11 @@ impl Client {
     fn alias_rosters_are_current<'a>(
         &'a self,
         aliases: &'a [RosterAlias],
-        revalidate: bool,
+        memo_generation: Option<u64>,
     ) -> wacore::runtime::BoxFuture<'a, Result<bool, crate::usync::DeviceSyncError>> {
         Box::pin(async move {
             let scope = crate::usync::ColdFetchScope::capture(self);
             let read = async {
-                let observed = self.device_topology.current();
                 let keys: Vec<&str> = aliases
                     .iter()
                     .flat_map(|alias| [alias.lid.as_str(), alias.pn.as_str()])
@@ -820,7 +820,7 @@ impl Client {
                 else {
                     return Ok::<_, crate::usync::DeviceSyncError>(false);
                 };
-                if revalidate {
+                if memo_generation.is_some() {
                     // Check ownership after the roster read so a write
                     // during that read cannot leave an old pair usable.
                     let pairs: Vec<_> = aliases
@@ -853,11 +853,15 @@ impl Client {
                             .then_some((alias, preferred))
                     })
                     .collect();
-                if revalidate && !stale.is_empty() {
+                if let Some(memo_generation) = memo_generation
+                    && !stale.is_empty()
+                {
                     let guard = self.device_topology.lock_registry().await;
+                    // A cache-first publication after the memo may still
+                    // be visible even if its durable write failed.
                     if !self
                         .device_topology
-                        .unchanged_for(observed, &MemberIndex::from_users(keys))
+                        .unchanged_for(memo_generation, &MemberIndex::from_users(keys))
                     {
                         return Ok(false);
                     }
@@ -1089,8 +1093,11 @@ impl Client {
             && memo.own_lid.as_ref() == own_lid
             && match memo.alias.as_deref() {
                 Some(alias) => {
-                    self.alias_rosters_are_current(std::slice::from_ref(alias), true)
-                        .await?
+                    self.alias_rosters_are_current(
+                        std::slice::from_ref(alias),
+                        Some(memo.generation.load(std::sync::atomic::Ordering::Acquire)),
+                    )
+                    .await?
                 }
                 None => true,
             }
@@ -1143,7 +1150,7 @@ impl Client {
             && match &authority {
                 RosterReadAuthority::Native => true,
                 RosterReadAuthority::Alias(alias) => {
-                    self.alias_rosters_are_current(std::slice::from_ref(alias), false)
+                    self.alias_rosters_are_current(std::slice::from_ref(alias), None)
                         .await?
                 }
                 RosterReadAuthority::Uncertain => false,
