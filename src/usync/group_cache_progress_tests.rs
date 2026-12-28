@@ -1,3 +1,5 @@
+mod sender_retirement;
+
 use super::tests::{
     RefusedIdentityAnswer, adv_wire_response, adv_wire_response_with_device,
     answer_refused_contact_iq, signed_key_index_bytes,

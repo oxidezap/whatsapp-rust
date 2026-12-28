@@ -158,10 +158,17 @@ async fn assert_scoped_batch_skips_retired_host_rows(fail_delete: bool) {
     store.armed.store(true, Ordering::Release);
     let publish = tokio::spawn({
         let client = client.clone();
+        let phone = phone.clone();
         async move {
             let guard = client.device_topology.lock_registry().await;
             client
-                .update_device_lists_guarded_scoped(vec![next], None, &guard, Some(&scope))
+                .update_device_lists_guarded_scoped(
+                    vec![next],
+                    &[Some(&phone)],
+                    None,
+                    &guard,
+                    Some(&scope),
+                )
                 .await
         }
     });

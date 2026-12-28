@@ -1745,6 +1745,7 @@ struct DeviceListPlan<'a> {
     cleanup_sender: CleanupSenderOrigin,
     fetched_devices: Vec<Jid>,
     device_records: Vec<wacore::store::traits::DeviceListRecord>,
+    record_subjects: Vec<Option<&'a Jid>>,
     account_type_updates: Vec<wacore::store::traits::DeviceAccountTypeUpdate>,
     /// Every accepted record's user (plus reset-only users), so a
     /// cache-only publish failure can requeue the affected users for
@@ -1896,6 +1897,15 @@ impl GroupSenderRoster {
     fn contains_address(&self, jid: &Jid) -> bool {
         jid.is_same_chat_as(&self.phone) || jid.is_same_chat_as(&self.lid)
     }
+
+    fn overlaps_other_namespace(&self, jid: &Jid) -> bool {
+        self.contains_key(&jid.user) && !self.contains_address(jid)
+    }
+
+    fn accepts_mapping(&self, phone: &str, lid: &str) -> bool {
+        (phone == self.phone.user.as_str() && lid == self.lid.user.as_str())
+            || (!self.contains_key(phone) && !self.contains_key(lid))
+    }
 }
 
 /// One consistent origin for a device refresh: the connection captured
@@ -1927,11 +1937,17 @@ impl DeviceRefreshScope {
         self.group_sender.is_none()
     }
 
-    pub(crate) fn sender_registry_pair(&self, source: &str) -> Option<(&str, &str)> {
+    pub(crate) fn sender_registry_pair(&self, subject: &Jid) -> Option<(&str, &str)> {
         let sender = self.group_sender.as_ref()?;
         sender
-            .contains_key(source)
+            .contains_address(subject)
             .then_some((sender.lid.user.as_str(), sender.phone.user.as_str()))
+    }
+
+    pub(crate) fn reserves_sender_registry_key(&self, user: &str) -> bool {
+        self.group_sender
+            .as_ref()
+            .is_some_and(|sender| sender.contains_key(user))
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -2973,13 +2989,17 @@ impl Client {
             .as_ref()
             .zip(own.pn.as_ref())
             .filter(|(lid, phone)| {
-                jids.iter().any(|jid| jid.is_same_chat_as(lid))
-                    && !jids.iter().any(|jid| jid.is_same_chat_as(phone))
+                routing.is_some()
+                    || jids
+                        .iter()
+                        .any(|jid| jid.is_same_chat_as(lid) || jid.is_same_chat_as(phone))
             })
             .map(|(lid, phone)| self.capture_paired_sender_scope(lid, phone, account_revision))
             .transpose()?;
         let sender_scope = sender_scope.as_ref();
         let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
+        let sender_subject =
+            sender.and_then(|sender| jids.iter().find(|user| sender.contains_address(user)));
         let routing_scope = routing.map(|_| ColdFetchScope::capture(self));
         let verified_routing = routing.zip(routing_scope.as_ref());
         let mode = match freshness {
@@ -3007,6 +3027,9 @@ impl Client {
             };
             let mut wire_users = roster_users.clone();
             if let Some(sender) = sender
+                && !wire_users
+                    .iter()
+                    .any(|jid| jid.is_same_chat_as(&sender.phone))
                 && let Some(user) = wire_users
                     .iter_mut()
                     .find(|jid| jid.is_same_chat_as(&sender.lid))
@@ -3045,10 +3068,15 @@ impl Client {
                 continue;
             }
             if let Some(sender) = sender {
-                response.lid_mappings.retain(|pair| {
-                    (pair.phone_number != sender.phone.user && pair.lid != sender.lid.user)
-                        || (pair.phone_number == sender.phone.user && pair.lid == sender.lid.user)
+                // The durable roster table is keyed by bare user. An address
+                // in the other namespace cannot share a sender's storage key.
+                response.device_lists.retain(|list| {
+                    !sender.overlaps_other_namespace(&list.user)
+                        && (sender_subject.is_some() || !sender.contains_address(&list.user))
                 });
+                response
+                    .lid_mappings
+                    .retain(|pair| sender.accepts_mapping(&pair.phone_number, &pair.lid));
             }
             self.recover_group_adv_identities(
                 &response,
@@ -3087,13 +3115,15 @@ impl Client {
             }
             // After a topology conflict only a new response can settle the
             // translated sender. Other members can use the current registry.
-            let (devices, mut missing, certain) = self
-                .get_devices_from_registry_batch_with_certainty(jids, None)
-                .await;
-            if let Some(sender) = sender
-                && !missing.iter().any(|jid| jid.is_same_chat_as(&sender.lid))
+            let read = self.get_devices_from_registry_batch_with_certainty(jids, None);
+            let (devices, mut missing, certain) = match sender_scope {
+                Some(scope) => self.wait_in_refresh_scope(scope, read).await?,
+                None => read.await,
+            };
+            if let Some(subject) = sender_subject
+                && !missing.iter().any(|jid| jid.is_same_chat_as(subject))
             {
-                missing.push(sender.lid.to_non_ad());
+                missing.push(subject.to_non_ad());
             }
             if missing.is_empty() {
                 self.ensure_refresh_cleanup_complete(sender_scope, &cleanup_users)
@@ -3120,7 +3150,7 @@ impl Client {
         let mut missing = Self::group_primary_fallback_candidates(users, &result.devices);
         missing.retain(|user| {
             user.server.is_lid_family()
-                && sender.is_none_or(|sender| !user.is_same_chat_as(&sender.lid))
+                && sender.is_none_or(|sender| !sender.contains_key(&user.user))
                 && routing.phone_jid_for_lid_user(&user.user).is_some()
         });
         if !missing.is_empty() {
@@ -4566,11 +4596,6 @@ impl Client {
             {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
-            if let Some(started) = identities.publication_started {
-                // Mapping and registry publication can initiate host writes.
-                // Retain ordering through every ACK despite cancellation.
-                started.store(true, std::sync::atomic::Ordering::Release);
-            }
             let mut filtered_response: Option<DeviceListResponse> = None;
             let mut filtered_prepared: Option<PreparedDeviceListIdentities> = None;
             let mut dropped_group_users: Vec<Jid> = Vec::new();
@@ -4745,6 +4770,11 @@ impl Client {
                 && !scope.is_live(self)
             {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
+            if let Some(started) = identities.publication_started {
+                // Mapping and registry publication can initiate host writes.
+                // Retain ordering through every ACK despite cancellation.
+                started.store(true, std::sync::atomic::Ordering::Release);
             }
             self.learn_device_list_mappings_guarded(response, &mapping_guard)
                 .await?;
@@ -4974,26 +5004,30 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
+                let sender_subject = group_sender
+                    .and_then(|sender| users.iter().find(|user| sender.contains_address(user)));
                 let requested = group_sender.map_or_else(
                     || std::borrow::Cow::Borrowed(users),
                     |sender| {
                         std::borrow::Cow::Owned(
                             users
                                 .iter()
-                                .filter(|user| !user.is_same_chat_as(&sender.lid))
+                                .filter(|user| !sender.contains_key(&user.user))
                                 .cloned()
                                 .collect(),
                         )
                     },
                 );
-                let (mut roster, mut missing, mut certain) = self
-                    .get_devices_from_registry_batch_with_certainty(
-                        &requested,
-                        Some(&registry_guard),
-                    )
-                    .await;
-                match (identities.refresh_scope, group_sender, devices.is_empty()) {
-                    (Some(refresh), Some(sender), true) => {
+                let read = self.get_devices_from_registry_batch_with_certainty(
+                    &requested,
+                    Some(&registry_guard),
+                );
+                let (mut roster, mut missing, mut certain) = match identities.refresh_scope {
+                    Some(refresh) => self.wait_in_refresh_scope(refresh, read).await?,
+                    None => read.await,
+                };
+                match (identities.refresh_scope, sender_subject, devices.is_empty()) {
+                    (Some(refresh), Some(subject), true) => {
                         // The durable publication has settled. The omitted sender's
                         // native roster is a read and can stop when this scope retires.
                         let (saved, observed) = self
@@ -5001,14 +5035,18 @@ impl Client {
                             .await?;
                         certain &= observed;
                         match saved {
-                            Some(saved) => roster.extend(saved),
+                            Some(saved) => roster.extend(saved.into_iter().map(|device| {
+                                subject.with_device_hosting(device.device, device.is_hosted())
+                            })),
                             None => {
                                 certain = false;
-                                missing.push(sender.lid.to_non_ad());
+                                missing.push(subject.to_non_ad());
                             }
                         }
                     }
-                    (_, Some(_), false) => roster.extend(devices),
+                    (_, Some(subject), false) => roster.extend(devices.into_iter().map(|device| {
+                        subject.with_device_hosting(device.device, device.is_hosted())
+                    })),
                     _ => {}
                 }
                 // For cache-preferred calls, retry only accounts whose
@@ -6829,14 +6867,11 @@ impl Client {
             Jid,
             wacore::store::traits::DeviceListRecord,
         )> = Vec::new();
-        let group_sender = if mode.is_group() {
-            context
-                .refresh_scope
-                .and_then(|scope| scope.group_sender.as_deref())
-        } else {
-            None
-        };
-        let track_subjects = response.device_lists.len() > 1 || group_sender.is_some();
+        let paired_sender = context
+            .refresh_scope
+            .and_then(|scope| scope.group_sender.as_deref());
+        let group_sender = paired_sender.filter(|_| mode.is_group());
+        let track_subjects = response.device_lists.len() > 1 || paired_sender.is_some();
         let mut accepted_subjects = Vec::new();
         let mut accepted_stored_types: Vec<Option<waproto::whatsapp::ADVEncryptionType>> =
             Vec::with_capacity(response.device_lists.len());
@@ -7889,6 +7924,7 @@ impl Client {
             cleanup_sender,
             fetched_devices,
             device_records,
+            record_subjects: accepted_subjects,
             planned_users,
             account_type_updates,
             identity_updates,
@@ -7947,6 +7983,7 @@ impl Client {
             cleanup_sender,
             fetched_devices,
             device_records,
+            record_subjects,
             planned_users,
             account_type_updates,
             identity_updates,
@@ -8069,6 +8106,7 @@ impl Client {
         match self
             .update_device_lists_guarded_scoped(
                 device_records,
+                &record_subjects,
                 Some(account_type_updates),
                 guard,
                 context.refresh_scope,

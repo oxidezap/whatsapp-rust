@@ -4426,3 +4426,79 @@ async fn scoped_relearn_repairs_token_exactly_once() {
         .expect("admitted copy under LID");
     assert_eq!(lid_token.token.as_slice(), b"old-token");
 }
+
+#[tokio::test]
+async fn dm_alias_roster_proof_stops_when_the_account_retires() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+    for warm in [false, true] {
+        let (mut backend, _) = ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, parked) = async_channel::bounded(1);
+        backend.gate_method = "get_devices_batch";
+        // The cold resolver reads the paired sender before verifying the
+        // peer alias's memo evidence.
+        backend.gate_skip = usize::from(!warm);
+        backend.gate_enabled = Some(Arc::clone(&enabled));
+        backend.gate = Some(gate);
+        backend.entered = Some(entered);
+        let (client, transport, peer) = pn_recipient_client_on_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let peer_lid = Jid::lid(PEER_LID);
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                PEER_LID,
+                PEER_PN,
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        client
+            .update_device_list(DeviceListRecord {
+                user: PEER_LID.into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        crate::test_utils::seed_peer_session(&client, &peer_lid).await;
+        if warm {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                spawn_public_send(&client, peer.clone(), "ALIAS_MEMO_WARM"),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        }
+
+        enabled.store(true, Ordering::Release);
+        let send = spawn_public_send(&client, peer, "ALIAS_MEMO_RETIRE");
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000001889"))))
+            .await;
+        let result = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the retired DM stops while storage remains parked")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ));
+        assert_eq!(transport.sent_count(), usize::from(warm));
+    }
+}

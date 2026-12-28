@@ -2355,7 +2355,7 @@ impl Client {
         guard: &DeviceRegistryMutationGuard<'_>,
     ) -> Result<(), wacore::store::error::StoreError> {
         match self
-            .update_device_lists_guarded_scoped(records, None, guard, None)
+            .update_device_lists_guarded_scoped(records, &[], None, guard, None)
             .await?
         {
             super::device_topology::DeviceListBatchPublishOutcome::Published => Ok(()),
@@ -2374,7 +2374,7 @@ impl Client {
         guard: &DeviceRegistryMutationGuard<'_>,
     ) -> Result<(), wacore::store::error::StoreError> {
         match self
-            .update_device_lists_guarded_scoped(records, Some(updates), guard, None)
+            .update_device_lists_guarded_scoped(records, &[], Some(updates), guard, None)
             .await?
         {
             super::device_topology::DeviceListBatchPublishOutcome::Published => Ok(()),
@@ -2429,6 +2429,7 @@ impl Client {
     pub(crate) async fn update_device_lists_guarded_scoped(
         &self,
         records: Vec<wacore::store::traits::DeviceListRecord>,
+        subjects: &[Option<&Jid>],
         mut updates: Option<Vec<wacore::store::traits::DeviceAccountTypeUpdate>>,
         guard: &DeviceRegistryMutationGuard<'_>,
         scope: Option<&crate::usync::DeviceRefreshScope>,
@@ -2468,15 +2469,38 @@ impl Client {
         let mut lookups = Vec::with_capacity(records.len());
         let mut flipped_preserve = Vec::new();
 
+        let mut subjects = subjects.iter().flatten();
+        debug_assert!(
+            subjects.clone().count() == records.len() || subjects.clone().next().is_none()
+        );
         for (position, mut record) in records.into_iter().enumerate() {
             let original_user = Arc::clone(&record.user);
-            let lookup = match scope.and_then(|scope| scope.sender_registry_pair(&original_user)) {
+            let subject = subjects.next().copied();
+            let sender_pair = scope
+                .zip(subject)
+                .and_then(|(scope, subject)| scope.sender_registry_pair(subject));
+            let lookup = match sender_pair {
                 Some((lid, pn)) => UserLookupKeys::PnWithLid {
                     lid: lid.into(),
                     pn: pn.into(),
                 },
-                None => self.resolve_lookup_keys(&original_user).await,
+                None => match subject
+                    .filter(|subject| subject.user.as_str() == original_user.as_ref())
+                {
+                    Some(subject) => self.resolve_lookup_keys_for_jid(subject).await,
+                    None => self.resolve_lookup_keys(&original_user).await,
+                },
             };
+            if sender_pair.is_none()
+                && let Some(scope) = scope
+                && lookup
+                    .all_keys()
+                    .any(|key| scope.reserves_sender_registry_key(key))
+            {
+                return Err(wacore::store::error::StoreError::Validation(
+                    "device roster overlaps the captured sender's registry keys".into(),
+                ));
+            }
             let canonical_key: Arc<str> = Arc::from(lookup.canonical_key());
             record.user = Arc::clone(&canonical_key);
             if canonical_key != original_user
@@ -2594,7 +2618,7 @@ impl Client {
                 .invalidate(guard, original_user)
                 .await;
             if scope.is_some_and(|scope| {
-                scope.sender_registry_pair(original_user).is_some() && !scope.is_live(self)
+                scope.reserves_sender_registry_key(original_user) && !scope.is_live(self)
             }) {
                 continue;
             }
