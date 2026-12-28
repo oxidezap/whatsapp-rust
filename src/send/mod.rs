@@ -28,6 +28,7 @@ use crate::request::IqError;
 use thiserror::Error;
 
 mod actions;
+mod lid_adoption;
 mod requests;
 pub use requests::{EditRequest, SendRequest};
 pub(crate) mod group_repair;
@@ -187,6 +188,8 @@ impl std::fmt::Debug for SendError {
 pub enum SendInternalError {
     #[error("proven peer identity is missing")]
     ProvenPeerIdentityMissing,
+    #[error("recipient identity changed while preparing the direct message")]
+    DmRecipientIdentityConflict,
     #[error("proven peer session is missing")]
     ProvenPeerSessionMissing,
     #[error("proven peer session has no current state")]
@@ -671,7 +674,7 @@ struct SendBranchOutput {
     recipient_fanout: Option<RecipientFanout>,
     /// DM branch only: the device set the stanza covered, shared with the memo
     /// entry it came from. Handed to the phash waiter as its exclude list.
-    dm_devices: Option<std::sync::Arc<wacore::send::ResolvedDmDevices>>,
+    dm_devices: Option<DmSentFanout>,
     group_devices: Option<std::sync::Arc<wacore::send::ResolvedGroupDevices>>,
     /// Pairwise group-direct sends refresh the group/device topology too, so
     /// they must not cross a connection generation while preparing encryption.
@@ -702,6 +705,28 @@ struct GroupBranchRequest<'a> {
     device_freshness: crate::cache::Freshness,
     borrowed_message_id: bool,
     is_scheduled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StatusSender<'a> {
+    phone: &'a Jid,
+    lid: &'a Jid,
+    revision: u64,
+}
+
+impl StatusSender<'_> {
+    fn ensure_current(self, client: &Client) -> Result<(), crate::usync::DeviceSyncError> {
+        let published = client.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        if published.account_revision() == self.revision
+            && device.pn.as_ref() == Some(self.phone)
+            && device.lid.as_ref() == Some(self.lid)
+        {
+            Ok(())
+        } else {
+            Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into())
+        }
+    }
 }
 
 struct DmBranchRequest<'a> {
@@ -1501,6 +1526,7 @@ pub(crate) struct ScheduledAckRepair {
     pub(crate) generation: u64,
     pub(crate) identity: group_repair::GroupIdentitySnapshot,
     pub(crate) waiter: crate::client::PhashWaiter,
+    pub(crate) dm_primary: Option<Box<DmSentPrimary>>,
     pub(crate) group: Option<group_repair::GroupSendSnapshot>,
     /// Encoded send payload retained by the caller-owned ack path, used only
     /// when the retry-cache row is absent (a DB-only store failure lets the
@@ -1593,12 +1619,23 @@ pub(crate) struct SendPipelineOptions<'a> {
 /// The other direction is deliberately not reported: a device the send covered
 /// and the refresh dropped has already received its copy, and the refresh is
 /// the whole repair it needs.
-fn devices_missed_by_send(addressed: &[Jid], unreached: &[Jid], fresh: &[Jid]) -> Vec<Jid> {
+fn devices_missed_by_send(
+    addressed: &[Jid],
+    unreached: &[Jid],
+    fresh: &[Jid],
+    upgrade: Option<&DmRepairUpgrade>,
+) -> Vec<Jid> {
     // Linear scans rather than sets: both sides are one user's devices plus our
     // own, which is single digits, and this runs only on a mismatch.
+    let has_device = |list: &[Jid], device: &Jid| {
+        list.iter().any(|previous| {
+            previous == device
+                || upgrade.is_some_and(|upgrade| upgrade.same_device(previous, device))
+        })
+    };
     fresh
         .iter()
-        .filter(|device| !addressed.contains(device) || unreached.contains(device))
+        .filter(|device| !has_device(addressed, device) || has_device(unreached, device))
         .cloned()
         .collect()
 }
@@ -1607,9 +1644,89 @@ fn devices_missed_by_send(addressed: &[Jid], unreached: &[Jid], fresh: &[Jid]) -
 /// stanza missed: the id to resend under, and the set it already covered.
 pub(crate) struct DmDeltaResend<'a> {
     pub(crate) message_id: &'a str,
-    pub(crate) addressed: std::sync::Arc<wacore::send::ResolvedDmDevices>,
+    pub(crate) addressed: DmSentFanout,
     /// The subset of `addressed` that produced no `<enc>`, so holds no copy.
     pub(crate) unreached: Vec<Jid>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DmSentFanout {
+    pub(crate) devices: std::sync::Arc<wacore::send::ResolvedDmDevices>,
+    pub(crate) primary: Option<DmSentPrimary>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DmSentPrimary {
+    key: std::sync::Arc<[u8]>,
+    epoch: u64,
+}
+
+struct DmRepairTargets {
+    recipient: Jid,
+    uncovered: Vec<Jid>,
+    cold_outcome: Option<ColdLidOutcome>,
+    original_peer: Option<DmOriginalPeer>,
+    upgrade: Option<DmRepairUpgrade>,
+}
+
+pub(crate) struct DmRepairUpgrade {
+    phone: Jid,
+    lid: Jid,
+    epoch: u64,
+}
+
+impl DmRepairUpgrade {
+    fn same_device(&self, previous: &Jid, current: &Jid) -> bool {
+        same_dm_peer(previous, &self.phone)
+            && same_dm_peer(current, &self.lid)
+            && previous.device == current.device
+            && previous.is_hosted() == current.is_hosted()
+    }
+
+    pub(crate) fn identity_is_current(&self, client: &Client) -> bool {
+        client
+            .signal_cache
+            .identity_continuity
+            .unchanged_primary_for(
+                Some(self.epoch),
+                [self.phone.user.as_str(), self.lid.user.as_str()],
+            )
+    }
+
+    fn authorizes(&self, signal: &Jid) -> bool {
+        same_dm_peer(signal, &self.lid)
+    }
+}
+
+struct DmOriginalPeer {
+    address: Jid,
+    primary: Option<([u8; 32], u64)>,
+}
+
+struct DmRepairAddressing {
+    devices: Vec<Jid>,
+    encryption: Vec<Jid>,
+    has_peer: bool,
+}
+
+fn dm_repair_peer(addressed: &DmSentFanout) -> Option<DmOriginalPeer> {
+    let addressing = addressed.devices.signal_addressing()?;
+    let signals = addressing
+        .encryption()
+        .get(..addressed.devices.recipient_devices().len())?;
+    let (first, rest) = signals.split_first()?;
+    rest.iter()
+        .all(|signal| same_dm_peer(signal, first))
+        .then(|| DmOriginalPeer {
+            address: first.to_non_ad(),
+            primary: addressed.primary.as_ref().and_then(|identity| {
+                Some((identity.key.as_ref().try_into().ok()?, identity.epoch))
+            }),
+        })
+}
+
+fn same_dm_peer(left: &Jid, right: &Jid) -> bool {
+    left.user == right.user && left.server.user_server() == right.server.user_server()
 }
 
 /// Result of a successfully sent message.
@@ -2098,16 +2215,17 @@ pub(crate) fn build_edit_message(
     }
 }
 
-/// What a cold PN-to-LID lookup established. The distinction that matters
-/// downstream is `AnsweredNoLid` against `Failed`: an answered query with
-/// no mapping is server truth, a failed one is a transient and keeps the
-/// historical PN fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Route evidence carried into DM preparation when the cache alone cannot
+/// supply an ordinary current pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ColdLidOutcome {
-    /// The answer carried a LID for the queried number.
-    Resolved,
+    Resolved(wacore_binary::CompactString),
+    /// The old number still routes to this LID on a migrated sender.
+    RetiredAlias(wacore_binary::CompactString),
     /// The server answered and returned no LID for the queried number.
     AnsweredNoLid,
+    /// An empty server reply for a retired alias permits only native PN sessions.
+    NativePhone(wacore_binary::CompactString),
     /// The query itself failed, so nothing is known.
     Failed,
 }
@@ -2547,7 +2665,9 @@ impl Client {
             .unwrap_or_else(|| self.generate_message_id_at(self.runtime.wall_time_secs_u64()));
 
         // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let (device_snapshot, revision, sender_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_sender_revisions();
         let account_info = &device_snapshot.account;
         let own_jid = device_snapshot.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
         // Status is LID-addressed (matches WA Web post-LID-migration). Without
@@ -2558,6 +2678,12 @@ impl Client {
                 crate::error::MissingMaterial::OwnLid,
             ))
         })?;
+
+        let sender = StatusSender {
+            phone: own_jid,
+            lid: own_lid,
+            revision,
+        };
 
         // Fail fast for any JID that isn't a user (PN or LID). Mirrors WA
         // Web's `asUserWidOrThrow` inside `toUserLid`: non-user inputs are a
@@ -2609,6 +2735,7 @@ impl Client {
         let device_store_arc = self.persistence_manager.clone();
         let to_str = to.to_string();
         let distribution_guard = self.group_distribution_lock_bounded(&to).await?;
+        sender.ensure_current(self)?;
 
         let (force_skdm, expected_chain) = {
             use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -2640,18 +2767,29 @@ impl Client {
         // and only use the SKDM-target subset.
         let skdm_target_devices =
             if !force_skdm || options.device_freshness == crate::cache::Freshness::Refresh {
-                self.resolve_status_skdm_targets(
-                    &to_str,
-                    &group_info,
-                    own_lid,
-                    options.device_freshness,
-                    force_skdm,
-                )
-                .await?
+                let scope = crate::usync::ColdFetchScope::capture(self);
+                let mut targets = std::pin::pin!(async {
+                    let devices = crate::usync::race_scope_shutdown(
+                        &scope,
+                        self.resolve_status_skdm_targets(
+                            &to_str,
+                            &group_info,
+                            sender,
+                            options.device_freshness,
+                            force_skdm,
+                        ),
+                    )
+                    .await??;
+                    scope.ensure_current(self)?;
+                    Ok(devices)
+                });
+                self.race_group_sender_retirement(sender_revision, targets.as_mut())
+                    .await?
             } else {
                 None
             };
 
+        sender.ensure_current(self)?;
         // prepare_group_stanza and ensure_status_participants both read the
         // participant list and expect self present. Done after SKDM resolution
         // to preserve the prior ordering (resolve ran without self appended).
@@ -2794,11 +2932,15 @@ impl Client {
         self.add_recent_message(&to, &request_id, &message, shared_content.clone())
             .await;
 
-        if let Err(e) = self.send_node(stanza).await {
+        let sent = match sender.ensure_current(self) {
+            Ok(()) => self.send_node(stanza).await.map_err(SendError::from),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = sent {
             if awaiting_skdm_ack {
                 self.response_waiters_guard().remove(&request_id);
             }
-            return Err(e.into());
+            return Err(error);
         }
         drop(distribution_guard);
 
@@ -2898,6 +3040,106 @@ impl Client {
         needs_skdm
     }
 
+    async fn resolve_status_sender_devices(
+        &self,
+        sender: StatusSender<'_>,
+    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+        sender.ensure_current(self)?;
+        let StatusSender {
+            lid,
+            phone,
+            revision,
+        } = sender;
+        if self
+            .paired_device_registry_keys(&lid.user, Some(lid.server))
+            .is_some()
+            && let (Some(devices), _) = self.get_devices_from_registry_checked(lid).await?
+        {
+            return Ok(devices);
+        }
+        if let Some(devices) = self.get_native_devices_from_registry(lid).await {
+            return Ok(devices);
+        }
+        let require_sender_pair = async || -> Result<(), crate::usync::DeviceSyncError> {
+            match self.pair_verdict(&phone.user, &lid.user).await {
+                crate::client::PairVerdict::Current | crate::client::PairVerdict::Absent => Ok(()),
+                _ => Err(
+                    crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
+                        .into(),
+                ),
+            }
+        };
+        let devices = match self.get_native_devices_from_registry(phone).await {
+            Some(devices) => devices,
+            None => {
+                require_sender_pair().await?;
+                self.fetch_status_devices_for_paired_sender(
+                    lid,
+                    phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await?
+            }
+        };
+        require_sender_pair().await?;
+        Ok(devices
+            .into_iter()
+            .filter(|device| {
+                !device.is_hosted()
+                    && (device.is_same_chat_as(phone) || device.is_same_chat_as(lid))
+            })
+            .map(|device| lid.with_device(device.device))
+            .collect())
+    }
+
+    #[inline(never)]
+    fn validate_status_roster(
+        group_info: &wacore::client::context::GroupRoutingInfo,
+        sender: &Jid,
+        devices: &[Jid],
+        freshness: crate::cache::Freshness,
+    ) -> Result<(), crate::usync::DeviceSyncError> {
+        let mut audience: std::collections::HashSet<_> = group_info
+            .participants
+            .iter()
+            .filter(|participant| participant.server.is_lid_family())
+            .map(|participant| participant.user.as_str())
+            .collect();
+        let complete = freshness == crate::cache::Freshness::Refresh;
+        for device in devices.iter().filter(|device| !device.is_hosted()) {
+            if !device.server.is_lid_family()
+                || (device.user != sender.user && !audience.contains(device.user.as_str()))
+            {
+                return Err(
+                    crate::usync::DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
+                        .into(),
+                );
+            }
+        }
+        if complete {
+            audience.remove(sender.user.as_str());
+            for device in devices
+                .iter()
+                .filter(|device| device.device == 0 && !device.is_hosted())
+            {
+                audience.remove(device.user.as_str());
+            }
+        }
+        if complete
+            && let Some(missing) = group_info
+                .participants
+                .iter()
+                .find(|participant| audience.contains(participant.user.as_str()))
+        {
+            return Err(
+                crate::usync::DeviceSyncErrorKind::EmptyDeviceListForUser(missing.clone()).into(),
+            );
+        }
+        Ok(())
+    }
+
     /// SKDM target resolution for the status path, whose `GroupRoutingInfo` is built
     /// fresh per send (no stable identity to memoize against).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.resolve_skdm_targets", level = "debug", skip_all, fields(group = %ObservedJid::from(group_jid))))]
@@ -2905,10 +3147,11 @@ impl Client {
         &self,
         group_jid: &str,
         group_info: &wacore::client::context::GroupRoutingInfo,
-        own_sending_jid: &Jid,
+        sender: StatusSender<'_>,
         freshness: crate::cache::Freshness,
         force_distribution: bool,
     ) -> Result<Option<Vec<Jid>>, crate::usync::DeviceSyncError> {
+        let own_sending_jid = sender.lid;
         let cached_map = if force_distribution {
             None
         } else {
@@ -2916,9 +3159,19 @@ impl Client {
         };
 
         let is_lid_mode = group_info.addressing_mode == AddressingMode::Lid;
+        let bound_phone = is_lid_mode
+            .then(|| group_info.phone_jid_for_lid_user(&own_sending_jid.user))
+            .flatten()
+            .map(|_| sender.phone);
+        if bound_phone.is_some() {
+            sender.ensure_current(self)?;
+        }
+        let own_phone =
+            bound_phone.filter(|_| freshness == crate::cache::Freshness::CachePreferred);
         let jids_to_resolve: Vec<Jid> = group_info
             .participants
             .iter()
+            .filter(|jid| own_phone.is_none() || !jid.is_same_chat_as(own_sending_jid))
             .map(|jid| {
                 if is_lid_mode
                     && jid.is_lid()
@@ -2934,14 +3187,33 @@ impl Client {
             crate::cache::Freshness::CachePreferred => {
                 self.get_user_devices_owned(jids_to_resolve).await
             }
-            crate::cache::Freshness::Refresh => self.refresh_user_devices(jids_to_resolve).await,
+            crate::cache::Freshness::Refresh => match bound_phone {
+                Some(phone) => {
+                    self.fetch_status_devices_for_paired_sender(
+                        own_sending_jid,
+                        phone,
+                        sender.revision,
+                        jids_to_resolve,
+                        freshness,
+                    )
+                    .await
+                }
+                None => self.refresh_user_devices(jids_to_resolve).await,
+            },
         };
-        match resolved {
+        let targets = match resolved {
             Ok(mut devices) => {
+                if own_phone.is_some() {
+                    devices.extend(self.resolve_status_sender_devices(sender).await?);
+                }
                 if is_lid_mode {
-                    for device in &mut devices {
-                        *device = group_info.phone_device_jid_into_lid(std::mem::take(device));
-                    }
+                    let (converted, _, unknown) = self
+                        .phone_devices_into_current_group_lids(group_info, devices)
+                        .await?;
+                    devices = self
+                        .convert_unknown_status_devices(group_info, converted, unknown)
+                        .await?;
+                    Self::validate_status_roster(group_info, own_sending_jid, &devices, freshness)?;
                 }
                 if force_distribution {
                     wacore::send::retain_skdm_distribution_targets(&mut devices, own_sending_jid);
@@ -2968,7 +3240,11 @@ impl Client {
                 Ok(None)
             }
             Err(error) => Err(error),
+        };
+        if bound_phone.is_some() {
+            sender.ensure_current(self)?;
         }
+        targets
     }
 
     /// SKDM target resolution for cached-group sends: the full device set
@@ -4005,165 +4281,373 @@ impl Client {
     /// devices that already hold a copy. Each device is retransmitted
     /// pairwise, under the original message id, so a device that receives both
     /// copies deduplicates on it.
-    async fn resend_dm_to_uncovered_devices(
-        self: &std::sync::Arc<Self>,
-        chat: &Jid,
-        resend: DmDeltaResend<'_>,
-    ) {
-        let DmDeltaResend {
-            message_id,
-            addressed,
-            unreached,
-        } = resend;
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let Some(own_jid) = device_snapshot.pn.as_ref() else {
-            return;
-        };
-        let Some((_, uncovered)) = self
-            .resolve_missing_dm_devices(
-                chat,
-                own_jid,
-                device_snapshot.lid.as_ref(),
+    #[inline(never)]
+    fn resend_dm_to_uncovered_devices<'a>(
+        self: &'a std::sync::Arc<Self>,
+        chat: &'a Jid,
+        resend: DmDeltaResend<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let DmDeltaResend {
                 message_id,
-                &addressed,
-                &unreached,
-            )
-            .await
-        else {
-            return;
-        };
-        // Read once, after the refresh: repairing the device list is worth
-        // doing even when the plaintext has aged out of the retry cache.
-        let Some(bytes) = self.recent_message_bytes(chat, message_id).await else {
-            log::debug!(
-                "phash mismatch for {}: message {message_id} is no longer held; \
-                 the device list is refreshed, so the next send reaches everyone",
-                chat.observe(),
-                message_id = ObservedId::new(message_id)
-            );
-            return;
-        };
-
-        for device in uncovered {
-            // Decoded per device rather than cloned: a `wa::Message` clone is
-            // its own ~66 KiB of instantiated code, while the decode is code
-            // the retry cache already instantiates, and this runs only on a
-            // mismatch.
-            let owned = match waproto::codec::message_decode(bytes.as_slice()) {
-                Ok(message) => message,
-                Err(e) => {
-                    log::warn!(
-                        "phash mismatch for {}: cached {message_id} does not decode: {e}",
-                        chat.observe(),
-                        message_id = ObservedId::new(message_id)
-                    );
-                    return;
-                }
+                addressed,
+                unreached,
+            } = resend;
+            let (device_snapshot, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let Some(own_jid) = device_snapshot.pn.as_ref() else {
+                return;
             };
-            // Our own companion needs the chat named as the recipient, or the
-            // copy it receives has no destination to file itself under; a peer
-            // device is its own routing identity.
-            let is_own = crate::retry::is_own_account_jid(
-                &device,
-                Some(own_jid),
-                device_snapshot.lid.as_ref(),
-            );
-            // Straight to the prepared form rather than through
-            // `retransmit_message`: its validation guards a caller-supplied
-            // request, and every jid here was built from our own resolved
-            // device list. The route is known to be `Direct`, so its
-            // group-metadata query would answer a question this cannot ask.
-            let outcome = self
-                .retransmit_message_prepared(crate::retry::PreparedRetransmission {
-                    session_policy: crate::retry::RetrySessionPolicy::AllowPq,
-                    scheduled: None,
-                    route: crate::retry::RetransmissionRoute::Direct,
-                    chat: chat.clone(),
-                    wire_requester: device.clone(),
-                    // The session address, which is LID wherever a mapping is
-                    // known: the same rule `retransmit_message` applies for
-                    // this route, and the one the fan-out encrypted under.
-                    encryption_jid: self.resolve_encryption_jid(&device).await,
-                    message: std::sync::Arc::new(owned),
-                    message_id: message_id.to_string(),
-                    retry_count: 1,
-                    recipient: is_own.then(|| chat.clone()),
-                    group_info: None,
-                    pre_encoded: Some(std::sync::Arc::clone(&bytes)),
-                    audience_envelope: None,
-                })
-                .await;
-            if let Err(e) = outcome {
-                log::warn!(
-                    "phash mismatch for {}: resend of {message_id} to {} failed: {e}",
+            let Some(targets) = self
+                .resolve_missing_dm_devices(
+                    chat,
+                    own_jid,
+                    device_snapshot.lid.as_ref(),
+                    message_id,
+                    &addressed,
+                    &unreached,
+                )
+                .await
+            else {
+                return;
+            };
+            // Read once, after the refresh: repairing the device list is worth
+            // doing even when the plaintext has aged out of the retry cache.
+            let Some(bytes) = self.recent_message_bytes(chat, message_id).await else {
+                log::debug!(
+                    "phash mismatch for {}: message {message_id} is no longer held; \
+                 the device list is refreshed, so the next send reaches everyone",
                     chat.observe(),
-                    device.observe(),
                     message_id = ObservedId::new(message_id)
                 );
+                return;
+            };
+
+            let scope = self.cold_lid_scope_from_snapshot(&device_snapshot, revision);
+            let DmRepairTargets {
+                recipient,
+                uncovered,
+                cold_outcome,
+                original_peer,
+                upgrade,
+            } = targets;
+            let Ok(DmRepairAddressing {
+                devices,
+                encryption,
+                has_peer,
+            }) = self
+                .filter_dm_repair_addressing(
+                    &recipient,
+                    uncovered,
+                    cold_outcome.as_ref(),
+                    original_peer.as_ref(),
+                    upgrade.as_ref(),
+                    &scope,
+                )
+                .await
+            else {
+                return;
+            };
+            if has_peer
+                && chat.server.is_pn_family()
+                && self
+                    .confirm_dm_phone_route(
+                        chat,
+                        &recipient,
+                        cold_outcome.as_ref(),
+                        &devices,
+                        &encryption,
+                        &scope,
+                    )
+                    .await
+                    .is_err()
+            {
+                return;
             }
-        }
+            for (device, encryption_jid) in devices.into_iter().zip(encryption) {
+                // Decoded per device rather than cloned: a `wa::Message` clone is
+                // its own ~66 KiB of instantiated code, while the decode is code
+                // the retry cache already instantiates, and this runs only on a
+                // mismatch.
+                let owned = match waproto::codec::message_decode(bytes.as_slice()) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        log::warn!(
+                            "phash mismatch for {}: cached {message_id} does not decode: {e}",
+                            chat.observe(),
+                            message_id = ObservedId::new(message_id)
+                        );
+                        return;
+                    }
+                };
+                // Our own companion needs the chat named as the recipient, or the
+                // copy it receives has no destination to file itself under; a peer
+                // device is its own routing identity.
+                let is_own = crate::retry::is_own_account_jid(
+                    &device,
+                    Some(own_jid),
+                    device_snapshot.lid.as_ref(),
+                );
+                // Straight to the prepared form rather than through
+                // `retransmit_message`: its validation guards a caller-supplied
+                // request, and every jid here was built from our own resolved
+                // device list. The route is known to be `Direct`, so its
+                // group-metadata query would answer a question this cannot ask.
+                let fence = upgrade
+                    .as_ref()
+                    .filter(|upgrade| !is_own && upgrade.authorizes(&encryption_jid));
+                let outcome = self
+                    .retransmit_dm_repair_prepared(
+                        crate::retry::PreparedRetransmission {
+                            session_policy: crate::retry::RetrySessionPolicy::AllowPq,
+                            scheduled: None,
+                            route: crate::retry::RetransmissionRoute::Direct,
+                            chat: chat.clone(),
+                            wire_requester: device.clone(),
+                            // The session address, which is LID wherever a mapping is
+                            // known: the same rule `retransmit_message` applies for
+                            // this route, and the one the fan-out encrypted under.
+                            encryption_jid,
+                            message: std::sync::Arc::new(owned),
+                            message_id: message_id.to_string(),
+                            retry_count: 1,
+                            recipient: is_own.then(|| chat.clone()),
+                            group_info: None,
+                            pre_encoded: Some(std::sync::Arc::clone(&bytes)),
+                            audience_envelope: None,
+                        },
+                        fence,
+                    )
+                    .await;
+                if let Err(e) = outcome {
+                    log::warn!(
+                        "phash mismatch for {}: resend of {message_id} to {} failed: {e}",
+                        chat.observe(),
+                        device.observe(),
+                        message_id = ObservedId::new(message_id)
+                    );
+                }
+            }
+        })
     }
 
-    async fn resolve_missing_dm_devices(
-        &self,
-        chat: &Jid,
-        own_jid: &Jid,
-        own_lid: Option<&Jid>,
-        message_id: &str,
-        addressed: &wacore::send::ResolvedDmDevices,
-        unreached: &[Jid],
-    ) -> Option<(Jid, Vec<Jid>)> {
-        let recipient_bare = self.resolve_dm_wire_jid(chat).await;
-        let fresh = match self
-            .resolve_dm_devices_memoized(
-                chat,
-                &recipient_bare,
-                own_jid,
-                own_lid,
-                crate::cache::Freshness::Refresh,
-            )
-            .await
-        {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                log::warn!(
-                    "phash mismatch for {}: could not re-resolve devices: {e:?}",
+    #[inline(never)]
+    fn resolve_missing_dm_devices<'a>(
+        &'a self,
+        chat: &'a Jid,
+        own_jid: &'a Jid,
+        own_lid: Option<&'a Jid>,
+        message_id: &'a str,
+        addressed: &'a DmSentFanout,
+        unreached: &'a [Jid],
+    ) -> wacore::runtime::BoxFuture<'a, Option<DmRepairTargets>> {
+        Box::pin(async move {
+            let (snapshot, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
+            let mut cold_outcome = if chat.server.is_pn_family() {
+                match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
+                    Ok(Some(lid)) => match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
+                        .await
+                        .ok()?
+                    {
+                        Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => {
+                            return None;
+                        }
+                        evidence => evidence,
+                    },
+                    Ok(None) => None,
+                    Err(_) => {
+                        return self
+                            .resolve_own_dm_repair_devices(
+                                chat, own_jid, own_lid, addressed, unreached, &scope,
+                            )
+                            .await;
+                    }
+                }
+            } else {
+                None
+            };
+            let mut recipient_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+            let mut refreshes = 0;
+            let fresh = loop {
+                refreshes += 1;
+                let devices = match self
+                    .resolve_devices_for_dm_route(
+                        chat,
+                        &recipient_bare,
+                        (own_jid, own_lid),
+                        crate::cache::Freshness::Refresh,
+                        cold_outcome.as_ref(),
+                        &scope,
+                    )
+                    .await
+                {
+                    Ok(devices) => devices,
+                    Err(e) => {
+                        log::warn!(
+                            "phash mismatch for {}: could not re-resolve devices: {e:?}",
+                            chat.observe()
+                        );
+                        return None;
+                    }
+                };
+                let replacement = match &cold_outcome {
+                    Some(ColdLidOutcome::NativePhone(retired_lid)) => self
+                        .recheck_native_phone_route(chat, retired_lid, &scope)
+                        .await
+                        .ok()?,
+                    _ => None,
+                };
+                let refreshed_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+                if replacement.is_none() && refreshed_bare == recipient_bare {
+                    break devices;
+                }
+                if refreshes == 2 {
+                    return None;
+                }
+                if let Some(replacement) = replacement {
+                    cold_outcome = Some(replacement);
+                }
+                recipient_bare = refreshed_bare;
+            };
+            let original_peer = dm_repair_peer(addressed);
+            let upgrade = if !matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_)))
+                && let Some(original) = &original_peer
+                && original.address.server.is_pn_family()
+                && same_dm_peer(&original.address, chat)
+                && let Some((key, epoch)) = original.primary
+            {
+                self.dm_repair_lid_upgrade(chat, &recipient_bare, &key, epoch, &scope)
+                    .await
+                    .ok()?
+            } else {
+                None
+            };
+            let mut uncovered = devices_missed_by_send(
+                addressed.devices.devices(),
+                unreached,
+                fresh.devices(),
+                upgrade.as_ref(),
+            );
+            if matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
+                uncovered = self
+                    .race_cold_lid_read(&scope, async {
+                        let mut devices = Vec::with_capacity(uncovered.len());
+                        for device in uncovered {
+                            // Sender companions stay eligible for ordinary discovery.
+                            if !device.server.is_pn_family()
+                                || device.user != chat.user
+                                || ((same_dm_peer(&device, own_jid)
+                                    || original_peer
+                                        .as_ref()
+                                        .is_some_and(|peer| same_dm_peer(&device, &peer.address)))
+                                    && matches!(
+                                        self.signal_cache
+                                            .has_session(
+                                                &device.to_protocol_address(),
+                                                &*snapshot.backend
+                                            )
+                                            .await,
+                                        Ok(true)
+                                    ))
+                            {
+                                devices.push(device);
+                            }
+                        }
+                        devices
+                    })
+                    .await
+                    .ok()?;
+            }
+            if uncovered.is_empty() {
+                // The set disagreed with the server's without gaining a device:
+                // the divergence was a device we sent to and the server no longer
+                // counts, which the refresh above has already fixed.
+                log::debug!(
+                    "phash mismatch for {}: refreshed list holds no device the send missed",
                     chat.observe()
                 );
                 return None;
             }
-        };
 
-        let uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
-        if uncovered.is_empty() {
-            // The set disagreed with the server's without gaining a device:
-            // the divergence was a device we sent to and the server no longer
-            // counts, which the refresh above has already fixed.
-            log::debug!(
-                "phash mismatch for {}: refreshed list holds no device the send missed",
-                chat.observe()
+            log::info!(
+                "phash mismatch for {}: resending {message_id} to {} device(s) the send missed",
+                chat.observe(),
+                uncovered.len(),
+                message_id = ObservedId::new(message_id)
             );
-            return None;
-        }
+            Some(DmRepairTargets {
+                recipient: recipient_bare,
+                uncovered,
+                cold_outcome,
+                original_peer,
+                upgrade,
+            })
+        })
+    }
 
-        log::info!(
-            "phash mismatch for {}: resending {message_id} to {} device(s) the send missed",
-            chat.observe(),
-            uncovered.len(),
-            message_id = ObservedId::new(message_id)
+    async fn resolve_own_dm_repair_devices(
+        &self,
+        chat: &Jid,
+        own: &Jid,
+        own_lid: Option<&Jid>,
+        addressed: &DmSentFanout,
+        unreached: &[Jid],
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Option<DmRepairTargets> {
+        let (devices, _) = self
+            .race_cold_lid_read(scope, async {
+                self.refresh_user_devices(vec![own.to_non_ad()]).await?;
+                self.get_devices_from_registry_checked(own).await
+            })
+            .await
+            .ok()?
+            .ok()?;
+        let recipient = addressed
+            .devices
+            .recipient_devices()
+            .first()
+            .map_or_else(|| chat.to_non_ad(), Jid::to_non_ad);
+        let mut devices = devices?;
+        if recipient.is_lid() {
+            let own_lid = own_lid?;
+            for device in &mut devices {
+                *device = own_lid.with_device_hosting(device.device, device.is_hosted());
+            }
+        }
+        let fresh = wacore::send::ResolvedDmDevices::new(devices, own, own_lid);
+        let uncovered = devices_missed_by_send(
+            addressed.devices.devices(),
+            unreached,
+            fresh.own_other_devices(),
+            None,
         );
-        Some((recipient_bare, uncovered))
+        (!uncovered.is_empty()).then_some(DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome: None,
+            original_peer: None,
+            upgrade: None,
+        })
     }
 
     pub(crate) fn spawn_scheduled_dm_repair(
         self: &std::sync::Arc<Self>,
         waiter: crate::client::PhashWaiter,
+        dm_primary: Option<Box<DmSentPrimary>>,
         message_id: String,
         phash: String,
         scheduled: ScheduledDmRepair,
     ) {
-        let Some(addressed) = waiter.dm_devices else {
+        let Some(devices) = waiter.dm_devices else {
             return;
+        };
+        let addressed = DmSentFanout {
+            devices,
+            primary: dm_primary.map(|value| *value),
         };
         let generation = scheduled.generation;
         let (abort, reservation) =
@@ -4196,7 +4680,7 @@ impl Client {
                 let Some(own) = device.pn.as_ref() else {
                     return;
                 };
-                let Some((recipient_bare, uncovered)) = client
+                let Some(targets) = client
                     .resolve_missing_dm_devices(
                         &waiter.jid,
                         own,
@@ -4212,9 +4696,8 @@ impl Client {
                 if let Err(error) = client
                     .resend_scheduled_dm(
                         &waiter.jid,
-                        &recipient_bare,
                         &message_id,
-                        uncovered,
+                        targets,
                         scheduled,
                         reservation.clone(),
                     )
@@ -4276,9 +4759,8 @@ impl Client {
     async fn resend_scheduled_dm(
         &self,
         chat: &Jid,
-        recipient_bare: &Jid,
         message_id: &str,
-        uncovered: Vec<Jid>,
+        targets: DmRepairTargets,
         scheduled: ScheduledDmRepair,
         reservation: std::sync::Arc<futures::future::AbortHandle>,
     ) -> Result<(), SendError> {
@@ -4286,25 +4768,80 @@ impl Client {
         if self.connection_generation.load(Ordering::Acquire) != scheduled.generation {
             return Ok(());
         }
-        if !scheduled.identity.has_history(self) {
-            return Ok(());
-        }
         let socket = self.get_noise_socket()?;
-        let device = self.persistence_manager.get_device_snapshot();
+        let (device, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         let own = device.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
-        let to = dm_stanza_to(recipient_bare, chat);
-        let peer_recipient_pn = self.resolve_peer_recipient_pn(&to).await;
+        let DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome,
+            original_peer,
+            upgrade,
+        } = targets;
+        let scope = self.cold_lid_scope_from_snapshot(&device, revision);
+        let to = dm_stanza_to(&recipient, chat);
         let mut eligible = Vec::with_capacity(uncovered.len());
         for target in uncovered {
-            if scheduled.identity.unchanged_for(self, &target.user).await {
+            if self
+                .scheduled_dm_repair_target_is_current(
+                    &target,
+                    upgrade.as_ref(),
+                    &scheduled.identity,
+                    &scope,
+                )
+                .await
+            {
                 eligible.push(target);
             }
         }
         if eligible.is_empty() {
             return Ok(());
         }
-        let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
-        let encryption = self.resolve_encryption_jids(devices.devices()).await;
+        let resolved = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
+        let DmRepairAddressing {
+            devices,
+            encryption,
+            has_peer,
+        } = self
+            .filter_dm_repair_addressing(
+                &recipient,
+                resolved.devices().to_vec(),
+                cold_outcome.as_ref(),
+                original_peer.as_ref(),
+                upgrade.as_ref(),
+                &scope,
+            )
+            .await?;
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let devices = wacore::send::ResolvedDmDevices::new(devices, own, device.lid.as_ref());
+        let peer_recipient_pn = if chat.server.is_pn_family() && (has_peer || recipient.is_lid()) {
+            match self
+                .confirm_dm_phone_route(
+                    chat,
+                    &recipient,
+                    cold_outcome.as_ref(),
+                    devices.devices(),
+                    &encryption,
+                    &scope,
+                )
+                .await
+            {
+                Ok(phone) => phone,
+                Err(SendError::Preparation(error))
+                    if !has_peer
+                        && matches!(*error, SendInternalError::DmRecipientIdentityConflict) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.resolve_current_peer_recipient_pn(&to).await?
+        };
         // The repair reaches devices the original fan-out missed, so it
         // decides PQ the same way a fresh 1:1 send does.
         let pq_fanout = wacore::send::PqFanout::from_allowed(
@@ -4343,7 +4880,15 @@ impl Client {
                 guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
             }
             for target in devices.devices().iter().chain(addressing.encryption()) {
-                if !scheduled.identity.unchanged_for(self, &target.user).await {
+                if !self
+                    .scheduled_dm_repair_target_is_current(
+                        target,
+                        upgrade.as_ref(),
+                        &scheduled.identity,
+                        &scope,
+                    )
+                    .await
+                {
                     return Ok(());
                 }
             }
@@ -4382,7 +4927,15 @@ impl Client {
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit();
         let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         for target in devices.devices().iter().chain(addressing.encryption()) {
-            if !scheduled.identity.unchanged_for(self, &target.user).await {
+            if !self
+                .scheduled_dm_repair_target_is_current(
+                    target,
+                    upgrade.as_ref(),
+                    &scheduled.identity,
+                    &scope,
+                )
+                .await
+            {
                 return Ok(());
             }
         }
@@ -4398,6 +4951,30 @@ impl Client {
         )
         .await?;
         Ok(())
+    }
+
+    async fn scheduled_dm_repair_target_is_current(
+        &self,
+        target: &Jid,
+        upgrade: Option<&DmRepairUpgrade>,
+        identity: &group_repair::GroupIdentitySnapshot,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> bool {
+        if self.ensure_cold_lid_scope_ref_current(scope).is_err() {
+            return false;
+        }
+        let own = scope.account_pn.into_iter().chain(scope.account_lid);
+        // The paired account snapshot identifies our companions even when the
+        // contact directory has no continuity proof for the recipient.
+        if own.clone().any(|own| same_dm_peer(target, own)) {
+            return identity.unchanged_signal_for(self, own.map(|own| own.user.as_str()));
+        }
+        if let Some(proof) =
+            upgrade.filter(|proof| proof.authorizes(target) || same_dm_peer(target, &proof.phone))
+        {
+            return proof.identity_is_current(self);
+        }
+        identity.unchanged_for(self, &target.user).await
     }
 
     async fn send_group_history_message(
@@ -4957,7 +5534,10 @@ impl Client {
         // flushes synchronously, and a persistence failure must abort the send
         // rather than transmit an advance we couldn't save.
         let pending_stanza = stanza_to_send.begin_commit();
-        let confirmation = if let Some(devices) = covered_dm_devices.as_deref() {
+        let confirmation = if let Some(devices) = covered_dm_devices
+            .as_ref()
+            .map(|fanout| fanout.devices.as_ref())
+        {
             self.confirm_signal_state_pre_wire(Some(devices)).await?
         } else if let Some(group_sender) = outbound_group_sender_identity.as_ref() {
             self.confirm_signal_state_pre_wire_for_group(&to, group_sender)
@@ -5093,14 +5673,19 @@ impl Client {
                         retry_payload: snapshot_payload.clone(),
                         audience_permit: audience_permit.clone(),
                     });
+                let (dm_devices, dm_primary) = covered_dm_devices
+                    .clone()
+                    .map(|send| (send.devices, send.primary.map(Box::new)))
+                    .unzip();
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
+                    dm_primary: dm_primary.flatten(),
                     identity: group_identity,
                     waiter: crate::client::PhashWaiter {
                         expected: expected.clone(),
                         jid: to.clone(),
                         invalidate_group_cache: to.is_group(),
-                        dm_devices: covered_dm_devices.clone(),
+                        dm_devices,
                         // Group rollbacks un-mark from the marked record,
                         // and group mismatch repair uses the send
                         // snapshot, so the planned list is not cloned
@@ -5401,6 +5986,7 @@ impl Client {
         let retry_payload: Option<std::sync::Arc<Vec<u8>>>;
         let audience_permit: Option<crate::retry::AudiencePermit>;
         let mut distribution_guard: Option<async_lock::MutexGuardArc<()>> = None;
+        let sender_revision;
         let node = {
             // Serializing the payload is pure computation, so it
             // and the atomic base reservation run before any
@@ -5433,7 +6019,10 @@ impl Client {
             let group_info = std::sync::Arc::clone(&routing.info);
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
-            let device_snapshot = self.persistence_manager.get_device_snapshot();
+            let (device_snapshot, _, revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_sender_revisions();
+            sender_revision = revision;
             let account_info = &device_snapshot.account;
             let own_jid = device_snapshot
                 .pn
@@ -5451,20 +6040,41 @@ impl Client {
             };
             self.retry_pending_sender_key_cold(to, &to_str, Some(&own_sending_jid))
                 .await?;
+            if sender_revision != self.persistence_manager.group_sender_revision() {
+                return Err(crate::usync::DeviceSyncError::from(
+                    crate::usync::DeviceSyncErrorKind::StaleDeviceResponse,
+                )
+                .into());
+            }
+
+            // Keep retries on the sender snapshot that supplied the account
+            // and addressing, even when its PN stayed the same.
+            let resolve_roster = async |info: &wacore::client::context::GroupRoutingInfo,
+                                        freshness| {
+                let mut lookup = std::pin::pin!(self.resolve_group_devices_uncached(
+                    info,
+                    &own_sending_jid,
+                    freshness,
+                ));
+                self.race_group_sender_retirement(sender_revision, lookup.as_mut())
+                    .await
+            };
+            let resolve_targets = async || {
+                let mut lookup = std::pin::pin!(async {
+                    Ok(self
+                        .resolve_skdm_targets_memoized(to, &to_str, &routing.info, &own_sending_jid)
+                        .await)
+                });
+                self.race_group_sender_retirement(sender_revision, lookup.as_mut())
+                    .await
+            };
 
             // Memo identity must be the CACHED Arc: ensure_self_in_group clones
             // a fresh GroupRoutingInfo whenever self is absent from the snapshot, which
             // would make the memo miss on every send to such groups. The memoized
             // resolver applies the same self-append internally.
             let refreshed_devices = if device_freshness == crate::cache::Freshness::Refresh {
-                Some(
-                    self.resolve_group_devices_uncached(
-                        &routing.info,
-                        &own_sending_jid,
-                        crate::cache::Freshness::Refresh,
-                    )
-                    .await?,
-                )
+                Some(resolve_roster(&routing.info, crate::cache::Freshness::Refresh).await?)
             } else {
                 None
             };
@@ -5562,9 +6172,8 @@ impl Client {
                         );
                         Some((all, needs))
                     }
-                    None => self
-                        .resolve_skdm_targets_memoized(to, &to_str, &routing.info, &own_sending_jid)
-                        .await
+                    None => resolve_targets()
+                        .await?
                         .map(|(all, needs)| (GroupDeviceSnapshot::Shared(all), needs)),
                 };
                 match initial_targets {
@@ -5591,15 +6200,7 @@ impl Client {
                         // which would otherwise turn this into a full
                         // re-distribution to every member.
                         self.sender_key_device_cache.invalidate(&to_str).await;
-                        match self
-                            .resolve_skdm_targets_memoized(
-                                to,
-                                &to_str,
-                                &routing.info,
-                                &own_sending_jid,
-                            )
-                            .await
-                        {
+                        match resolve_targets().await? {
                             Some((all, needs)) => {
                                 // Fully warm OR down to the own-only steady
                                 // state: nothing left that needs the
@@ -5630,12 +6231,7 @@ impl Client {
                 Some(GroupDeviceSnapshot::Shared(all)) => all,
                 Some(GroupDeviceSnapshot::Owned(all)) => std::sync::Arc::new(all),
                 None => std::sync::Arc::new(
-                    self.resolve_group_devices_uncached(
-                        &group_info,
-                        &own_sending_jid,
-                        crate::cache::Freshness::CachePreferred,
-                    )
-                    .await?,
+                    resolve_roster(&group_info, crate::cache::Freshness::CachePreferred).await?,
                 ),
             };
             let skdm_target_devices = match skdm_target_devices {
@@ -5759,13 +6355,7 @@ impl Client {
                         let (key_recreated, _, recreated_chain) = read_sender_key_state().await?;
                         let warm_targets = if key_recreated {
                             self.sender_key_device_cache.invalidate(&to_str).await;
-                            self.resolve_skdm_targets_memoized(
-                                to,
-                                &to_str,
-                                &routing.info,
-                                &own_sending_jid,
-                            )
-                            .await
+                            resolve_targets().await?
                         } else {
                             None
                         };
@@ -5867,6 +6457,12 @@ impl Client {
             ));
             node
         };
+        if sender_revision != self.persistence_manager.group_sender_revision() {
+            return Err(crate::usync::DeviceSyncError::from(
+                crate::usync::DeviceSyncErrorKind::StaleDeviceResponse,
+            )
+            .into());
+        }
         Ok(SendBranchOutput {
             node: wacore::session_engine::publication::PreparedSignal::new(node),
             msg_secret: outbound_msg_secret,
@@ -6101,6 +6697,33 @@ impl Client {
         }
     }
 
+    async fn race_cold_lid_read<T>(
+        &self,
+        scope: &ColdLidScopeRef<'_>,
+        future: impl Future<Output = T> + wacore::sync_marker::MaybeSend,
+    ) -> Result<T, SendError> {
+        let mut future = std::pin::pin!(future);
+        self.race_cold_lid_read_erased(scope, future.as_mut()).await
+    }
+
+    #[inline(never)]
+    async fn race_cold_lid_read_erased<T>(
+        &self,
+        scope: &ColdLidScopeRef<'_>,
+        mut future: crate::PinnedFuture<'_, T>,
+    ) -> Result<T, SendError> {
+        let mut retired = std::pin::pin!(self.wait_cold_lid_scope_retired(scope));
+        let value = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(error) = retired.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(error));
+            }
+            future.as_mut().poll(cx).map(Ok)
+        })
+        .await?;
+        self.ensure_cold_lid_scope_ref_current(scope)?;
+        Ok(value)
+    }
+
     /// PN-to-LID resolution for one DM send. Outlined from
     /// `send_dm_branch` so the cold path's locals do not live across
     /// the whole send state machine.
@@ -6111,7 +6734,6 @@ impl Client {
         device_snapshot: &crate::store::Device,
         account_revision: u64,
     ) -> Result<Option<ColdLidOutcome>, SendError> {
-        use futures::FutureExt as _;
         // The scope is bound to the snapshot the send branch already
         // read, before the cache await, and revalidated after it: a
         // stale cache hit must not proceed with this sender after a
@@ -6121,18 +6743,12 @@ impl Client {
         // query: a host-supplied remote cache can stall, and a
         // retired scope must not wait on it. The post-read
         // check still runs on both hits and misses.
-        let read = self
-            .lid_pn_cache
-            .get_current_lid_and_persisted(&to.user)
-            .fuse();
-        futures::pin_mut!(read);
-        let cached = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                return Err(error);
-            }
-            cached = read.as_mut() => cached,
-        };
-        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        let cached = self
+            .race_cold_lid_read(
+                &scope,
+                self.lid_pn_cache.get_current_lid_and_persisted(&to.user),
+            )
+            .await?;
         // A storage-only pair (cache eviction, retired caller number)
         // resumes here, under the send scope: the owned resume worker
         // records, persists and migrates it, so wire resolution never
@@ -6142,14 +6758,9 @@ impl Client {
             Some(cached) => Some(cached),
             None => {
                 let backend = self.persistence_manager.backend();
-                let read = backend.get_pn_mapping(&to.user).fuse();
-                futures::pin_mut!(read);
-                let entry = futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                        return Err(error);
-                    }
-                    entry = read.as_mut() => entry,
-                };
+                let entry = self
+                    .race_cold_lid_read(&scope, backend.get_pn_mapping(&to.user))
+                    .await?;
                 match entry {
                     Ok(Some(entry)) => Some((entry.lid.into(), false, true)),
                     Ok(None) => None,
@@ -6163,40 +6774,18 @@ impl Client {
                 }
             }
         };
-        self.ensure_cold_lid_scope_ref_current(&scope)?;
         match cached {
-            None => {
-                return Ok(Some(
-                    Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
-                ));
-            }
+            None => Box::pin(self.cold_query_lid_for_pn(to, &scope))
+                .await
+                .map(Some),
             Some((lid, persisted, migration_pending)) => {
                 if !persisted || migration_pending {
-                    // Mapping landed but its discovery migration
-                    // is still pending (skipped or interrupted
-                    // under a retired scope, or failed
-                    // transiently), or the mapping itself is not
-                    // durable yet. Resume under this send's scope
-                    // instead of treating the hit as fully
-                    // learned. Admission is nonblocking and the
-                    // worker revalidates that the pair is still
-                    // current and reciprocal, so a send never
-                    // queues behind another learn and a stale
-                    // alias is never replayed over a newer
-                    // mapping; unfinished work stays pending for
-                    // the next send. The wait races retirement
-                    // like the cold query; the detached worker
-                    // keeps running.
-                    let resume = self
-                        .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
-                        .fuse();
-                    futures::pin_mut!(resume);
-                    let outcome = futures::select_biased! {
-                        error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                            return Err(error);
-                        }
-                        outcome = resume.as_mut() => outcome,
-                    };
+                    let outcome = self
+                        .race_cold_lid_read(
+                            &scope,
+                            self.resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned()),
+                        )
+                        .await?;
                     match outcome {
                         Ok(()) => {}
                         Err(crate::client::ScopedLearnError::Stale) => {
@@ -6209,91 +6798,10 @@ impl Client {
                             );
                         }
                     }
-                    self.ensure_cold_lid_scope_ref_current(&scope)?;
                 }
-                if Box::pin(self.adopt_superseded_durable_pair(to, &lid, persisted, &scope)).await?
-                {
-                    return Ok(Some(
-                        Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
-                    ));
-                }
+                Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await
             }
         }
-        Ok(None)
-    }
-
-    /// Precedence verdict and scoped adoption for one cached DM
-    /// hit, boxed by the caller so its state stays out of the send
-    /// branch future frame. Returns whether the caller must
-    /// re-resolve from the server instead of using the cached pair.
-    #[inline(never)]
-    async fn adopt_superseded_durable_pair(
-        &self,
-        to: &Jid,
-        lid: &str,
-        persisted: bool,
-        scope: &ColdLidScopeRef<'_>,
-    ) -> Result<bool, SendError> {
-        use futures::FutureExt as _;
-        // Every cached hit, persisted or not, gets the
-        // precedence verdict; adoption is scoped like the
-        // resume above.
-        let verdict = self.pair_verdict(&to.user, lid).fuse();
-        futures::pin_mut!(verdict);
-        let verdict = futures::select_biased! {
-            error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                return Err(error);
-            }
-            verdict = verdict.as_mut() => verdict,
-        };
-        self.ensure_cold_lid_scope_ref_current(scope)?;
-        if verdict == crate::client::PairVerdict::Unknown && !persisted {
-            // An unvalidated storage-only pair must not
-            // reach the wire; re-resolve from the server.
-            return Ok(true);
-        }
-        if let crate::client::PairVerdict::Superseded { lid: newer } = verdict {
-            let learn = self
-                .adopt_durable_lid_pn_mapping_scoped(&newer, &to.user, scope.to_owned())
-                .fuse();
-            futures::pin_mut!(learn);
-            let outcome = futures::select_biased! {
-                error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                    return Err(error);
-                }
-                outcome = learn.as_mut() => outcome,
-            };
-            match outcome {
-                Ok(()) => {}
-                Err(crate::client::ScopedLearnError::Stale) => {
-                    return Err(ClientError::StaleConnectionGeneration.into());
-                }
-                Err(crate::client::ScopedLearnError::Learn(e)) => {
-                    log::warn!(
-                        "Failed to adopt durable LID mapping for {}: {e:?}",
-                        to.observe()
-                    );
-                }
-            }
-            self.ensure_cold_lid_scope_ref_current(scope)?;
-            // Adoption declined under the guard (a newer
-            // learn landed, or a reread failed): the wire
-            // must not keep the retired LID, so re-resolve
-            // from the server instead.
-            let verdict = self.pair_verdict(&to.user, &newer).fuse();
-            futures::pin_mut!(verdict);
-            let verdict = futures::select_biased! {
-                error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                    return Err(error);
-                }
-                verdict = verdict.as_mut() => verdict,
-            };
-            self.ensure_cold_lid_scope_ref_current(scope)?;
-            if verdict != crate::client::PairVerdict::Current {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Cold PN-to-LID lookup with live sharing: concurrent sends to the
@@ -6311,7 +6819,6 @@ impl Client {
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<ColdLidOutcome, SendError> {
-        use futures::FutureExt as _;
         loop {
             // Before any flight admission, including takeover claims.
             self.ensure_cold_lid_scope_ref_current(scope)?;
@@ -6322,31 +6829,27 @@ impl Client {
                     // cancels the detached learn worker if it was already
                     // spawned; the lease drop on return wakes joiners
                     // unpublished.
-                    let fetch = Box::pin(self.fetch_cold_lid_for_pn(to, scope)).fuse();
-                    futures::pin_mut!(fetch);
-                    let outcome = futures::select_biased! {
-                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                            return Err(error);
-                        }
-                        result = fetch.as_mut() => result?,
-                    };
-                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    let outcome = self
+                        .race_cold_lid_read(scope, Box::pin(self.fetch_cold_lid_for_pn(to, scope)))
+                        .await??;
                     *lease
                         .flight
                         .result
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
                     return Ok(outcome);
                 }
                 ColdLidClaim::Joined(flight) => {
-                    let published = futures::select_biased! {
-                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
-                            return Err(error);
-                        }
-                        _ = flight.released.recv().fuse() =>
-                            *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
-                    };
-                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    let published = self
+                        .race_cold_lid_read(scope, async {
+                            let _ = flight.released.recv().await;
+                            flight
+                                .result
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone()
+                        })
+                        .await?;
                     if let Some(outcome) = published {
                         return Ok(outcome);
                     }
@@ -6383,7 +6886,8 @@ impl Client {
                 let resolved = resp
                     .lid_mappings
                     .iter()
-                    .any(|mapping| mapping.phone_number == to.user);
+                    .find(|mapping| mapping.phone_number == to.user)
+                    .map(|mapping| wacore_binary::CompactString::from(mapping.lid.as_str()));
                 for mapping in &resp.lid_mappings {
                     // Scoped admission inside the worker revalidates
                     // after its lock queue wait, before recording.
@@ -6413,11 +6917,7 @@ impl Client {
                     // of learning on under the new account or connection.
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                 }
-                Ok(if resolved {
-                    ColdLidOutcome::Resolved
-                } else {
-                    ColdLidOutcome::AnsweredNoLid
-                })
+                Ok(resolved.map_or(ColdLidOutcome::AnsweredNoLid, ColdLidOutcome::Resolved))
             }
             Err(e) => {
                 log::warn!(
@@ -6528,54 +7028,32 @@ impl Client {
                 });
             }
 
-            let cold_lid_outcome = if to.server.is_pn_family() {
+            let mapping_generation = self.lid_pn_cache.mutation_generation();
+            let mut cold_lid_outcome = if to.server.is_pn_family() {
                 self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
                     .await?
             } else {
                 None
             };
 
-            // Wire namespace is account-level: unmigrated accounts get
-            // 400-nacks for LID-addressed DMs (issue #941). The storage
-            // fallback inside races retirement like cold resolution.
-            let recipient_bare = {
-                use futures::FutureExt as _;
-                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
-                let read = self.resolve_dm_wire_jid(to).fuse();
-                futures::pin_mut!(read);
-                futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                        return Err(error);
-                    }
-                    recipient = read.as_mut() => recipient,
-                }
-            };
-
-            let stanza_to = dm_stanza_to(&recipient_bare, to);
-
-            let peer_recipient_pn = if !is_status_addon {
-                self.resolve_peer_recipient_pn(&stanza_to).await
-            } else {
-                None
-            };
-
-            // DM fanout memoized per recipient (see
-            // `resolve_dm_devices_memoized` for freshness).
-            let dm_devices = self
-                .resolve_dm_devices_memoized(
-                    to,
-                    &recipient_bare,
-                    own_jid,
-                    device_snapshot.lid.as_ref(),
-                    device_freshness,
-                )
-                .await?;
-
-            // Status addons borrow this branch; WA Web excludes hosted
-            // devices from status contexts.
-            let dm_devices =
-                if is_status_addon && dm_devices.devices().iter().any(|d| d.is_hosted()) {
-                    let filtered: Vec<Jid> = dm_devices
+            let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+            let (recipient_bare, dm_devices) = loop {
+                // Unmigrated accounts keep their PN wire namespace (issue #941).
+                let wire = self.scoped_dm_wire_jid(to, &scope).await?;
+                let devices = self
+                    .resolve_devices_for_dm_route(
+                        to,
+                        &wire,
+                        (own_jid, device_snapshot.lid.as_ref()),
+                        device_freshness,
+                        cold_lid_outcome.as_ref(),
+                        &scope,
+                    )
+                    .await?;
+                // Status addons borrow this branch and exclude hosted devices.
+                let devices = if is_status_addon && devices.devices().iter().any(|d| d.is_hosted())
+                {
+                    let filtered = devices
                         .devices()
                         .iter()
                         .filter(|d| !d.is_hosted())
@@ -6587,51 +7065,80 @@ impl Client {
                         device_snapshot.lid.as_ref(),
                     ))
                 } else {
-                    dm_devices
+                    devices
                 };
-
-            // Resolved once per memo entry, parallel to `devices()`; a
-            // memo refusal still serves this send from the local value.
-            let resolved_here;
-            let addressing = match dm_devices.signal_addressing() {
-                Some(addressing) => addressing,
-                None => {
-                    let encryption = self.resolve_encryption_jids(dm_devices.devices()).await;
+                if devices.signal_addressing().is_none() {
+                    let encryption = self
+                        .resolve_dm_route_encryption_jids(
+                            &wire,
+                            devices.devices(),
+                            cold_lid_outcome.as_ref(),
+                        )
+                        .await;
                     let built = self.dm_signal_addressing(encryption).await;
-                    match dm_devices.signal_addressing_or_init(built) {
-                        Ok(memoized) => memoized,
-                        Err(refused) => {
-                            resolved_here = refused;
-                            &resolved_here
-                        }
-                    }
+                    devices
+                        .signal_addressing_or_init(built)
+                        .map_err(|_| SendInternalError::DmRecipientIdentityConflict)?;
                 }
+                if let Some(ColdLidOutcome::NativePhone(retired_lid)) = &cold_lid_outcome
+                    && let Some(replacement) = self
+                        .recheck_native_phone_route(to, retired_lid, &scope)
+                        .await?
+                {
+                    // A new pair exits the native route, so this can repeat only once.
+                    cold_lid_outcome = Some(replacement);
+                    continue;
+                }
+                break (wire, devices);
             };
+            let native_phone = matches!(cold_lid_outcome, Some(ColdLidOutcome::NativePhone(_)));
+            let stanza_to = dm_stanza_to(&recipient_bare, to);
+            let addressing = dm_devices
+                .signal_addressing()
+                .ok_or(SendInternalError::DmRecipientIdentityConflict)?;
+            let peer_recipient_pn = if to.server.is_pn_family()
+                && (cold_lid_outcome.is_some()
+                    || !mapping_generation.is_multiple_of(2)
+                    || self.lid_pn_cache.mutation_generation() != mapping_generation
+                    || self.lid_pn_cache.has_custom_store())
+            {
+                let phone = self
+                    .confirm_dm_phone_route(
+                        to,
+                        &recipient_bare,
+                        cold_lid_outcome.as_ref(),
+                        dm_devices.devices(),
+                        addressing.encryption(),
+                        &scope,
+                    )
+                    .await?;
+                if is_status_addon { None } else { phone }
+            } else if !is_status_addon {
+                self.resolve_peer_recipient_pn(&stanza_to).await
+            } else {
+                None
+            };
+            drop(recipient_bare);
             // Answered no-LID leaves only a PN session, whose prekey fetch
             // the server refuses: fail typed instead of spending that IQ.
             // Recheck the cache (a mapping may have been learned since) and
             // count only recipient devices: own companions resolving to LID
             // say nothing about the recipient namespace.
-            if cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
-                && self.lid_pn_cache.get_current_lid(&to.user).await.is_none()
-            {
-                let mut needs_session = false;
+            let check_pn_sessions = native_phone
+                || (cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
+                    && self.lid_pn_cache.get_current_lid(&to.user).await.is_none());
+            drop(cold_lid_outcome);
+            if check_pn_sessions {
                 for device in addressing.encryption() {
-                    if device.user != to.user || device.is_lid() {
-                        continue;
-                    }
-                    // A failed probe propagates: it is not "session present".
-                    if !self
-                        .signal_cache
-                        .has_session(&device.to_protocol_address(), &*device_snapshot.backend)
-                        .await?
+                    if device.user == to.user
+                        && !device.is_lid()
+                        && !self
+                            .signal_cache
+                            .has_session(&device.to_protocol_address(), &*device_snapshot.backend)
+                            .await?
                     {
-                        needs_session = true;
-                        break;
+                        return Err(SendError::RecipientNoLid(to.to_non_ad()));
                     }
-                }
-                if needs_session {
-                    return Err(SendError::RecipientNoLid(to.to_non_ad()));
                 }
             }
             // Only 1:1 fan-outs use PQ sessions; status stays classic.
@@ -6651,9 +7158,9 @@ impl Client {
             }
 
             let mut extra_stanza_nodes = extra_stanza_nodes;
-            // tctoken applies to 1:1 chats; status reactions share the fanout
-            // path but WA Web does not attach tctokens to them.
-            if !to.is_group() && !to.is_newsletter() && !is_status_addon {
+            // Native PN fallback cannot reuse privacy state from a retired LID.
+            // Status reactions also bypass the DM token path.
+            if !native_phone && !to.is_group() && !to.is_newsletter() && !is_status_addon {
                 should_issue_tc_token_after_send = self
                     .maybe_include_tc_token(to, &mut extra_stanza_nodes, sent_at)
                     .await;
@@ -6677,7 +7184,27 @@ impl Client {
                     None
                 };
 
+            let primary = if to.server.is_pn_family()
+                && addressing
+                    .encryption()
+                    .first()
+                    .is_some_and(|signal| same_dm_peer(signal, to))
+                && !dm_devices.recipient_devices().is_empty()
+                && let Some(epoch) = self.signal_cache.identity_continuity.primary_snapshot()
+            {
+                // Retain the exact key while acquiring the session guards.
+                self.scoped_dm_primary_identity(to, &scope)
+                    .await?
+                    .map(|key| DmSentPrimary { key, epoch })
+            } else {
+                None
+            };
             let (mut session_guards, anchor_guard) = self.dm_session_guards(addressing).await;
+            let primary = primary.filter(|proof| {
+                self.signal_cache
+                    .identity_continuity
+                    .unchanged_primary_for(Some(proof.epoch), [to.user.as_str()])
+            });
             if pq_fanout.allows_pq() {
                 // PQ sessions are locked after every classic one; no path
                 // holds a PQ lock while it waits for a classic lock.
@@ -6712,7 +7239,13 @@ impl Client {
             ))
             .await
             .map_err(SendError::from)?;
-            (prepared, dm_devices)
+            (
+                prepared,
+                DmSentFanout {
+                    devices: dm_devices,
+                    primary,
+                },
+            )
         };
         Ok(SendBranchOutput {
             node: wacore::session_engine::publication::PreparedSignal::new(prepared.node),
@@ -7231,6 +7764,38 @@ impl Client {
                 None
             }
         }
+    }
+
+    #[inline(never)]
+    pub(crate) async fn resolve_current_peer_recipient_pn(
+        &self,
+        chat: &Jid,
+    ) -> Result<Option<Jid>, SendError> {
+        if !chat.server.is_lid_family() {
+            return Ok(None);
+        }
+        let (own, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let scope = self.cold_lid_scope_from_snapshot(&own, revision);
+        let Some(phone) = self
+            .race_cold_lid_read(&scope, self.resolve_peer_recipient_pn(chat))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if own
+            .lid
+            .as_ref()
+            .is_some_and(|lid| lid.is_same_chat_as(chat))
+            && own.pn.as_ref().is_some_and(|pn| pn.is_same_chat_as(&phone))
+        {
+            return Ok(Some(phone));
+        }
+        let verdict = self
+            .scoped_pair_verdict(&phone.user, &chat.user, &scope)
+            .await?;
+        Ok((verdict == crate::client::PairVerdict::Current).then_some(phone))
     }
 
     /// [`Self::resolve_encryption_jid`] over a device list, in order.
@@ -7820,11 +8385,12 @@ mod tests {
         Jid,
         Arc<crate::transport::mock::CapturingMockTransport>,
     ) {
-        status_skdm_client_with_recipient_devices(&[0]).await
+        status_skdm_client_with_recipient_devices(&[0], None).await
     }
 
     async fn status_skdm_client_with_recipient_devices(
         recipient_devices: &[u16],
+        backend: Option<Arc<dyn wacore::store::traits::Backend>>,
     ) -> (
         Arc<Client>,
         Jid,
@@ -7832,7 +8398,14 @@ mod tests {
     ) {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (client, transport) = match backend {
+            Some(backend) => {
+                let fixture = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+                crate::test_utils::wait_for_lid_pn_startup(&fixture.0).await;
+                fixture
+            }
+            None => crate::test_utils::create_iq_test_client().await,
+        };
         let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let own_lid: Jid = "100000000000001@lid".parse().unwrap();
         let recipient_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
@@ -7880,6 +8453,81 @@ mod tests {
         }
         crate::test_utils::seed_peer_session(&client, &recipient).await;
         (client, recipient, transport)
+    }
+
+    #[tokio::test]
+    async fn warm_status_roster_read_releases_distribution_when_the_sender_retires() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        for change in [
+            DeviceCommand::SetLid(Some(Jid::lid("100000000001888"))),
+            DeviceCommand::SetId(Some(Jid::pn("5511000000001").with_device(7))),
+            DeviceCommand::SetAccount(None),
+        ] {
+            let (mut backend, _) = ProbeBackend::new();
+            let enabled = Arc::new(AtomicBool::new(false));
+            let (_release, gate) = async_channel::bounded(1);
+            let (entered, parked) = async_channel::bounded(1);
+            backend.gate_method = "get_devices_batch";
+            backend.gate_enabled = Some(Arc::clone(&enabled));
+            backend.gate = Some(gate);
+            backend.entered = Some(entered);
+            let (client, recipient, transport) =
+                status_skdm_client_with_recipient_devices(&[0], Some(Arc::new(backend))).await;
+            let recipient_pn = Jid::pn(
+                client
+                    .lid_pn_cache
+                    .get_phone_number(&recipient.user)
+                    .await
+                    .unwrap(),
+            );
+            client
+                .send_status_message(
+                    wa::Message::text("establish the sender key"),
+                    std::slice::from_ref(&recipient_pn),
+                    crate::features::status::StatusSendOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            enabled.store(true, Ordering::Release);
+            let send = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move {
+                    client
+                        .send_status_message(
+                            wa::Message::text("retired status"),
+                            &[recipient_pn],
+                            crate::features::status::StatusSendOptions::default(),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            client.persistence_manager.process_command(change).await;
+
+            let status = Jid::status_broadcast();
+            let guard = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.group_distribution_lock_bounded(&status),
+            )
+            .await
+            .expect("retirement releases the distribution lock while storage is parked")
+            .unwrap();
+            let result = send.await.unwrap();
+            assert!(matches!(
+                result,
+                Err(SendError::DeviceSync(error))
+                    if matches!(error.kind(), crate::usync::DeviceSyncErrorKind::StaleDeviceResponse)
+            ));
+            drop(guard);
+            assert_eq!(transport.sent_count(), 1);
+        }
     }
 
     async fn status_device_has_key(client: &Arc<Client>, user: &str, device: u16) -> Option<bool> {
@@ -8174,7 +8822,7 @@ mod tests {
     #[tokio::test]
     async fn a_status_companion_that_got_no_skdm_stays_cold_after_a_clean_ack() {
         let (client, recipient, transport) =
-            status_skdm_client_with_recipient_devices(&[0, 5]).await;
+            status_skdm_client_with_recipient_devices(&[0, 5], None).await;
         let companion = recipient.with_device(5);
 
         let first = send_status_failing_companion_fetch(
@@ -8510,6 +9158,82 @@ mod tests {
     /// frames are exactly the message stanzas the test asked for.
     use wacore::types::message::AddressingMode;
 
+    #[tokio::test]
+    async fn pn_group_send_does_not_retry_roster_lookup_after_sender_retirement() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (mut backend, _) = ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, parked) = async_channel::bounded(1);
+        backend.gate_method = "get_devices_batch";
+        // The paired sender's roster is read before the peer alias proof.
+        backend.gate_skip = 1;
+        backend.gate_enabled = Some(Arc::clone(&enabled));
+        backend.gate = Some(gate);
+        backend.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(backend)).await;
+        fixture.send_text("distribute the initial group key").await;
+        let client = &fixture.client;
+        let peer_lid = "200000000001887";
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                peer_lid,
+                fixture.member.user.as_str(),
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        let roster = DeviceListRecord {
+            user: peer_lid.into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        };
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(roster.clone())
+            .await
+            .unwrap();
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(Arc::clone(&roster.user), Arc::new(roster))
+            .await;
+        client.group_devices_memo.invalidate(&fixture.group).await;
+
+        enabled.store(true, Ordering::Release);
+        let send = tokio::spawn({
+            let client = Arc::clone(client);
+            let group = fixture.group.clone();
+            async move { client.send_text(group, "retired send").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000001887"))))
+            .await;
+        let result = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the retired send must stop while subsequent reads remain parked")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(SendError::DeviceSync(error))
+                if matches!(error.kind(), crate::usync::DeviceSyncErrorKind::StaleDeviceResponse)
+        ));
+        assert_eq!(fixture.transport.sent_count(), 1);
+    }
+
     struct GroupSendFixture {
         client: Arc<Client>,
         transport: Arc<crate::transport::mock::CapturingMockTransport>,
@@ -8596,6 +9320,7 @@ mod tests {
             // `raw_insert_for_tests` rather than `insert` — a seeded cache fill
             // must not look like a topology change, or the fixture would start
             // every memo one generation behind for reasons no client has.
+            let mut durable_rosters = Vec::new();
             for user in [own.user.as_str()]
                 .into_iter()
                 .chain(member_users.iter().map(String::as_str))
@@ -8607,6 +9332,9 @@ mod tests {
                     phash: None,
                     raw_id: None,
                 };
+                if is_lid && user != own.user.as_str() {
+                    durable_rosters.push(record.clone());
+                }
                 client
                     .device_registry_cache
                     .raw_insert_for_tests(Arc::from(user), Arc::new(record))
@@ -8658,6 +9386,12 @@ mod tests {
                     )
                     .await
                     .expect("seeding our own lid-pn pair must succeed");
+                client
+                    .persistence_manager
+                    .backend()
+                    .update_device_lists(durable_rosters)
+                    .await
+                    .expect("persist the PN rosters used by alias memo tests");
                 GroupRoutingInfo::with_lid_to_pn_map(
                     participants.clone(),
                     addressing_mode,
@@ -10353,11 +11087,11 @@ mod tests {
         assert_eq!(unschedule_cancel_frames(&transport).await, 2);
     }
 
-    async fn set_client_account(client: &Arc<Client>, pn: Option<Jid>) {
-        client
-            .persistence_manager
-            .process_command(DeviceCommand::SetId(pn))
-            .await;
+    async fn set_client_account(client: &Arc<Client>, pair: Option<(Jid, Jid)>) {
+        let (pn, lid) = pair.map_or((None, None), |(pn, lid)| (Some(pn), Some(lid)));
+        for command in [DeviceCommand::SetId(pn), DeviceCommand::SetLid(lid)] {
+            client.persistence_manager.process_command(command).await;
+        }
     }
 
     #[tokio::test]
@@ -10367,7 +11101,14 @@ mod tests {
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let account_a = client.require_pn().unwrap();
+        let account_a_lid = client
+            .persistence_manager
+            .get_device_snapshot()
+            .lid
+            .clone()
+            .unwrap();
         let account_b = Jid::pn(format!("{}9", account_a.user));
+        let account_b_lid = Jid::lid("222222222229");
         assert!(!account_b.is_same_user_as(&account_a));
 
         let (first, _) =
@@ -10389,10 +11130,10 @@ mod tests {
         // resolution waits on the mock transport after its first request
         // frame. The barrier observes that fresh frame, which a cache
         // replay under account_a could never produce.
-        set_client_account(&client, Some(account_b.clone())).await;
+        set_client_account(&client, Some((account_b.clone(), account_b_lid))).await;
         unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
 
-        set_client_account(&client, Some(account_a)).await;
+        set_client_account(&client, Some((account_a, account_a_lid))).await;
         let frames_before = unschedule_cancel_frames(&transport).await;
         assert_eq!(
             repeat_unschedule(&client, &target, "test-key")
@@ -10411,13 +11152,20 @@ mod tests {
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let account_a = client.require_pn().unwrap();
+        let account_a_lid = client
+            .persistence_manager
+            .get_device_snapshot()
+            .lid
+            .clone()
+            .unwrap();
         let account_b = Jid::pn(format!("{}9", account_a.user));
+        let account_b_lid = Jid::lid("222222222229");
 
         let scheduled = client.scheduled();
         let mut in_flight: UnscheduleFuture<'_> =
             Box::pin(scheduled.unschedule(&target, "test-key"));
         let stanza_id = drive_until_cancel_frame(&mut in_flight, &client, &transport).await;
-        set_client_account(&client, Some(account_b.clone())).await;
+        set_client_account(&client, Some((account_b.clone(), account_b_lid))).await;
         deliver_unschedule_ack(&client, &stanza_id, UnscheduleAck::Accepted);
         let settled = in_flight.await.unwrap();
         assert_eq!(
@@ -10430,7 +11178,7 @@ mod tests {
         // must not come back as a recorded replay under account_b either.
         unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
 
-        set_client_account(&client, Some(account_a)).await;
+        set_client_account(&client, Some((account_a, account_a_lid))).await;
         let frames_before = unschedule_cancel_frames(&transport).await;
         let (under_a, _) =
             unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
@@ -11659,16 +12407,36 @@ mod tests {
 
             let fixture = GroupSendFixture::new_lid(member_count).await;
             let companion = fixture.add_own_companion(1).await;
-            fixture.send_text("cold send").await;
-            fixture
-                .send_text("first warm send, populates both memos")
-                .await;
             let group_info = fixture
                 .client
                 .get_group_cache()
                 .get(&fixture.group)
                 .await
                 .expect("group metadata must be cached");
+            // This measures the steady state once device lists have been
+            // saved under their LIDs. PN-keyed alias rosters need durable
+            // revalidation and are covered by the repeat-send test.
+            for participant in &group_info.participants {
+                let user: Arc<str> = participant.user.as_str().into();
+                fixture
+                    .client
+                    .device_registry_cache
+                    .raw_insert_for_tests(
+                        user.clone(),
+                        Arc::new(wacore::store::traits::DeviceListRecord {
+                            user,
+                            devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                            timestamp: wacore::time::now_secs(),
+                            phash: None,
+                            raw_id: None,
+                        }),
+                    )
+                    .await;
+            }
+            fixture.send_text("cold send").await;
+            fixture
+                .send_text("first warm send, populates both memos")
+                .await;
             let group_jid = fixture.group.to_string();
             let lookup = || {
                 fixture.client.resolve_skdm_targets_memoized(
@@ -13038,6 +13806,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         fixture.send_text("warm the stale snapshot").await;
         let newcomer: Jid = "5511000000099@s.whatsapp.net".parse().unwrap();
         let frames_before = fixture.transport.sent_count();
@@ -13123,6 +13892,7 @@ mod tests {
         use waproto::protobuf::Message as _;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client
             .persistence_manager
             .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
@@ -13142,6 +13912,14 @@ mod tests {
         for user in [&own, &own_lid, &member, &member_pn] {
             crate::test_utils::seed_adv_primary(&client, user).await;
         }
+        client
+            .add_lid_pn_mapping(
+                &member.user,
+                &member_pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
         let group: Jid = "120363000000000042@g.us".parse().unwrap();
         client
             .get_group_cache()
@@ -13182,7 +13960,13 @@ mod tests {
                 }),
             )
             .await;
-        crate::test_utils::seed_peer_session(&client, &member.with_device(0)).await;
+        crate::test_support::seed_peer_session_with_identity(
+            &client,
+            &member.with_device(0),
+            Some(crate::test_utils::adv_test_account().clone().into()),
+        )
+        .await
+        .unwrap();
         client
             .send_message_with_options(
                 group.clone(),
@@ -14088,7 +14872,11 @@ mod tests {
             .resolve_status_skdm_targets(
                 group_jid,
                 &group_info,
-                &own_lid,
+                StatusSender {
+                    phone: &Jid::pn("15550103198"),
+                    lid: &own_lid,
+                    revision: 0,
+                },
                 crate::cache::Freshness::CachePreferred,
                 false,
             )
@@ -17522,16 +18310,16 @@ mod tests {
         ];
 
         assert_eq!(
-            devices_missed_by_send(&addressed, &[], &fresh),
+            devices_missed_by_send(&addressed, &[], &fresh, None),
             vec![peer_new, own_companion],
             "a device the send reached stays out, and one it lost is not chased"
         );
         assert!(
-            devices_missed_by_send(&addressed, &[], &addressed).is_empty(),
+            devices_missed_by_send(&addressed, &[], &addressed, None).is_empty(),
             "an unchanged list resends nothing"
         );
         assert!(
-            devices_missed_by_send(&fresh, &[], &[]).is_empty(),
+            devices_missed_by_send(&fresh, &[], &[], None).is_empty(),
             "a refresh that found nothing resends nothing"
         );
     }
@@ -17549,12 +18337,12 @@ mod tests {
         let unreached = [peer_primary.clone()];
 
         assert_eq!(
-            devices_missed_by_send(&addressed, &unreached, &addressed),
+            devices_missed_by_send(&addressed, &unreached, &addressed, None),
             vec![peer_primary],
             "the device that never got ciphertext is the one to resend to"
         );
         assert!(
-            devices_missed_by_send(&addressed, &[], &addressed).is_empty(),
+            devices_missed_by_send(&addressed, &[], &addressed, None).is_empty(),
             "and it is excluded again once it has encrypted"
         );
     }
@@ -17852,9 +18640,17 @@ mod tests {
             client
                 .resend_scheduled_dm(
                     &peer,
-                    &peer_lid,
                     id,
-                    vec![missed.clone()],
+                    DmRepairTargets {
+                        recipient: peer_lid.clone(),
+                        uncovered: vec![missed.clone()],
+                        cold_outcome: None,
+                        original_peer: Some(DmOriginalPeer {
+                            address: peer_lid.clone(),
+                            primary: None,
+                        }),
+                        upgrade: None,
+                    },
                     repair,
                     Arc::new(futures::future::AbortHandle::new_pair().0),
                 )
@@ -17873,6 +18669,10 @@ mod tests {
                 Some("false")
             );
             assert_eq!(stanza.attrs().optional_jid("to"), Some(peer_lid.clone()));
+            assert_eq!(
+                stanza.attrs().optional_jid("peer_recipient_pn"),
+                Some(peer.clone())
+            );
             let participants = stanza
                 .get_optional_child("participants")
                 .unwrap()
@@ -17929,9 +18729,17 @@ mod tests {
         client
             .resend_scheduled_dm(
                 &peer,
-                &peer_lid,
                 id,
-                vec![missed.clone()],
+                DmRepairTargets {
+                    recipient: peer_lid.clone(),
+                    uncovered: vec![missed.clone()],
+                    cold_outcome: None,
+                    original_peer: Some(DmOriginalPeer {
+                        address: peer_lid.clone(),
+                        primary: None,
+                    }),
+                    upgrade: None,
+                },
                 repair,
                 Arc::new(futures::future::AbortHandle::new_pair().0),
             )
@@ -22127,6 +22935,7 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
         use waproto::protobuf::Message;
         let fixture = GroupSendFixture::with_addressing(AddressingMode::Pn, 1).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let mut refreshed = fixture.member.clone();
         refreshed.device = 2;
         crate::test_utils::seed_peer_session(&fixture.client, &refreshed).await;
@@ -23340,18 +24149,37 @@ mod clock_budget_tests {
     ) {
         let (client, transport, peer) = cold_send_client().await;
         client.send_text(peer.clone(), "warm").await.expect("warm");
-        // The privacy token is issued off the send path, so wait for its frame
-        // rather than let it land inside the measured window.
-        crate::test_utils::poll_until("the privacy token to be issued", || {
-            transport.sent_count() >= 2
+        let issuance = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let iq = issuance.get();
+        assert_eq!(iq.tag, "iq");
+        assert_eq!(
+            iq.attrs().optional_string("xmlns").as_deref(),
+            Some("privacy")
+        );
+        let id = iq.attrs().optional_string("id").unwrap();
+        let reply = NodeBuilder::new("iq").attr("type", "result").build();
+        crate::test_utils::answer_iq(&client, &id, &reply).await;
+
+        let backend = client.persistence_manager.backend();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if backend
+                    .get_tc_token(PEER_LID)
+                    .await
+                    .unwrap()
+                    .is_some_and(|token| token.sender_timestamp.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         })
-        .await;
+        .await
+        .expect("the warmup issuance records its sender timestamp");
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         (client, transport, peer)
     }
 
-    /// Paused time so the unanswered IQs this harness leaves behind do not cost
-    /// their real timeouts.
     #[tokio::test(start_paused = true)]
     async fn dm_send_stays_within_its_clock_budget() {
         let (client, transport, peer) = warm_send_client().await;

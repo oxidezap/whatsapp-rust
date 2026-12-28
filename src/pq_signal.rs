@@ -190,14 +190,11 @@ impl Client {
             return PqGates::default();
         }
         let props = self.ab_props();
-        if !props.is_seeded() {
-            // Interest turned on after the seed fetch (or no fetch landed
-            // yet): fetch now, full because the seed was invalidated, so
-            // the reads below see the server's PQ values instead of the
-            // registry defaults forever.
-            if let Err(error) = self.fetch_initial_props().await {
-                log::warn!("PQ gate props fetch failed, treating PQ as off: {error}");
-            }
+        // Keep cold IQ initialization out of the seeded send path's frame.
+        if !props.is_seeded()
+            && let Err(error) = Box::pin(self.fetch_initial_props()).await
+        {
+            log::warn!("PQ gate props fetch failed, treating PQ as off: {error}");
         }
         let _pq_read = props.admit_pq_read();
         let keys_upload = props.is_enabled(abprops::PQ_KEYS_UPLOAD).await;

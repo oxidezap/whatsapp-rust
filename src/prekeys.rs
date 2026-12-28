@@ -997,8 +997,7 @@ impl Client {
         (miss.generation == generation
             && self
                 .lid_pn_cache
-                .identity_continuity
-                .unchanged_for(Some(miss.mapping_epoch), users())
+                .mapping_history_unchanged_for(Some(miss.mapping_epoch), users())
             && self
                 .signal_cache
                 .identity_continuity
@@ -2133,8 +2132,7 @@ impl Client {
         // refusal must not be mistaken for an alias we already queried.
         let group = if group_refresh && let Some(primary_epoch) = epoch {
             self.lid_pn_cache
-                .identity_continuity
-                .snapshot()
+                .mapping_history_snapshot()
                 .map(|mapping_epoch| GroupIdentityMiss {
                     generation,
                     primary_epoch,

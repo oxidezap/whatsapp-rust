@@ -138,6 +138,10 @@ pub struct PersistenceManager {
     /// widening the snapshot allocation. Wraps after 2^32 paired
     /// changes; a scope lives for one lookup, never that long.
     account_revision: AtomicU32,
+    /// Exact sender binding used by group rosters. Covers both addresses,
+    /// their device IDs, and the signed account material.
+    group_sender_revision: AtomicU64,
+    cleanup_pair_revision: AtomicU64,
     save_state: AtomicU8,
     /// Readreceipts publication scopes, boxed only while tickets are
     /// alive. One lock serializes admission, settlement, release, and
@@ -546,6 +550,17 @@ pub(crate) fn effective_paired_identity<'a>(
 /// pairing to stay put, this ignores learning the non-effective
 /// PN/LID pairing, so work bound to the effective account keeps its
 /// revision across that learning.
+fn same_paired_address(
+    before: Option<&wacore_binary::Jid>,
+    after: Option<&wacore_binary::Jid>,
+) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => before.is_same_chat_as(after),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn effective_identity_matches(
     a_pn: Option<&wacore_binary::Jid>,
     a_lid: Option<&wacore_binary::Jid>,
@@ -629,6 +644,21 @@ impl Drop for DeviceMutation<'_> {
                     .account_revision
                     .fetch_add(1, Ordering::Relaxed);
             }
+            if account_changed || published.pn != snapshot.pn || published.lid != snapshot.lid {
+                self.manager
+                    .group_sender_revision
+                    .fetch_add(1, Ordering::Release);
+            }
+            // Retained companion cleanup is addressed by account and
+            // survives corrections to the local device suffix.
+            if account_changed
+                || !same_paired_address(published.pn.as_ref(), snapshot.pn.as_ref())
+                || !same_paired_address(published.lid.as_ref(), snapshot.lid.as_ref())
+            {
+                self.manager
+                    .cleanup_pair_revision
+                    .fetch_add(1, Ordering::Release);
+            }
             std::mem::replace(&mut *published, snapshot)
         };
         drop(previous);
@@ -704,6 +734,8 @@ impl PersistenceManager {
                 uncertain: false,
             }),
             account_revision: AtomicU32::new(0),
+            group_sender_revision: AtomicU64::new(0),
+            cleanup_pair_revision: AtomicU64::new(0),
             backend: BackendLease::new(backend),
             save_state: AtomicU8::new(DeviceSaveState::Clean as u8),
             read_receipts_pref: std::sync::Mutex::new(None),
@@ -1033,6 +1065,15 @@ impl PersistenceManager {
         (Arc::clone(&snapshot.device), snapshot.account_revision)
     }
 
+    pub(crate) fn get_device_snapshot_and_sender_revisions(&self) -> (Arc<Device>, u64, u64) {
+        let snapshot = self.lock_published_snapshot();
+        (
+            Arc::clone(&snapshot.device),
+            snapshot.account_revision(),
+            self.group_sender_revision(),
+        )
+    }
+
     /// Hold the published snapshot against the next publication. The
     /// revision is read under the same lock the publisher bumps it
     /// under, so the pair is coherent for as long as the guard lives.
@@ -1045,6 +1086,19 @@ impl PersistenceManager {
             account_revision: u64::from(self.account_revision.load(Ordering::Relaxed)),
             device,
         }
+    }
+
+    pub(crate) fn group_sender_revision(&self) -> u64 {
+        self.group_sender_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cleanup_pair_revision(&self) -> u64 {
+        self.cleanup_pair_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn get_device_snapshot_and_cleanup_pair_revision(&self) -> (Arc<Device>, u64) {
+        let snapshot = self.lock_published_snapshot();
+        (Arc::clone(&snapshot.device), self.cleanup_pair_revision())
     }
 
     fn device_save_state(&self) -> DeviceSaveState {
