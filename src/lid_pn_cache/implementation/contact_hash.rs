@@ -298,6 +298,11 @@ impl LidPnCache {
             .await;
     }
 
+    pub(crate) async fn rewarm_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
+        self.add_guarded_impl(entry, guard, MappingWrite::Replay)
+            .await;
+    }
+
     pub(super) fn take_startup_writes(&self) -> Option<super::StartupWrites> {
         self.startup_and_generation.fetch_or(1, Ordering::AcqRel);
         let mut slot = self
@@ -579,10 +584,7 @@ impl LidPnCache {
                 self.remember_device_hash(entry.lid_hash_key(), &entry.lid)
                     .await
             }
-            (false, false) => {
-                self.remember_device_hash(entry.phone_hash_key(), &entry.lid)
-                    .await
-            }
+            (false, false) => self.remember_device_phone(entry).await,
         }
     }
 
@@ -668,6 +670,55 @@ impl LidPnCache {
         }
     }
 
+    async fn remember_device_phone(&self, mapping: &CachedMapping) {
+        let key = mapping.phone_hash_key();
+        let entry = match self.contact_hash_to_lid.get(&key).await {
+            Some(ContactHashEntry::Picture(details)) => {
+                let mut details = Arc::unwrap_or_clone(details);
+                details.remove_bindings(|binding| {
+                    binding.lid != mapping.lid
+                        && binding.phone() == Some(mapping.phone_number.as_ref())
+                });
+                details.device_lid = Some(Arc::clone(&mapping.lid));
+                ContactHashEntry::Picture(Arc::new(details))
+            }
+            _ => ContactHashEntry::Device(Arc::clone(&mapping.lid)),
+        };
+        self.contact_hash_to_lid.insert(key, entry).await;
+    }
+
+    pub(super) async fn restore_warm_hashes(
+        &self,
+        durable: &LidPnEntry,
+        previous_lid: Option<Arc<CachedMapping>>,
+        previous_pn: Option<Arc<CachedMapping>>,
+    ) {
+        if let Some(existing) = previous_lid {
+            self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                .await;
+            if let Some(owner) = self.pn_to_entry.get(&*existing.phone_number).await {
+                self.remember_device_phone(&owner).await;
+            }
+        }
+        if let Some(existing) = previous_pn {
+            if self.has_custom_store()
+                && existing.lid != durable.lid
+                && self
+                    .lid_to_entry
+                    .get(&*existing.lid)
+                    .await
+                    .is_some_and(|reverse| reverse.phone_number == existing.phone_number)
+            {
+                self.remember_lid_hash(&existing).await;
+                self.remember_phone_hash(&existing).await;
+            } else {
+                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                    .await;
+                self.remember_device_phone(&existing).await;
+            }
+        }
+    }
+
     pub(super) async fn retire_contact_phone_hash(&self, lid: &str, current_phone: &str) {
         if let Some(previous) = self
             .picture_state_if_initialized()
@@ -727,7 +778,14 @@ impl LidPnCache {
             return;
         }
         let key = pack_contact_hash(hash);
-        let mut entry = self.contact_hash_details(key).await;
+        let Some(mut entry) = self
+            .contact_hash_to_lid
+            .get(&key)
+            .await
+            .map(ContactHashEntry::into_details)
+        else {
+            return;
+        };
         let generations = (generation, durable_generation);
         let owner = match entry.picture_match(|| generations) {
             PictureHashMatch::Missing => Arc::from(lid),
@@ -738,6 +796,5 @@ impl LidPnCache {
         self.store_picture_details(key, entry).await;
     }
 }
-
 #[cfg(test)]
 mod index_tests;

@@ -375,6 +375,7 @@ fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
 enum MappingWrite {
     Live,
     Restore,
+    Replay,
     WarmUp {
         preserve_lid: bool,
         live_pn_created_at: Option<i64>,
@@ -877,8 +878,9 @@ impl LidPnCache {
         write: MappingWrite,
     ) {
         let live = matches!(write, MappingWrite::Live);
+        let replay = matches!(write, MappingWrite::Replay);
         let (write_lid, live_pn_created_at, record_topology) = match write {
-            MappingWrite::Live | MappingWrite::Restore => (true, None, true),
+            MappingWrite::Live | MappingWrite::Restore | MappingWrite::Replay => (true, None, true),
             MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at,
@@ -958,9 +960,12 @@ impl LidPnCache {
                 .changing(aliases.into_iter().flatten())
         });
         let track_startup = record_topology && !self.startup_finished();
-        let picture_alias = live && mapping_changed;
+        let refresh_hash = mapping_changed || !self.is_unbounded_local();
+        let picture_alias = (live || replay) && refresh_hash;
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
+        let mut lid_published = false;
+        let mut pn_published = false;
         if write_lid || should_update_pn {
             let carried_flags = previous_pn.as_ref().map_or(STATE_UNPERSISTED, |previous| {
                 if mapping_changed {
@@ -992,7 +997,7 @@ impl LidPnCache {
                     previous_pn.as_deref(),
                 )),
             };
-            let lid_published = write_lid
+            lid_published = write_lid
                 && self
                     .lid_to_entry
                     .try_insert(shared.lid.clone(), Arc::clone(&shared))
@@ -1008,19 +1013,19 @@ impl LidPnCache {
                             .insert(Arc::clone(&shared.lid), Arc::clone(&shared));
                     });
                 }
-                if mapping_changed || !self.is_unbounded_local() {
+                if refresh_hash {
                     self.publish_contact_hash(&shared, true, picture_alias)
                         .await;
                 }
             }
-            if should_update_pn
+            pn_published = should_update_pn
                 && self
                     .pn_to_entry
                     .try_insert(shared.phone_number.clone(), Arc::clone(&shared))
                     .await
-                    .is_ok()
-            {
-                if mapping_changed || !self.is_unbounded_local() {
+                    .is_ok();
+            if pn_published {
+                if refresh_hash {
                     self.publish_contact_hash(&shared, false, picture_alias && lid_published)
                         .await;
                 }
@@ -1037,24 +1042,12 @@ impl LidPnCache {
         // Custom stores may survive this process; their winning entries still
         // need the always-local hash index rebuilt, without rewriting either map.
         if !record_topology {
-            if !write_lid && let Some(existing) = &previous_lid {
-                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                    .await;
-                if existing.phone_number != entry.phone_number {
-                    let owner = self.pn_to_entry.get(&*existing.phone_number).await;
-                    self.remember_device_hash(
-                        existing.phone_hash_key(),
-                        owner.as_ref().map_or(&existing.lid, |owner| &owner.lid),
-                    )
-                    .await;
-                }
-            }
-            if !should_update_pn && let Some(existing) = &previous_pn {
-                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                    .await;
-                self.remember_device_hash(existing.phone_hash_key(), &existing.lid)
-                    .await;
-            }
+            self.restore_warm_hashes(
+                &entry,
+                previous_lid.filter(|_| !lid_published),
+                previous_pn.filter(|_| !pn_published),
+            )
+            .await;
         }
 
         // Re-adding the already-known pair changes nothing, so it must
@@ -1659,7 +1652,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|blocked| *blocked == namespace)
+                .is_some_and(|blocked| *blocked == namespace || *blocked == "*")
             {
                 return Err(std::io::Error::other("synthetic cache write failure").into());
             }

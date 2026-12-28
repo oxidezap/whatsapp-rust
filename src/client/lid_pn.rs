@@ -911,7 +911,7 @@ impl Client {
             };
             return match existing {
                 Some(entry) => {
-                    self.lid_pn_cache.restore_guarded(&entry, guard).await;
+                    self.lid_pn_cache.rewarm_guarded(&entry, guard).await;
                     if work != MigrationWork::None {
                         self.lid_pn_cache
                             .set_migration_pending(phone_number, lid, true)

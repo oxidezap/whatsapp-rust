@@ -40,6 +40,90 @@ fn picture_targets(events: &TestEventCollector) -> Vec<Jid> {
 }
 
 #[tokio::test]
+async fn a_cold_picture_lookup_does_not_evict_an_unrelated_device_hash() {
+    use crate::cache_config::{CacheConfig, CacheEntryConfig};
+    use crate::test_utils::create_iq_test_client_with_runtime_and_config;
+
+    let (client, _) = create_iq_test_client_with_runtime_and_config(
+        Arc::new(wacore::store::InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 1)),
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let cache = &client.lid_pn_cache;
+    let device_hash = contact_notification_hash("12025550112");
+    cache
+        .remember_device_hash(
+            pack_contact_hash(device_hash),
+            &Arc::from("111111111111112"),
+        )
+        .await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    assert!(
+        dispatch_picture(
+            &client,
+            contact_notification_hash(phone),
+            "PIC-UNRELATED-DEVICE"
+        )
+        .await
+    );
+    assert_eq!(picture_targets(&events), [Jid::lid(lid)]);
+    assert_eq!(
+        cache.lid_for_contact_hash(device_hash).await.as_deref(),
+        Some("111111111111112")
+    );
+}
+
+#[tokio::test]
+async fn exact_peer_replay_recovers_an_offline_picture_hash() {
+    use crate::cache_config::{CacheConfig, CacheEntryConfig};
+    use crate::test_utils::create_iq_test_client_with_runtime_and_config;
+
+    let (client, _) = create_iq_test_client_with_runtime_and_config(
+        Arc::new(wacore::store::InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 1)),
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    client
+        .learn_lid_pn_mapping_fast(lid, phone, LearningSource::PeerLidMessage, true)
+        .await;
+    client.lid_pn_cache.evict_reverse_for_tests(lid).await;
+    client
+        .lid_pn_cache
+        .contact_hash_to_lid
+        .invalidate(&pack_contact_hash(hash))
+        .await;
+    client
+        .learn_lid_pn_mapping_fast(lid, phone, LearningSource::PeerLidMessage, true)
+        .await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    assert!(dispatch_picture(&client, hash, "PIC-OFFLINE-REPLAY").await);
+    assert_eq!(picture_targets(&events), [Jid::lid(lid)]);
+}
+
+#[tokio::test]
 async fn warm_up_keeps_a_compact_hash_until_picture_delivery_needs_it() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;

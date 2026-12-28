@@ -1,6 +1,103 @@
 use super::*;
 
 #[tokio::test]
+async fn warm_up_rebuilds_device_routes_and_retains_a_newer_reciprocal_custom_row() {
+    use super::super::tests::SharedCacheStore;
+    use crate::cache_config::CacheConfig;
+    use wacore::crypto::contact_notification_hash;
+
+    let lid = "111111111111112";
+    let phone = "12025550111";
+    let config = CacheConfig::default().lid_pn_cache;
+    for reject_rewrites in [false, true] {
+        let store = Arc::new(SharedCacheStore::default());
+        let first = LidPnCache::with_config(&config, Some(store.clone()));
+        first
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        drop(first);
+
+        let incoming = if reject_rewrites {
+            *store.fail_namespace.lock().unwrap() = Some("*");
+            LidPnEntry::with_timestamp(lid, phone, 2, LearningSource::Usync)
+        } else {
+            LidPnEntry::with_timestamp(
+                "111111111111111",
+                phone,
+                1,
+                LearningSource::MigrationSyncOld,
+            )
+        };
+        let restored = LidPnCache::with_config(&config, Some(store));
+        restored.warm_up([incoming]).await;
+        for user in [lid, phone] {
+            assert_eq!(
+                restored
+                    .lid_for_contact_hash(contact_notification_hash(user))
+                    .await
+                    .as_deref(),
+                Some(lid)
+            );
+        }
+        if !reject_rewrites {
+            assert!(
+                matches!(restored.picture_hash_match(contact_notification_hash(lid)).await, PictureHashMatch::Candidate(binding) if binding.lid.as_ref() == lid)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_warm_phone_owner_removes_the_previous_picture_binding() {
+    use wacore::crypto::contact_notification_hash;
+
+    let cache = LidPnCache::new();
+    let first = "111111111111111";
+    let next: Arc<str> = "111111111111112".into();
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            first,
+            phone,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            next.clone(),
+            "12025550112",
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache
+        .remember_contact_hash(pack_contact_hash(hash), &next, None)
+        .await;
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Ambiguous
+    ));
+    cache
+        .warm_up([LidPnEntry::with_timestamp(
+            next.clone(),
+            phone,
+            3,
+            LearningSource::Usync,
+        )])
+        .await;
+    assert!(
+        matches!(cache.picture_hash_match(hash).await, PictureHashMatch::Candidate(binding) if binding.lid == next)
+    );
+}
+
+#[tokio::test]
 async fn a_failed_custom_reverse_write_does_not_retire_the_persisted_phone() {
     use super::super::{NS_LID, tests::SharedCacheStore};
     use crate::cache_config::CacheConfig;
