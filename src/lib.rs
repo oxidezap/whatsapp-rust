@@ -419,6 +419,7 @@ pub use features::{
     BusinessAgent, ChatAssignment, ChatAssignments, ChatAssignmentsReadiness, ChatAssignmentsView,
 };
 pub use features::{ChatLabelChange, GuardedLabels, LabelWriteOutcome};
+pub use types::byte_role_exports::*;
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
 ///
@@ -431,22 +432,6 @@ pub use wacore::client_profile::{ClientProfile, WebSubPlatform};
 pub use wacore::store::traits::StoredMessageSecret;
 /// Optional metrics emission (the `metrics` feature). No-op when the feature is off.
 pub use wacore::telemetry;
-pub use wacore::types::byte_roles::{
-    AdvSecretKey, AppStateKeyData, AppStateKeyFingerprint, AppStateKeyId, AudioWaveform,
-    BootstrapMessageHash, CallKey, CaptchaAudio, CaptchaImage, CompanionInstallationId,
-    CredentialId, DeviceIdentityBytes, EdgeRoutingInfo, EnvironmentHash, ExperienceId,
-    GroupEpochKey, GroupMetadataBlobDigest, GroupRetirementToken, HbhKey, HbhMasterKey,
-    HbhMasterSalt, HistoryPayloadHash, IdentityKeyBytes, JpegThumbnail, KyberPreKeySignature,
-    KyberPublicKey, LidHash, MediaKeyFingerprint, MobileIdentityHash, MobileNoiseRoot,
-    MobilePrimaryState, MobileRegistrationCheckpoint, MobileRegistrationContext,
-    MobileRegistrationKey, MobileStaticKey, NctSalt, NewsletterRcat, NoiseCertKey,
-    NoiseClientFinish, OnDemandHistoryDigest, OneTimePreKeyPublicKey, OwnDevicesPlaintext,
-    PairDevicePemKey, PhoneHash, PollOptionHash, PreKeyBundleHash, ProfilePictureBytes,
-    RecipientPlaintext, RegistrationAttemptContext, RegistrationProfileFingerprint, RelayKey,
-    RelayToken, ShortcakeIv, SignalBaseKey, SignedKeyIndexBytes, SignedPreKeyPublicKey,
-    SignedPreKeySignature, SrtpAuthKey, SrtpCipherKey, SrtpSalt, StreamingSidecar, VoipAuthToken,
-    VoipIntegrityKey, WrappedEphemeralKey,
-};
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
 };
@@ -598,6 +583,13 @@ pub mod runtime_impl;
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
 pub use runtime_impl::TokioRuntime;
 pub use wacore::runtime::Runtime;
+
+// Keep a caller's future on its stack while sharing the polling machinery.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type PinnedFuture<'a, T> = std::pin::Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type PinnedFuture<'a, T> = std::pin::Pin<&'a mut (dyn Future<Output = T> + 'a)>;
+
 #[cfg(feature = "instance-clock")]
 pub use wacore::{
     runtime::ClockedRuntime,

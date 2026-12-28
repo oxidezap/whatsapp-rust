@@ -207,6 +207,33 @@ pub(crate) async fn learn_contact_modify_mappings(
     }
 }
 
+/// A contacts `<update>` without `jid` names the contact by hash.
+/// WA Web looks that hash up and does nothing when it matches no contact.
+async fn resolve_contacts_update_hash(client: &Arc<Client>, child: &NodeRef<'_>) -> Option<Jid> {
+    let Some(hash) = child.attrs().optional_string("hash") else {
+        debug!(
+            target: "Client/Contacts",
+            "contacts update with neither jid nor hash, ignoring"
+        );
+        return None;
+    };
+    let Some(parsed) = wacore::crypto::parse_contact_notification_hash(hash.as_ref()) else {
+        debug!(
+            target: "Client/Contacts",
+            "contacts update with unusable contact hash, ignoring"
+        );
+        return None;
+    };
+    let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(parsed).await else {
+        debug!(
+            target: "Client/Contacts",
+            "contacts update for an unknown contact hash, ignoring"
+        );
+        return None;
+    };
+    Some(Jid::new(lid.as_ref(), wacore_binary::Server::Lid))
+}
+
 /// Handle contact change notifications.
 ///
 /// WA Web: `WAWebHandleContactNotification`
@@ -232,13 +259,15 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
 
     match child.tag.as_ref() {
         "update" => {
-            let Some(jid) = child.attrs().optional_jid("jid") else {
+            let jid = if let Some(jid) = child.attrs().optional_jid("jid") {
+                jid
+            } else {
                 // WA Web: when no jid, tries hash-based lookup against local contacts
                 // (first 4 chars of contact userhash). If no match, it's a no-op.
-                // We don't maintain a userhash index, so just ack and move on.
-                debug!(target: "Client/Contacts", "contacts update with hash but no jid, ignoring (hash={:?})",
-                    child.attrs().optional_string("hash"));
-                return;
+                let Some(jid) = resolve_contacts_update_hash(client, child).await else {
+                    return;
+                };
+                jid
             };
 
             debug!(target: "Client/Contacts", "Contact updated for {}", jid.observe());
@@ -413,5 +442,86 @@ mod tests {
                 other => panic!("unexpected event for raw={raw:?}: {other:?}"),
             }
         }
+    }
+
+    fn contact_updates(events: &[Arc<Event>]) -> Vec<ContactUpdated> {
+        events
+            .iter()
+            .filter_map(|event| match event.as_ref() {
+                Event::ContactUpdated(update) => Some(update.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn contacts_update(client: &Arc<Client>, child: wacore_binary::Node) {
+        let node = NodeBuilder::new("notification")
+            .attr("type", "contacts")
+            .attr("from", "s.whatsapp.net")
+            .attr("t", "1700000000")
+            .attr("id", "contacts-update")
+            .children([child])
+            .build();
+        handle_contacts_notification(client, &node.as_node_ref()).await;
+    }
+
+    #[tokio::test]
+    async fn hash_only_contacts_update_uses_the_resolved_contact() {
+        let client = create_test_client().await;
+        client
+            .add_lid_pn_mapping("111111111111111", "100000000000001", LearningSource::Usync)
+            .await
+            .unwrap();
+        let collector = Arc::new(TestEventCollector::default());
+        let sub = client.subscribe_handler(collector.clone());
+
+        contacts_update(
+            &client,
+            NodeBuilder::new("update").attr("hash", "s7oK").build(),
+        )
+        .await;
+        drop(sub);
+
+        let updates = contact_updates(&collector.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid.user.as_str(), "111111111111111");
+        assert!(updates[0].jid.is_lid());
+    }
+
+    #[tokio::test]
+    async fn unknown_contacts_update_hash_emits_nothing() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let sub = client.subscribe_handler(collector.clone());
+
+        contacts_update(
+            &client,
+            NodeBuilder::new("update").attr("hash", "s7oK").build(),
+        )
+        .await;
+        contacts_update(&client, NodeBuilder::new("update").build()).await;
+        drop(sub);
+
+        assert!(contact_updates(&collector.events()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn contacts_update_with_jid_keeps_that_contact() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let sub = client.subscribe_handler(collector.clone());
+
+        contacts_update(
+            &client,
+            NodeBuilder::new("update")
+                .attr("jid", "333333333333333@lid")
+                .build(),
+        )
+        .await;
+        drop(sub);
+
+        let updates = contact_updates(&collector.events());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].jid.user.as_str(), "333333333333333");
     }
 }

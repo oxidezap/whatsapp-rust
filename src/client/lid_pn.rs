@@ -21,6 +21,9 @@ use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 
 mod pair_verdict;
+#[cfg(test)]
+mod replacement_tests;
+mod scoped_learn;
 pub(crate) use pair_verdict::PairVerdict;
 
 /// Failure while recording or persisting LID and phone-number mappings.
@@ -660,7 +663,7 @@ impl Client {
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<(), MappingLearningError> {
         let outcome = self
-            .record_lid_pn_batch_in_memory_guarded(mappings, source, guard)
+            .record_lid_pn_batch_in_memory_guarded(mappings, source, None, guard)
             .await;
         let BatchRecordOutcome {
             entries,
@@ -683,6 +686,7 @@ impl Client {
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
+                None,
                 guard,
             )
             .await
@@ -771,7 +775,7 @@ impl Client {
         source: LearningSource,
     ) -> BatchRecordOutcome {
         let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
+        self.record_lid_pn_batch_in_memory_guarded(mappings, source, None, &guard)
             .await
     }
 
@@ -780,6 +784,11 @@ impl Client {
     /// skipped, interrupted, or failed migration stays pending so
     /// a later send or re-learn resumes it.
     async fn clear_migration_pending(&self, entries: &[LidPnEntry], completed: &[bool]) {
+        if !completed.contains(&true) {
+            return;
+        }
+        // The predecessor's clear and the replacement's marker write share the mapping lock.
+        let _guard = self.lid_pn_cache.lock_mutation().await;
         for (entry, completed) in entries.iter().zip(completed.iter()) {
             if *completed {
                 self.lid_pn_cache
@@ -793,6 +802,7 @@ impl Client {
         &self,
         mappings: Vec<(String, String)>,
         source: LearningSource,
+        adopted_at: Option<i64>,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> BatchRecordOutcome {
         let cap = mappings.len();
@@ -811,7 +821,7 @@ impl Client {
         let mut usync_phones: Vec<String> = Vec::new();
         for (phone_number, (_, lid)) in deduped {
             match self
-                .record_lid_pn_in_memory_guarded(&lid, &phone_number, source, guard)
+                .record_lid_pn_in_memory_guarded(&lid, &phone_number, source, adopted_at, guard)
                 .await
             {
                 RecordOutcome::Skipped => {}
@@ -849,7 +859,7 @@ impl Client {
             return RecordOutcome::Skipped;
         }
         let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_in_memory_guarded(lid, phone_number, source, &guard)
+        self.record_lid_pn_in_memory_guarded(lid, phone_number, source, None, &guard)
             .await
     }
 
@@ -858,6 +868,7 @@ impl Client {
         lid: &str,
         phone_number: &str,
         source: LearningSource,
+        adopted_at: Option<i64>,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
         // Fully durable and resolvable both ways: nothing to re-add or persist.
@@ -879,7 +890,7 @@ impl Client {
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.
-            let work = match self
+            let mut work = match self
                 .lid_pn_cache
                 .persisted_pair_state(phone_number, lid)
                 .await
@@ -907,11 +918,22 @@ impl Client {
             };
             return match existing {
                 Some(entry) => {
+                    let entry = match adopted_at {
+                        Some(at) if at > entry.created_at => {
+                            LidPnEntry::with_timestamp(lid, phone_number, at, source)
+                        }
+                        _ => entry,
+                    };
                     self.lid_pn_cache.add_guarded(&entry, guard).await;
                     if work != MigrationWork::None {
-                        self.lid_pn_cache
-                            .set_migration_pending(phone_number, lid, true)
-                            .await;
+                        let current = self.lid_pn_cache.get_current_lid(phone_number).await;
+                        if current.as_deref() == Some(lid) {
+                            self.lid_pn_cache
+                                .set_migration_pending(phone_number, lid, true)
+                                .await;
+                        } else if work == MigrationWork::Full {
+                            work = MigrationWork::None;
+                        }
                     }
                     RecordOutcome::Written { entry, work }
                 }
@@ -924,21 +946,38 @@ impl Client {
         let (write, needs_usync) = lid_pn_write_policy(source, lid_unseen, exact);
 
         if write {
-            let created_at = if is_stale_source(source) {
-                0
-            } else {
-                self.runtime.wall_time_secs()
+            // Adoption carries the durable row's timestamp: stamping
+            // wall time after a clock rollback would sort the
+            // adopted row below a retained historical one.
+            let created_at = match adopted_at {
+                Some(at) => at,
+                None if is_stale_source(source) => 0,
+                None => self.runtime.wall_time_secs(),
             };
+            // A replacement inherits an unfinished migration: the
+            // PN-keyed roster/Signal state the old pair still owed
+            // does not become complete by switching LIDs.
+            let migration_owed = current_lid.is_none()
+                || self
+                    .lid_pn_cache
+                    .get_current_lid_and_persisted(phone_number)
+                    .await
+                    .is_some_and(|(_, _, pending)| pending);
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
             self.lid_pn_cache.add_guarded(&entry, guard).await;
-            if current_lid.is_none() {
+            // A losing older write claims no pending marker or Full work:
+            // add_guarded may keep a newer PN entry, and the marker must
+            // match the pair that is actually current.
+            let current = self.lid_pn_cache.get_current_lid(phone_number);
+            let migration_owed = migration_owed && current.await.as_deref() == Some(lid);
+            if migration_owed {
                 self.lid_pn_cache
                     .set_migration_pending(phone_number, lid, true)
                     .await;
             }
             return RecordOutcome::Written {
                 entry,
-                work: if current_lid.is_none() {
+                work: if migration_owed {
                     MigrationWork::Full
                 } else {
                     MigrationWork::None
@@ -1011,70 +1050,6 @@ impl Client {
                     MappingCardinality::Single,
                     MigrationPlacement::Worker(TokenRepair::RepairExisting),
                 ),
-                None,
-                Some(scope),
-            )
-            .await
-            .map_err(|_| ScopedLearnError::Learn(MappingLearningError::WorkerStopped))?
-            .map(|_| ())
-    }
-
-    /// Adopt a durable pair a precedence verdict selected. The
-    /// worker revalidates the durable row and its precedence under
-    /// the mutation guard, so a mapping learned after the verdict
-    /// is never overwritten by the captured selection.
-    pub(crate) async fn adopt_durable_lid_pn_mapping_scoped(
-        &self,
-        lid: &str,
-        phone_number: &str,
-        scope: crate::send::ColdLidScope,
-    ) -> Result<(), ScopedLearnError> {
-        let client =
-            self.self_weak
-                .get()
-                .and_then(|weak| weak.upgrade())
-                .ok_or(ScopedLearnError::Learn(
-                    MappingLearningError::ClientUnavailable,
-                ))?;
-        client
-            .spawn_owned_lid_pn_learning(
-                vec![(lid.to_owned(), phone_number.to_owned())],
-                LearningSource::Usync,
-                MappingLearningMode::adopt_durable(),
-                None,
-                Some(scope),
-            )
-            .await
-            .map_err(|_| ScopedLearnError::Learn(MappingLearningError::WorkerStopped))?
-            .map(|_| ())
-    }
-
-    /// Resume-only repair for a cached pair whose migration is
-    /// pending or whose mapping is not yet durable. Admission is
-    /// nonblocking: if another learn holds the mutation lock or
-    /// device ownership, the pair stays pending and the caller
-    /// proceeds on the cached mapping. The worker revalidates that
-    /// the captured pair is still current and reciprocal before
-    /// recording anything, so it never replays a stale alias over
-    /// a newer mapping.
-    pub(crate) async fn resume_lid_pn_migration_scoped(
-        &self,
-        lid: &str,
-        phone_number: &str,
-        scope: crate::send::ColdLidScope,
-    ) -> Result<(), ScopedLearnError> {
-        let client =
-            self.self_weak
-                .get()
-                .and_then(|weak| weak.upgrade())
-                .ok_or(ScopedLearnError::Learn(
-                    MappingLearningError::ClientUnavailable,
-                ))?;
-        client
-            .spawn_owned_lid_pn_learning(
-                vec![(lid.to_owned(), phone_number.to_owned())],
-                LearningSource::Usync,
-                MappingLearningMode::resume_only(),
                 None,
                 Some(scope),
             )
@@ -1184,6 +1159,7 @@ impl Client {
         else {
             return Ok(PersistedMappingBatch::default());
         };
+        let mut adopted_at = None;
         if mode.kind == LearnKind::AdoptDurable {
             let [(lid, phone)] = mappings.as_slice() else {
                 return Ok(PersistedMappingBatch::default());
@@ -1196,6 +1172,16 @@ impl Client {
             };
             if !still_selected {
                 return Ok(PersistedMappingBatch::default());
+            }
+            match self
+                .persistence_manager
+                .backend()
+                .get_pn_mapping(phone)
+                .await
+            {
+                Ok(Some(row)) if row.lid == *lid => adopted_at = Some(row.updated_at),
+                Ok(_) => {}
+                Err(_) => return Ok(PersistedMappingBatch::default()),
             }
         }
         if mode.is_resume_only() {
@@ -1303,12 +1289,20 @@ impl Client {
                 }
             }
         }
+        // Admission checked the scope before the revalidation
+        // reads above; a connection that retired during them must
+        // not start writes now. Once recording starts the admitted
+        // pair completes coherently.
+        if let Some(scope) = &scope {
+            self.ensure_cold_lid_scope_current(scope)
+                .map_err(|_| ScopedLearnError::Stale)?;
+        }
         let BatchRecordOutcome {
             entries,
             migration_work,
             usync_phones,
         } = self
-            .record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
+            .record_lid_pn_batch_in_memory_guarded(mappings, source, adopted_at, &guard)
             .await;
         let count = entries.len();
         self.spawn_lid_usync_reconcile(usync_phones);
@@ -1320,6 +1314,7 @@ impl Client {
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
+                adopted_at,
                 &guard,
             )
             .await
@@ -1409,6 +1404,7 @@ impl Client {
         entries: Vec<LidPnEntry>,
         migration_work: &[MigrationWork],
         cardinality: MappingCardinality,
+        adopted_at: Option<i64>,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
@@ -1420,11 +1416,12 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                // Historical rows keep their ordering below live ones.
-                updated_at: if entry.created_at == 0 || is_stale_source(entry.learning_source) {
-                    entry.created_at
-                } else {
-                    entry.created_at.max(self.runtime.wall_time_secs())
+                updated_at: match adopted_at {
+                    Some(at) if at == entry.created_at => at,
+                    _ if entry.created_at == 0 || is_stale_source(entry.learning_source) => {
+                        entry.created_at
+                    }
+                    _ => entry.created_at.max(self.runtime.wall_time_secs()),
                 },
                 learning_source: entry.learning_source.as_str().to_string(),
             })
@@ -1717,24 +1714,15 @@ impl Client {
     pub(crate) async fn resolve_dm_wire_jid(&self, to: &Jid) -> Jid {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
-            if to.server.is_pn_family()
+            if resolved.server.is_pn_family()
                 && let Ok(Some(entry)) = self
                     .persistence_manager
                     .backend()
                     .get_pn_mapping(&to.user)
                     .await
-                && (resolved.server.is_pn_family()
-                    || (entry.lid != resolved.user.as_str()
-                        && self
-                            .lid_pn_cache
-                            .get_entry(&to.user, false)
-                            .await
-                            .is_some_and(|cached| entry.updated_at > cached.created_at)))
             {
-                // Retired caller phone, or durable evidence newer than
-                // the cached pair: address the durable LID, in the
-                // caller's hosting namespace. Read-only: cold
-                // resolution owns recording and migrating the pair.
+                // Cold resolution owns precedence and adoption. This
+                // read only provides the namespace on a cache miss.
                 return Jid::new(
                     &entry.lid,
                     wacore_binary::Server::Lid

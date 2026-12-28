@@ -1,3 +1,6 @@
+mod sender_retirement;
+mod status_coverage;
+
 use super::tests::{
     RefusedIdentityAnswer, adv_wire_response, adv_wire_response_with_device,
     answer_refused_contact_iq, signed_key_index_bytes,
@@ -8,6 +11,1555 @@ use std::sync::Arc;
 use std::time::Duration;
 use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 use wacore_binary::builder::NodeBuilder;
+
+enum SenderRosterReply {
+    Current,
+    Older,
+    Omitted,
+    OmittedPhone,
+    CachedOnlyNewer,
+    EmptyCanonical,
+    EqualBound,
+    StorageFailure,
+    ConflictingAlias,
+    Retired,
+    Refused,
+}
+
+#[tokio::test]
+async fn omitted_sender_refresh_does_not_ack_retained_cleanup() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, _) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103199");
+    let lid = Jid::lid("100000000000199");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let revision = client
+        .persistence_manager
+        .lock_published_snapshot()
+        .account_revision();
+    let scope = client
+        .capture_paired_sender_scope(&lid, &phone, revision)
+        .unwrap();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: phone.to_non_ad(),
+            removals: vec![(7, Some(1))],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
+            in_flight: false,
+        }],
+        scope.account.as_ref(),
+        scope.account_revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let result = client
+        .finish_device_list_commit(
+            Vec::new(),
+            Vec::new(),
+            DeviceListIdentityContext {
+                refresh_scope: Some(&scope),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        result.unwrap_err().kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+}
+
+#[tokio::test]
+async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103210");
+    let lid = Jid::lid("100000000000210");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    client
+        .update_device_list(DeviceListRecord {
+            user: lid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let expected = [lid.clone(), lid.with_device(8)];
+    let (account, revision) = client.device_sync_account_and_revision();
+    let users = [phone.to_non_ad(), lid.to_non_ad()].into_iter().collect();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: lid.to_non_ad(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    assert!(
+        !client
+            .pending_device_sync
+            .has_cleanup(&users, account.as_ref(), None, revision)
+    );
+    let empty = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &empty).await;
+    let devices = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("an omitted sender can use its saved roster after cleanup");
+    assert_eq!(devices, expected);
+}
+
+#[tokio::test]
+async fn paired_status_refresh_drains_requested_alias_cleanup_after_sender_replacement() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103213");
+    let old_lid = Jid::lid("100000000000213");
+    let new_lid = Jid::lid("100000000000214");
+    let peer = Jid::pn("15550103215");
+    let peer_lid = Jid::lid("100000000000215");
+    let unrelated = Jid::pn("15550103216");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(old_lid)),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    client
+        .add_lid_pn_mapping(
+            &peer_lid.user,
+            &peer.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let cleanup = |user| RetainedDeviceCleanup {
+        user,
+        removals: vec![(7, None)],
+        reset: None,
+        pending_registry_invalidation: None,
+        sender_revision: None,
+        in_flight: false,
+    };
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![cleanup(peer_lid.clone()), cleanup(unrelated.clone())],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+        .await;
+    assert_eq!(
+        client.device_sync_account_and_revision(),
+        (account.clone(), revision)
+    );
+
+    let query = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &new_lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad(), peer],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let pending = |user| {
+        client.pending_device_sync.has_cleanup(
+            &[user].into_iter().collect(),
+            account.as_ref(),
+            None,
+            revision,
+        )
+    };
+    assert!(!pending(peer_lid));
+    assert!(pending(unrelated));
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", &peer)
+                    .children([NodeBuilder::new("devices")
+                        .children([NodeBuilder::new("device-list")
+                            .children([NodeBuilder::new("device").attr("id", "0").build()])
+                            .build()])
+                        .build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &response).await;
+    let devices = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the requested recipient no longer has cleanup debt");
+    assert_eq!(devices, [peer]);
+}
+
+#[tokio::test]
+async fn paired_status_refresh_ignores_cleanup_for_the_previous_sender_alias() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut probe, _) = ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    probe.fail_before_method = Some(("get_devices", failing.clone()));
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103219");
+    let old_lid = Jid::lid("100000000000219");
+    let new_lid = Jid::lid("100000000000220");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(old_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    client
+        .add_lid_pn_mapping(
+            &old_lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: old_lid.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+        .await;
+    assert_eq!(
+        client.device_sync_account_and_revision(),
+        (account.clone(), revision)
+    );
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&phone.user)
+            .await
+            .as_deref(),
+        Some(old_lid.user.as_str())
+    );
+    client
+        .update_device_list(DeviceListRecord {
+            user: new_lid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    failing.store(true, Ordering::Release);
+
+    let expected = [new_lid.clone(), new_lid.with_device(8)];
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &new_lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    answer_iq(
+        &client,
+        &id,
+        &NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").build()])
+                .build()])
+            .build(),
+    )
+    .await;
+    let devices = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the refresh uses the current sender's saved roster");
+    assert_eq!(devices, expected);
+    assert!(client.pending_device_sync.has_cleanup(
+        &[old_lid].into_iter().collect(),
+        account.as_ref(),
+        None,
+        revision,
+    ));
+}
+
+enum CleanupAdmissionWait {
+    ReceivePermits,
+    Registry,
+}
+
+#[tokio::test]
+async fn paired_cleanup_releases_receive_permit_wait_after_sender_retires() {
+    assert_paired_cleanup_admission_retires(CleanupAdmissionWait::ReceivePermits).await;
+}
+
+#[tokio::test]
+async fn paired_cleanup_releases_registry_wait_after_sender_retires() {
+    assert_paired_cleanup_admission_retires(CleanupAdmissionWait::Registry).await;
+}
+
+async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103217");
+    let lid = Jid::lid("100000000000217");
+    let peer = Jid::pn("15550103218");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: peer.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+
+    let (_, pool) = client.read_message_semaphore();
+    let (registry_guard, permits) = match waiting {
+        CleanupAdmissionWait::ReceivePermits => {
+            // In live mode a maintenance admission needs only one permit.
+            let held: Vec<_> = std::iter::from_fn(|| pool.try_acquire_arc()).collect();
+            assert!(!held.is_empty());
+            (None, held)
+        }
+        CleanupAdmissionWait::Registry => (
+            Some(client.device_topology.lock_registry().await),
+            Vec::new(),
+        ),
+    };
+    let registry_refs = client.device_topology.registry_lock_refs_for_test();
+    let query = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![peer],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    crate::test_utils::poll_until(
+        "the retained cleanup queues behind admission",
+        || match waiting {
+            CleanupAdmissionWait::ReceivePermits => pool.quiesce_lock.try_lock().is_none(),
+            CleanupAdmissionWait::Registry => {
+                client.device_topology.registry_lock_refs_for_test() > registry_refs
+            }
+        },
+    )
+    .await;
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000218"))))
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("the sender retires while the admission gate is still held")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    assert!(client.pending_device_sync.has_cleanup(
+        &[peer].into_iter().collect(),
+        account.as_ref(),
+        None,
+        revision,
+    ));
+    crate::test_utils::poll_until("the retired admission releases the receive gate", || {
+        pool.quiesce_lock.try_lock().is_some()
+    })
+    .await;
+    drop(permits);
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), client.acquire_message_quiescence())
+            .await
+            .expect("the cancelled refresh releases its permit collection"),
+    );
+    drop(registry_guard);
+}
+
+#[tokio::test]
+async fn retired_group_refresh_settles_admitted_sender_key_cleanup() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::sender_key_device_cache::SenderKeyDeviceMap;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let storage = Arc::clone(&probe.backend);
+    let (release, gate) = async_channel::bounded(1);
+    let (entered, parked) = async_channel::bounded(1);
+    probe.gate_method = "after:delete_sender_key_device_rows";
+    probe.gate_once = true;
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103251");
+    let lid = Jid::lid("100000000000251");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let group = "120363000000000251@g.us";
+    let companion = lid.with_device(7).to_string();
+    storage
+        .set_sender_key_status(group, &[(&companion, true)])
+        .await
+        .unwrap();
+    let map = Arc::new(SenderKeyDeviceMap::from_db_rows(&[(companion, true)]));
+    client
+        .sender_key_device_cache
+        .get_or_init(group, async { map })
+        .await;
+
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: phone,
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        let lid = lid.clone();
+        async move {
+            let info = GroupRoutingInfo::new(vec![lid.clone()], AddressingMode::Lid);
+            client
+                .resolve_group_devices_uncached(&info, &lid, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        storage
+            .get_sender_key_devices(group)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000252"))))
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    release.send(()).await.unwrap();
+    let _registry = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.device_topology.lock_registry(),
+    )
+    .await
+    .expect("the owned cleanup settles after its ACK");
+    let reloaded = client
+        .sender_key_device_cache
+        .get_or_init(group, async {
+            Arc::new(SenderKeyDeviceMap::from_db_rows(
+                &storage.get_sender_key_devices(group).await.unwrap(),
+            ))
+        })
+        .await;
+    assert_eq!(reloaded.device_has_key(&lid.user, 7), None);
+    assert_eq!(transport.sent_count(), 0);
+}
+
+#[tokio::test]
+async fn group_refresh_checks_cleanup_for_an_omitted_recipient() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let own_pn = Jid::pn("15550103253");
+    let own_lid = Jid::lid("100000000000253");
+    let peer = Jid::lid("100000000000254");
+    for command in [
+        DeviceCommand::SetId(Some(own_pn)),
+        DeviceCommand::SetLid(Some(own_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    for user in [&own_lid, &peer] {
+        client
+            .update_device_list(DeviceListRecord {
+                user: user.user.as_str().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    let pending = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            client
+                .fetch_group_user_devices(
+                    &[own_lid, peer],
+                    crate::cache::Freshness::Refresh,
+                    None,
+                    None,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: peer.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let reply = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &reply).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(error) if matches!(error.kind(), DeviceSyncErrorKind::StaleDeviceResponse))
+    );
+    assert!(client.pending_device_sync.has_cleanup(
+        &[peer].into_iter().collect(),
+        account.as_ref(),
+        None,
+        revision,
+    ));
+}
+
+#[tokio::test]
+async fn group_routing_read_cancels_when_the_paired_sender_changes() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut backend, _) = ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::bounded(1);
+    let (entered, parked) = async_channel::bounded(1);
+    backend.gate_method = "get_pn_mapping";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate_once = true;
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+
+    let own_pn = Jid::pn("15550103236");
+    let own_lid = Jid::lid("100000000000236");
+    let peer_pn = Jid::pn("15550103237");
+    let peer_lid = Jid::lid("100000000000237");
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(own_pn)))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(own_lid.clone())))
+        .await;
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            peer_lid.user.as_str(),
+            peer_pn.user.as_str(),
+            LearningSource::Usync,
+        ))
+        .await;
+    let info = GroupRoutingInfo::with_lid_to_pn_map(
+        vec![peer_lid.clone()],
+        AddressingMode::Lid,
+        std::collections::HashMap::from([(peer_lid.user, peer_pn)]),
+    );
+    enabled.store(true, Ordering::Release);
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .resolve_group_devices_uncached(&info, &own_lid, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000238"))))
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("the sender change cancels the parked alias read")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    assert_eq!(transport.sent_count(), 0);
+}
+
+#[tokio::test]
+async fn peer_lid_cleanup_keeps_sender_pn_with_matching_digits() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    for server in [wacore_binary::Server::Lid, wacore_binary::Server::HostedLid] {
+        let (client, _) = create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let own_pn = Jid::pn("15550103235");
+        let own_lid = Jid::lid("100000000000235");
+        let peer = Jid::new(own_pn.user.as_str(), server);
+        for command in [
+            DeviceCommand::SetId(Some(own_pn.clone())),
+            DeviceCommand::SetLid(Some(own_lid.clone())),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        let (account, revision) = client.device_sync_account_and_revision();
+        let scope = client
+            .capture_paired_sender_scope(&own_lid, &own_pn, revision)
+            .unwrap();
+        let group = "120363000000000235@g.us";
+        let peer_mark = peer.with_device(7).to_string();
+        let own_mark = own_pn.with_device(7).to_string();
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sender_key_status(group, &[(&peer_mark, true), (&own_mark, true)])
+            .await
+            .unwrap();
+        assert!(client.pending_device_sync.retain_cleanup(
+            vec![RetainedDeviceCleanup {
+                user: peer.clone(),
+                removals: vec![(7, None)],
+                reset: None,
+                pending_registry_invalidation: None,
+                sender_revision: None,
+                in_flight: false,
+            }],
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
+
+        let targets = client
+            .cleanup_users_with_aliases(&[peer], scope.group_sender.as_deref())
+            .await;
+        assert!(matches!(
+            client.drain_refresh_cleanup(targets, &scope).await.unwrap(),
+            RefreshCleanup::Complete
+        ));
+        assert_eq!(
+            backend.get_sender_key_devices(group).await.unwrap(),
+            [(own_mark, true)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn backend_failure_reconciles_the_committed_lid_with_its_own_namespace() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+    use wacore_binary::Server;
+
+    let (client, _) = create_iq_test_client().await;
+    let own_phone = Jid::pn("15550103235");
+    let own_lid = Jid::lid("100000000000235");
+    for command in [
+        DeviceCommand::SetId(Some(own_phone.clone())),
+        DeviceCommand::SetLid(Some(own_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+
+    let peer_record = DeviceListRecord {
+        user: own_phone.user.as_str().into(),
+        devices: [DeviceInfo::new(0, None)].into(),
+        timestamp: 100,
+        phash: None,
+        raw_id: Some(1),
+    };
+    let own_record = DeviceListRecord {
+        user: own_lid.user.as_str().into(),
+        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+        timestamp: 100,
+        phash: None,
+        raw_id: Some(2),
+    };
+    let planned = [(
+        peer_record.user.to_string(),
+        PlannedDeviceRecord::from_record(&peer_record),
+    )];
+    let backend = client.persistence_manager.backend();
+    backend.update_device_list(own_record).await.unwrap();
+
+    for server in [Server::Lid, Server::HostedLid] {
+        let peer = Jid::new(own_phone.user.as_str(), server);
+        let removals = [(Some(0), &peer, 7, Some(7))];
+        assert!(
+            client
+                .committed_cleanup_users(&removals, &[], &planned)
+                .await
+                .is_empty()
+        );
+        backend
+            .update_device_list(peer_record.clone())
+            .await
+            .unwrap();
+        assert!(
+            client
+                .committed_cleanup_users(&removals, &[], &planned)
+                .await
+                .contains(&peer)
+        );
+        backend.delete_devices(&peer.user).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn paired_sender_cleanup_debt_cannot_retire_the_replacement_companion() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::types::jid::JidExt as _;
+
+    for paired_drain in [false, true] {
+        let (client, transport) = create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let phone = Jid::pn("15550103231");
+        let old_lid = Jid::lid("100000000000231");
+        let new_lid = Jid::lid("100000000000232");
+        for command in [
+            DeviceCommand::SetId(Some(phone.clone())),
+            DeviceCommand::SetLid(Some(old_lid)),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        let old_sender = CleanupSenderOrigin::capture(&client);
+        let (debt, deferred) = Client::retained_cleanup(
+            vec![(None, &phone, 7, Some(1)), (None, &new_lid, 7, Some(0))],
+            Vec::new(),
+            None,
+            &old_sender,
+        );
+        assert!(deferred.is_empty());
+        assert_eq!(debt[0].sender_revision, Some(old_sender.revision));
+        assert_eq!(debt[1].sender_revision, None);
+        let (account, revision) = client.device_sync_account_and_revision();
+        assert!(client.pending_device_sync.retain_cleanup(
+            debt,
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+            .await;
+        assert_eq!(
+            client.device_sync_account_and_revision(),
+            (account.clone(), revision)
+        );
+        let current_sender = CleanupSenderOrigin::capture(&client);
+        let (current_debt, _) = Client::retained_cleanup(
+            vec![(None, &phone, 8, Some(3))],
+            Vec::new(),
+            None,
+            &current_sender,
+        );
+        assert!(client.pending_device_sync.retain_cleanup(
+            current_debt,
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: new_lid.user.as_str().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(2))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        let companion = new_lid.with_device(7);
+        crate::test_utils::seed_peer_session(&client, &companion).await;
+        let group = "120363000000000235@g.us";
+        let marked = companion.to_string();
+        let phone_mark = phone.with_device(7).to_string();
+        let removed_mark = new_lid.with_device(8).to_string();
+        backend
+            .set_sender_key_status(
+                group,
+                &[(&marked, true), (&phone_mark, true), (&removed_mark, true)],
+            )
+            .await
+            .unwrap();
+
+        let new_lid = new_lid.with_device(3);
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+            .await;
+        assert_eq!(
+            client.persistence_manager.cleanup_pair_revision(),
+            current_sender.revision
+        );
+        let epoch = client.pending_device_sync.bound_epoch(&phone, revision);
+        let scope = if paired_drain {
+            client
+                .capture_paired_sender_scope(&new_lid, &phone, revision)
+                .unwrap()
+        } else {
+            client
+                .capture_device_refresh_scope(
+                    &account,
+                    epoch,
+                    revision,
+                    client
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+                .unwrap()
+        };
+        let users = client
+            .cleanup_users_with_aliases(&[phone, new_lid], scope.group_sender.as_deref())
+            .await;
+        assert!(matches!(
+            client.drain_refresh_cleanup(users, &scope).await.unwrap(),
+            RefreshCleanup::Complete
+        ));
+        assert!(!client.pending_device_sync.has_bound_cleanup(
+            account.as_ref(),
+            Some(epoch),
+            revision
+        ));
+        let marks = backend.get_sender_key_devices(group).await.unwrap();
+        assert_eq!(marks.len(), 2);
+        assert!(marks.contains(&(marked, true)));
+        assert!(marks.contains(&(phone_mark, true)));
+        assert!(
+            client
+                .signal_cache
+                .has_session(&companion.to_protocol_address(), backend.as_ref())
+                .await
+                .unwrap()
+        );
+        assert_eq!(transport.sent_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn paired_status_cleanup_cancels_a_retired_sender_roster_read() {
+    assert_paired_cleanup_keeps_replacement_marks("get_devices_batch", false).await;
+}
+
+#[tokio::test]
+async fn paired_status_cleanup_keeps_replacement_marks_after_a_parked_flush() {
+    assert_paired_cleanup_keeps_replacement_marks("delete_sessions_batch", true).await;
+}
+
+async fn assert_paired_cleanup_keeps_replacement_marks(method: &'static str, release_flush: bool) {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut probe, _) = ProbeBackend::new();
+    let storage = probe.backend.clone();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (entered, parked) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    probe.gate_method = method;
+    probe.gate_enabled = Some(enabled.clone());
+    probe.gate_once = true;
+    probe.entered = Some(entered);
+    probe.gate = Some(gate);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+
+    let phone = Jid::pn("15550103211");
+    let lid = Jid::lid("100000000000211");
+    let replacement = Jid::lid("100000000000212");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let group = "120363000000000212@g.us";
+    let companion = replacement.with_device(7).to_string();
+    storage
+        .set_sender_key_status(group, &[(&companion, true)])
+        .await
+        .unwrap();
+    storage
+        .update_device_list(DeviceListRecord {
+            user: replacement.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let cleanup_users = [phone.to_non_ad()].into_iter().collect();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: phone.to_non_ad(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    enabled.store(true, Ordering::Release);
+
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![phone.to_non_ad()],
+                    crate::cache::Freshness::CachePreferred,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .expect("the pending cleanup reaches its gated operation")
+        .unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(replacement)))
+        .await;
+    if release_flush {
+        release.send(()).await.unwrap();
+    }
+
+    let error = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("cleanup releases the retired scope")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    assert_eq!(
+        storage.get_sender_key_devices(group).await.unwrap(),
+        [(companion, true)]
+    );
+    assert!(client.pending_device_sync.has_cleanup(
+        &cleanup_users,
+        account.as_ref(),
+        None,
+        revision
+    ));
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.device_topology.lock_registry(),
+        )
+        .await
+        .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn cold_lid_group_queries_the_sender_by_phone_and_keeps_its_companions() {
+    for freshness in [
+        crate::cache::Freshness::CachePreferred,
+        crate::cache::Freshness::Refresh,
+    ] {
+        assert_group_sender_phone_query(freshness, SenderRosterReply::Current).await;
+    }
+}
+
+#[tokio::test]
+async fn omitted_sender_uses_its_saved_lid_roster() {
+    assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Omitted)
+        .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_keeps_companions_from_the_unmigrated_phone_roster() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::OmittedPhone,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_keeps_a_visible_roster_that_is_newer_than_storage() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::CachedOnlyNewer,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_ignores_an_empty_canonical_roster() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::EmptyCanonical,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_prefers_the_durable_roster_when_the_bound_ties() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::EqualBound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_sender_without_a_saved_roster_surfaces_storage_failure() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::StorageFailure,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sender_directory_alias_does_not_block_the_group_batch() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::Refresh,
+        SenderRosterReply::ConflictingAlias,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refused_sender_phone_query_names_the_lid_flight_subject() {
+    assert_group_sender_phone_query(
+        crate::cache::Freshness::CachePreferred,
+        SenderRosterReply::Refused,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn older_sender_reply_keeps_the_newer_phone_roster() {
+    assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Older)
+        .await;
+}
+
+#[tokio::test]
+async fn retired_sender_query_does_not_publish_a_roster() {
+    assert_group_sender_phone_query(crate::cache::Freshness::Refresh, SenderRosterReply::Retired)
+        .await;
+}
+
+async fn assert_group_sender_phone_query(
+    freshness: crate::cache::Freshness,
+    reply: SenderRosterReply,
+) {
+    use crate::store::commands::DeviceCommand;
+    use std::collections::HashMap;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::store::traits::LidPnMappingEntry;
+    use wacore::types::message::AddressingMode;
+
+    let fail_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (client, transport) = if matches!(reply, SenderRosterReply::StorageFailure) {
+        let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+        backend.fail_before_method = Some(("get_devices_batch", fail_read.clone()));
+        let fixture =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&fixture.0).await;
+        fixture
+    } else {
+        create_iq_test_client().await
+    };
+    let phone = Jid::pn("15550103188");
+    let lid = Jid::lid("100000000000188");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    crate::test_utils::authenticate_iq_test_client(&client);
+    seed_adv_primary(&client, &phone).await;
+    let backend = client.persistence_manager.backend();
+    if matches!(
+        reply,
+        SenderRosterReply::Older | SenderRosterReply::OmittedPhone
+    ) {
+        let mut prior = registry_record_with_device(&phone, 8);
+        if matches!(reply, SenderRosterReply::Older) {
+            prior.timestamp = 1_800_000_000;
+            prior.phash = Some(mark_signed_phash(None));
+        }
+        let mut records = vec![prior];
+        if matches!(reply, SenderRosterReply::Older) {
+            let mut earlier = registry_record_with_device(&lid, 7);
+            earlier.timestamp = 1_600_000_000;
+            earlier.phash = Some(mark_signed_phash(None));
+            records.push(earlier);
+        }
+        backend.update_device_lists(records).await.unwrap();
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Omitted | SenderRosterReply::ConflictingAlias
+    ) || (matches!(reply, SenderRosterReply::Current)
+        && freshness == crate::cache::Freshness::Refresh)
+    {
+        client
+            .update_device_list(registry_record_with_device(&lid, 7))
+            .await
+            .unwrap();
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Omitted | SenderRosterReply::ConflictingAlias
+    ) {
+        let foreign_lid = Jid::lid("100000000000189");
+        client
+            .update_device_list(registry_record_with_device(&foreign_lid, 9))
+            .await
+            .unwrap();
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: foreign_lid.user.to_string(),
+                phone_number: phone.user.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                foreign_lid.user.as_str(),
+                phone.user.as_str(),
+                100,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+    }
+    if matches!(reply, SenderRosterReply::EmptyCanonical) {
+        let mut empty = registry_record_with_device(&lid, 7);
+        empty.devices = Box::default();
+        empty.timestamp = 1_800_000_000;
+        empty.phash = Some(mark_signed_phash(None));
+        backend
+            .update_device_lists(vec![empty, registry_record_with_device(&phone, 8)])
+            .await
+            .unwrap();
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::CachedOnlyNewer | SenderRosterReply::EqualBound
+    ) {
+        let cache_ahead = matches!(reply, SenderRosterReply::CachedOnlyNewer);
+        let mut durable = registry_record_with_device(&lid, if cache_ahead { 7 } else { 8 });
+        durable.timestamp = if cache_ahead {
+            1_600_000_000
+        } else {
+            1_800_000_000
+        };
+        durable.phash = Some(mark_signed_phash(None));
+        backend.update_device_lists(vec![durable]).await.unwrap();
+        let mut visible = registry_record_with_device(&lid, if cache_ahead { 8 } else { 7 });
+        visible.timestamp = 1_800_000_000;
+        visible.phash = Some(mark_signed_phash(None));
+        let guard = client.device_topology.lock_registry().await;
+        client
+            .device_registry_cache
+            .try_insert(
+                &guard,
+                Arc::clone(&visible.user),
+                Arc::new(visible),
+                [lid.user.as_str(), phone.user.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+    let foreign_phone = Jid::pn("15550103192");
+    if matches!(reply, SenderRosterReply::ConflictingAlias) {
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.user.to_string(),
+                phone_number: foreign_phone.user.to_string(),
+                created_at: 101,
+                updated_at: 101,
+                learning_source: "usync".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lid.user.as_str(),
+                foreign_phone.user.as_str(),
+                101,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+    }
+    let peer =
+        matches!(reply, SenderRosterReply::ConflictingAlias).then(|| Jid::lid("100000000000191"));
+    if let Some(peer) = &peer {
+        seed_adv_primary(&client, peer).await;
+    }
+    let group = GroupRoutingInfo::with_lid_to_pn_map(
+        std::iter::once(lid.clone())
+            .chain(peer.iter().cloned())
+            .collect(),
+        AddressingMode::Lid,
+        HashMap::new(),
+    );
+    let running = client.clone();
+    let sender = lid.clone();
+    let routing = group.clone();
+    let operation = tokio::spawn(async move {
+        running
+            .resolve_group_devices_uncached(&routing, &sender, freshness)
+            .await
+    });
+
+    let iq = decode_sent_iq(&transport, 0).await;
+    let requested: Vec<_> = iq
+        .get()
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(requested.len(), 1 + usize::from(peer.is_some()));
+    assert!(requested.contains(&phone));
+    assert!(peer.as_ref().is_none_or(|peer| requested.contains(peer)));
+    let request_id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let response = match reply {
+        SenderRosterReply::Current | SenderRosterReply::Older | SenderRosterReply::Retired => {
+            adv_wire_response_with_device(&phone, signed_key_index_bytes(vec![1], 1), 2)
+        }
+        SenderRosterReply::ConflictingAlias => {
+            let row = |user: &Jid, companion| {
+                adv_wire_response_with_device(user, signed_key_index_bytes(vec![1], 1), companion)
+                    .get_optional_child("usync")
+                    .unwrap()
+                    .get_optional_child("list")
+                    .unwrap()
+                    .children()
+                    .unwrap()[0]
+                    .clone()
+            };
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list")
+                        .children([row(&phone, 2), row(peer.as_ref().unwrap(), 3)])
+                        .build()])
+                    .build()])
+                .build()
+        }
+        SenderRosterReply::Omitted
+        | SenderRosterReply::OmittedPhone
+        | SenderRosterReply::CachedOnlyNewer
+        | SenderRosterReply::EmptyCanonical
+        | SenderRosterReply::EqualBound
+        | SenderRosterReply::StorageFailure => NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").build()])
+                .build()])
+            .build(),
+        SenderRosterReply::Refused => NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error").attr("code", "400").build()])
+            .build(),
+    };
+    if matches!(reply, SenderRosterReply::Retired) {
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000190"))))
+            .await;
+    }
+    if matches!(reply, SenderRosterReply::StorageFailure) {
+        fail_read.store(true, std::sync::atomic::Ordering::Release);
+    }
+    answer_iq(&client, &request_id, &response).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(5), operation)
+        .await
+        .expect("the sender roster request completes")
+        .unwrap();
+    let expected = match reply {
+        SenderRosterReply::Current | SenderRosterReply::ConflictingAlias => 2,
+        SenderRosterReply::Older
+        | SenderRosterReply::OmittedPhone
+        | SenderRosterReply::CachedOnlyNewer
+        | SenderRosterReply::EmptyCanonical
+        | SenderRosterReply::EqualBound => 8,
+        SenderRosterReply::StorageFailure => {
+            let error = result.expect_err("missing sender roster cannot mask a storage failure");
+            assert!(matches!(
+                error.kind(),
+                DeviceSyncErrorKind::Store(wacore::store::error::StoreError::Io(_))
+            ));
+            return;
+        }
+        SenderRosterReply::Omitted => 7,
+        SenderRosterReply::Retired => {
+            assert!(result.is_err());
+            for address in [&phone, &lid] {
+                assert!(
+                    client
+                        .get_native_devices_from_registry(address)
+                        .await
+                        .is_none()
+                );
+            }
+            return;
+        }
+        SenderRosterReply::Refused => {
+            let error = result.expect_err("the IQ was refused");
+            let refusal = server_refusal(&error).expect("the group refusal has flight subjects");
+            assert_eq!(refusal.users.as_slice(), std::slice::from_ref(&lid));
+            return;
+        }
+    };
+    let devices = result.unwrap();
+    assert!(devices.devices().contains(&lid.with_device(expected)));
+    assert!(devices.devices().iter().all(|device| device.is_lid()));
+    assert!(!devices.devices().contains(&lid.with_device(9)));
+    if let Some(peer) = &peer {
+        assert!(devices.devices().contains(&peer.with_device(3)));
+        assert_eq!(
+            client.pair_verdict(&foreign_phone.user, &lid.user).await,
+            crate::client::PairVerdict::Conflict
+        );
+        assert!(
+            client
+                .get_devices_from_registry(&foreign_phone)
+                .await
+                .is_none()
+        );
+    }
+    if matches!(reply, SenderRosterReply::Older) {
+        assert!(!devices.devices().contains(&lid.with_device(2)));
+        let newer = backend.get_devices(&phone.user).await.unwrap().unwrap();
+        assert_eq!(record_device_ids(&newer), [0, 8]);
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Current | SenderRosterReply::ConflictingAlias
+    ) {
+        let phone_devices = client.get_devices_from_registry(&phone).await.unwrap();
+        assert!(phone_devices.contains(&phone.with_device(expected)));
+    }
+    if matches!(
+        reply,
+        SenderRosterReply::Current
+            | SenderRosterReply::ConflictingAlias
+            | SenderRosterReply::Older
+            | SenderRosterReply::CachedOnlyNewer
+    ) {
+        let warm = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.resolve_group_devices_uncached(
+                &group,
+                &lid,
+                crate::cache::Freshness::CachePreferred,
+            ),
+        )
+        .await
+        .expect("the next group uses the saved sender roster")
+        .unwrap();
+        assert!(warm.devices().contains(&lid.with_device(expected)));
+        assert!(!warm.devices().contains(&lid.with_device(7)));
+    }
+}
 
 #[tokio::test]
 async fn cold_group_registry_progress_preserves_current_devices_and_strict_refresh_fences() {
@@ -448,6 +2000,81 @@ async fn group_refresh_guards_a_known_mapping_the_reply_did_not_echo() {
         "the LID list must not publish apart from its phone alias"
     );
     client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_refresh_recovers_snapshot_alias_roster_after_omission() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::store::traits::LidPnMappingEntry;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550164");
+    let lid = Jid::lid("100000000000164");
+    let own = Jid::lid("100000000000165");
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            phone_number: phone.user.to_string(),
+            lid: lid.user.to_string(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .update_device_list(registry_record_with_device(&phone, 9))
+        .await
+        .unwrap();
+    assert!(
+        client
+            .lid_pn_cache
+            .get_phone_number(&lid.user)
+            .await
+            .is_none()
+    );
+
+    let subject = lid.clone();
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let routing = GroupRoutingInfo::with_lid_to_pn_map(
+                vec![phone.clone(), subject.clone()],
+                AddressingMode::Lid,
+                std::collections::HashMap::from([(subject.user.clone(), phone)]),
+            );
+            client
+                .resolve_group_devices_uncached(&routing, &own, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    let query = decode_sent_iq(&transport, 0).await;
+    let id = query
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &id,
+        &NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").build()])
+                .build()])
+            .build(),
+    )
+    .await;
+
+    let devices = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("refresh must finish")
+        .expect("refresh task")
+        .expect("omission keeps a proven saved roster");
+    assert!(devices.devices().contains(&lid.with_device(9)));
 }
 
 /// Server omissions and staging refusals are not dropped units: both keep
@@ -899,6 +2526,55 @@ async fn seed_reciprocal_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
 }
 
 #[tokio::test]
+async fn retired_paired_sender_cannot_admit_a_device_query() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("12025550127");
+    let lid = Jid::lid("100000000000127");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let (_, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client
+        .capture_paired_sender_scope(&lid, &phone, revision)
+        .unwrap();
+    assert!(scope.is_live(&client));
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000128"))))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(lid)))
+        .await;
+    let (_, current_revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    assert_eq!(current_revision, revision);
+    let request = DeviceListSpec::new(vec![phone], client.generate_request_id());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.execute_device_list_query(request, false, Some(&scope)),
+    )
+    .await
+    .expect("retirement stops the request without waiting for an IQ reply");
+    assert!(matches!(
+        outcome,
+        Err(IqError::ClientState(source))
+            if matches!(source.as_ref(), crate::client::ClientError::StaleConnectionGeneration)
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
 async fn supersession_matches_hosted_accounts_and_only_their_known_aliases() {
     let (client, _) = create_iq_test_client().await;
     let pn = Jid::pn("12025550127");
@@ -962,8 +2638,11 @@ async fn group_absent_miss_yields_to_an_alias_only_first_install() {
     )
     .await;
     assert_eq!(kinds, ["usync"], "an alias identity ends the skip");
-    let (devices, complete) = second.unwrap();
-    assert!(complete);
+    let (devices, reusable_without_rechecking) = second.unwrap();
+    assert!(
+        !reusable_without_rechecking,
+        "the projected roster depends on durable alias ownership"
+    );
     assert!(
         devices.contains(&refused.with_device(2)),
         "the alias-installed member resolves from the fresh list: {devices:?}"

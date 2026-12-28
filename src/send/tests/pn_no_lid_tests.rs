@@ -22,7 +22,24 @@ async fn pn_recipient_client(
     Arc<crate::transport::mock::CapturingMockTransport>,
     Jid,
 ) {
-    let (client, transport) = crate::test_utils::create_iq_test_client().await;
+    pn_recipient_client_with_cache(seed_session, crate::cache_config::CacheConfig::default()).await
+}
+
+async fn pn_recipient_client_with_cache(
+    seed_session: bool,
+    config: crate::cache_config::CacheConfig,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+) {
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
     crate::test_utils::authenticate_iq_test_client(&client);
     let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
     let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
@@ -58,6 +75,892 @@ async fn pn_recipient_client(
     (client, transport, peer_pn)
 }
 
+#[tokio::test]
+async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup() {
+    let (client, transport, retired_phone) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &retired_phone).await;
+    client
+        .persistence_manager
+        .backend()
+        .store_received_tc_token(
+            PEER_LID,
+            &wacore::types::byte_roles::TcToken::from_vec(vec![0x81, 0x02, 0xfe]),
+            wacore::time::now_secs(),
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_peer_session(&client, &retired_phone).await;
+    let send = spawn_send(&client, retired_phone.clone(), "RETIRED_ALIAS_NATIVE_PHONE");
+    let request = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request,
+        &lid_answer(&request, &retired_phone, None),
+    )
+    .await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), send)
+        .await
+        .expect("send must finish with the native session")
+        .expect("send task")
+        .expect("the retired alias cannot block the native PN session");
+    let outgoing = crate::test_utils::decode_sent_iq(&transport, 1).await;
+    assert_eq!(outgoing.get().tag, "message");
+    assert_eq!(
+        outgoing.get().attrs().optional_jid("to"),
+        Some(retired_phone)
+    );
+    assert!(outgoing.get().get_optional_child("tctoken").is_none());
+    assert!(outgoing.get().get_optional_child("cstoken").is_none());
+    assert_eq!(transport.sent_count(), 2);
+}
+
+#[tokio::test]
+async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
+    let (client, transport, retired_phone) = pn_recipient_client(false).await;
+    let lid = Jid::lid(PEER_LID);
+    retire_peer_alias(&client, &retired_phone).await;
+    assert!(!client.is_lid_migrated().await);
+    let route = tokio::spawn({
+        let client = client.clone();
+        let retired_phone = retired_phone.clone();
+        let lid = lid.clone();
+        async move {
+            let (snapshot, revision) = client
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+            client
+                .resolve_cached_dm_lid(&retired_phone, &lid.user, &scope)
+                .await
+        }
+    });
+    let request = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request,
+        &lid_answer(&request, &retired_phone, None),
+    )
+    .await;
+    assert_eq!(
+        route.await.unwrap().unwrap(),
+        Some(ColdLidOutcome::NativePhone(lid.user.clone()))
+    );
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLidMigrated(true))
+        .await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    assert_eq!(
+        client
+            .resolve_cached_dm_lid(&retired_phone, &lid.user, &scope)
+            .await
+            .unwrap(),
+        Some(ColdLidOutcome::RetiredAlias(lid.user))
+    );
+}
+
+async fn retire_peer_alias(client: &Client, old_phone: &Jid) {
+    for phone in [old_phone.user.as_str(), "13025550109"] {
+        client
+            .add_lid_pn_mapping(PEER_LID, phone, crate::lid_pn_cache::LearningSource::Usync)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn retired_alias_empty_reply_respects_a_pair_learned_during_lookup() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            let (snapshot, revision) = client
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+            client.resolve_cached_dm_lid(&peer, PEER_LID, &scope).await
+        }
+    });
+    let request = request_id_of(&transport, 0).await;
+    let new_lid = "100000000000103";
+    client
+        .add_lid_pn_mapping(
+            new_lid,
+            &peer.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::answer_iq(&client, &request, &lid_answer(&request, &peer, None)).await;
+    assert_eq!(
+        lookup.await.unwrap().unwrap(),
+        Some(ColdLidOutcome::Resolved(new_lid.into()))
+    );
+}
+
+#[tokio::test]
+async fn native_phone_repair_keeps_eligible_companions_after_an_empty_lid_reply() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let own = Jid::pn(OWN_PN);
+    let own_companion = own.with_device(2);
+    seed_paired_roster_signer(&client).await;
+    let own_list = dm_device_list_answer(&own, Some(2));
+    let repair = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            let own_lid = Jid::lid(OWN_LID);
+            let addressed = DmSentFanout {
+                devices: Arc::new(wacore::send::ResolvedDmDevices::new(
+                    vec![peer.clone()],
+                    &own,
+                    Some(&own_lid),
+                )),
+                primary: None,
+            };
+            client
+                .resolve_missing_dm_devices(
+                    &peer,
+                    &own,
+                    Some(&own_lid),
+                    "NATIVE_PHONE_REPAIR",
+                    &addressed,
+                    &[],
+                )
+                .await
+        }
+    });
+    let query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &peer, None)).await;
+    let (refresh, requested) = dm_roster_query_at(&transport, 1).await;
+    assert_eq!(requested, Jid::pn(OWN_PN));
+    crate::test_utils::answer_iq(&client, &refresh, &own_list).await;
+    let (peer_refresh, requested) = dm_roster_query_at(&transport, 2).await;
+    assert_eq!(requested, peer);
+    let empty = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    crate::test_utils::answer_iq(&client, &peer_refresh, &empty).await;
+    let repair = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .expect("repair finishes after refreshing the roster")
+        .expect("repair task")
+        .expect("the sender has another device to reach");
+    assert_eq!(repair.recipient, peer);
+    assert_eq!(repair.uncovered, vec![own_companion]);
+}
+
+#[tokio::test]
+async fn empty_reply_survives_eviction_of_the_retired_forward_entry() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            let (snapshot, revision) = client
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+            client.resolve_cached_dm_lid(&peer, PEER_LID, &scope).await
+        }
+    });
+    let request = request_id_of(&transport, 0).await;
+    client
+        .lid_pn_cache
+        .evict_forward_for_tests(&peer.user)
+        .await;
+    crate::test_utils::answer_iq(&client, &request, &lid_answer(&request, &peer, None)).await;
+    assert_eq!(
+        lookup.await.unwrap().unwrap(),
+        Some(ColdLidOutcome::NativePhone(PEER_LID.into()))
+    );
+}
+
+#[tokio::test]
+async fn native_phone_repair_does_not_replace_the_original_peer_session() {
+    let (client, _, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let own_companion = Jid::pn(OWN_PN).with_device(2);
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let peer_companion = peer.with_device(3);
+    let route = ColdLidOutcome::NativePhone(PEER_LID.into());
+    let original = DmOriginalPeer {
+        address: Jid::lid(PEER_LID),
+        primary: None,
+    };
+    let eligible = client
+        .filter_dm_repair_addressing(
+            &peer,
+            vec![peer_companion, own_companion.clone()],
+            Some(&route),
+            Some(&original),
+            None,
+            &scope,
+        )
+        .await
+        .unwrap();
+    assert!(!eligible.has_peer);
+    assert_eq!(eligible.devices, vec![own_companion]);
+}
+
+#[tokio::test]
+async fn repair_can_upgrade_native_phone_sessions_with_a_matching_primary_anchor() {
+    let (client, _, peer) = pn_recipient_client(false).await;
+    let lid = Jid::lid(PEER_LID);
+    crate::test_utils::seed_adv_primary(&client, &peer).await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let pn_key = client
+        .scoped_dm_primary_key(&peer, &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    let epoch = client
+        .signal_cache
+        .identity_continuity
+        .primary_snapshot()
+        .unwrap();
+    let original = DmOriginalPeer {
+        address: peer.clone(),
+        primary: Some((pn_key, epoch)),
+    };
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            PEER_LID,
+            peer.user.as_str(),
+            crate::lid_pn_cache::LearningSource::Usync,
+        ))
+        .await;
+    let wire = peer.with_device(2);
+    assert!(
+        client
+            .dm_repair_lid_upgrade(&peer, &peer, &pn_key, epoch, &scope)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    crate::test_utils::seed_adv_primary(&client, &lid).await;
+    let upgrade = client
+        .dm_repair_lid_upgrade(&peer, &peer, &pn_key, epoch, &scope)
+        .await
+        .unwrap()
+        .expect("same primary identity authorizes a new address");
+    let with_anchor = client
+        .filter_dm_repair_addressing(
+            &peer,
+            vec![wire.clone()],
+            None,
+            Some(&original),
+            Some(&upgrade),
+            &scope,
+        )
+        .await
+        .unwrap();
+    assert!(with_anchor.has_peer);
+    assert_eq!(with_anchor.devices, vec![wire.clone()]);
+    assert_eq!(with_anchor.encryption, vec![lid.with_device(2)]);
+    assert_eq!(
+        devices_missed_by_send(
+            &[wire.clone(), peer.with_device(3)],
+            &[wire],
+            &[lid.with_device(2), lid.with_device(3), lid.with_device(4)],
+            Some(&upgrade),
+        ),
+        [lid.with_device(2), lid.with_device(4)],
+    );
+    let _retired = client
+        .signal_cache
+        .identity_continuity
+        .changing_primary([lid.user.as_str()]);
+    assert!(!upgrade.identity_is_current(&client));
+}
+
+#[tokio::test]
+async fn native_phone_refresh_rejects_an_unsigned_roster_without_using_saved_devices() {
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    let own = Jid::pn(OWN_PN);
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        let own = own.clone();
+        async move { client.refresh_dm_native_phone_roster(&peer, &own).await }
+    });
+    let own_request = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &own_request, &dm_device_list_answer(&own, None)).await;
+    let peer_request = request_id_of(&transport, 1).await;
+    crate::test_utils::answer_iq(&client, &peer_request, &dm_device_list_answer(&peer, None)).await;
+    assert!(refresh.await.unwrap().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_phone_refresh_requires_a_companion_index_in_the_current_signature() {
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+    let (client, transport, peer) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &peer).await;
+    crate::test_utils::seed_adv_primary(&client, &peer).await;
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(DeviceListRecord {
+            user: peer.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(2, Some(2))].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let own = Jid::pn(OWN_PN);
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        let own = own.clone();
+        async move { client.refresh_dm_native_phone_roster(&peer, &own).await }
+    });
+    let (id, subject) = dm_roster_query_at(&transport, 0).await;
+    assert_eq!(subject, own);
+    crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&own, None)).await;
+
+    let (id, subject) = dm_roster_query_at(&transport, 1).await;
+    assert_eq!(subject, peer);
+    let reply = dm_device_list_answer_with_indexes(&peer, Some(2), |indexes| {
+        indexes.current_index = Some(1);
+        indexes.valid_indexes = vec![0, 1];
+    });
+    crate::test_utils::answer_iq(&client, &id, &reply).await;
+    assert_eq!(refresh.await.unwrap().unwrap(), [peer]);
+}
+
+async fn seed_paired_roster_signer(client: &Client) {
+    let mut account = peer_test_account_proto();
+    account.account_signature_key = Some(
+        crate::test_utils::adv_test_account()
+            .public_key
+            .public_key_bytes()
+            .to_vec(),
+    );
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(account)))
+        .await;
+}
+
+fn dm_device_list_answer(user: &Jid, companion: Option<u16>) -> Node {
+    dm_device_list_answer_with_indexes(user, companion, |_| {})
+}
+
+fn dm_device_list_answer_with_indexes(
+    user: &Jid,
+    companion: Option<u16>,
+    update_indexes: impl FnOnce(&mut wa::ADVKeyIndexList),
+) -> Node {
+    let mut devices = vec![NodeBuilder::new("device").attr("id", "0").build()];
+    let mut children = Vec::new();
+    if let Some(companion) = companion {
+        devices.push(
+            NodeBuilder::new("device")
+                .attr("id", companion.to_string())
+                .attr("key-index", companion.to_string())
+                .build(),
+        );
+        let mut indexes = wa::ADVKeyIndexList::default();
+        indexes.raw_id = Some(1);
+        indexes.timestamp = Some(wacore::time::now_secs().try_into().unwrap());
+        indexes.current_index = Some(u32::from(companion));
+        indexes.valid_indexes = vec![0, u32::from(companion)];
+        update_indexes(&mut indexes);
+        let signature = crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&indexes),
+        );
+        children.push(
+            NodeBuilder::new("key-index-list")
+                .attr("ts", indexes.timestamp.unwrap().to_string())
+                .bytes(signature.into_vec())
+                .build(),
+        );
+    }
+    children.push(NodeBuilder::new("device-list").children(devices).build());
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", user)
+                    .children([NodeBuilder::new("devices").children(children).build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build()
+}
+
+#[tokio::test]
+async fn failed_phone_cache_read_keeps_a_server_confirmed_native_session() {
+    let store = Arc::new(crate::test_utils::MappingReadFault::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, transport, phone) = pn_recipient_client_with_cache(true, config).await;
+    store.fail_reads("lid_pn_by_pn", Some(&phone.user));
+    let send = spawn_send(&client, phone.clone(), "NATIVE_PHONE_CACHE_UNAVAILABLE");
+    let id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &id, &lid_answer(&id, &phone, None)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), send)
+        .await
+        .expect("an existing verified PN session needs no prekey lookup")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_phone_cache_read_keeps_own_companion_repair() {
+    let store = Arc::new(crate::test_utils::MappingReadFault::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, transport, peer) = pn_recipient_client_with_cache(false, config).await;
+    let own = Jid::pn(OWN_PN);
+    let companion = own.with_device(2);
+    seed_paired_roster_signer(&client).await;
+    store.fail_reads("lid_pn_by_pn", Some(&peer.user));
+    let repair = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        let own = own.clone();
+        async move {
+            let addressed = DmSentFanout {
+                devices: Arc::new(wacore::send::ResolvedDmDevices::new(
+                    vec![peer.clone()],
+                    &own,
+                    None,
+                )),
+                primary: None,
+            };
+            client
+                .resolve_missing_dm_devices(
+                    &peer,
+                    &own,
+                    None,
+                    "CACHE_UNAVAILABLE_REPAIR",
+                    &addressed,
+                    &[],
+                )
+                .await
+        }
+    });
+    let (id, requested) = dm_roster_query_at(&transport, 0).await;
+    assert_eq!(requested, own);
+    let own_roster = dm_device_list_answer(&own, Some(2));
+    crate::test_utils::answer_iq(&client, &id, &own_roster).await;
+    let targets = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the sender roster can still refresh");
+    assert_eq!(targets.uncovered, [companion]);
+    assert_eq!(transport.sent_count(), 1);
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_queries_the_paired_phone() {
+    assert_status_sender_phone_query(StatusSenderChange::None).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_cannot_publish_after_repairing() {
+    assert_status_sender_phone_query(StatusSenderChange::Repaired).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_retries_after_registry_change() {
+    assert_status_sender_phone_query(StatusSenderChange::Registry).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_uses_committed_devices_after_cache_failure() {
+    assert_status_sender_phone_query(StatusSenderChange::CacheWrite).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_cannot_publish_after_linked_device_changes() {
+    assert_status_sender_phone_query(StatusSenderChange::Device).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_rereads_saved_devices_after_omitted_retry() {
+    assert_status_sender_phone_query(StatusSenderChange::OmittedRetry).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_releases_read_when_paired_device_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::unbounded();
+    let (entered, parked) = async_channel::unbounded();
+    backend.gate_method = "get_devices_batch";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn(OWN_PN).with_device(1);
+    let lid = Jid::lid(OWN_LID).with_device(1);
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+
+    let revision = client
+        .persistence_manager
+        .lock_published_snapshot()
+        .account_revision();
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        let phone = phone.clone();
+        let lid = lid.clone();
+        async move {
+            client
+                .resolve_status_sender_devices(StatusSender {
+                    phone: &phone,
+                    lid: &lid,
+                    revision,
+                })
+                .await
+        }
+    });
+    let id = request_id_of(&transport, 0).await;
+    enabled.store(true, Ordering::Release);
+    crate::test_utils::answer_iq(&client, &id, &omitted_status_roster_answer()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), parked.recv())
+        .await
+        .expect("omitted sender lookup reads the saved roster")
+        .unwrap();
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(lid.with_device(4))))
+        .await;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+        .await
+        .expect("device correction cancels a stalled roster read")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        crate::usync::DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    drop(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.device_topology.lock_registry(),
+        )
+        .await
+        .expect("cancelled roster read releases registry admission"),
+    );
+}
+
+fn omitted_status_roster_answer() -> Node {
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build()
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_rejects_phone_device_replaced_before_query() {
+    assert_status_sender_phone_query(StatusSenderChange::BeforeQueryPhoneDevice).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_rejects_account_replaced_before_query() {
+    assert_status_sender_phone_query(StatusSenderChange::BeforeQueryAccount).await;
+}
+
+#[tokio::test]
+async fn cold_status_sender_roster_uses_host_cache_after_omitted_retry() {
+    assert_status_sender_phone_query(StatusSenderChange::OmittedRetryHostCache).await;
+}
+
+#[derive(Clone, Copy)]
+enum StatusSenderChange {
+    None,
+    Repaired,
+    Device,
+    Registry,
+    OmittedRetry,
+    CacheWrite,
+    BeforeQueryPhoneDevice,
+    BeforeQueryAccount,
+    OmittedRetryHostCache,
+}
+
+async fn assert_status_sender_phone_query(change: StatusSenderChange) {
+    let use_host_cache = matches!(
+        change,
+        StatusSenderChange::CacheWrite | StatusSenderChange::OmittedRetryHostCache
+    );
+    let durable_read_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing_cache =
+        use_host_cache.then(|| Arc::new(crate::test_utils::FailingCacheStore::default()));
+    let (client, transport) = match &failing_cache {
+        Some(cache) => {
+            let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+                crate::cache_config::CacheStores::default()
+                    .with_device_registry_cache(cache.clone()),
+            );
+            let backend: Arc<dyn wacore::store::traits::Backend> =
+                if matches!(change, StatusSenderChange::OmittedRetryHostCache) {
+                    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+                    backend.fail_before_method =
+                        Some(("get_devices_batch", durable_read_fails.clone()));
+                    Arc::new(backend)
+                } else {
+                    crate::test_utils::create_test_backend().await
+                };
+            crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                backend,
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                config,
+            )
+            .await
+        }
+        None => crate::test_utils::create_iq_test_client().await,
+    };
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn(OWN_PN).with_device(1);
+    let lid = Jid::lid(OWN_LID).with_device(1);
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    crate::test_utils::seed_adv_primary(&client, &phone).await;
+    let wire_phone = phone.to_non_ad();
+    let revision = client
+        .persistence_manager
+        .lock_published_snapshot()
+        .account_revision();
+    if let Some(command) = match change {
+        StatusSenderChange::BeforeQueryPhoneDevice => {
+            Some(DeviceCommand::SetId(Some(phone.with_device(4))))
+        }
+        StatusSenderChange::BeforeQueryAccount => {
+            Some(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
+        }
+        _ => None,
+    } {
+        client.persistence_manager.process_command(command).await;
+        let info = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+            vec![lid.to_non_ad()],
+            AddressingMode::Lid,
+            [(lid.user.clone(), wire_phone)].into_iter().collect(),
+        );
+        let error = client
+            .resolve_status_skdm_targets(
+                "status@broadcast",
+                &info,
+                StatusSender {
+                    phone: &phone,
+                    lid: &lid,
+                    revision,
+                },
+                crate::cache::Freshness::Refresh,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            crate::usync::DeviceSyncErrorKind::StaleDeviceResponse
+        ));
+        assert_eq!(transport.sent_count(), 0);
+        return;
+    }
+    let result = tokio::spawn({
+        let client = client.clone();
+        let phone = phone.clone();
+        let lid = lid.clone();
+        async move {
+            client
+                .resolve_status_sender_devices(StatusSender {
+                    phone: &phone,
+                    lid: &lid,
+                    revision,
+                })
+                .await
+        }
+    });
+    let iq = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let usync = iq.get().get_optional_child("usync").unwrap();
+    let list = usync.get_optional_child("list").unwrap();
+    let requested: Vec<_> = list
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(requested.as_slice(), std::slice::from_ref(&wire_phone));
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let new_lid = Jid::lid("100000000000197");
+    match change {
+        StatusSenderChange::Repaired => {
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+                .await;
+        }
+        StatusSenderChange::Registry => {
+            let guard = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&guard, [phone.user.as_str()]);
+        }
+        StatusSenderChange::Device => {
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetLid(Some(lid.with_device(4))))
+                .await;
+        }
+        StatusSenderChange::OmittedRetry | StatusSenderChange::OmittedRetryHostCache => {
+            use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+            client
+                .update_device_list(DeviceListRecord {
+                    user: lid.user.as_str().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(2, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        StatusSenderChange::CacheWrite => failing_cache
+            .as_ref()
+            .unwrap()
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::Release),
+        StatusSenderChange::None
+        | StatusSenderChange::BeforeQueryPhoneDevice
+        | StatusSenderChange::BeforeQueryAccount => {}
+    }
+    let answer = dm_device_list_answer(&wire_phone, Some(2));
+    crate::test_utils::answer_iq(&client, &id, &answer).await;
+    match change {
+        StatusSenderChange::Registry => {
+            let retry = request_id_of(&transport, 1).await;
+            crate::test_utils::answer_iq(&client, &retry, &answer).await;
+        }
+        StatusSenderChange::OmittedRetry | StatusSenderChange::OmittedRetryHostCache => {
+            let retry = request_id_of(&transport, 1).await;
+            if matches!(change, StatusSenderChange::OmittedRetryHostCache) {
+                durable_read_fails.store(true, std::sync::atomic::Ordering::Release);
+            }
+            crate::test_utils::answer_iq(&client, &retry, &omitted_status_roster_answer()).await;
+        }
+        _ => {}
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), result)
+        .await
+        .expect("the PN query resolves the sender's status roster")
+        .unwrap();
+    if matches!(
+        change,
+        StatusSenderChange::Repaired | StatusSenderChange::Device
+    ) {
+        assert!(result.is_err());
+        for address in [&phone, &lid, &new_lid] {
+            assert!(
+                client
+                    .get_native_devices_from_registry(address)
+                    .await
+                    .is_none()
+            );
+        }
+        return;
+    }
+    let devices = result.unwrap();
+    assert!(devices.contains(&lid.with_device(2)));
+    assert!(devices.iter().all(|device| device.is_same_chat_as(&lid)));
+}
+
+#[tokio::test]
+async fn lid_retry_phone_hint_stops_when_its_durable_read_outlives_the_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::unbounded();
+    let (entered, parked) = async_channel::unbounded();
+    backend.gate_method = "get_pn_mapping";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, _) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    client
+        .add_lid_pn_mapping(
+            PEER_LID,
+            PEER_PN,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+
+    enabled.store(true, Ordering::Release);
+    let lookup = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .resolve_current_peer_recipient_pn(&Jid::lid(PEER_LID))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .expect("the hint reads the durable verdict")
+        .unwrap();
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .expect("the hint lookup stops before the backend resumes")
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(SendError::Client(ClientError::StaleConnectionGeneration))
+    ));
+}
+
 async fn request_id_of(
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
     index: usize,
@@ -68,6 +971,34 @@ async fn request_id_of(
         .optional_string("id")
         .expect("the IQ carries an id")
         .into_owned()
+}
+
+async fn dm_roster_query_at(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    index: usize,
+) -> (String, Jid) {
+    let decoded = crate::test_utils::decode_sent_iq(transport, index).await;
+    let node = decoded.get();
+    assert_eq!(node.tag, "iq");
+    assert_eq!(
+        node.attrs().optional_string("xmlns").as_deref(),
+        Some("usync")
+    );
+    let usync = node.get_optional_child("usync").unwrap();
+    assert!(
+        usync
+            .get_optional_child("query")
+            .and_then(|query| query.get_optional_child("devices"))
+            .is_some()
+    );
+    let list = usync.get_optional_child("list").unwrap();
+    let mut users = list.get_children_by_tag("user");
+    let user = users.next().unwrap().attrs().optional_jid("jid").unwrap();
+    assert!(users.next().is_none());
+    (
+        node.attrs().optional_string("id").unwrap().into_owned(),
+        user,
+    )
 }
 
 /// A usync `<lid>` answer for `peer`: a mapping when `lid` is set, an
@@ -173,7 +1104,7 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
     .await;
     assert_eq!(
         query.await.expect("query task").expect("cold query"),
-        ColdLidOutcome::Resolved
+        ColdLidOutcome::Resolved(PEER_LID.into())
     );
 
     // Answered with no LID.
@@ -1707,8 +2638,8 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
 /// topology change must still be recorded even though the scope check
 /// stops the cache insert. Without the bump, memos keyed to the old
 /// generation keep serving the pre-migration registry state. The stale
-/// cached aliases must also be evicted so the next cache-first lookup
-/// reloads the durable rows instead of serving the older rosters.
+/// cached aliases must also be evicted so the next connection's
+/// cache-first lookup reloads the durable rows.
 #[tokio::test]
 async fn registry_migration_records_topology_when_retired_after_backend_update() {
     use crate::store::release::tests::ProbeBackend;
@@ -1807,6 +2738,10 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
         topology_before,
         "the admitted backend write must still record its topology change"
     );
+    let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    crate::test_utils::install_iq_test_socket(&client, replacement.clone());
+    client.reset_connection_shutdown();
+    crate::test_utils::authenticate_iq_test_client(&client);
     let lid_devices = client
         .get_devices_from_registry(&peer_lid)
         .await
@@ -1823,6 +2758,7 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
         pn_devices.contains(&peer_pn.with_device(7)),
         "next PN lookup must see the newer durable roster, got {pn_devices:?}"
     );
+    assert_eq!(replacement.sent_count(), 0);
 }
 
 /// Tc-token migration parked inside its LID store: a replacement PN
@@ -2553,6 +3489,73 @@ impl crate::cache_store::CacheStore for GatedCacheStore {
     }
 }
 
+#[tokio::test]
+async fn bounded_alias_cache_distinguishes_related_writes_during_pair_reads() {
+    use crate::client::PairVerdict;
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use std::sync::atomic::Ordering;
+
+    for (changed_phone, expected) in [
+        ("15555550169", PairVerdict::Current),
+        (PEER_PN, PairVerdict::Unknown),
+    ] {
+        let (release, gate) = async_channel::unbounded();
+        let (entered, arrived) = async_channel::unbounded();
+        let store = Arc::new(GatedCacheStore {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gets: portable_atomic::AtomicU64::new(0),
+            entered,
+            release: gate,
+        });
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.cache_stores.lid_pn_cache = Some(store.clone());
+        let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(wacore::store::InMemoryBackend::new()),
+            Arc::new(crate::TokioRuntime),
+            config,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                PEER_LID,
+                PEER_PN,
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+
+        store.armed.store(true, Ordering::SeqCst);
+        assert!(
+            client
+                .lid_pn_cache
+                .get_entry_by_phone(PEER_PN)
+                .await
+                .is_some()
+        );
+        let verdict = tokio::spawn({
+            let client = client.clone();
+            async move { client.pair_verdict(PEER_PN, PEER_LID).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "100000000000169",
+                changed_phone,
+                200,
+                LearningSource::Usync,
+            ))
+            .await;
+        release.send(()).await.unwrap();
+        assert_eq!(verdict.await.unwrap(), expected);
+    }
+}
+
 /// The DM branch reads its device snapshot, then awaits the cache
 /// lookup. Replacing the account LID while that read is parked must
 /// stop the send before any query: the lookup scope is bound to the
@@ -2619,7 +3622,7 @@ async fn dm_send_binds_lookup_to_branch_snapshot_not_live_account() {
     let other_lid: Jid = "100000000000109@lid".parse().unwrap();
     client
         .persistence_manager
-        .process_command(DeviceCommand::SetLid(Some(other_lid)))
+        .process_command(DeviceCommand::SetLid(Some(other_lid.clone())))
         .await;
     release.send(()).await.unwrap();
 
@@ -2642,6 +3645,16 @@ async fn dm_send_binds_lookup_to_branch_snapshot_not_live_account() {
         "nothing may be learned for the old snapshot"
     );
 
+    client
+        .update_device_list(wacore::store::traits::DeviceListRecord {
+            user: other_lid.user.as_str().into(),
+            devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
     let index = transport.sent_count();
     let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_SNAP_2");
     let fresh_query = request_id_of(&transport, index).await;
@@ -3412,4 +4425,90 @@ async fn scoped_relearn_repairs_token_exactly_once() {
         .unwrap()
         .expect("admitted copy under LID");
     assert_eq!(lid_token.token.as_slice(), b"old-token");
+}
+
+#[tokio::test]
+async fn dm_alias_roster_proof_stops_when_the_account_retires() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+    for warm in [false, true] {
+        let (mut backend, _) = ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, parked) = async_channel::bounded(1);
+        backend.gate_method = "get_devices_batch";
+        // The cold resolver reads the paired sender before verifying the
+        // peer alias's memo evidence.
+        backend.gate_skip = usize::from(!warm);
+        backend.gate_enabled = Some(Arc::clone(&enabled));
+        backend.gate = Some(gate);
+        backend.entered = Some(entered);
+        let (client, transport, peer) = pn_recipient_client_on_backend(Arc::new(backend)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let peer_lid = Jid::lid(PEER_LID);
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                PEER_LID,
+                PEER_PN,
+                100,
+                LearningSource::Usync,
+            ))
+            .await;
+        client
+            .update_device_list(DeviceListRecord {
+                user: PEER_LID.into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        crate::test_utils::seed_peer_session(&client, &peer_lid).await;
+        if warm {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                spawn_public_send(&client, peer.clone(), "ALIAS_MEMO_WARM"),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert!(client.dm_devices_memo.get(&peer).await.is_some());
+        }
+
+        let previous_queries = count_lid_queries(&transport).await;
+        enabled.store(true, Ordering::Release);
+        let send = spawn_public_send(&client, peer, "ALIAS_MEMO_RETIRE");
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000001889"))))
+            .await;
+        let result = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the retired DM stops while storage remains parked")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ));
+        assert_eq!(count_lid_queries(&transport).await, previous_queries);
+        let mut messages = 0;
+        for index in 0..transport.sent_count() {
+            let frame = crate::test_utils::decode_sent_iq(&transport, index).await;
+            if frame.get().tag.as_ref() == "message" {
+                messages += 1;
+            }
+        }
+        assert_eq!(messages, usize::from(warm));
+    }
 }
