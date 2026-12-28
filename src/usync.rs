@@ -900,15 +900,18 @@ struct VerifiedDeviceListEnvelope {
     signed_bound: Option<i64>,
 }
 
-/// Proofs stay positionally bound to these owned, immutable accepted rows.
+/// Evidence stays positionally bound to these owned, immutable accepted rows.
 struct StagedDeviceLists {
     response: DeviceListResponse,
-    proofs: Vec<Option<VerifiedDeviceListEnvelope>>,
-    /// Prior roster for each stale row, positionally aligned with
-    /// `proofs`: staging resolved it through the proposed mapping it
-    /// then filtered out, so planning cannot reload it by the row's
-    /// own address alone. Read-only fallback evidence, never a write.
-    stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>>,
+    evidence: Vec<StagedDeviceListEvidence>,
+}
+
+#[derive(Clone, Default)]
+struct StagedDeviceListEvidence {
+    proof: Option<VerifiedDeviceListEnvelope>,
+    /// Staging resolved this prior through a mapping it later filtered
+    /// out, so the planner cannot reload it by the row's address.
+    stale_prior: Option<(Jid, wacore::store::traits::DeviceListRecord)>,
 }
 
 /// Suffix appended to a stored `phash` when the record's `timestamp`
@@ -1407,8 +1410,7 @@ struct DeviceListIdentityContext<'a> {
 /// envelopes and the prior rosters stale rows fell back to.
 #[derive(Default)]
 struct DeviceListPlanEvidence<'a> {
-    proofs: Option<&'a [Option<VerifiedDeviceListEnvelope>]>,
-    stale_priors: Option<&'a [Option<(Jid, wacore::store::traits::DeviceListRecord)>]>,
+    rows: Option<&'a [StagedDeviceListEvidence]>,
     cleanup_sender: Option<CleanupSenderOrigin>,
 }
 
@@ -4781,25 +4783,21 @@ impl Client {
                     .retain(|list| !rejected.contains(&&list.user));
                 std::borrow::Cow::Owned(accepted)
             };
-            let proofs = staged.as_ref().map(|staged| {
-                staged
-                    .response
-                    .device_lists
-                    .iter()
-                    .zip(&staged.proofs)
-                    .filter(|(list, _)| !rejected.contains(&&list.user))
-                    .map(|(_, proof)| proof.clone())
-                    .collect::<Vec<_>>()
-            });
-            let stale_priors = staged.as_ref().map(|staged| {
-                staged
-                    .response
-                    .device_lists
-                    .iter()
-                    .zip(&staged.stale_priors)
-                    .filter(|(list, _)| !rejected.contains(&&list.user))
-                    .map(|(_, prior)| prior.clone())
-                    .collect::<Vec<_>>()
+            let row_evidence = staged.as_ref().map(|staged| {
+                if rejected.is_empty() {
+                    std::borrow::Cow::Borrowed(staged.evidence.as_slice())
+                } else {
+                    std::borrow::Cow::Owned(
+                        staged
+                            .response
+                            .device_lists
+                            .iter()
+                            .zip(&staged.evidence)
+                            .filter(|(list, _)| !rejected.contains(&&list.user))
+                            .map(|(_, evidence)| evidence.clone())
+                            .collect(),
+                    )
+                }
             });
             let plan = Box::pin(self.plan_device_list_response_guarded(
                 &accepted,
@@ -4808,8 +4806,7 @@ impl Client {
                 identities,
                 maintenance,
                 DeviceListPlanEvidence {
-                    proofs: proofs.as_deref(),
-                    stale_priors: stale_priors.as_deref(),
+                    rows: row_evidence.as_deref(),
                     cleanup_sender: Some(cleanup_sender),
                 },
             ))
@@ -5300,9 +5297,7 @@ impl Client {
             .await?;
         let mut projection_records = projection_records_vec.into_iter();
         let mut cleanup_records = cleanup_records_vec.into_iter();
-        let mut proofs = vec![None; response.device_lists.len()];
-        let mut stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>> =
-            vec![None; response.device_lists.len()];
+        let mut evidence = vec![StagedDeviceListEvidence::default(); response.device_lists.len()];
         // Stored type per account address, for resolving type-only
         // maintenance against the batch's final accepted type. It
         // and the running type/bound live on the staged rows: three
@@ -5493,14 +5488,14 @@ impl Client {
                 // The fallback renders under the address the prior
                 // roster is actually known by, never the rejected
                 // reply's address for an unlearned mapping.
-                stale_priors[position] = previous_record.clone().map(|prior| {
+                evidence[position].stale_prior = previous_record.map(|prior| {
                     let address = match alias_for(&user) {
                         Some(alias) if alias.user.as_str() == prior.user.as_ref() => alias.clone(),
                         _ => user.clone(),
                     };
                     (address, prior)
                 });
-                proofs[position] = Some(VerifiedDeviceListEnvelope {
+                evidence[position].proof = Some(VerifiedDeviceListEnvelope {
                     verified,
                     key,
                     signed_bound: prior_bound,
@@ -5561,7 +5556,7 @@ impl Client {
                     accounts.rows[index].empty = true;
                     // Keep the authenticated row for raw-id cleanup. It cannot
                     // authorize a new mapping or become a published fanout.
-                    proofs[position] = Some(VerifiedDeviceListEnvelope {
+                    evidence[position].proof = Some(VerifiedDeviceListEnvelope {
                         verified,
                         key,
                         signed_bound: None,
@@ -5580,7 +5575,7 @@ impl Client {
                     accounts.rows[index].running_bound = Some(signed_ts);
                 }
             }
-            proofs[position] = Some(VerifiedDeviceListEnvelope {
+            evidence[position].proof = Some(VerifiedDeviceListEnvelope {
                 verified,
                 key,
                 signed_bound: None,
@@ -5642,13 +5637,14 @@ impl Client {
         // every accepted row for it was classified stale (its proof
         // carries a signed bound); a fresh row under either alias
         // clears the account.
-        for (list, proof) in response.device_lists.iter().zip(&proofs) {
+        for (list, evidence) in response.device_lists.iter().zip(&evidence) {
             let user = list.user.with_device(0);
             let row = &mut accounts.rows[accounts.index[&user]];
             if row.rejected {
                 continue;
             }
-            let evidence = if proof
+            let evidence = if evidence
+                .proof
                 .as_ref()
                 .is_some_and(|proof| proof.signed_bound.is_some())
             {
@@ -5760,14 +5756,15 @@ impl Client {
                         accounts.rows[index].stored_type = Some(replan_stored_types[position]);
                     }
                 }
-                for (position, (((list, proof), previous), cleanup)) in response
+                for (position, (((list, evidence), previous), cleanup)) in response
                     .device_lists
                     .iter()
-                    .zip(&proofs)
+                    .zip(&evidence)
                     .zip(records)
                     .zip(cleanup_records)
                     .enumerate()
                 {
+                    let proof = &evidence.proof;
                     let user = list.user.with_device(0);
                     if staged_rejected(&accounts, &user)
                         || proof
@@ -5897,20 +5894,18 @@ impl Client {
                 return Err(DeviceListMaintenanceRequired.into());
             }
         }
-        let mut accepted_proofs = Vec::new();
-        let mut accepted_stale_priors = Vec::new();
-        for ((list, proof), stale_prior) in
-            response.device_lists.iter().zip(proofs).zip(stale_priors)
-        {
-            if !staged_rejected(&accounts, &list.user.with_device(0)) {
-                accepted_proofs.push(proof);
-                accepted_stale_priors.push(stale_prior);
-            }
+        if accounts.rejected != 0 {
+            evidence = response
+                .device_lists
+                .iter()
+                .zip(evidence)
+                .filter(|(list, _)| !staged_rejected(&accounts, &list.user.with_device(0)))
+                .map(|(_, evidence)| evidence)
+                .collect();
         }
         Ok(StagedDeviceLists {
             response: accepted,
-            proofs: accepted_proofs,
-            stale_priors: accepted_stale_priors,
+            evidence,
         })
     }
 
@@ -6813,8 +6808,7 @@ impl Client {
         evidence: DeviceListPlanEvidence<'_>,
     ) -> Result<DeviceListPlan<'a>, DeviceSyncError> {
         let DeviceListPlanEvidence {
-            proofs,
-            stale_priors,
+            rows,
             cleanup_sender,
         } = evidence;
         let cleanup_sender = cleanup_sender.unwrap_or_else(|| CleanupSenderOrigin::capture(self));
@@ -6983,9 +6977,8 @@ impl Client {
             let prior_signed_bound = existing_record.as_ref().and_then(signed_timestamp_bound);
 
             let hosted = user_list.devices.iter().any(|device| device.is_hosted);
-            let proof = proofs
-                .and_then(|proofs| proofs.get(position))
-                .and_then(Option::as_ref);
+            let evidence = rows.and_then(|rows| rows.get(position));
+            let proof = evidence.and_then(|row| row.proof.as_ref());
             let proof_signed_bound = proof.and_then(|proof| proof.signed_bound);
             let mut verified_identity = None;
             let verified_key_index = if let Some(bytes) = user_list
@@ -7133,9 +7126,7 @@ impl Client {
                 // staged copy is the only read path left. It stays a
                 // return value: the mapping is not learned and the
                 // roster is not rewritten.
-                let staged_prior = stale_priors
-                    .and_then(|priors| priors.get(position))
-                    .and_then(Option::as_ref);
+                let staged_prior = evidence.and_then(|row| row.stale_prior.as_ref());
                 let (subject, prior) = match (&existing_record, staged_prior) {
                     (Some(prior), _) => (user_list.user.clone(), Some(prior.clone())),
                     (None, Some((address, prior))) => (address.clone(), Some(prior.clone())),
