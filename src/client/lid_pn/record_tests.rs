@@ -1,5 +1,6 @@
 mod confirmation;
 mod lookup_recovery;
+mod retained_lookup;
 
 use super::*;
 use crate::test_utils::{create_test_client_with_backend, wait_for_lid_pn_startup};

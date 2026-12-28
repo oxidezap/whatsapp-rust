@@ -115,54 +115,7 @@ async fn unmigrated_dm_can_send_with_a_native_session_after_retired_alias_lookup
     assert_eq!(transport.sent_count(), 2);
 }
 
-#[tokio::test]
-async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
-    let (client, transport, retired_phone) = pn_recipient_client(false).await;
-    let lid = Jid::lid(PEER_LID);
-    retire_peer_alias(&client, &retired_phone).await;
-    assert!(!client.is_lid_migrated().await);
-    let route = tokio::spawn({
-        let client = client.clone();
-        let retired_phone = retired_phone.clone();
-        let lid = lid.clone();
-        async move {
-            let (snapshot, revision) = client
-                .persistence_manager
-                .get_device_snapshot_and_account_revision();
-            let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
-            client
-                .resolve_cached_dm_lid(&retired_phone, &lid.user, &scope)
-                .await
-        }
-    });
-    let request = request_id_of(&transport, 0).await;
-    crate::test_utils::answer_iq(
-        &client,
-        &request,
-        &lid_answer(&request, &retired_phone, None),
-    )
-    .await;
-    assert_eq!(
-        route.await.unwrap().unwrap(),
-        Some(ColdLidOutcome::NativePhone(lid.user.clone()))
-    );
-
-    client
-        .persistence_manager
-        .process_command(DeviceCommand::SetLidMigrated(true))
-        .await;
-    let (snapshot, revision) = client
-        .persistence_manager
-        .get_device_snapshot_and_account_revision();
-    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
-    assert_eq!(
-        client
-            .resolve_cached_dm_lid(&retired_phone, &lid.user, &scope)
-            .await
-            .unwrap(),
-        Some(ColdLidOutcome::RetiredAlias(lid.user))
-    );
-}
+mod retirement;
 
 async fn retire_peer_alias(client: &Client, old_phone: &Jid) {
     for phone in [old_phone.user.as_str(), "13025550109"] {

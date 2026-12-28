@@ -144,3 +144,41 @@ async fn pending_device_sync_flush_retires_pn_user_resolved_via_lid_alias() {
     assert_eq!(pds_record_devices(&client, &lid_user).await, vec![0, 2]);
     client.signal_shutdown_sync();
 }
+
+#[tokio::test]
+async fn failed_flush_hands_off_only_notifications_received_during_the_claim() {
+    let (client, socket) = pds_iq_client().await;
+    let user = Jid::pn("12025550117");
+    let binding = client.device_sync_account_and_revision();
+    let generation = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    let enqueue = || {
+        client
+            .pending_device_sync
+            .add_offline(&user, binding.0.as_ref(), binding.1, || {
+                client.device_sync_account_and_revision()
+            })
+    };
+    assert!(enqueue());
+    let flush = {
+        let client = client.clone();
+        tokio::spawn(async move { client.flush_after_offline_delivery(generation).await })
+    };
+    assert!(pds_wait_frame_or_done(&socket, 0, &|| flush.is_finished()).await);
+    assert!(enqueue());
+    client
+        .flush_recovered_offline_contact(&user, &binding)
+        .await;
+    assert_eq!(socket.sent_count(), 1);
+    pds_answer_frame(&client, &socket, 0, &pds_error_iq()).await;
+    flush.await.unwrap();
+    assert!(pds_wait_frame_or_done(&socket, 1, &|| false).await);
+    pds_answer_frame(&client, &socket, 1, &pds_error_iq()).await;
+    poll_until("failed claim requeued", || {
+        client.pending_device_sync.queued_binding().is_some()
+    })
+    .await;
+    assert_eq!(socket.sent_count(), 2);
+    client.signal_shutdown_sync();
+}

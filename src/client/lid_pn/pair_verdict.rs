@@ -563,6 +563,10 @@ mod tests {
             .put_lid_mapping(&durable_row(alternative, retired, 150))
             .await
             .unwrap();
+        client
+            .lid_pn_cache
+            .evict_contact_hash_for_tests(retired)
+            .await;
         assert_eq!(
             client.pair_verdict(retired, lid).await,
             PairVerdict::Superseded {

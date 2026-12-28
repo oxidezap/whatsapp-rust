@@ -402,7 +402,7 @@ impl Client {
             return Ok(None);
         };
 
-        let owner = if is_lid {
+        let mut owner = if is_lid {
             backend
                 .get_pn_mapping(&mapping.phone_number)
                 .await
@@ -419,12 +419,19 @@ impl Client {
         if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
         }
-        if self
-            .lid_pn_cache
-            .phone_alias_retired(&mapping)
-            .await
-            .unwrap_or(false)
+        if owner == Some(true)
+            && let Some((current, at)) = self
+                .lid_pn_cache
+                .retained_phone_owner_rank(&mapping.phone_number)
+            && current.as_ref() != mapping.lid
+            && at >= mapping.updated_at
         {
+            if !is_lid {
+                return self.confirmed_phone_entry(&current, user).await;
+            }
+            owner = Some(false);
+        }
+        if self.lid_pn_cache.phone_alias_retired(&mapping).await? {
             return Ok(if is_lid {
                 self.lid_pn_cache.reciprocal_retained_mapping(user).await
             } else {

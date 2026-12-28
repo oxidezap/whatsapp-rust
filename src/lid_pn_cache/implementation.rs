@@ -85,54 +85,8 @@ struct PersistedValue {
     state: PersistedPairState,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CachedMapping {
-    lid: Arc<str>,
-    phone_number: Arc<str>,
-    created_at: i64,
-    learning_source: LearningSource,
-    /// Flags byte: persisted, migration-pending and registry-pending are
-    /// independent bits (a pair can owe both moves at once); one byte
-    /// keeps the entry's padding, pinned by the layout test.
-    #[serde(
-        default,
-        rename = "retired",
-        with = "phone_retirement_serde",
-        skip_serializing_if = "phone_retirement_serde::active"
-    )]
-    flags: AtomicU8,
-    #[cfg(target_pointer_width = "64")]
-    #[serde(skip, default = "CachedMapping::empty_lid_hash")]
-    lid_hash: LidHash,
-    #[cfg(target_pointer_width = "64")]
-    #[serde(skip, default = "CachedMapping::empty_phone_hash")]
-    phone_hash: PhoneHash,
-}
-
-mod phone_retirement_serde {
-    use super::{AtomicU8, FLAG_RETIRED_PHONE_OBSERVATION, Ordering};
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn active(flags: &AtomicU8) -> bool {
-        flags.load(Ordering::Acquire) & FLAG_RETIRED_PHONE_OBSERVATION == 0
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        flags: &AtomicU8,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(!active(flags))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<AtomicU8, D::Error> {
-        let retired = bool::deserialize(deserializer)?;
-        Ok(AtomicU8::new(
-            u8::from(retired) * FLAG_RETIRED_PHONE_OBSERVATION,
-        ))
-    }
-}
+mod mapping;
+use mapping::{CachedMapping, MappingData};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
@@ -141,16 +95,6 @@ const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
 const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
 
 impl CachedMapping {
-    #[cfg(target_pointer_width = "64")]
-    fn empty_lid_hash() -> LidHash {
-        LidHash::from_bytes([0; 3])
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn empty_phone_hash() -> PhoneHash {
-        PhoneHash::from_bytes([0; 3])
-    }
-
     fn is_retired_phone_observation(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_RETIRED_PHONE_OBSERVATION != 0
     }
@@ -199,8 +143,8 @@ impl CachedMapping {
         previous_pn: Option<&Self>,
     ) -> Self {
         #[cfg(not(target_pointer_width = "64"))]
-        let _ = (previous_lid, previous_pn);
-        Self {
+        let _ = previous_lid;
+        let data = MappingData {
             #[cfg(target_pointer_width = "64")]
             lid_hash: previous_lid
                 .filter(|previous| {
@@ -229,6 +173,13 @@ impl CachedMapping {
             created_at: entry.created_at,
             learning_source: entry.learning_source,
             flags: AtomicU8::new(flags),
+        };
+        if flags & FLAG_RETIRED_PHONE_OBSERVATION != 0
+            && let Some(previous) = previous_pn
+        {
+            Self::Retired(Box::new(data), previous.created_at)
+        } else {
+            Self::Current(data)
         }
     }
 
@@ -274,7 +225,7 @@ impl CachedMapping {
 
 impl wacore::stats::HeapSize for CachedMapping {
     fn heap_bytes(&self) -> usize {
-        self.lid.len() + self.phone_number.len()
+        self.lid.len() + self.phone_number.len() + self.extra_bytes()
     }
 }
 
@@ -692,7 +643,7 @@ impl LidPnCache {
             .map(|e| CompactString::from(&*e.lid))
     }
 
-    pub(crate) async fn get_current_lid_checked(
+    pub(crate) async fn get_forward_candidate_checked(
         &self,
         phone: &str,
     ) -> crate::cache_store::CacheResult<Option<CompactString>> {
@@ -987,14 +938,15 @@ impl LidPnCache {
             self.pn_to_entry.get_checked(phone),
             self.get_phone_number_checked(lid),
         )?;
+        let forward = match forward {
+            Some(row) => Some(row),
+            None => self.retired_route_entry(phone).await,
+        };
         if let Some(entry) = &forward
             && entry.is_retired_phone_observation()
         {
             let mut historical = entry.to_entry();
-            historical.created_at = self
-                .last_active_rank(entry)
-                .await
-                .unwrap_or(entry.created_at);
+            historical.created_at = entry.last_active().unwrap_or(entry.created_at);
             return Ok((Some(historical), reverse, Some(entry.created_at)));
         }
         Ok((forward.map(|entry| entry.to_entry()), reverse, None))
@@ -1045,12 +997,15 @@ impl LidPnCache {
             MappingWrite::RestoreOwner | MappingWrite::WarmUp { owner: true, .. }
         );
         let directed = live && super::is_live_phone_authority(entry.learning_source);
-        if previous_pn.as_ref().is_some_and(|previous| {
-            previous.lid == entry.lid
-                && previous.is_retired_phone_observation()
-                && !(durable_owner && entry.created_at > previous.created_at)
-        }) && !directed
+        if let Some(previous) = previous_pn.as_ref()
+            && previous.lid == entry.lid
+            && previous.is_retired_phone_observation()
+            && !(durable_owner && entry.created_at > previous.created_at)
+            && !directed
         {
+            if matches!(write, MappingWrite::WarmUp { .. }) {
+                self.remember_hydrated_phone(previous).await;
+            }
             return;
         }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;

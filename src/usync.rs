@@ -9289,14 +9289,14 @@ impl Client {
         debug!("Flushing pending device sync for {} users", pending.len());
 
         // The taken entries are out of the queue while the flush runs, so a
-        // failure or a dropped future must put them back. A stale reply
-        // also hands off contacts queued again during its claim, since the
+        // failure or a dropped future must put them back. Hand off only
+        // contacts queued again during the claim, since the
         // producer's targeted flush may have found that claim still held.
         // Requeue alone must never wake its own retry on this connection.
         let client = std::sync::Arc::clone(self);
         let scope_generation = scope.generation();
         let binding = (queued_account.clone(), queued_revision);
-        let mut guard = scopeguard::guard((pending, false), move |(pending, stale_response)| {
+        let mut guard = scopeguard::guard(pending, move |pending| {
             if pending.is_empty() {
                 return;
             }
@@ -9320,7 +9320,7 @@ impl Client {
                 // the requeued users up; a failure there requeues
                 // under the live generation and wakes nothing.
                 spawn_pending_device_sync_flush(std::sync::Arc::clone(&client));
-            } else if stale_response && !followups.is_empty() {
+            } else if !followups.is_empty() {
                 spawn_offline_device_followups(client, followups, binding);
             }
         });
@@ -9336,11 +9336,11 @@ impl Client {
         }
         // Wire-bounded chunks; the guard owns all remaining work
         // across awaits, so failure or retirement requeues exactly it.
-        let taken_count = guard.0.len();
+        let taken_count = guard.len();
         let mut deferred = 0usize;
         let mut total_devices = 0usize;
-        while deferred < guard.0.len() {
-            let chunk_end = (deferred + DEVICE_SYNC_CHUNK_MAX).min(guard.0.len());
+        while deferred < guard.len() {
+            let chunk_end = (deferred + DEVICE_SYNC_CHUNK_MAX).min(guard.len());
             // No pre-fetch deletion: the direct fetch bypasses cache
             // reads for satisfaction, and the previous records stay in
             // place for verification and cleanup until a reply
@@ -9350,15 +9350,14 @@ impl Client {
                 return;
             }
             let devices =
-                match Box::pin(self.get_user_devices_scoped(&guard.0[deferred..chunk_end], &scope))
+                match Box::pin(self.get_user_devices_scoped(&guard[deferred..chunk_end], &scope))
                     .await
                 {
                     Ok(devices) => devices,
                     Err(e) => {
-                        guard.1 = e.is_stale_device_response();
                         warn!(
                             "Pending device sync failed, {} users stay queued: {e:?}",
-                            guard.0.len()
+                            guard.len()
                         );
                         return;
                     }
@@ -9366,13 +9365,13 @@ impl Client {
             if !scope.is_live(self) {
                 warn!(
                     "Pending device sync finished after its connection retired, {} users stay queued",
-                    guard.0.len()
+                    guard.len()
                 );
                 return;
             }
             total_devices += devices.len();
             let resolved = self
-                .chunk_resolved_users(&guard.0[deferred..chunk_end], &devices)
+                .chunk_resolved_users(&guard[deferred..chunk_end], &devices)
                 .await;
             // Resolution awaited mapping reads. Recheck before
             // retiring anything from the guard's remaining work.
@@ -9380,12 +9379,12 @@ impl Client {
                 return;
             }
             let followups = self.pending_device_sync.complete_offline_chunk(
-                &guard.0[deferred..chunk_end],
+                &guard[deferred..chunk_end],
                 &resolved,
                 epoch,
                 queued_revision,
             );
-            deferred += retire_chunk(&mut guard.0, deferred, chunk_end, &resolved);
+            deferred += retire_chunk(&mut guard, deferred, chunk_end, &resolved);
             if !followups.is_empty() {
                 spawn_offline_device_followups(
                     self.clone(),
@@ -9394,7 +9393,7 @@ impl Client {
                 );
             }
         }
-        if guard.0.is_empty() {
+        if guard.is_empty() {
             debug!(
                 "Pending device sync completed: {} devices across {} users",
                 total_devices, taken_count
@@ -9402,7 +9401,7 @@ impl Client {
         } else {
             warn!(
                 "Pending device sync finished with {} users unresolved, they stay queued",
-                guard.0.len()
+                guard.len()
             );
         }
     }

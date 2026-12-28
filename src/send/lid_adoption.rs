@@ -52,10 +52,16 @@ impl Client {
                         .race_cold_lid_read(&scope, self.lid_pn_cache.retired_phone_owner(&to.user))
                         .await?
                     {
-                        Some(lid) => {
+                        // A retired number alone cannot authorize the old LID on
+                        // a migrated connection. Query its current owner first.
+                        Some(lid)
+                            if !self
+                                .race_cold_lid_read(&scope, self.is_lid_migrated())
+                                .await? =>
+                        {
                             return Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await;
                         }
-                        None => None,
+                        _ => None,
                     },
                     Err(e) => {
                         // Not absence: the cold query below re-resolves
@@ -250,8 +256,11 @@ impl Client {
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<crate::cache_store::CacheResult<Option<wacore_binary::CompactString>>, SendError>
     {
-        self.race_cold_lid_read(scope, self.lid_pn_cache.get_current_lid_checked(&to.user))
-            .await
+        self.race_cold_lid_read(
+            scope,
+            self.lid_pn_cache.get_forward_candidate_checked(&to.user),
+        )
+        .await
     }
 
     async fn scoped_dm_durable_lid(

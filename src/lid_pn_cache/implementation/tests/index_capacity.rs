@@ -123,3 +123,37 @@ async fn unbounded_replacement_keeps_pn_winner_rule() {
         "the losing LID stays resolvable"
     );
 }
+
+#[tokio::test]
+async fn restart_rebuilds_a_retired_device_route_without_reviving_its_owner() {
+    let store = Arc::new(SharedCacheStore::default());
+    let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store.clone()));
+    let old =
+        LidPnEntry::with_timestamp("111111111111111", "12025550111", 100, LearningSource::Usync);
+    cache.add(&old).await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            "111111111111111",
+            "12025550112",
+            200,
+            LearningSource::Usync,
+        ))
+        .await;
+    drop(cache);
+    let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store));
+    cache.warm_up([old.clone()]).await;
+    assert!(cache.get_current_lid(&old.phone_number).await.is_none());
+    let hash = wacore::crypto::contact_notification_hash(&old.phone_number);
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(old.lid.as_ref())
+    );
+    cache.evict_forward_for_tests(&old.phone_number).await;
+    cache.evict_reverse_for_tests(&old.lid).await;
+    let (forward, _, retired_at) = cache
+        .get_pair_entries_checked(&old.phone_number, &old.lid)
+        .await
+        .unwrap();
+    assert_eq!(retired_at, Some(200));
+    assert_eq!(forward.unwrap().created_at, 100);
+}
