@@ -179,13 +179,14 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                 // A reconnect fires the per-connection signal; the old task exits
                 // and the new connection spawns a fresh flush.
                 let shutdown = client_clone.connection_shutdown_signal();
+                let generation = scope.generation();
                 client
                     .runtime
                     .spawn(Box::pin(async move {
                         // WA Web: OFFLINE_DEVICE_SYNC_DELAY = 2000ms
                         futures::select! {
                             _ = client_clone.runtime.sleep(std::time::Duration::from_secs(2)).fuse() => {
-                                client_clone.flush_pending_device_sync().await;
+                                client_clone.flush_after_offline_delivery(generation).await;
                             }
                             _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {}
                         }

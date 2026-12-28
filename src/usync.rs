@@ -8144,6 +8144,45 @@ impl Client {
     )]
     #[inline(never)]
     pub(crate) async fn flush_pending_device_sync(self: &std::sync::Arc<Self>) {
+        let generation = self
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.flush_pending_device_sync_scoped(generation, None)
+            .await;
+    }
+
+    pub(crate) async fn flush_after_offline_delivery(self: &std::sync::Arc<Self>, generation: u64) {
+        if self
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == generation
+        {
+            self.pending_device_sync
+                .mark_offline_flush_started(generation);
+            self.flush_pending_device_sync_scoped(generation, None)
+                .await;
+        }
+    }
+
+    pub(crate) async fn flush_recovered_offline_contact(
+        self: &std::sync::Arc<Self>,
+        user: &Jid,
+        binding: &(Option<Jid>, u64),
+        generation: u64,
+    ) {
+        // The normal flush owns the initial drain. A later recovery can take
+        // only its own entry, leaving other contacts to their scheduled retry.
+        if self.pending_device_sync.offline_flush_started(generation) {
+            self.flush_pending_device_sync_scoped(generation, Some((user, binding)))
+                .await;
+        }
+    }
+
+    async fn flush_pending_device_sync_scoped(
+        self: &std::sync::Arc<Self>,
+        generation: u64,
+        recovered: Option<(&Jid, &(Option<Jid>, u64))>,
+    ) {
         // One peek reads the binding the entries were queued under.
         // The scope binds to that queued account and epoch before the
         // conditional take, so a replacement in between cannot make
@@ -8154,18 +8193,21 @@ impl Client {
         else {
             return;
         };
-        let generation = self
-            .connection_generation
-            .load(std::sync::atomic::Ordering::SeqCst);
+        if recovered.is_some_and(|(_, (account, revision))| {
+            account != &queued_account || *revision != queued_revision
+        }) {
+            return;
+        }
         let Some(scope) =
             self.capture_device_refresh_scope(&queued_account, epoch, queued_revision, generation)
         else {
             return;
         };
-        let Some(pending) = self.pending_device_sync.take_offline_scoped(
+        let Some(pending) = self.pending_device_sync.claim_offline_scoped(
             queued_account.as_ref(),
             epoch,
             queued_revision,
+            recovered.map(|(user, _)| user),
             || self.device_sync_account_and_revision(),
         ) else {
             return;
@@ -8271,6 +8313,12 @@ impl Client {
             if !scope.is_live(self) {
                 return;
             }
+            self.pending_device_sync.complete_offline_chunk(
+                &guard.0[deferred..chunk_end],
+                &resolved,
+                epoch,
+                queued_revision,
+            );
             deferred += retire_chunk(&mut guard.0, deferred, chunk_end, &resolved);
         }
         if guard.0.is_empty() {

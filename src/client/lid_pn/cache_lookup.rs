@@ -184,22 +184,17 @@ impl Client {
             if is_offline || scope.is_current(&client) {
                 client
                     .schedule_unknown_device_sync_bound(
-                        jid,
+                        jid.clone(),
                         is_offline,
                         binding.0.clone(),
                         binding.1,
                     )
                     .await;
             }
-            // A late offline recovery still needs the queue's retry guard.
-            if is_offline
-                && !client
-                    .offline_sync_metrics
-                    .active
-                    .load(std::sync::atomic::Ordering::Acquire)
-                && client.device_sync_account_and_revision() == binding
-            {
-                client.flush_pending_device_sync().await;
+            if is_offline {
+                client
+                    .flush_recovered_offline_contact(&jid, &binding, generation)
+                    .await;
             }
         }));
     }

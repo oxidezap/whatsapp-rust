@@ -4,8 +4,8 @@
 //! `MemoryReport.pending_device_sync` adds up queued offline users, online
 //! refresh claims and retained cleanup records. Each collection deduplicates
 //! by user independently. A user with a queued refresh and unfinished cleanup
-//! contributes two entries. A flush temporarily owns the offline entries it
-//! takes, so they leave the count until requeued.
+//! contributes two entries. Offline claims remain counted until the flush
+//! retires or requeues them.
 //!
 //! Offline work and unfinished cleanup survive an ordinary disconnect.
 //! Online claims belong to one connection generation and binding epoch.
@@ -78,6 +78,7 @@ pub(crate) struct RetainedIdentityReset {
 #[derive(Default)]
 struct PendingQueueState {
     offline: HashSet<Jid>,
+    offline_in_flight: HashSet<Jid>,
     /// One claim per user, storing its `(connection generation,
     /// binding epoch)`. A claim from a newer generation replaces the
     /// stored one in place; a caller whose sampled generation has
@@ -152,6 +153,13 @@ pub(crate) struct PendingDeviceSync {
     /// same lock, so work arriving after shutdown is rejected instead
     /// of resurrecting state a dead client will never flush.
     sealed: std::sync::atomic::AtomicBool,
+    offline_flush_started: portable_atomic::AtomicU64,
+}
+
+enum OfflineTake<'a> {
+    Claim(Option<&'a Jid>),
+    #[cfg(test)]
+    Unclaimed,
 }
 
 impl PendingDeviceSync {
@@ -159,7 +167,21 @@ impl PendingDeviceSync {
         Self {
             state: std::sync::Mutex::new(None),
             sealed: std::sync::atomic::AtomicBool::new(false),
+            offline_flush_started: portable_atomic::AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn mark_offline_flush_started(&self, generation: u64) {
+        self.offline_flush_started.fetch_max(
+            generation.saturating_add(1),
+            portable_atomic::Ordering::Release,
+        );
+    }
+
+    pub(crate) fn offline_flush_started(&self, generation: u64) -> bool {
+        self.offline_flush_started
+            .load(portable_atomic::Ordering::Acquire)
+            == generation.saturating_add(1)
     }
 
     fn is_sealed(&self) -> bool {
@@ -216,7 +238,7 @@ impl PendingDeviceSync {
         }
         let state = guard.get_or_insert_with(Box::default);
         Self::bind(state, current.as_ref(), current_revision);
-        if state.offline.contains(jid) {
+        if state.offline.contains(jid) || state.offline_in_flight.contains(jid) {
             false
         } else {
             state.offline.insert(jid.clone());
@@ -324,11 +346,46 @@ impl PendingDeviceSync {
     /// discarded through the one [`Self::bind`] path and nothing is
     /// taken.
     #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn take_offline_scoped(
         &self,
         expected_account: Option<&Jid>,
         expected_epoch: u64,
         expected_revision: u64,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) -> Option<Vec<Jid>> {
+        self.take_offline_work(
+            expected_account,
+            expected_epoch,
+            expected_revision,
+            OfflineTake::Unclaimed,
+            current_identity,
+        )
+    }
+
+    pub(crate) fn claim_offline_scoped(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+        only: Option<&Jid>,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) -> Option<Vec<Jid>> {
+        self.take_offline_work(
+            expected_account,
+            expected_epoch,
+            expected_revision,
+            OfflineTake::Claim(only),
+            current_identity,
+        )
+    }
+
+    fn take_offline_work(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+        mode: OfflineTake<'_>,
         current_identity: impl FnOnce() -> (Option<Jid>, u64),
     ) -> Option<Vec<Jid>> {
         let mut guard = self.lock();
@@ -344,7 +401,42 @@ impl PendingDeviceSync {
             Self::bind(state, current.as_ref(), current_revision);
             return None;
         }
-        Some(std::mem::take(&mut state.offline).into_iter().collect())
+        let work: Vec<_> = match mode {
+            OfflineTake::Claim(Some(user)) if state.offline_in_flight.contains(user) => Vec::new(),
+            OfflineTake::Claim(Some(user)) => state.offline.take(user).into_iter().collect(),
+            OfflineTake::Claim(None) if state.offline_in_flight.is_empty() => {
+                std::mem::take(&mut state.offline).into_iter().collect()
+            }
+            OfflineTake::Claim(None) => state
+                .offline
+                .extract_if(|user| !state.offline_in_flight.contains(user))
+                .collect(),
+            #[cfg(test)]
+            OfflineTake::Unclaimed => {
+                return Some(std::mem::take(&mut state.offline).into_iter().collect());
+            }
+        };
+        state.offline_in_flight.extend(work.iter().cloned());
+        Some(work)
+    }
+
+    pub(crate) fn complete_offline_chunk(
+        &self,
+        requested: &[Jid],
+        resolved: &HashSet<Jid>,
+        epoch: u64,
+        revision: u64,
+    ) {
+        let mut guard = self.lock();
+        if let Some(state) = guard.as_mut()
+            && state.epoch == epoch
+            && state.account_revision == revision
+        {
+            for user in requested.iter().filter(|user| resolved.contains(*user)) {
+                state.offline_in_flight.remove(user);
+            }
+            crate::client::release_after_burst(&mut state.offline_in_flight);
+        }
     }
 
     #[cfg(test)]
@@ -424,7 +516,11 @@ impl PendingDeviceSync {
         if state.account != current || current_revision != revision {
             return false;
         }
-        state.offline.extend(jids.iter().cloned());
+        for jid in jids {
+            state.offline_in_flight.remove(jid);
+            state.offline.insert(jid.clone());
+        }
+        crate::client::release_after_burst(&mut state.offline_in_flight);
         true
     }
 
@@ -684,11 +780,16 @@ impl PendingDeviceSync {
         *guard = None;
     }
 
-    /// Total entries across all three collections, without allocating state.
+    /// Total queued work, in-flight claims and cleanup records.
     pub(crate) fn len(&self) -> usize {
         let guard = self.lock();
         match guard.as_deref() {
-            Some(state) => state.offline.len() + state.online.len() + state.cleanup.len(),
+            Some(state) => {
+                state.offline.len()
+                    + state.offline_in_flight.len()
+                    + state.online.len()
+                    + state.cleanup.len()
+            }
             None => 0,
         }
     }
@@ -697,6 +798,45 @@ impl PendingDeviceSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_contact_does_not_take_other_work_or_duplicate_an_active_claim() {
+        let queue = PendingDeviceSync::new();
+        let recovered = Jid::lid("111111111111111");
+        let other = Jid::lid("111111111111112");
+        let identity = || (None, 0);
+        assert!(queue.add_offline(&recovered, None, 0, identity));
+        assert!(queue.add_offline(&other, None, 0, identity));
+        assert!(!queue.offline_flush_started(7));
+        queue.mark_offline_flush_started(7);
+        assert!(queue.offline_flush_started(7));
+        assert!(!queue.offline_flush_started(8));
+        let (_, epoch, revision) = queue.queued_binding().unwrap();
+        let late = queue
+            .claim_offline_scoped(None, epoch, revision, Some(&recovered), identity)
+            .unwrap();
+        assert_eq!(late, [recovered.clone()]);
+        assert!(!queue.add_offline(&recovered, None, revision, identity));
+        assert_eq!(
+            queue
+                .claim_offline_scoped(None, epoch, revision, None, identity)
+                .unwrap(),
+            [other.clone()]
+        );
+        queue.complete_offline_chunk(
+            std::slice::from_ref(&other),
+            &HashSet::from([other.clone()]),
+            epoch,
+            revision,
+        );
+        assert!(queue.requeue_offline(&late, epoch, revision, identity));
+        assert_eq!(
+            queue
+                .claim_offline_scoped(None, epoch, revision, Some(&recovered), identity)
+                .unwrap(),
+            [recovered]
+        );
+    }
 
     #[test]
     fn stale_scoped_take_preserves_newer_binding_entries() {

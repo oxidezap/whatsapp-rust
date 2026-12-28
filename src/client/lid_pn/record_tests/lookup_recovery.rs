@@ -428,7 +428,9 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
         .offline_sync_metrics
         .active
         .store(false, Ordering::Release);
-    client.flush_pending_device_sync().await;
+    client
+        .flush_after_offline_delivery(scope.generation())
+        .await;
     socket.fail_next_sends(1);
     release.send(()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
