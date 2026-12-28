@@ -1,8 +1,34 @@
 use super::*;
 
 impl LidPnCache {
-    pub(super) async fn remember_device_phone(&self, mapping: &CachedMapping) {
+    pub(super) async fn remember_device_hash(&self, key: u32, lid: &Arc<str>) {
+        self.remember_device_route(key, DeviceRoute::Lid(Arc::clone(lid)))
+            .await;
+    }
+
+    pub(in super::super) async fn remember_hydrated_phone(&self, mapping: &Arc<CachedMapping>) {
+        self.remember_device_route(
+            mapping.phone_hash_key(),
+            DeviceRoute::Phone(Arc::clone(mapping)),
+        )
+        .await;
+    }
+
+    async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
+        if let Some(ContactHashEntry::Picture(details)) = self.contact_hash_to_lid.get(&key).await {
+            let mut details = Arc::unwrap_or_clone(details);
+            details.device = Some(route);
+            self.store_picture_details(key, details).await;
+        } else {
+            self.contact_hash_to_lid
+                .insert(key, ContactHashEntry::Device(route))
+                .await;
+        }
+    }
+
+    pub(super) async fn remember_device_phone(&self, mapping: &Arc<CachedMapping>) {
         let key = mapping.phone_hash_key();
+        let route = DeviceRoute::Phone(Arc::clone(mapping));
         let entry = match self.contact_hash_to_lid.get(&key).await {
             Some(ContactHashEntry::Picture(details)) => {
                 let mut details = Arc::unwrap_or_clone(details);
@@ -10,10 +36,10 @@ impl LidPnCache {
                     binding.lid != mapping.lid
                         && binding.phone() == Some(mapping.phone_number.as_ref())
                 });
-                details.device_lid = Some(Arc::clone(&mapping.lid));
+                details.device = Some(route);
                 ContactHashEntry::Picture(Arc::new(details))
             }
-            _ => ContactHashEntry::Device(Arc::clone(&mapping.lid)),
+            _ => ContactHashEntry::Device(route),
         };
         self.contact_hash_to_lid.insert(key, entry).await;
     }
@@ -33,10 +59,11 @@ impl LidPnCache {
                 .contact_hash_to_lid
                 .get(&existing.phone_hash_key())
                 .await
-                .is_none()
+                .as_ref()
+                .and_then(ContactHashEntry::device)
+                .is_none_or(|route| !route.names_phone(&existing.phone_number))
             {
-                self.remember_device_hash(existing.phone_hash_key(), &existing.lid)
-                    .await;
+                self.remember_hydrated_phone(&existing).await;
             }
         }
         if let Some(existing) = previous_pn {

@@ -22,6 +22,8 @@ use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 
 mod cache_lookup;
 mod pair_verdict;
+#[cfg(test)]
+mod record_tests;
 pub(crate) use pair_verdict::PairVerdict;
 
 /// Failure while recording or persisting LID and phone-number mappings.
@@ -661,7 +663,7 @@ impl Client {
         let publication =
             (!is_offline).then(|| self.lid_pn_cache.begin_durable_mapping_write(guard));
         let outcome = self
-            .record_lid_pn_batch_in_memory_guarded(mappings, source, guard)
+            .record_lid_pn_batch_in_memory_guarded(mappings, source, LearnKind::Fresh, guard)
             .await;
         let BatchRecordOutcome {
             entries,
@@ -769,7 +771,7 @@ impl Client {
         source: LearningSource,
     ) -> BatchRecordOutcome {
         let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
+        self.record_lid_pn_batch_in_memory_guarded(mappings, source, LearnKind::Fresh, &guard)
             .await
     }
 
@@ -791,6 +793,7 @@ impl Client {
         &self,
         mappings: Vec<(String, String)>,
         source: LearningSource,
+        kind: LearnKind,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> BatchRecordOutcome {
         let cap = mappings.len();
@@ -809,7 +812,7 @@ impl Client {
         let mut usync_phones: Vec<String> = Vec::new();
         for (phone_number, (_, lid)) in deduped {
             match self
-                .record_lid_pn_in_memory_guarded(&lid, &phone_number, source, guard)
+                .record_lid_pn_in_memory_guarded(&lid, &phone_number, source, kind, guard)
                 .await
             {
                 RecordOutcome::Skipped => {}
@@ -847,7 +850,7 @@ impl Client {
             return RecordOutcome::Skipped;
         }
         let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_in_memory_guarded(lid, phone_number, source, &guard)
+        self.record_lid_pn_in_memory_guarded(lid, phone_number, source, LearnKind::Fresh, &guard)
             .await
     }
 
@@ -856,6 +859,7 @@ impl Client {
         lid: &str,
         phone_number: &str,
         source: LearningSource,
+        kind: LearnKind,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
         // Fully durable and resolvable both ways: nothing to re-add or persist.
@@ -883,7 +887,7 @@ impl Client {
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.
-            let work = match self
+            let mut work = match self
                 .lid_pn_cache
                 .persisted_pair_state(phone_number, lid)
                 .await
@@ -911,10 +915,15 @@ impl Client {
             };
             return match existing {
                 Some(mut entry) => {
-                    if crate::lid_pn_cache::is_live_phone_authority(source) {
+                    if kind == LearnKind::Fresh
+                        && crate::lid_pn_cache::is_live_phone_authority(source)
+                    {
                         entry.learning_source = source;
                         entry.created_at = self.runtime.wall_time_secs().max(entry.created_at);
                         self.lid_pn_cache.add_guarded(&entry, guard).await;
+                        if work == MigrationWork::MigrationOnly {
+                            work = MigrationWork::Full;
+                        }
                     } else {
                         self.lid_pn_cache.rewarm_guarded(&entry, guard).await;
                     }
@@ -940,7 +949,11 @@ impl Client {
                 self.runtime.wall_time_secs()
             };
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
-            self.lid_pn_cache.add_guarded(&entry, guard).await;
+            if kind == LearnKind::Fresh {
+                self.lid_pn_cache.add_guarded(&entry, guard).await;
+            } else {
+                self.lid_pn_cache.restore_guarded(&entry, guard).await;
+            }
             if current_lid.is_none() {
                 self.lid_pn_cache
                     .set_migration_pending(phone_number, lid, true)
@@ -1319,7 +1332,7 @@ impl Client {
             migration_work,
             usync_phones,
         } = self
-            .record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
+            .record_lid_pn_batch_in_memory_guarded(mappings, source, mode.kind, &guard)
             .await;
         let count = entries.len();
         self.spawn_lid_usync_reconcile(usync_phones);

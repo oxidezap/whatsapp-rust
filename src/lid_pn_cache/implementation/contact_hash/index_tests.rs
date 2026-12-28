@@ -2,6 +2,46 @@ use super::*;
 use crate::lid_pn_cache::LearningSource;
 
 #[tokio::test]
+async fn startup_rebuilds_a_phone_route_when_the_cached_route_came_from_another_phone() {
+    let cache = LidPnCache::new();
+    let protected_lid = "111111111111111";
+    let other_lid = "111111111111112";
+    let phone = "12025550111";
+    let other_phone = "12025550112";
+    for (lid, phone, at) in [(protected_lid, phone, 2), (other_lid, other_phone, 3)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    let other_route = cache.pn_to_entry.get(other_phone).await.unwrap();
+    let hash = wacore::crypto::contact_notification_hash(phone);
+    cache
+        .contact_hash_to_lid
+        .insert(
+            pack_contact_hash(hash),
+            ContactHashEntry::Device(DeviceRoute::Phone(other_route)),
+        )
+        .await;
+    cache.evict_forward_for_tests(phone).await;
+    cache
+        .warm_up([LidPnEntry::with_timestamp(
+            protected_lid,
+            "12025550113",
+            1,
+            LearningSource::Usync,
+        )])
+        .await;
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(protected_lid)
+    );
+}
+#[tokio::test]
 async fn startup_preserves_a_device_route_after_the_newer_forward_row_expires() {
     let cache = LidPnCache::new();
     let lid = "111111111111111";

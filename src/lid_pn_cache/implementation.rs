@@ -1032,8 +1032,7 @@ impl LidPnCache {
             if pn_published {
                 if refresh_hash {
                     if hydration {
-                        self.remember_device_hash(shared.phone_hash_key(), &shared.lid)
-                            .await;
+                        self.remember_hydrated_phone(&shared).await;
                     } else {
                         self.publish_contact_hash(&shared, false, picture_alias && lid_published)
                             .await;

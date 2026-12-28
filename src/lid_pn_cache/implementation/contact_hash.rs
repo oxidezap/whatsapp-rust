@@ -70,13 +70,40 @@ impl ContactHashBinding {
 
 #[derive(Clone)]
 pub(super) enum ContactHashEntry {
-    Device(Arc<str>),
+    Device(DeviceRoute),
     Picture(Arc<ContactHashDetails>),
+}
+
+#[derive(Clone)]
+pub(super) enum DeviceRoute {
+    Lid(Arc<str>),
+    Phone(Arc<CachedMapping>),
+}
+
+impl DeviceRoute {
+    fn lid(&self) -> &Arc<str> {
+        match self {
+            Self::Lid(lid) => lid,
+            Self::Phone(mapping) => &mapping.lid,
+        }
+    }
+
+    fn names_phone(&self, phone: &str) -> bool {
+        matches!(self, Self::Phone(mapping) if mapping.phone_number.as_ref() == phone)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use wacore::stats::HeapSize;
+        match self {
+            Self::Lid(lid) => lid.len(),
+            Self::Phone(mapping) => mapping.heap_bytes(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct ContactHashDetails {
-    device_lid: Option<Arc<str>>,
+    device: Option<DeviceRoute>,
     first: Option<ContactHashBinding>,
     others: Option<Arc<Vec<ContactHashBinding>>>,
     checked: Option<((u64, u64), Arc<str>)>,
@@ -85,18 +112,24 @@ pub(super) struct ContactHashDetails {
 impl ContactHashEntry {
     fn into_details(self) -> ContactHashDetails {
         match self {
-            Self::Device(lid) => ContactHashDetails {
-                device_lid: Some(lid),
+            Self::Device(route) => ContactHashDetails {
+                device: Some(route),
                 ..Default::default()
             },
             Self::Picture(details) => Arc::unwrap_or_clone(details),
+        }
+    }
+
+    fn device(&self) -> Option<&DeviceRoute> {
+        match self {
+            Self::Device(route) => Some(route),
+            Self::Picture(details) => details.device.as_ref(),
         }
     }
 }
 
 impl ContactHashDetails {
     fn add(&mut self, binding: ContactHashBinding) {
-        self.device_lid = Some(Arc::clone(&binding.lid));
         if let Some(first) = &mut self.first {
             if first.same_alias(&binding) {
                 if !first.same_observation(&binding) {
@@ -208,7 +241,7 @@ impl ContactHashDetails {
                 .iter()
                 .chain(self.others.iter().flat_map(|other| other.iter()));
             others
-                + self.device_lid.as_ref().map_or(0, |lid| lid.len())
+                + self.device.as_ref().map_or(0, DeviceRoute::heap_bytes)
                 + bindings
                     .map(ContactHashBinding::identifier_bytes)
                     .sum::<usize>()
@@ -559,7 +592,7 @@ impl LidPnCache {
         let mut stats = self
             .contact_hash_to_lid
             .memory_stats(|_, entry| match entry {
-                ContactHashEntry::Device(lid) if include_identifiers => lid.len(),
+                ContactHashEntry::Device(route) if include_identifiers => route.heap_bytes(),
                 ContactHashEntry::Device(_) => 0,
                 ContactHashEntry::Picture(details) => details.heap_bytes(include_identifiers),
             })
@@ -574,7 +607,7 @@ impl LidPnCache {
 
     pub(super) async fn publish_contact_hash(
         &self,
-        entry: &CachedMapping,
+        entry: &Arc<CachedMapping>,
         is_lid: bool,
         picture_alias: bool,
     ) {
@@ -589,21 +622,33 @@ impl LidPnCache {
         }
     }
 
-    async fn remember_phone_hash(&self, entry: &CachedMapping) {
-        self.remember_contact_hash(
+    async fn remember_phone_hash(&self, entry: &Arc<CachedMapping>) {
+        self.remember_binding(
             entry.phone_hash_key(),
-            &entry.lid,
+            DeviceRoute::Phone(Arc::clone(entry)),
             Some((&entry.phone_number, entry.picture_correction_time())),
         )
         .await;
     }
 
-    pub(super) async fn remember_contact_hash(
+    #[cfg(test)]
+    async fn remember_contact_hash(
         &self,
         key: u32,
         lid: &Arc<str>,
         phone: Option<(&Arc<str>, Option<i64>)>,
     ) {
+        self.remember_binding(key, DeviceRoute::Lid(Arc::clone(lid)), phone)
+            .await;
+    }
+
+    async fn remember_binding(
+        &self,
+        key: u32,
+        route: DeviceRoute,
+        phone: Option<(&Arc<str>, Option<i64>)>,
+    ) {
+        let lid = route.lid();
         let mut entry = self.contact_hash_details(key).await;
         let alias = match phone {
             Some((phone, correction_at)) => {
@@ -615,7 +660,7 @@ impl LidPnCache {
                     Some(witness) => ContactAlias::Phone(witness),
                     None => {
                         entry.remove_picture_phone(phone);
-                        entry.device_lid = Some(Arc::clone(lid));
+                        entry.device = Some(route);
                         self.store_picture_details(key, entry).await;
                         return;
                     }
@@ -627,6 +672,7 @@ impl LidPnCache {
             lid: Arc::clone(lid),
             alias,
         });
+        entry.device = Some(route);
         self.store_picture_details(key, entry).await;
     }
 
@@ -642,6 +688,7 @@ impl LidPnCache {
             lid: Arc::clone(&mapping.lid),
             alias: ContactAlias::Lid(witness),
         });
+        entry.device = Some(DeviceRoute::Lid(Arc::clone(&mapping.lid)));
         self.store_picture_details(key, entry).await;
     }
 
@@ -657,18 +704,6 @@ impl LidPnCache {
         self.contact_hash_to_lid
             .insert(key, ContactHashEntry::Picture(Arc::new(details)))
             .await;
-    }
-
-    pub(super) async fn remember_device_hash(&self, key: u32, lid: &Arc<str>) {
-        if let Some(ContactHashEntry::Picture(details)) = self.contact_hash_to_lid.get(&key).await {
-            let mut details = Arc::unwrap_or_clone(details);
-            details.device_lid = Some(Arc::clone(lid));
-            self.store_picture_details(key, details).await;
-        } else {
-            self.contact_hash_to_lid
-                .insert(key, ContactHashEntry::Device(Arc::clone(lid)))
-                .await;
-        }
     }
 
     pub(super) async fn retire_contact_phone_hash(&self, lid: &str, current_phone: &str) {
@@ -690,10 +725,7 @@ impl LidPnCache {
         self.contact_hash_to_lid
             .get(&pack_contact_hash(hash))
             .await
-            .and_then(|entry| match entry {
-                ContactHashEntry::Device(lid) => Some(lid),
-                ContactHashEntry::Picture(details) => details.device_lid.clone(),
-            })
+            .and_then(|entry| entry.device().map(|route| Arc::clone(route.lid())))
     }
 
     pub(crate) async fn picture_hash_match(&self, hash: [u8; 3]) -> PictureHashMatch {

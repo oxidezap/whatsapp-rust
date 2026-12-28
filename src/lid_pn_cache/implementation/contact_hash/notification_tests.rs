@@ -278,7 +278,7 @@ async fn warm_up_keeps_a_compact_hash_until_picture_delivery_needs_it() {
         )])
         .await;
     assert!(
-        matches!(cache.contact_hash_to_lid.get(&key).await, Some(ContactHashEntry::Device(owner)) if owner.as_ref() == lid)
+        matches!(cache.contact_hash_to_lid.get(&key).await, Some(ContactHashEntry::Device(route)) if route.lid().as_ref() == lid)
     );
     assert!(dispatch_picture(&client, hash, "PIC-WARMED-MAPPING").await);
     assert_eq!(picture_targets(&events), [Jid::lid(lid)]);
