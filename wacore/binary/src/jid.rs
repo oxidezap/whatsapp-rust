@@ -595,7 +595,7 @@ fn hash_jid_parts<H: std::hash::Hasher>(
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Jid {
     /// Inline while it fits in `size_of::<String>()`: 24 bytes on a 64-bit host,
     /// 12 on the wasm32/32-bit builds. Phone, LID and modern group users clear
@@ -606,6 +606,12 @@ pub struct Jid {
     pub agent: u8,
     pub device: u16,
     pub integrator: u16,
+}
+
+impl Clone for Jid {
+    fn clone(&self) -> Self {
+        self.with_device(self.device)
+    }
 }
 
 #[derive(Debug, Clone, yoke_derive::Yokeable)]
@@ -633,6 +639,7 @@ impl JidExt for Jid {
 }
 
 impl Jid {
+    #[inline(never)]
     pub fn new(user: impl Into<CompactString>, server: Server) -> Self {
         Self {
             user: user.into(),
@@ -642,6 +649,7 @@ impl Jid {
     }
 
     /// Create a phone number JID (s.whatsapp.net)
+    #[inline(never)]
     pub fn pn(user: impl Into<CompactString>) -> Self {
         Self {
             user: user.into(),
@@ -651,6 +659,7 @@ impl Jid {
     }
 
     /// Create a LID JID (lid server)
+    #[inline(never)]
     pub fn lid(user: impl Into<CompactString>) -> Self {
         Self {
             user: user.into(),
@@ -689,6 +698,7 @@ impl Jid {
     }
 
     /// Create a phone number JID with device ID
+    #[inline(never)]
     pub fn pn_device(user: impl Into<CompactString>, device: u16) -> Self {
         Self {
             user: user.into(),
@@ -699,6 +709,7 @@ impl Jid {
     }
 
     /// Create a LID JID with device ID
+    #[inline(never)]
     pub fn lid_device(user: impl Into<CompactString>, device: u16) -> Self {
         Self {
             user: user.into(),
@@ -731,6 +742,7 @@ impl Jid {
     }
 
     /// Helper to construct a specific device JID from this one
+    #[inline(never)]
     pub fn with_device(&self, device_id: u16) -> Self {
         Self {
             user: self.user.clone(),
@@ -752,6 +764,7 @@ impl Jid {
         jid
     }
 
+    #[inline(never)]
     pub fn to_non_ad(&self) -> Self {
         Self {
             user: self.user.clone(),
@@ -765,6 +778,7 @@ impl Jid {
     /// dropping any device/agent and mapping hosted servers to their ordinary
     /// account counterparts (`Hosted` -> `Pn`, `HostedLid` -> `Lid`).
     /// (Matches WA Web `asUserWidOrThrow`).
+    #[inline(never)]
     pub fn to_user_jid(&self) -> Self {
         Self {
             user: self.user.clone(),
@@ -947,6 +961,7 @@ impl<'a> JidExt for JidRef<'a> {
 }
 
 impl<'a> JidRef<'a> {
+    #[inline(never)]
     pub fn to_owned(&self) -> Jid {
         Jid {
             user: self.user.to_compact_string(),
@@ -974,7 +989,7 @@ impl<'a> JidRef<'a> {
 }
 
 impl PartialEq for Jid {
-    #[inline]
+    #[inline(never)]
     fn eq(&self, other: &Self) -> bool {
         self.user == other.user
             && self.server == other.server
@@ -2685,51 +2700,7 @@ mod tests {
         assert_eq!(hosted_count, 3, "Should have filtered out 3 hosted devices");
     }
 
-    #[test]
-    fn test_jid_pn_factory() {
-        let jid = Jid::pn("1234567890");
-        assert_eq!(jid.user, "1234567890");
-        assert_eq!(jid.server, DEFAULT_USER_SERVER);
-        assert_eq!(jid.device, 0);
-        assert!(jid.is_pn());
-    }
-
-    #[test]
-    fn test_jid_lid_factory() {
-        let jid = Jid::lid("100000012345678");
-        assert_eq!(jid.user, "100000012345678");
-        assert_eq!(jid.server, HIDDEN_USER_SERVER);
-        assert_eq!(jid.device, 0);
-        assert!(jid.is_lid());
-    }
-
-    #[test]
-    fn test_jid_group_factory() {
-        let jid = Jid::group("123456789-1234567890");
-        assert_eq!(jid.user, "123456789-1234567890");
-        assert_eq!(jid.server, GROUP_SERVER);
-        assert!(jid.is_group());
-    }
-
-    #[test]
-    fn test_jid_pn_device_factory() {
-        let jid = Jid::pn_device("1234567890", 5);
-        assert_eq!(jid.user, "1234567890");
-        assert_eq!(jid.server, DEFAULT_USER_SERVER);
-        assert_eq!(jid.device, 5);
-        assert!(jid.is_pn());
-        assert!(jid.is_ad());
-    }
-
-    #[test]
-    fn test_jid_lid_device_factory() {
-        let jid = Jid::lid_device("100000012345678", 33);
-        assert_eq!(jid.user, "100000012345678");
-        assert_eq!(jid.server, HIDDEN_USER_SERVER);
-        assert_eq!(jid.device, 33);
-        assert!(jid.is_lid());
-        assert!(jid.is_ad());
-    }
+    mod factories;
 
     #[test]
     fn test_to_user_jid_maps_hosted_to_account_server() {
