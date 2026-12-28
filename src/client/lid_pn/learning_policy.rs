@@ -152,23 +152,31 @@ impl Client {
             && (cache.persisted_pair_state(phone, lid).await
                 == PersistedPairState::RegistryPending
                 || cache.has_pending_discovery_migration(phone, lid).await);
-        let entry = forward
+        let cached = forward
             .filter(|entry| entry.lid.as_ref() == lid)
-            .or(reverse)
+            .or(reverse);
+        let retry_confirmation = if let (Some(entry), Some(stored)) = (&cached, &durable_reverse)
+            && (entry.created_at > stored.updated_at
+                || (entry.created_at == stored.updated_at
+                    && entry.learning_source.as_str() != stored.learning_source))
+        {
+            cache.has_live_phone_observation(entry).await
+        } else {
+            false
+        };
+        let entry = cached
             .or_else(|| durable_reverse.map(mapping_to_entry))
             .unwrap_or_else(|| LidPnEntry::with_timestamp(lid, phone, 0, source));
+        let work = match (already_saved, retry_confirmation, resume_migration) {
+            (false, _, _) | (_, true, _) => MigrationWork::Full,
+            (true, false, true) => MigrationWork::MigrationOnly,
+            (true, false, false) => MigrationWork::None,
+        };
         cache.restore_guarded(&entry, guard).await;
-        if already_saved && !resume_migration {
+        if work == MigrationWork::None {
             return RecordOutcome::Skipped;
         }
         cache.set_migration_pending(phone, lid, true).await;
-        RecordOutcome::Written {
-            entry,
-            work: if already_saved {
-                MigrationWork::MigrationOnly
-            } else {
-                MigrationWork::Full
-            },
-        }
+        RecordOutcome::Written { entry, work }
     }
 }

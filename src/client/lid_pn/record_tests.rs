@@ -169,12 +169,117 @@ async fn historical_alias_keeps_the_incumbent_phone_owner_after_restart() {
         .unwrap();
     assert_eq!(alias.phone_number.as_ref(), phone);
     assert!(cache.get_current_lid(phone).await.is_none());
+    assert!(matches!(
+        client
+            .record_lid_pn_in_memory(second, phone, LearningSource::Other)
+            .await,
+        RecordOutcome::NeedsUsync
+    ));
+    assert!(cache.get_current_lid(phone).await.is_none());
 
     cache.clear().await;
     client.warm_up_lid_pn_cache().await.unwrap();
     assert!(!cache.is_persisted(phone, second).await);
     assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(first));
     assert_eq!(cache.get_phone_number(second).await.as_deref(), Some(phone));
+
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: first.into(),
+            phone_number: "12025550112".into(),
+            created_at: 3,
+            updated_at: 3,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache.clear().await;
+    client.warm_up_lid_pn_cache().await.unwrap();
+    assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(second));
+    let hash = wacore::crypto::contact_notification_hash(phone);
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(second)
+    );
+}
+
+#[tokio::test]
+async fn warm_up_uses_the_current_sqlite_owner_of_a_former_historical_alias() {
+    let client = crate::test_utils::create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let backend = client.persistence_manager.backend();
+    let phone = "12025550111";
+    let first = "111111111111111";
+    let current = "111111111111112";
+    for (lid, rank) in [(first, 0), (current, -1)] {
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: rank,
+                updated_at: rank,
+                learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+            })
+            .await
+            .unwrap();
+    }
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: current.into(),
+            phone_number: phone.into(),
+            created_at: 2,
+            updated_at: 2,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let owner = backend.get_pn_mapping(phone).await.unwrap().unwrap();
+    assert_eq!(owner.lid, current);
+    assert_eq!(owner.created_at, -1);
+
+    client.lid_pn_cache.clear().await;
+    client.warm_up_lid_pn_cache().await.unwrap();
+    assert_eq!(
+        client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
+        Some(current)
+    );
+}
+
+#[tokio::test]
+async fn historical_replay_persists_new_same_pair_confirmation_before_migrating() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::PeerLidMessage.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.set_migration_pending(phone, lid, true).await;
+
+    client
+        .add_lid_pn_mapping(lid, phone, LearningSource::MigrationSyncOld)
+        .await
+        .unwrap();
+    let stored = backend.get_lid_mapping(lid).await.unwrap().unwrap();
+    assert!(stored.updated_at >= 2);
+    assert_eq!(stored.learning_source, LearningSource::Usync.as_str());
 }
 
 #[tokio::test]

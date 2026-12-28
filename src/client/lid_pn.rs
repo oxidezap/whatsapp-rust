@@ -368,9 +368,7 @@ impl Client {
             .map(|entry| (entry.phone_number.clone(), entry.lid.clone()))
             .collect();
         let start = self.runtime.monotonic_time();
-        self.lid_pn_cache
-            .warm_up_impl(entries.into_iter().map(mapping_to_entry), pending)
-            .await;
+        self.restore_warm_snapshot(entries, pending).await;
         // The evidence above predates the install, whose custom-cache
         // writes can park while a concurrent writer recreates a PN
         // roster. Re-read under Mapping, ordered after pending
@@ -869,6 +867,19 @@ impl Client {
         let same_pair_forward_evicted = current_lid.is_none()
             && reverse_pn.as_deref() == Some(phone_number)
             && !retained_conflict;
+        if same_pair_forward_evicted && !fresh_authority {
+            match self.check_replayed_phone_owner(lid, phone_number).await {
+                Ok(false) => {
+                    return if lid_pn_write_policy(source, false, false).1 {
+                        RecordOutcome::NeedsUsync
+                    } else {
+                        RecordOutcome::Skipped
+                    };
+                }
+                Err(error) => return RecordOutcome::Failed(error),
+                Ok(true) => {}
+            }
+        }
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.

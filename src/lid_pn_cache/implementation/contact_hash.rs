@@ -403,6 +403,22 @@ impl LidPnCache {
                 .is_some_and(|state| state.witnesses.supersedes(lid, phone, i64::MIN))
     }
 
+    pub(crate) async fn has_live_phone_observation(&self, entry: &LidPnEntry) -> bool {
+        self.pn_to_entry
+            .get(entry.phone_number.as_ref())
+            .await
+            .is_some_and(|row| {
+                row.lid == entry.lid && row.picture_correction_time() == Some(entry.created_at)
+            })
+            || (!self.has_custom_store()
+                && self.picture_state_if_initialized().is_some_and(|state| {
+                    state
+                        .witnesses
+                        .phone_owner(&entry.phone_number, entry.created_at)
+                        .is_some_and(|(lid, at)| lid == entry.lid && at == entry.created_at)
+                }))
+    }
+
     pub(crate) async fn reciprocal_retained_mapping(&self, lid: &str) -> Option<LidPnEntry> {
         let phone = self.picture_state_if_initialized()?.witnesses.phone(lid)?;
         let forward = self.pn_to_entry.get(phone.as_ref()).await?;

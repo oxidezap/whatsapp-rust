@@ -381,6 +381,7 @@ enum MappingWrite {
     WarmUp {
         preserve_lid: bool,
         live_pn_created_at: Option<i64>,
+        owner: bool,
     },
 }
 
@@ -891,6 +892,7 @@ impl LidPnCache {
             MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at,
+                ..
             } => (!preserve_lid, live_pn_created_at, false),
         };
         let previous_pn = self.pn_to_entry.get(&*entry.phone_number).await;
@@ -918,7 +920,7 @@ impl LidPnCache {
         let ranked_alias = super::is_ranked_historical_alias(&entry);
         let reverse_only = match write {
             MappingWrite::Restore { reverse_only } => reverse_only,
-            MappingWrite::WarmUp { .. } => ranked_alias,
+            MappingWrite::WarmUp { owner, .. } => !owner,
             MappingWrite::Live | MappingWrite::Replay => false,
         };
         let should_update_pn = !reverse_only
@@ -1200,12 +1202,16 @@ impl LidPnCache {
     /// timestamps still win. Local hashes are rebuilt from the winning entries.
     #[cfg(any(test, feature = "bench-harness"))]
     pub async fn warm_up(&self, entries: impl IntoIterator<Item = LidPnEntry>) {
-        self.warm_up_impl(entries, WarmPending::Empty).await;
+        self.warm_up_impl(
+            entries.into_iter().map(|entry| (entry, true)),
+            WarmPending::Empty,
+        )
+        .await;
     }
 
     pub(crate) async fn warm_up_impl(
         &self,
-        entries: impl IntoIterator<Item = LidPnEntry>,
+        entries: impl IntoIterator<Item = (LidPnEntry, bool)>,
         pending: WarmPending<'_>,
     ) {
         let mut saw_entry = false;
@@ -1241,12 +1247,13 @@ impl LidPnCache {
             }
         }
 
-        for entry in entries {
+        for (entry, owner) in entries {
             let preserve_lid = live_lids.contains(&entry.lid)
                 || self.retained_phone_conflicts(&entry.lid, &entry.phone_number);
             let write = MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at: live_phones.get(&entry.phone_number).copied(),
+                owner,
             };
             self.add_guarded_impl(&entry, &guard, write).await;
             if let Some(touched) = &mut touched {
@@ -1256,9 +1263,7 @@ impl LidPnCache {
             // Local, non-evicting storage just installed this LID under the
             // mutation guard. mark_persisted checks the PN winner itself.
             // Protected LIDs and other stores still need both directions checked.
-            if (!preserve_lid
-                && !super::is_ranked_historical_alias(&entry)
-                && self.is_unbounded_local())
+            if (owner && !preserve_lid && self.is_unbounded_local())
                 || (self
                     .pn_to_entry
                     .get(&*entry.phone_number)
