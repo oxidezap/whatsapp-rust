@@ -1,6 +1,36 @@
-use super::{Client, LidPnEntry, mapping_to_entry};
+use super::{Client, LidPnEntry, MigrationWork, RecordOutcome, mapping_to_entry};
+use crate::lid_pn_cache::LidPnMutationGuard;
 
 impl Client {
+    pub(super) async fn record_durable_adoption(
+        &self,
+        lid: &str,
+        phone: &str,
+        guard: &LidPnMutationGuard<'_>,
+    ) -> RecordOutcome {
+        let Ok(Some(mut row)) = self
+            .persistence_manager
+            .backend()
+            .get_pn_mapping(phone)
+            .await
+        else {
+            return RecordOutcome::Skipped;
+        };
+        if row.lid != lid {
+            return RecordOutcome::Skipped;
+        }
+        row.created_at = row.updated_at;
+        let entry = mapping_to_entry(row);
+        self.lid_pn_cache.restore_guarded(&entry, guard).await;
+        self.lid_pn_cache
+            .set_migration_pending(phone, lid, true)
+            .await;
+        RecordOutcome::Written {
+            entry,
+            work: MigrationWork::MigrationOnly,
+        }
+    }
+
     pub(crate) async fn get_lid_pn_entry_by_user(
         &self,
         user: &str,

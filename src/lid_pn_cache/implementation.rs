@@ -724,7 +724,7 @@ impl LidPnCache {
                     .await
                     .filter(|value| value.lid.as_ref() == lid)
                     .map(|value| value.state);
-                let forward = state.is_some()
+                let forward = state.is_some_and(|state| state != PersistedPairState::Unpersisted)
                     && self
                         .pn_to_entry
                         .get(phone)
@@ -909,13 +909,17 @@ impl LidPnCache {
         } else {
             Cow::Borrowed(entry)
         };
-        let should_update_pn = match &previous_pn {
-            Some(existing) => {
-                existing.created_at < entry.created_at
-                    || (existing.created_at == entry.created_at && !prefer_live_pn)
-            }
-            None => true,
-        };
+        let should_update_pn = (entry.created_at != 0
+            || !self
+                .retained_phone_owner_conflicts(&entry.lid, &entry.phone_number)
+                .await)
+            && match &previous_pn {
+                Some(existing) => {
+                    existing.created_at < entry.created_at
+                        || (existing.created_at == entry.created_at && !prefer_live_pn)
+                }
+                None => true,
+            };
         let reverse_changed = write_lid
             && previous_lid
                 .as_ref()
@@ -1107,11 +1111,8 @@ impl LidPnCache {
         }
     }
 
-    /// Transition one persisted pair to registry-pending. Serialized
-    /// with mapping writers, and pair-checked, so a superseded pair
-    /// can neither gain nor lose pending status through stale work.
-    /// One pair-checked status transition. Callers hold the mapping
-    /// guard, so a remap cannot interleave between check and write.
+    /// Change the status of the current pair under the mapping guard.
+    /// A superseded pair cannot gain or lose pending status through stale work.
     pub(crate) async fn transition_persisted_pair_state_guarded(
         &self,
         _guard: &LidPnMutationGuard<'_>,
