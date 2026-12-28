@@ -13806,6 +13806,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         fixture.send_text("warm the stale snapshot").await;
         let newcomer: Jid = "5511000000099@s.whatsapp.net".parse().unwrap();
         let frames_before = fixture.transport.sent_count();
@@ -13891,6 +13892,7 @@ mod tests {
         use waproto::protobuf::Message as _;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client
             .persistence_manager
             .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
@@ -22933,6 +22935,7 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
         use waproto::protobuf::Message;
         let fixture = GroupSendFixture::with_addressing(AddressingMode::Pn, 1).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let mut refreshed = fixture.member.clone();
         refreshed.device = 2;
         crate::test_utils::seed_peer_session(&fixture.client, &refreshed).await;
