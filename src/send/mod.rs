@@ -6750,21 +6750,6 @@ impl Client {
                 .map(Some),
             Some((lid, persisted, migration_pending)) => {
                 if !persisted || migration_pending {
-                    // Mapping landed but its discovery migration
-                    // is still pending (skipped or interrupted
-                    // under a retired scope, or failed
-                    // transiently), or the mapping itself is not
-                    // durable yet. Resume under this send's scope
-                    // instead of treating the hit as fully
-                    // learned. Admission is nonblocking and the
-                    // worker revalidates that the pair is still
-                    // current and reciprocal, so a send never
-                    // queues behind another learn and a stale
-                    // alias is never replayed over a newer
-                    // mapping; unfinished work stays pending for
-                    // the next send. The wait races retirement
-                    // like the cold query; the detached worker
-                    // keeps running.
                     let outcome = self
                         .race_cold_lid_read(
                             &scope,

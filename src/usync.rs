@@ -1898,8 +1898,8 @@ impl GroupSenderRoster {
         jid.is_same_chat_as(&self.phone) || jid.is_same_chat_as(&self.lid)
     }
 
-    fn overlaps_other_namespace(&self, jid: &Jid) -> bool {
-        self.contains_key(&jid.user) && !self.contains_address(jid)
+    pub(crate) fn reserves_peer_key(&self, jid: &Jid, key: &str) -> bool {
+        self.contains_key(key) && !self.contains_address(jid)
     }
 
     fn accepts_mapping(&self, phone: &str, lid: &str) -> bool {
@@ -2292,7 +2292,7 @@ impl Client {
         let external_scope = (!self.device_memos_enabled || includes_paired_roster)
             .then(|| self.cold_scope_for_miss(generation_at_entry))
             .transpose()?;
-        let plan = self.plan_device_registry_probe(&jids, routing, None);
+        let plan = self.plan_device_registry_probe(&jids, routing, None, None);
         let plan = if let Some(scope) = &external_scope {
             race_scope_shutdown(scope, plan).await?
         } else {
@@ -2303,7 +2303,7 @@ impl Client {
             None if plan.needs_verdict => Some(self.cold_scope_for_miss(generation_at_entry)?),
             None => None,
         };
-        let resolve = self.resolve_device_registry_probe(&jids, plan);
+        let resolve = self.resolve_device_registry_probe(&jids, plan, None);
         let probe = if let Some(scope) = &external_scope {
             race_scope_shutdown(scope, resolve).await?
         } else {
@@ -2371,7 +2371,7 @@ impl Client {
         let evidence = alias_evidence.is_some().then_some(&mut aliases);
         let (mut all_devices, mut pending, mut certain) = race_scope_shutdown(
             &scope,
-            self.complete_device_registry_probe_with_aliases(probe, None, evidence),
+            self.complete_device_registry_probe_with_aliases(probe, None, evidence, None),
         )
         .await?;
         scope.ensure_current(self)?;
@@ -3071,12 +3071,20 @@ impl Client {
                 // The durable roster table is keyed by bare user. An address
                 // in the other namespace cannot share a sender's storage key.
                 response.device_lists.retain(|list| {
-                    !sender.overlaps_other_namespace(&list.user)
+                    !sender.reserves_peer_key(&list.user, &list.user.user)
                         && (sender_subject.is_some() || !sender.contains_address(&list.user))
                 });
                 response
                     .lid_mappings
                     .retain(|pair| sender.accepts_mapping(&pair.phone_number, &pair.lid));
+            }
+            if let Some(refresh) = sender_scope
+                && let Some(sender) = sender
+            {
+                let conflicts = self
+                    .wait_in_refresh_scope(refresh, self.group_peer_conflicts(sender, &response))
+                    .await?;
+                Self::exclude_group_peer_conflicts(&mut response, &conflicts);
             }
             self.recover_group_adv_identities(
                 &response,
@@ -3115,7 +3123,7 @@ impl Client {
             }
             // After a topology conflict only a new response can settle the
             // translated sender. Other members can use the current registry.
-            let read = self.get_devices_from_registry_batch_with_certainty(jids, None);
+            let read = self.get_group_registry_rosters(jids, routing, None, sender);
             let (devices, mut missing, certain) = match sender_scope {
                 Some(scope) => self.wait_in_refresh_scope(scope, read).await?,
                 None => read.await,
@@ -3136,6 +3144,44 @@ impl Client {
     }
 
     #[inline(never)]
+    async fn group_peer_conflicts(
+        &self,
+        sender: &GroupSenderRoster,
+        response: &DeviceListResponse,
+    ) -> Vec<Jid> {
+        let mut conflicts = Vec::new();
+        for list in &response.device_lists {
+            let user = &list.user;
+            if !sender.contains_address(user)
+                && self
+                    .resolve_lookup_keys_for_jid(user)
+                    .await
+                    .all_keys()
+                    .any(|key| sender.reserves_peer_key(user, key))
+            {
+                conflicts.push(user.to_non_ad());
+            }
+        }
+        conflicts
+    }
+
+    fn exclude_group_peer_conflicts(response: &mut DeviceListResponse, conflicts: &[Jid]) {
+        if !conflicts.is_empty() {
+            response.device_lists.retain(|list| {
+                !conflicts
+                    .iter()
+                    .any(|user| user.is_same_chat_as(&list.user))
+            });
+            response.lid_mappings.retain(|pair| {
+                !conflicts.iter().any(|user| {
+                    (user.server.is_pn_family() && user.user == pair.phone_number)
+                        || (user.server.is_lid_family() && user.user == pair.lid)
+                })
+            });
+        }
+    }
+
+    #[inline(never)]
     async fn fill_missing_group_device_rosters(
         &self,
         users: &[Jid],
@@ -3150,16 +3196,11 @@ impl Client {
         let mut missing = Self::group_primary_fallback_candidates(users, &result.devices);
         missing.retain(|user| {
             user.server.is_lid_family()
-                && sender.is_none_or(|sender| !sender.contains_key(&user.user))
+                && sender.is_none_or(|sender| !sender.contains_address(user))
                 && routing.phone_jid_for_lid_user(&user.user).is_some()
         });
         if !missing.is_empty() {
-            let recover = async {
-                let probe = self
-                    .probe_device_registry_cache(&missing, Some(routing))
-                    .await;
-                self.complete_device_registry_probe(probe, None).await
-            };
+            let recover = self.get_group_registry_rosters(&missing, Some(routing), None, sender);
             let (devices, _, certain) = match sender_scope {
                 Some(sender) => self.wait_in_refresh_scope(sender, recover).await?,
                 None => race_scope_shutdown(scope, recover).await?,
@@ -4726,6 +4767,26 @@ impl Client {
                     }
                 }
             }
+            if let Some(refresh) = identities.refresh_scope
+                && let Some(sender) = group_sender
+            {
+                // A mapping can change between the recovery lookup and admission.
+                let candidate = filtered_response.as_ref().unwrap_or(response);
+                let conflicts = self
+                    .wait_in_refresh_scope(refresh, self.group_peer_conflicts(sender, candidate))
+                    .await?;
+                if !conflicts.is_empty() {
+                    let filtered = filtered_response.get_or_insert_with(|| response.clone());
+                    Self::exclude_group_peer_conflicts(filtered, &conflicts);
+                    filtered_prepared
+                        .get_or_insert_with(|| identities.prepared.to_vec())
+                        .retain(|(user, _)| {
+                            !conflicts
+                                .iter()
+                                .any(|conflict| conflict.is_same_chat_as(user))
+                        });
+                }
+            }
             let identities = if let Some(prepared) = filtered_prepared.as_deref() {
                 DeviceListIdentityContext {
                     prepared,
@@ -5004,50 +5065,53 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
-                let sender_subject = group_sender
-                    .and_then(|sender| users.iter().find(|user| sender.contains_address(user)));
+                let mut sender_subjects = users.iter().filter(|user| {
+                    group_sender.is_some_and(|sender| sender.contains_address(user))
+                });
                 let requested = group_sender.map_or_else(
                     || std::borrow::Cow::Borrowed(users),
                     |sender| {
                         std::borrow::Cow::Owned(
                             users
                                 .iter()
-                                .filter(|user| !sender.contains_key(&user.user))
+                                .filter(|user| !sender.contains_address(user))
                                 .cloned()
                                 .collect(),
                         )
                     },
                 );
-                let read = self.get_devices_from_registry_batch_with_certainty(
+                let read = self.get_group_registry_rosters(
                     &requested,
+                    None,
                     Some(&registry_guard),
+                    group_sender,
                 );
                 let (mut roster, mut missing, mut certain) = match identities.refresh_scope {
                     Some(refresh) => self.wait_in_refresh_scope(refresh, read).await?,
                     None => read.await,
                 };
-                match (identities.refresh_scope, sender_subject, devices.is_empty()) {
-                    (Some(refresh), Some(subject), true) => {
-                        // The durable publication has settled. The omitted sender's
-                        // native roster is a read and can stop when this scope retires.
+                if let Some(first) = sender_subjects.next() {
+                    let devices = if let Some(refresh) = identities.refresh_scope
+                        && devices.is_empty()
+                    {
                         let (saved, observed) = self
                             .saved_sender_roster_in_scope(refresh, Some(&registry_guard))
                             .await?;
                         certain &= observed;
-                        match saved {
-                            Some(saved) => roster.extend(saved.into_iter().map(|device| {
+                        saved.unwrap_or_default()
+                    } else {
+                        devices
+                    };
+                    for subject in std::iter::once(first).chain(sender_subjects) {
+                        if devices.is_empty() {
+                            certain = false;
+                            missing.push(subject.to_non_ad());
+                        } else {
+                            roster.extend(devices.iter().map(|device| {
                                 subject.with_device_hosting(device.device, device.is_hosted())
-                            })),
-                            None => {
-                                certain = false;
-                                missing.push(subject.to_non_ad());
-                            }
+                            }));
                         }
                     }
-                    (_, Some(subject), false) => roster.extend(devices.into_iter().map(|device| {
-                        subject.with_device_hosting(device.device, device.is_hosted())
-                    })),
-                    _ => {}
                 }
                 // For cache-preferred calls, retry only accounts whose
                 // response we dropped and whose cache cannot answer.
@@ -8755,13 +8819,6 @@ impl Client {
                     device.device_id() == *device_id && device.key_index() == *key_index
                 })
             });
-            // A reset's own replacement landing does not
-            // prove its cleanup finished; only a roster
-            // matching neither side is a later update that
-            // supersedes the step. The pending invalidation
-            // judges by the evidence it carried from the
-            // consumed reset the same way, so a successor
-            // roster is never deleted as the doomed row.
             // A reset with a replacement runs only once the saved
             // row matches that replacement: while the row still
             // matches `previous`, the replacement never landed

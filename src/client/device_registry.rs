@@ -521,6 +521,15 @@ impl UserLookupKeys {
         std::iter::once(first).chain(second)
     }
 
+    fn visible_roster_keys<'a>(
+        &'a self,
+        jid: &'a Jid,
+        sender: Option<&'a crate::usync::GroupSenderRoster>,
+    ) -> impl Iterator<Item = &'a str> {
+        self.all_keys()
+            .filter(move |key| sender.is_none_or(|sender| !sender.reserves_peer_key(jid, key)))
+    }
+
     /// Returns the canonical (preferred) key for storage.
     fn canonical_key(&self) -> &str {
         match self {
@@ -4729,21 +4738,23 @@ impl Client {
         jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
-        let plan = self
-            .plan_device_registry_probe(jids, None, publication)
-            .await;
-        let probe = self.resolve_device_registry_probe(jids, plan).await;
-        self.complete_device_registry_probe(probe, publication)
+        self.get_group_registry_rosters(jids, None, publication, None)
             .await
     }
 
-    pub(crate) async fn probe_device_registry_cache(
+    pub(crate) async fn get_group_registry_rosters(
         &self,
         jids: &[Jid],
         routing: Option<&wacore::client::context::GroupRoutingInfo>,
-    ) -> DeviceRegistryProbe {
-        let plan = self.plan_device_registry_probe(jids, routing, None).await;
-        self.resolve_device_registry_probe(jids, plan).await
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+        sender: Option<&crate::usync::GroupSenderRoster>,
+    ) -> (Vec<Jid>, Vec<Jid>, bool) {
+        let plan = self
+            .plan_device_registry_probe(jids, routing, publication, sender)
+            .await;
+        let probe = self.resolve_device_registry_probe(jids, plan, sender).await;
+        self.complete_device_registry_probe_with_aliases(probe, publication, None, sender)
+            .await
     }
 
     pub(crate) async fn plan_device_registry_probe(
@@ -4751,6 +4762,7 @@ impl Client {
         jids: &[Jid],
         routing: Option<&wacore::client::context::GroupRoutingInfo>,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
+        sender: Option<&crate::usync::GroupSenderRoster>,
     ) -> DeviceRegistryProbePlan {
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
         let can_skip_alias_lookup = self.lid_pn_cache.is_unbounded_local();
@@ -4788,6 +4800,7 @@ impl Client {
             // For a LID query, its own key is always first, even with a PN alias.
             let lid_first = can_skip_alias_lookup && jid.server == Server::Lid;
             if lid_first
+                && sender.is_none_or(|sender| !sender.reserves_peer_key(jid, &jid.user))
                 && let Some(record) = self.device_registry_cache.get(&jid.user).await
                 && !record.devices.is_empty()
             {
@@ -4809,7 +4822,9 @@ impl Client {
                     pn: phone.user.clone(),
                 };
             }
-            let candidate = self.classify_cached_roster(jid, &lookup, lid_first).await;
+            let candidate = self
+                .classify_cached_roster(jid, &lookup, lid_first, sender)
+                .await;
             lookups.push(match candidate {
                 RosterCandidate::Ready(_)
                 | RosterCandidate::Uncertain(_)
@@ -4832,6 +4847,7 @@ impl Client {
         &self,
         jids: &[Jid],
         plan: DeviceRegistryProbePlan,
+        sender: Option<&crate::usync::GroupSenderRoster>,
     ) -> DeviceRegistryProbe {
         let DeviceRegistryProbePlan {
             candidates,
@@ -4853,6 +4869,7 @@ impl Client {
                 ResolvedRoster::Uncertain(mut roster) => {
                     certain = false;
                     if roster.is_none()
+                        && sender.is_none_or(|sender| !sender.reserves_peer_key(jid, &jid.user))
                         && let Some(record) = self.device_registry_cache.get(&jid.user).await
                         && !record.devices.is_empty()
                     {
@@ -4877,20 +4894,12 @@ impl Client {
         }
     }
 
-    pub(crate) async fn complete_device_registry_probe(
-        &self,
-        probe: DeviceRegistryProbe,
-        publication: Option<&DeviceRegistryMutationGuard<'_>>,
-    ) -> (Vec<Jid>, Vec<Jid>, bool) {
-        self.complete_device_registry_probe_with_aliases(probe, publication, None)
-            .await
-    }
-
     pub(crate) async fn complete_device_registry_probe_with_aliases(
         &self,
         probe: DeviceRegistryProbe,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
         mut evidence: Option<&mut Vec<RosterAlias>>,
+        sender: Option<&crate::usync::GroupSenderRoster>,
     ) -> (Vec<Jid>, Vec<Jid>, bool) {
         let DeviceRegistryProbe {
             devices,
@@ -4906,7 +4915,7 @@ impl Client {
         if pending.is_empty() {
             return (devices, Vec::new(), certain);
         }
-        self.complete_registry_misses(devices, pending, certain, publication, evidence)
+        self.complete_registry_misses(devices, pending, certain, publication, evidence, sender)
             .await
     }
 
@@ -4918,18 +4927,19 @@ impl Client {
         certain: bool,
         publication: Option<&'a DeviceRegistryMutationGuard<'_>>,
         mut evidence: Option<&'a mut Vec<RosterAlias>>,
+        sender: Option<&'a crate::usync::GroupSenderRoster>,
     ) -> wacore::runtime::BoxFuture<'a, (Vec<Jid>, Vec<Jid>, bool)> {
         Box::pin(async move {
             let keys: Vec<&str> = pending
                 .iter()
-                .flat_map(|(_, lookup)| lookup.all_keys())
+                .flat_map(|(jid, lookup)| lookup.visible_roster_keys(jid, sender))
                 .collect();
             let rows = self.fetch_registry_rows(&keys, publication).await;
             let candidates: Vec<RosterCandidate> = pending
                 .iter()
                 .map(|(jid, lookup)| {
                     let mut classifier = RosterClassifier::default();
-                    for key in lookup.all_keys() {
+                    for key in lookup.visible_roster_keys(jid, sender) {
                         if let Some(candidate) =
                             classifier.push(lookup, jid, key, rows.get(key).cloned())
                         {

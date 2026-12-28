@@ -213,3 +213,198 @@ async fn retired_group_refresh_releases_guards_during_the_post_commit_peer_read(
             .unwrap(),
     );
 }
+
+async fn seed_peer_alias(client: &Client, phone: &Jid, lid: &Jid) {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use wacore::store::traits::LidPnMappingEntry;
+
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.user.to_string(),
+            phone_number: phone.user.to_string(),
+            created_at: 100,
+            updated_at: 100,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            lid.user.as_str(),
+            phone.user.as_str(),
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+}
+
+fn group_roster_reply(rows: Vec<wacore_binary::Node>) -> wacore_binary::Node {
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children(rows).build()])
+            .build()])
+        .build()
+}
+
+fn signed_roster_row(user: &Jid, device: u16) -> wacore_binary::Node {
+    adv_wire_response_with_device(user, signed_key_index_bytes(vec![1], 1), device)
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()[0]
+        .clone()
+}
+
+#[tokio::test]
+async fn peer_alias_collision_leaves_other_group_replies_publishable() {
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103281");
+    let own_lid = Jid::lid("100000000000281");
+    let peer = Jid::pn("15550103282");
+    let peer_lid = Jid::lid(phone.user.clone());
+    let unrelated = Jid::pn("15550103283");
+    publish_sender(&client, &phone, &own_lid).await;
+    seed_peer_alias(&client, &peer, &peer_lid).await;
+    seed_adv_primary(&client, &unrelated).await;
+    let storage = client.persistence_manager.backend();
+    storage
+        .update_device_list(registry_record_with_device(&phone, 7))
+        .await
+        .unwrap();
+    storage
+        .update_device_list(registry_record_with_device(&peer, 9))
+        .await
+        .unwrap();
+
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let users = [phone.clone(), peer.clone(), unrelated.clone()];
+        async move {
+            client
+                .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None, None)
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    let reply = group_roster_reply(vec![
+        signed_roster_row(&peer, 8),
+        signed_roster_row(&unrelated, 3),
+    ]);
+    answer_iq(&client, &id, &reply).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(result.devices.contains(&phone.with_device(7)));
+    assert!(result.devices.contains(&peer.with_device(9)));
+    assert!(!result.devices.contains(&peer.with_device(7)));
+    assert!(!result.devices.contains(&peer.with_device(8)));
+    assert!(result.devices.contains(&unrelated.with_device(3)));
+    let original = storage.get_devices(&phone.user).await.unwrap().unwrap();
+    assert_eq!(record_device_ids(&original), [0, 7]);
+    let committed = storage.get_devices(&unrelated.user).await.unwrap().unwrap();
+    assert_eq!(record_device_ids(&committed), [0, 3]);
+}
+
+#[tokio::test]
+async fn pn_group_refresh_projects_saved_sender_devices_when_the_group_lists_its_lid() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103285");
+    let lid = Jid::lid("100000000000001");
+    publish_sender(&client, &phone, &lid).await;
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(registry_record_with_device(&lid, 7))
+        .await
+        .unwrap();
+    let routing = GroupRoutingInfo::new(vec![lid], AddressingMode::Pn);
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let phone = phone.clone();
+        async move {
+            client
+                .resolve_group_devices_uncached(&routing, &phone, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    answer_iq(&client, &id, &group_roster_reply(Vec::new())).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(result.devices().contains(&phone.with_device(7)));
+    assert!(
+        result
+            .devices()
+            .iter()
+            .all(|device| device.server.is_pn_family())
+    );
+}
+
+#[tokio::test]
+async fn lid_group_refresh_reads_a_colliding_peer_from_its_verified_phone_key() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103286");
+    let lid = Jid::lid("100000000000286");
+    let peer_lid = Jid::lid(phone.user.clone());
+    let peer_phone = Jid::pn("15550103287");
+    publish_sender(&client, &phone, &lid).await;
+    seed_peer_alias(&client, &peer_phone, &peer_lid).await;
+    seed_adv_primary(&client, &peer_lid).await;
+    let storage = client.persistence_manager.backend();
+    storage
+        .update_device_list(registry_record_with_device(&phone, 7))
+        .await
+        .unwrap();
+    storage
+        .update_device_list(registry_record_with_device(&peer_phone, 9))
+        .await
+        .unwrap();
+
+    let routing = GroupRoutingInfo::with_lid_to_pn_map(
+        vec![lid.clone(), peer_lid.clone()],
+        AddressingMode::Lid,
+        std::collections::HashMap::from([(peer_lid.user.clone(), peer_phone)]),
+    );
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let lid = lid.clone();
+        async move {
+            client
+                .resolve_group_devices_uncached(&routing, &lid, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    answer_iq(&client, &id, &group_roster_reply(Vec::new())).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(result.devices().contains(&lid.with_device(7)));
+    assert!(result.devices().contains(&peer_lid.with_device(9)));
+    assert!(!result.devices().contains(&peer_lid.with_device(7)));
+}

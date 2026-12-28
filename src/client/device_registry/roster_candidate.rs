@@ -520,10 +520,11 @@ impl Client {
         jid: &Jid,
         lookup: &UserLookupKeys,
         native_lid_checked: bool,
+        sender: Option<&crate::usync::GroupSenderRoster>,
     ) -> RosterCandidate {
         let mut classifier = RosterClassifier::default();
         let keys = lookup
-            .all_keys()
+            .visible_roster_keys(jid, sender)
             .filter(|key| !native_lid_checked || *key != jid.user.as_str());
         for key in keys {
             let record = self.device_registry_cache.get(key).await;
@@ -588,7 +589,7 @@ impl Client {
         // every group send. `lookup` owns the key Strings for the duration here.
         let lookup = self.resolve_lookup_keys_for_jid(jid).await;
 
-        let candidate = self.classify_cached_roster(jid, &lookup, false).await;
+        let candidate = self.classify_cached_roster(jid, &lookup, false, None).await;
         if !matches!(candidate, RosterCandidate::Missing) {
             return self.resolve_roster_candidate(jid, candidate).await;
         }
