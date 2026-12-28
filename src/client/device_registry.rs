@@ -660,19 +660,10 @@ impl Client {
                 let aliases_current = if memo.aliases.is_empty() {
                     true
                 } else {
-                    let current = {
-                        let retired = self.wait_for_group_sender_change(memo.sender_revision);
-                        let proof = self.alias_rosters_are_current(&memo.aliases, true);
-                        futures::pin_mut!(retired, proof);
-                        match futures::future::select(retired, proof).await {
-                            futures::future::Either::Left(_) => {
-                                return Err(
-                                    crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into()
-                                );
-                            }
-                            futures::future::Either::Right((result, _)) => result?,
-                        }
-                    };
+                    let mut proof = self.alias_rosters_are_current(&memo.aliases, true);
+                    let current = self
+                        .race_group_sender_retirement(memo.sender_revision, proof.as_mut())
+                        .await?;
                     generation = self.device_topology.current();
                     current
                         && memo.sender_revision == self.persistence_manager.group_sender_revision()
@@ -777,14 +768,32 @@ impl Client {
         Ok(devices)
     }
 
-    async fn wait_for_group_sender_change(&self, revision: u64) {
-        loop {
-            let changed = self.persistence_manager.save_notification().listen();
-            if self.persistence_manager.group_sender_revision() != revision {
-                return;
+    #[inline(never)]
+    async fn race_group_sender_retirement<T>(
+        &self,
+        revision: u64,
+        mut operation: crate::PinnedFuture<'_, Result<T, crate::usync::DeviceSyncError>>,
+    ) -> Result<T, crate::usync::DeviceSyncError> {
+        use std::task::Poll;
+
+        let mut retired = std::pin::pin!(async {
+            loop {
+                let changed = self.persistence_manager.save_notification().listen();
+                if self.persistence_manager.group_sender_revision() != revision {
+                    return;
+                }
+                changed.await;
             }
-            changed.await;
-        }
+        });
+        std::future::poll_fn(|cx| {
+            if retired.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(
+                    crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into()
+                ));
+            }
+            operation.as_mut().poll(cx)
+        })
+        .await
     }
 
     /// An alias proof also depends on the source roster. A local topology
@@ -976,14 +985,9 @@ impl Client {
                 })
             };
             // A peer-only device batch can still belong to the old sender.
-            let retired = self.wait_for_group_sender_change(sender_revision);
-            futures::pin_mut!(retired, resolve);
-            match futures::future::select(retired, resolve).await {
-                futures::future::Either::Left(_) => {
-                    Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into())
-                }
-                futures::future::Either::Right((result, _)) => result,
-            }
+            let mut resolve = std::pin::pin!(resolve);
+            self.race_group_sender_retirement(sender_revision, resolve.as_mut())
+                .await
         })
     }
 
