@@ -289,7 +289,13 @@ async fn retry_targets_include_the_current_phone_when_the_roster_is_stale() {
     );
     roster.set_lid_to_pn_map([(lid.user.clone(), old.clone())].into_iter().collect());
 
-    let targets = sender_key::targets(&client, &group, &lid, &lid, Some(&roster)).await;
-
-    assert_eq!(targets.as_slice(), [lid, old.with_device(3), current]);
+    // A delayed retry can still arrive from the old number.
+    let old = old.with_device(3);
+    for wire in [&lid, &old] {
+        let targets = sender_key::targets(&client, &group, wire, &lid, Some(&roster)).await;
+        assert_eq!(
+            targets.as_slice(),
+            [lid.clone(), old.clone(), current.clone()]
+        );
+    }
 }
