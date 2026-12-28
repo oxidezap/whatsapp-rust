@@ -112,7 +112,7 @@
     "src/usync.rs": 21879,
     "src/usync/device_list_flights_tests.rs": 2199,
     "src/usync/device_list_flights_tests/refusals.rs": 1279,
-    "src/usync/group_cache_progress_tests.rs": 3569,
+    "src/usync/group_cache_progress_tests.rs": 3646,
     "src/usync/hosted_recovery_tests.rs": 802,
     "src/usync/ordinary_recovery_tests.rs": 11047,
     "src/voip/call_ingress.rs": 1844,

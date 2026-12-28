@@ -488,6 +488,83 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
 }
 
 #[tokio::test]
+async fn group_routing_read_cancels_when_the_paired_sender_changes() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut backend, _) = ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (_release, gate) = async_channel::bounded(1);
+    let (entered, parked) = async_channel::bounded(1);
+    backend.gate_method = "get_pn_mapping";
+    backend.gate_enabled = Some(enabled.clone());
+    backend.gate_once = true;
+    backend.gate = Some(gate);
+    backend.entered = Some(entered);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+
+    let own_pn = Jid::pn("15550103236");
+    let own_lid = Jid::lid("100000000000236");
+    let peer_pn = Jid::pn("15550103237");
+    let peer_lid = Jid::lid("100000000000237");
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(own_pn)))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(own_lid.clone())))
+        .await;
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            peer_lid.user.as_str(),
+            peer_pn.user.as_str(),
+            LearningSource::Usync,
+        ))
+        .await;
+    let info = GroupRoutingInfo::with_lid_to_pn_map(
+        vec![peer_lid.clone()],
+        AddressingMode::Lid,
+        std::collections::HashMap::from([(peer_lid.user, peer_pn)]),
+    );
+    enabled.store(true, Ordering::Release);
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .resolve_group_devices_uncached(&info, &own_lid, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000238"))))
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("the sender change cancels the parked alias read")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    assert_eq!(transport.sent_count(), 0);
+}
+
+#[tokio::test]
 async fn peer_lid_cleanup_keeps_sender_pn_with_matching_digits() {
     use crate::pending_device_sync::RetainedDeviceCleanup;
     use crate::store::commands::DeviceCommand;
