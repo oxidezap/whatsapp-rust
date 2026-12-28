@@ -2,7 +2,7 @@ use super::{
     Client, LearningSource, LidPnEntry, MappingLearningError, MappingStoreError, MigrationWork,
     RecordOutcome, mapping_to_entry,
 };
-use crate::lid_pn_cache::LidPnMutationGuard;
+use crate::lid_pn_cache::{LidPnMutationGuard, PicturePhoneOwner};
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
 /// `switch (learningSource)` (`WAWebDBCreateLidPnMappings`). The learning
@@ -98,14 +98,37 @@ impl Client {
             return RecordOutcome::Skipped;
         }
         let forward = cache.get_entry_by_phone(phone).await;
-        let protect_owner = forward
+        let stored_owner = durable_forward.as_ref().filter(|row| row.lid != lid);
+        if let Some(stored_owner) = stored_owner
+            && let Some(entry) = &forward
+            && entry.lid.as_ref() == lid
+            && entry.created_at > stored_owner.updated_at
+            && matches!(
+                cache.picture_phone_owner(stored_owner).await,
+                Ok(PicturePhoneOwner::Cached { lid: owner, observed_at })
+                    if owner.as_ref() == lid && observed_at == entry.created_at
+            )
+        {
+            cache.rewarm_guarded(entry, guard).await;
+            cache.set_migration_pending(phone, lid, true).await;
+            return RecordOutcome::Written {
+                entry: entry.clone(),
+                work: MigrationWork::Full,
+            };
+        }
+        let contested = forward
             .as_ref()
             .is_some_and(|entry| entry.lid.as_ref() != lid && entry.created_at != 0)
-            || durable_forward.is_some_and(|row| row.lid != lid && row.updated_at != 0)
+            || stored_owner.is_some()
             || cache.retained_phone_owner_conflicts(lid, phone);
         let already_saved = durable_reverse.is_some();
         let historical = || LidPnEntry::with_timestamp(lid, phone, 0, source);
-        if protect_owner {
+        if contested {
+            // The store indexes every LID row by phone, so a historical row
+            // can only be reverse-only below an established durable owner.
+            if stored_owner.is_none_or(|row| row.updated_at <= 0) {
+                return RecordOutcome::NeedsUsync;
+            }
             // A reverse-only historical alias can be saved without adopting
             // it as the current phone owner or rewriting a resident LID row.
             if reverse.is_none() {

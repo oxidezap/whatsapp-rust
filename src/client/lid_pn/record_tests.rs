@@ -129,7 +129,7 @@ async fn historical_replay_cannot_replace_a_durable_phone_owner_after_eviction()
 }
 
 #[tokio::test]
-async fn historical_owner_replacement_still_requests_discovery() {
+async fn competing_durable_historical_claims_need_live_resolution() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
     let source = LearningSource::MigrationSyncOld;
@@ -142,17 +142,57 @@ async fn historical_owner_replacement_still_requests_discovery() {
         .unwrap();
 
     let result = client.record_lid_pn_in_memory(second, phone, source).await;
-    assert!(matches!(
-        result,
-        RecordOutcome::Written {
-            work: MigrationWork::Full,
-            ..
-        }
-    ));
+    assert!(matches!(result, RecordOutcome::NeedsUsync));
     assert_eq!(
         client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
-        Some(second)
+        Some(first)
     );
+    let backend = client.persistence_manager.backend();
+    assert!(backend.get_lid_mapping(second).await.unwrap().is_none());
+    assert_eq!(
+        backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
+        first
+    );
+}
+
+#[tokio::test]
+async fn historical_retry_saves_the_confirmed_live_owner_after_reverse_eviction() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let old_lid = "111111111111111";
+    let live_lid = "111111111111112";
+    let phone = "12025550111";
+    let cache = &client.lid_pn_cache;
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: old_lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            live_lid,
+            phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(live_lid).await;
+
+    client
+        .add_lid_pn_mapping(live_lid, phone, LearningSource::MigrationSyncOld)
+        .await
+        .unwrap();
+    cache.clear().await;
+    let row = backend.get_pn_mapping(phone).await.unwrap().unwrap();
+    assert_eq!(row.lid, live_lid);
+    assert_eq!(row.created_at, 2);
+    assert_eq!(row.learning_source, "usync");
 }
 
 #[tokio::test]
@@ -178,14 +218,21 @@ async fn historical_replay_does_not_replace_a_live_witness_or_a_durable_reverse_
     let replay = client
         .record_lid_pn_in_memory(historical, old_phone, LearningSource::MigrationSyncOld)
         .await;
-    assert!(
-        matches!(replay, RecordOutcome::Written { entry, work: MigrationWork::ReverseOnly } if entry.created_at == 0)
-    );
+    assert!(matches!(replay, RecordOutcome::NeedsUsync));
     assert_eq!(
         cache.get_entry_by_lid(historical).await.unwrap().created_at,
         1
     );
     assert!(cache.retained_phone_owner_conflicts(historical, old_phone));
+    assert!(
+        client
+            .persistence_manager
+            .backend()
+            .get_pn_mapping(old_phone)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     client
         .persistence_manager

@@ -1346,6 +1346,9 @@ impl Client {
             // cover newly written pairs and token_repairs the already
             // persisted ones, disjoint by construction.
             for (index, entry) in storage.iter().enumerate() {
+                if migration_work[index] == MigrationWork::ReverseOnly {
+                    continue;
+                }
                 token_complete[index] = self
                     .migrate_tc_token_guarded(&entry.phone_number, &entry.lid, Some(scope), &guard)
                     .await;
