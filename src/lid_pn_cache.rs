@@ -11,6 +11,15 @@ pub(crate) use implementation::{
 
 pub use wacore::types::{LearningSource, LidPnEntry};
 
+pub(crate) fn is_live_phone_authority(source: LearningSource) -> bool {
+    matches!(
+        source,
+        LearningSource::Usync
+            | LearningSource::RecipientLatestLid
+            | LearningSource::MigrationSyncLatest
+    )
+}
+
 #[cfg(feature = "bench-harness")]
 #[doc(hidden)]
 pub use implementation::{LidPnCache, LidPnMemory};

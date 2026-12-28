@@ -910,8 +910,14 @@ impl Client {
                 None => self.lid_pn_cache.get_entry_by_lid(lid).await,
             };
             return match existing {
-                Some(entry) => {
-                    self.lid_pn_cache.rewarm_guarded(&entry, guard).await;
+                Some(mut entry) => {
+                    if crate::lid_pn_cache::is_live_phone_authority(source) {
+                        entry.learning_source = source;
+                        entry.created_at = self.runtime.wall_time_secs().max(entry.created_at);
+                        self.lid_pn_cache.add_guarded(&entry, guard).await;
+                    } else {
+                        self.lid_pn_cache.rewarm_guarded(&entry, guard).await;
+                    }
                     if work != MigrationWork::None {
                         self.lid_pn_cache
                             .set_migration_pending(phone_number, lid, true)

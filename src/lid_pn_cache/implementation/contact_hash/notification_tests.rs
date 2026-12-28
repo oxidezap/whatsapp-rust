@@ -1,7 +1,7 @@
 use super::*;
 use crate::client::Client;
 use crate::handlers::notification::NotificationHandler;
-use crate::lid_pn_cache::LidPnEntry;
+use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 use crate::test_utils::{
     TestEventCollector, create_test_client, create_test_client_with_name, wait_for_lid_pn_startup,
 };
@@ -37,6 +37,43 @@ fn picture_targets(events: &TestEventCollector) -> Vec<Jid> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn live_confirmation_promotes_an_exact_peer_observation() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let previous = "111111111111111";
+    let replacement = "111111111111112";
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: previous.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .learn_lid_pn_mapping_fast(replacement, phone, LearningSource::PeerLidMessage, true)
+        .await;
+    assert!(dispatch_picture(&client, hash, "PIC-PEER").await);
+    assert_eq!(picture_targets(&events), [Jid::lid(previous)]);
+    client
+        .learn_lid_pn_mapping_fast(replacement, phone, LearningSource::Usync, true)
+        .await;
+    assert!(dispatch_picture(&client, hash, "PIC-CONFIRMED").await);
+    assert_eq!(
+        picture_targets(&events),
+        [Jid::lid(previous), Jid::lid(replacement)]
+    );
 }
 
 #[tokio::test]

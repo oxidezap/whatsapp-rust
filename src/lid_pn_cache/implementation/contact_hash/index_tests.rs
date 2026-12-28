@@ -1,4 +1,5 @@
 use super::*;
+use crate::lid_pn_cache::LearningSource;
 
 #[tokio::test]
 async fn startup_preserves_a_device_route_after_the_newer_forward_row_expires() {

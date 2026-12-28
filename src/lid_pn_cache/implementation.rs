@@ -889,14 +889,11 @@ impl LidPnCache {
         };
         let previous_pn = self.pn_to_entry.get(&*entry.phone_number).await;
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
-        // Live writes break equal-timestamp ties, never defeat newer PN rows.
-        // Once a newer snapshot row wins, later snapshot ties keep their usual
-        // input ordering rather than inheriting the original live preference.
+        // A live PN row wins a tie until a newer snapshot row supersedes it.
         let prefer_live_pn = previous_pn
             .as_ref()
             .is_some_and(|previous| live_pn_created_at == Some(previous.created_at));
-        // A protected pair also supplies metadata when repairing its missing
-        // counterpart. Unprotected external-cache rows follow durable timestamps.
+        // A protected pair supplies metadata when repairing its missing counterpart.
         let entry = if !write_lid
             && let Some(existing) = &previous_lid
             && existing.phone_number == entry.phone_number
@@ -961,7 +958,13 @@ impl LidPnCache {
                 .changing(aliases.into_iter().flatten())
         });
         let track_startup = record_topology && !self.startup_finished();
-        let refresh_hash = mapping_changed || !self.is_unbounded_local();
+        let confirm_authority = live
+            && crate::lid_pn_cache::is_live_phone_authority(entry.learning_source)
+            && previous_pn
+                .as_ref()
+                .and_then(|previous| previous.picture_correction_time())
+                .is_none_or(|at| at < entry.created_at);
+        let refresh_hash = mapping_changed || confirm_authority || !self.is_unbounded_local();
         let picture_alias = (live || replay) && refresh_hash;
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
@@ -983,6 +986,7 @@ impl LidPnCache {
             let shared = match (&previous_lid, &previous_pn) {
                 (Some(lid), Some(phone))
                     if !mapping_changed
+                        && !confirm_authority
                         && Arc::ptr_eq(lid, phone)
                         && phone.lid == entry.lid
                         && phone.phone_number == entry.phone_number

@@ -199,22 +199,70 @@ async fn read_durable_picture_target(
 ) -> StoreResult<DurableHashMatch> {
     let backend = client.persistence_manager.backend();
     let mut lid = None;
-    let mut phone = None;
+    let mut phones = Vec::new();
     for mapping in backend.get_all_lid_mappings().await? {
-        for (candidate, matched) in [(mapping.lid, &mut lid), (mapping.phone_number, &mut phone)] {
-            if contact_notification_hash(&candidate) == hash {
-                if matched.as_ref().is_some_and(|known| known != &candidate) {
-                    return Ok(DurableHashMatch::Ambiguous);
-                }
-                *matched = Some(candidate);
+        if contact_notification_hash(&mapping.lid) == hash {
+            if lid.as_ref().is_some_and(|known| known != &mapping.lid) {
+                return Ok(DurableHashMatch::Ambiguous);
             }
+            lid = Some(mapping.lid);
+        }
+        if contact_notification_hash(&mapping.phone_number) == hash {
+            phones.push(mapping.phone_number);
         }
     }
-    // Several durable LID rows can name one phone. Use the backend's current
-    // reverse owner rather than the unspecified order of the warm-up rows.
-    let phone_lid = if let Some(phone) = &phone
-        && let Some(mapping) = backend.get_pn_mapping(phone).await?
-    {
+    match (
+        lid,
+        read_durable_phone_candidates(client, phones, hint).await?,
+    ) {
+        (Some(lid), DurableHashMatch::Unique { lid: phone_lid, .. }) if lid != phone_lid => {
+            Ok(DurableHashMatch::Ambiguous)
+        }
+        (Some(lid), DurableHashMatch::Missing) => Ok(DurableHashMatch::Unique { lid, phone: None }),
+        (_, result) => Ok(result),
+    }
+}
+
+async fn read_durable_phone_candidates(
+    client: &Client,
+    mut phones: Vec<String>,
+    hint: Option<&crate::lid_pn_cache::PictureHashCandidate>,
+) -> StoreResult<DurableHashMatch> {
+    phones.sort_unstable();
+    phones.dedup();
+    let mut selected = DurableHashMatch::Missing;
+    for phone in phones {
+        // A retired alias left on disk must not turn an otherwise unique
+        // live alias into a collision.
+        match read_durable_picture_phone(client, &phone, hint).await? {
+            DurablePhoneMatch::Unsettled => return Ok(DurableHashMatch::Unsettled),
+            DurablePhoneMatch::Stable(None) => {}
+            DurablePhoneMatch::Stable(Some(lid))
+                if matches!(selected, DurableHashMatch::Missing) =>
+            {
+                selected = DurableHashMatch::Unique {
+                    lid,
+                    phone: Some(phone),
+                };
+            }
+            DurablePhoneMatch::Stable(Some(_)) => return Ok(DurableHashMatch::Ambiguous),
+        }
+    }
+    Ok(selected)
+}
+
+enum DurablePhoneMatch {
+    Stable(Option<String>),
+    Unsettled,
+}
+
+async fn read_durable_picture_phone(
+    client: &Client,
+    phone: &str,
+    hint: Option<&crate::lid_pn_cache::PictureHashCandidate>,
+) -> StoreResult<DurablePhoneMatch> {
+    let backend = client.persistence_manager.backend();
+    if let Some(mapping) = backend.get_pn_mapping(phone).await? {
         let cache = &client.lid_pn_cache;
         let owner = cache
             .picture_phone_owner(&mapping, hint)
@@ -224,13 +272,11 @@ async fn read_durable_picture_target(
             PicturePhoneOwner::Cached { lid, observed_at } => {
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
-                    Some(row)
-                        if row.phone_number != phone.as_str() && row.updated_at > observed_at =>
-                    {
+                    Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
                         (None, true)
                     }
                     Some(row)
-                        if row.phone_number == phone.as_str()
+                        if row.phone_number == phone
                             && row.updated_at == mapping.updated_at
                             && observed_at == mapping.updated_at =>
                     {
@@ -243,34 +289,68 @@ async fn read_durable_picture_target(
                 if backend
                     .get_lid_mapping(lid.as_ref())
                     .await?
-                    .is_none_or(|row| row.phone_number == phone.as_str())
+                    .is_none_or(|row| row.phone_number == phone)
                 {
-                    return Ok(DurableHashMatch::Unsettled);
+                    return Ok(DurablePhoneMatch::Unsettled);
                 }
                 (None, true)
             }
-            PicturePhoneOwner::Unsettled => return Ok(DurableHashMatch::Unsettled),
+            PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
             PicturePhoneOwner::Durable => (None, true),
         };
-        if prefer_durable && !cache.phone_alias_retired(&mapping).await? {
+        let selected = if prefer_durable && !cache.phone_alias_retired(&mapping).await? {
             Some(mapping.lid)
         } else {
             cached.map(|lid| lid.to_string())
-        }
-    } else {
-        None
-    };
-    Ok(match (lid, phone_lid) {
-        (Some(lid), Some(other)) if lid != other => DurableHashMatch::Ambiguous,
-        (_, Some(lid)) => DurableHashMatch::Unique { lid, phone },
-        (Some(lid), None) => DurableHashMatch::Unique { lid, phone: None },
-        (None, None) => DurableHashMatch::Missing,
-    })
+        };
+        return Ok(DurablePhoneMatch::Stable(selected));
+    }
+    Ok(DurablePhoneMatch::Stable(None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_retired_durable_phone_does_not_make_the_other_alias_ambiguous() {
+        use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use wacore::store::traits::LidPnMappingEntry;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let retired = "12025550111";
+        let surviving = "12025550112";
+        let previous = "111111111111111";
+        let owner = "111111111111112";
+        let backend = client.persistence_manager.backend();
+        for (lid, phone) in [(previous, retired), (owner, surviving)] {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: phone.into(),
+                    created_at: 1,
+                    updated_at: 1,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+        }
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                previous,
+                "12025550113",
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        assert!(matches!(
+            read_durable_phone_candidates(&client, vec![retired.into(), surviving.into()], None).await.unwrap(),
+            DurableHashMatch::Unique { lid, phone: Some(phone) } if lid == owner && phone == surviving
+        ));
+    }
 
     #[tokio::test]
     async fn cold_picture_lookup_rejects_an_old_phone_hash_after_reverse_eviction() {

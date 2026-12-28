@@ -1,6 +1,4 @@
-use super::{
-    CachedMapping, LearningSource, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite,
-};
+use super::{CachedMapping, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -266,16 +264,11 @@ impl Drop for DurableMappingWrite<'_> {
 }
 
 impl CachedMapping {
-    fn picture_correction_time(&self) -> Option<i64> {
+    pub(super) fn picture_correction_time(&self) -> Option<i64> {
         // A peer message or historical observation can seed an empty cache.
         // Only sources that can correct a current pair can displace storage.
         (self.flags.load(Ordering::Acquire) & super::FLAG_LIVE_PHONE_OBSERVATION != 0
-            && matches!(
-                self.learning_source,
-                LearningSource::Usync
-                    | LearningSource::RecipientLatestLid
-                    | LearningSource::MigrationSyncLatest
-            ))
+            && crate::lid_pn_cache::is_live_phone_authority(self.learning_source))
         .then_some(self.created_at)
     }
 }
