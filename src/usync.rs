@@ -723,26 +723,14 @@ fn server_refusal(error: &DeviceSyncError) -> Option<std::sync::Arc<ServerRefusa
     }))
 }
 
-/// A retry can name a different form of a requested account. Keep the
-/// original subjects so joiners can match the refusal by their flight key.
-/// Only an unambiguous mapping from this response can connect a PN and a LID.
-#[inline(never)]
-fn translate_refusal_subjects(
-    mut error: DeviceSyncError,
-    originals: &[Jid],
-    mappings: &[wacore::usync::UsyncLidMapping],
-) -> DeviceSyncError {
-    use std::collections::HashMap;
-    use wacore_binary::Server;
+type ResponseAccount<'a> = (&'a str, wacore_binary::Server);
+type ResponseAliasIndex<'a> =
+    std::collections::HashMap<ResponseAccount<'a>, Option<ResponseAccount<'a>>>;
 
-    let DeviceSyncErrorKind::IqServerRefusal { users, .. } = error.0.as_mut() else {
-        return error;
-    };
-    let requested: HashMap<_, _> = originals
-        .iter()
-        .map(|jid| ((jid.user.as_str(), jid.server), jid))
-        .collect();
-    let mut pairs = HashMap::new();
+#[inline(never)]
+fn index_response_aliases(mappings: &[wacore::usync::UsyncLidMapping]) -> ResponseAliasIndex<'_> {
+    use wacore_binary::Server;
+    let mut pairs = ResponseAliasIndex::new();
     for mapping in mappings {
         let pn = (mapping.phone_number.as_str(), Server::Pn);
         let lid = (mapping.lid.as_str(), Server::Lid);
@@ -753,16 +741,45 @@ fn translate_refusal_subjects(
             }
         }
     }
+    pairs
+}
+
+fn response_alias<'a>(
+    pairs: &ResponseAliasIndex<'a>,
+    account: ResponseAccount<'a>,
+) -> Option<ResponseAccount<'a>> {
+    pairs
+        .get(&account)
+        .copied()
+        .flatten()
+        .filter(|other| pairs.get(other) == Some(&Some(account)))
+}
+
+/// A retry can name a different form of a requested account. Keep the
+/// original subjects so joiners can match the refusal by their flight key.
+/// Only an unambiguous mapping from this response can connect a PN and a LID.
+#[inline(never)]
+fn translate_refusal_subjects(
+    mut error: DeviceSyncError,
+    originals: &[Jid],
+    mappings: &[wacore::usync::UsyncLidMapping],
+) -> DeviceSyncError {
+    use std::collections::HashMap;
+
+    let DeviceSyncErrorKind::IqServerRefusal { users, .. } = error.0.as_mut() else {
+        return error;
+    };
+    let requested: HashMap<_, _> = originals
+        .iter()
+        .map(|jid| ((jid.user.as_str(), jid.server), jid))
+        .collect();
+    let pairs = index_response_aliases(mappings);
 
     let may_overlap = users.len() > 1;
     let mut translated = Vec::with_capacity(users.len());
     for user in users.drain(..) {
         let account = (user.user.as_str(), user.server.user_server());
-        let alias = pairs
-            .get(&account)
-            .copied()
-            .flatten()
-            .filter(|other| pairs.get(other) == Some(&Some(account)));
+        let alias = response_alias(&pairs, account);
         let before = translated.len();
         for (digits, server) in std::iter::once(account).chain(alias) {
             if let Some(&original) = requested.get(&(digits, server)) {
@@ -3153,31 +3170,26 @@ impl Client {
         response: &DeviceListResponse,
         proposed: &[wacore::iq::usync::UsyncLidMapping],
     ) -> Vec<Jid> {
+        let mut aliases = None;
         let mut conflicts = Vec::new();
         for list in &response.device_lists {
             let user = &list.user;
-            if sender.contains_address(user) {
-                continue;
-            }
-            let mut replacements = proposed.iter().filter(|mapping| {
-                (user.server.is_pn_family() && user.user == mapping.phone_number)
-                    || (user.server.is_lid_family() && user.user == mapping.lid)
-            });
-            // Let staging validate a noncolliding replacement before
-            // deciding whether the cached alias can still name this row.
-            if let Some(replacement) = replacements.next()
-                && sender.accepts_mapping(&replacement.phone_number, &replacement.lid)
-                && replacements.all(|other| {
-                    other.phone_number == replacement.phone_number && other.lid == replacement.lid
-                })
+            if sender.contains_address(user)
+                || !self
+                    .resolve_lookup_keys_for_jid(user)
+                    .await
+                    .all_keys()
+                    .any(|key| sender.reserves_peer_key(user, key))
             {
                 continue;
             }
-            if self
-                .resolve_lookup_keys_for_jid(user)
-                .await
-                .all_keys()
-                .any(|key| sender.reserves_peer_key(user, key))
+            // Staging can repair a colliding cached alias only through an
+            // unambiguous replacement that owns neither reserved key.
+            let aliases = aliases.get_or_insert_with(|| index_response_aliases(proposed));
+            let account = (user.user.as_str(), user.server.user_server());
+            if sender.reserves_peer_key(user, account.0)
+                || response_alias(aliases, account)
+                    .is_none_or(|(key, _)| sender.reserves_peer_key(user, key))
             {
                 conflicts.push(user.to_non_ad());
             }
