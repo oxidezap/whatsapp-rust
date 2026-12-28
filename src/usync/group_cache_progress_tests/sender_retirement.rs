@@ -408,3 +408,112 @@ async fn lid_group_refresh_reads_a_colliding_peer_from_its_verified_phone_key() 
     assert!(result.devices().contains(&peer_lid.with_device(9)));
     assert!(!result.devices().contains(&peer_lid.with_device(7)));
 }
+
+#[tokio::test]
+async fn group_refresh_admits_verified_replacement_for_a_colliding_cached_alias() {
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103291");
+    let lid = Jid::lid("100000000000291");
+    let peer = Jid::pn("15550103292");
+    let old_alias = Jid::lid(phone.user.clone());
+    let replacement = Jid::lid("100000000000292");
+    publish_sender(&client, &phone, &lid).await;
+    seed_peer_alias(&client, &peer, &old_alias).await;
+    seed_adv_primary(&client, &peer).await;
+    let storage = client.persistence_manager.backend();
+    storage
+        .update_device_list(registry_record_with_device(&phone, 7))
+        .await
+        .unwrap();
+
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let users = [phone.clone(), peer.clone()];
+        async move {
+            client
+                .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None, None)
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    let row = signed_roster_row(&peer, 8);
+    let reply = group_roster_reply(vec![
+        NodeBuilder::new("user")
+            .attr("jid", &peer)
+            .children([
+                row.get_optional_child("devices").unwrap().clone(),
+                NodeBuilder::new("lid").attr("val", &replacement).build(),
+            ])
+            .build(),
+    ]);
+    answer_iq(&client, &id, &reply).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(result.devices.contains(&peer.with_device(8)));
+    assert!(result.devices.contains(&phone.with_device(7)));
+    assert!(!result.devices.contains(&peer.with_device(7)));
+    let saved = storage
+        .get_devices(&replacement.user)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record_device_ids(&saved), [0, 8]);
+    let own = storage.get_devices(&phone.user).await.unwrap().unwrap();
+    assert_eq!(record_device_ids(&own), [0, 7]);
+}
+
+#[tokio::test]
+async fn strict_status_refresh_rejects_a_recipient_lost_to_a_storage_collision() {
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103293");
+    let lid = Jid::lid("100000000000293");
+    let peer = Jid::lid(phone.user.clone());
+    publish_sender(&client, &phone, &lid).await;
+    let (_, revision) = client.device_sync_account_and_revision();
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let peer = peer.clone();
+        let phone = phone.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![phone.clone(), peer],
+                    crate::cache::Freshness::Refresh,
+                )
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    let rows = [&phone, &peer]
+        .into_iter()
+        .map(|user| {
+            NodeBuilder::new("user")
+                .attr("jid", user)
+                .children([NodeBuilder::new("devices")
+                    .children([NodeBuilder::new("device-list")
+                        .children([NodeBuilder::new("device").attr("id", "0").build()])
+                        .build()])
+                    .build()])
+                .build()
+        })
+        .collect();
+    answer_iq(&client, &id, &group_roster_reply(rows)).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        Err(error) if matches!(error.kind(), DeviceSyncErrorKind::EmptyDeviceListForUser(user) if user == &peer)
+    ));
+}

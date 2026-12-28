@@ -3082,7 +3082,10 @@ impl Client {
                 && let Some(sender) = sender
             {
                 let conflicts = self
-                    .wait_in_refresh_scope(refresh, self.group_peer_conflicts(sender, &response))
+                    .wait_in_refresh_scope(
+                        refresh,
+                        self.group_peer_conflicts(sender, &response, &response.lid_mappings),
+                    )
                     .await?;
                 Self::exclude_group_peer_conflicts(&mut response, &conflicts);
             }
@@ -3148,16 +3151,33 @@ impl Client {
         &self,
         sender: &GroupSenderRoster,
         response: &DeviceListResponse,
+        proposed: &[wacore::iq::usync::UsyncLidMapping],
     ) -> Vec<Jid> {
         let mut conflicts = Vec::new();
         for list in &response.device_lists {
             let user = &list.user;
-            if !sender.contains_address(user)
-                && self
-                    .resolve_lookup_keys_for_jid(user)
-                    .await
-                    .all_keys()
-                    .any(|key| sender.reserves_peer_key(user, key))
+            if sender.contains_address(user) {
+                continue;
+            }
+            let mut replacements = proposed.iter().filter(|mapping| {
+                (user.server.is_pn_family() && user.user == mapping.phone_number)
+                    || (user.server.is_lid_family() && user.user == mapping.lid)
+            });
+            // Let staging validate a noncolliding replacement before
+            // deciding whether the cached alias can still name this row.
+            if let Some(replacement) = replacements.next()
+                && sender.accepts_mapping(&replacement.phone_number, &replacement.lid)
+                && replacements.all(|other| {
+                    other.phone_number == replacement.phone_number && other.lid == replacement.lid
+                })
+            {
+                continue;
+            }
+            if self
+                .resolve_lookup_keys_for_jid(user)
+                .await
+                .all_keys()
+                .any(|key| sender.reserves_peer_key(user, key))
             {
                 conflicts.push(user.to_non_ad());
             }
@@ -3232,6 +3252,29 @@ impl Client {
             .await?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
+        if freshness == crate::cache::Freshness::Refresh {
+            let peers: Vec<_> = users
+                .iter()
+                .filter(|user| !user.is_same_chat_as(lid) && !user.is_same_chat_as(phone))
+                .cloned()
+                .collect();
+            let primaries: Vec<_> = devices
+                .iter()
+                .filter(|device| {
+                    device.device == 0
+                        && !device.is_hosted()
+                        && !device.is_same_chat_as(lid)
+                        && !device.is_same_chat_as(phone)
+                })
+                .cloned()
+                .collect();
+            let resolved = self
+                .wait_in_refresh_scope(&scope, self.chunk_resolved_users(&peers, &primaries))
+                .await?;
+            if let Some(missing) = peers.into_iter().find(|user| !resolved.contains(user)) {
+                return Err(DeviceSyncErrorKind::EmptyDeviceListForUser(missing).into());
+            }
         }
         if !devices
             .iter()
@@ -4773,7 +4816,10 @@ impl Client {
                 // A mapping can change between the recovery lookup and admission.
                 let candidate = filtered_response.as_ref().unwrap_or(response);
                 let conflicts = self
-                    .wait_in_refresh_scope(refresh, self.group_peer_conflicts(sender, candidate))
+                    .wait_in_refresh_scope(
+                        refresh,
+                        self.group_peer_conflicts(sender, candidate, &candidate.lid_mappings),
+                    )
                     .await?;
                 if !conflicts.is_empty() {
                     let filtered = filtered_response.get_or_insert_with(|| response.clone());
@@ -4798,7 +4844,8 @@ impl Client {
             let response = filtered_response
                 .as_ref()
                 .map_or(response, |filtered| filtered);
-            let staged = if response.lid_mappings.is_empty()
+            let has_proposed_mappings = !response.lid_mappings.is_empty();
+            let staged = if !has_proposed_mappings
                 && !response
                     .device_lists
                     .iter()
@@ -4844,8 +4891,30 @@ impl Client {
                     .snapshot
                     .validate_primary_epoch(&self.signal_cache.identity_continuity)?;
             }
+            let peer_conflicts = match identities
+                .refresh_scope
+                .zip(group_sender)
+                .filter(|_| has_proposed_mappings)
+            {
+                Some((refresh, sender)) => {
+                    self.wait_in_refresh_scope(
+                        refresh,
+                        self.group_peer_conflicts(sender, response, &[]),
+                    )
+                    .await?
+                }
+                None => Vec::new(),
+            };
+            let peer_conflicts_with_sender = |user: &Jid| {
+                peer_conflicts
+                    .iter()
+                    .any(|conflict| conflict.is_same_chat_as(user))
+            };
             let mut rejected = Vec::new();
             for (user, identity) in identities.prepared {
+                if peer_conflicts_with_sender(user) {
+                    continue;
+                }
                 if let PreparedAccountIdentity::Trusted(identity) = identity {
                     match self.device_list_account_identity(user).await {
                         Ok(current) if current == Some(*identity) => continue,
@@ -4865,17 +4934,19 @@ impl Client {
             }
             // Rejected group contacts retain their old fanout. Never let a
             // later read turn a rejected preparation into newly accepted trust.
-            let accepted = if rejected.is_empty() {
+            let rejected_user =
+                |user: &Jid| rejected.contains(&user) || peer_conflicts_with_sender(user);
+            let accepted = if rejected.is_empty() && peer_conflicts.is_empty() {
                 std::borrow::Cow::Borrowed(response)
             } else {
                 let mut accepted = response.clone();
                 accepted
                     .device_lists
-                    .retain(|list| !rejected.contains(&&list.user));
+                    .retain(|list| !rejected_user(&list.user));
                 std::borrow::Cow::Owned(accepted)
             };
             let row_evidence = staged.as_ref().map(|staged| {
-                if rejected.is_empty() {
+                if rejected.is_empty() && peer_conflicts.is_empty() {
                     std::borrow::Cow::Borrowed(staged.evidence.as_slice())
                 } else {
                     std::borrow::Cow::Owned(
@@ -4884,7 +4955,7 @@ impl Client {
                             .device_lists
                             .iter()
                             .zip(&staged.evidence)
-                            .filter(|(list, _)| !rejected.contains(&&list.user))
+                            .filter(|(list, _)| !rejected_user(&list.user))
                             .map(|(_, evidence)| evidence.clone())
                             .collect(),
                     )
@@ -5063,78 +5134,75 @@ impl Client {
             ))
             .await?;
             drop(session_guards);
-            if let Some(users) = group_users {
-                // Include omitted group users under the same publication guards.
-                let mut sender_subjects = users.iter().filter(|user| {
-                    group_sender.is_some_and(|sender| sender.contains_address(user))
-                });
-                let requested = group_sender.map_or_else(
-                    || std::borrow::Cow::Borrowed(users),
-                    |sender| {
-                        std::borrow::Cow::Owned(
-                            users
-                                .iter()
-                                .filter(|user| !sender.contains_address(user))
-                                .cloned()
-                                .collect(),
-                        )
-                    },
-                );
-                let read = self.get_group_registry_rosters(
-                    &requested,
-                    None,
-                    Some(&registry_guard),
-                    group_sender,
-                );
-                let (mut roster, mut missing, mut certain) = match identities.refresh_scope {
-                    Some(refresh) => self.wait_in_refresh_scope(refresh, read).await?,
-                    None => read.await,
-                };
-                if let Some(first) = sender_subjects.next() {
-                    let devices = if let Some(refresh) = identities.refresh_scope
-                        && devices.is_empty()
-                    {
-                        let (saved, observed) = self
-                            .saved_sender_roster_in_scope(refresh, Some(&registry_guard))
-                            .await?;
-                        certain &= observed;
-                        saved.unwrap_or_default()
-                    } else {
-                        devices
-                    };
-                    for subject in std::iter::once(first).chain(sender_subjects) {
-                        if devices.is_empty() {
-                            certain = false;
-                            missing.push(subject.to_non_ad());
-                        } else {
-                            roster.extend(devices.iter().map(|device| {
-                                subject.with_device_hosting(device.device, device.is_hosted())
-                            }));
-                        }
-                    }
-                }
-                // For cache-preferred calls, retry only accounts whose
-                // response we dropped and whose cache cannot answer.
-                if dropped_group_users.iter().any(|dropped| {
-                    missing.iter().any(|absent| {
-                        absent.user == dropped.user && absent.server == dropped.server
-                    })
-                }) {
-                    debug!(
-                        "group device-list refresh retrying after a dropped member stayed absent"
-                    );
-                    return Ok(None);
-                }
-                Ok(Some(DeviceListPublication {
-                    devices: roster,
-                    certain,
-                }))
-            } else {
-                Ok(Some(DeviceListPublication {
+            let Some(users) = group_users else {
+                return Ok(Some(DeviceListPublication {
                     devices,
                     certain: true,
-                }))
+                }));
+            };
+            // Include omitted group users under the same publication guards.
+            let mut sender_subjects = users
+                .iter()
+                .filter(|user| group_sender.is_some_and(|sender| sender.contains_address(user)));
+            let requested = group_sender.map_or_else(
+                || std::borrow::Cow::Borrowed(users),
+                |sender| {
+                    std::borrow::Cow::Owned(
+                        users
+                            .iter()
+                            .filter(|user| !sender.contains_address(user))
+                            .cloned()
+                            .collect(),
+                    )
+                },
+            );
+            let read = self.get_group_registry_rosters(
+                &requested,
+                None,
+                Some(&registry_guard),
+                group_sender,
+            );
+            let (mut roster, mut missing, mut certain) = match identities.refresh_scope {
+                Some(refresh) => self.wait_in_refresh_scope(refresh, read).await?,
+                None => read.await,
+            };
+            if let Some(first) = sender_subjects.next() {
+                let devices = if let Some(refresh) = identities.refresh_scope
+                    && devices.is_empty()
+                {
+                    let (saved, observed) = self
+                        .saved_sender_roster_in_scope(refresh, Some(&registry_guard))
+                        .await?;
+                    certain &= observed;
+                    saved.unwrap_or_default()
+                } else {
+                    devices
+                };
+                for subject in std::iter::once(first).chain(sender_subjects) {
+                    if devices.is_empty() {
+                        certain = false;
+                        missing.push(subject.to_non_ad());
+                    } else {
+                        roster.extend(devices.iter().map(|device| {
+                            subject.with_device_hosting(device.device, device.is_hosted())
+                        }));
+                    }
+                }
             }
+            // For cache-preferred calls, retry only accounts whose
+            // response we dropped and whose cache cannot answer.
+            if dropped_group_users.iter().any(|dropped| {
+                missing
+                    .iter()
+                    .any(|absent| absent.user == dropped.user && absent.server == dropped.server)
+            }) {
+                debug!("group device-list refresh retrying after a dropped member stayed absent");
+                return Ok(None);
+            }
+            Ok(Some(DeviceListPublication {
+                devices: roster,
+                certain,
+            }))
         })
     }
 
