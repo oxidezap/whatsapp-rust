@@ -474,7 +474,7 @@ impl Client {
 
     /// Forward-secrecy rotation when participants leave a group. Mirrors WA
     /// Web's `removeParticipantInfo` (`GroupParticipantHelpers.js`): if any
-    /// removed user had `has_key=true`, delete the bot's own sender key for
+    /// removed user has a tracked device, delete the bot's own sender key for
     /// the group and wipe `sender_key_devices` so the next send takes the
     /// `force_skdm=true` path (`!key_exists`) and redistributes to all
     /// remaining participants.
@@ -524,16 +524,16 @@ impl Client {
         drop(distribution_guard);
     }
 
+    /// A cold row counts: a retry cools a device that may already hold the
+    /// key, so only the absence of a row shows it was never sent.
     pub(crate) fn sender_key_row_matches_removed(
         row: &(String, bool),
         removed_user_ids: &[&str],
     ) -> bool {
-        row.1
-            && row
-                .0
-                .parse::<Jid>()
-                .ok()
-                .is_some_and(|jid| removed_user_ids.iter().any(|u| *u == jid.user.as_str()))
+        row.0
+            .parse::<Jid>()
+            .ok()
+            .is_some_and(|jid| removed_user_ids.iter().any(|u| *u == jid.user.as_str()))
     }
 
     /// Caller holds the group's metadata/distribution lock. Once admitted,
@@ -565,10 +565,10 @@ impl Client {
             }
         };
 
-        let any_had_key = rows
+        let any_tracked = rows
             .iter()
             .any(|row| Self::sender_key_row_matches_removed(row, removed_user_ids));
-        if !read_failed && !any_had_key {
+        if !read_failed && !any_tracked {
             return Ok(());
         }
 
