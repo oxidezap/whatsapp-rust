@@ -517,3 +517,139 @@ async fn strict_status_refresh_rejects_a_recipient_lost_to_a_storage_collision()
         Err(error) if matches!(error.kind(), DeviceSyncErrorKind::EmptyDeviceListForUser(user) if user == &peer)
     ));
 }
+
+#[tokio::test]
+async fn strict_status_refresh_matches_returned_primaries_using_the_reply_mapping() {
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103294");
+    let lid = Jid::lid("100000000000294");
+    let peer_phone = Jid::pn("15550103295");
+    let peer_lid = Jid::lid("100000000000295");
+    publish_sender(&client, &phone, &lid).await;
+    seed_adv_primary(&client, &peer_lid).await;
+    let mut saved = registry_record_with_device(&peer_lid, 7);
+    saved.timestamp = 1_800_000_000;
+    saved.phash = Some(mark_signed_phash(None));
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(saved)
+        .await
+        .unwrap();
+    let (_, revision) = client.device_sync_account_and_revision();
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let phone = phone.clone();
+        let peer_phone = peer_phone.clone();
+        async move {
+            client
+                .fetch_status_devices_for_paired_sender(
+                    &lid,
+                    &phone,
+                    revision,
+                    vec![phone.clone(), peer_phone],
+                    crate::cache::Freshness::Refresh,
+                )
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    let signed = signed_roster_row(&peer_lid, 8);
+    let peer = NodeBuilder::new("user")
+        .attr("jid", &peer_lid)
+        .attr("pn_jid", &peer_phone)
+        .children([signed.get_optional_child("devices").unwrap().clone()])
+        .build();
+    let own = NodeBuilder::new("user")
+        .attr("jid", &phone)
+        .children([NodeBuilder::new("devices")
+            .children([NodeBuilder::new("device-list")
+                .children([NodeBuilder::new("device").attr("id", "0").build()])
+                .build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &group_roster_reply(vec![own, peer])).await;
+    let devices = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(devices.contains(&peer_lid));
+    assert!(devices.contains(&peer_lid.with_device(7)));
+    assert!(!devices.contains(&peer_lid.with_device(8)));
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&peer_phone.user)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn group_refresh_skips_a_cold_peer_with_a_durably_owned_replacement() {
+    use wacore::store::traits::LidPnMappingEntry;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103296");
+    let lid = Jid::lid("100000000000296");
+    let cold_peer = Jid::pn("15550103297");
+    let old_alias = Jid::lid(phone.user.clone());
+    let replacement = Jid::lid("100000000000297");
+    let owner = Jid::pn("15550103298");
+    let good_peer = Jid::pn("15550103299");
+
+    publish_sender(&client, &phone, &lid).await;
+    seed_peer_alias(&client, &cold_peer, &old_alias).await;
+    seed_adv_primary(&client, &good_peer).await;
+    let storage = client.persistence_manager.backend();
+    storage
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: replacement.user.to_string(),
+            phone_number: owner.user.to_string(),
+            created_at: 200,
+            updated_at: 200,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+
+    let refresh = tokio::spawn({
+        let client = Arc::clone(&client);
+        let users = [phone, cold_peer.clone(), good_peer.clone()];
+        async move {
+            client
+                .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None, None)
+                .await
+        }
+    });
+    let id = refresh_reply_id(&transport).await;
+    let signed = signed_roster_row(&cold_peer, 8);
+    let rejected = NodeBuilder::new("user")
+        .attr("jid", &cold_peer)
+        .children([
+            signed.get_optional_child("devices").unwrap().clone(),
+            NodeBuilder::new("lid").attr("val", &replacement).build(),
+        ])
+        .build();
+    let reply = group_roster_reply(vec![rejected, signed_roster_row(&good_peer, 9)]);
+    answer_iq(&client, &id, &reply).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(transport.sent_count(), 1);
+    assert!(result.devices.contains(&good_peer.with_device(9)));
+    assert!(!result.devices.contains(&cold_peer.with_device(8)));
+    let durable = storage
+        .get_lid_mapping(&replacement.user)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.phone_number, owner.user.as_str());
+}

@@ -3187,12 +3187,27 @@ impl Client {
             // unambiguous replacement that owns neither reserved key.
             let aliases = aliases.get_or_insert_with(|| index_response_aliases(proposed));
             let account = (user.user.as_str(), user.server.user_server());
-            if sender.reserves_peer_key(user, account.0)
-                || response_alias(aliases, account)
-                    .is_none_or(|(key, _)| sender.reserves_peer_key(user, key))
+            let replacement = response_alias(aliases, account)
+                .filter(|(key, _)| {
+                    !sender.reserves_peer_key(user, account.0)
+                        && !sender.reserves_peer_key(user, key)
+                })
+                .map(|(key, _)| {
+                    if user.server.is_pn_family() {
+                        (account.0, key)
+                    } else {
+                        (key, account.0)
+                    }
+                });
+            if let Some((phone, lid)) = replacement
+                && self
+                    .device_list_mapping_owner_matches(phone, lid)
+                    .await
+                    .unwrap_or(false)
             {
-                conflicts.push(user.to_non_ad());
+                continue;
             }
+            conflicts.push(user.to_non_ad());
         }
         conflicts
     }
@@ -3264,29 +3279,6 @@ impl Client {
             .await?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-        }
-        if freshness == crate::cache::Freshness::Refresh {
-            let peers: Vec<_> = users
-                .iter()
-                .filter(|user| !user.is_same_chat_as(lid) && !user.is_same_chat_as(phone))
-                .cloned()
-                .collect();
-            let primaries: Vec<_> = devices
-                .iter()
-                .filter(|device| {
-                    device.device == 0
-                        && !device.is_hosted()
-                        && !device.is_same_chat_as(lid)
-                        && !device.is_same_chat_as(phone)
-                })
-                .cloned()
-                .collect();
-            let resolved = self
-                .wait_in_refresh_scope(&scope, self.chunk_resolved_users(&peers, &primaries))
-                .await?;
-            if let Some(missing) = peers.into_iter().find(|user| !resolved.contains(user)) {
-                return Err(DeviceSyncErrorKind::EmptyDeviceListForUser(missing).into());
-            }
         }
         if !devices
             .iter()
@@ -3625,7 +3617,9 @@ impl Client {
                             ));
                         }
                     };
-                    if !self.device_list_contains_user(&devices, &user).await {
+                    let complete_paired = freshness == crate::cache::Freshness::Refresh
+                        && scope.is_some_and(|scope| scope.group_sender.is_some());
+                    if !complete_paired && !self.device_list_contains_user(&devices, &user).await {
                         // Partial replies may omit an unchanged user. Read its
                         // current record, since notifications may have superseded
                         // the targeted refresh while this batch was in flight.
@@ -3729,7 +3723,7 @@ impl Client {
                 identity,
                 snapshot,
             };
-            client
+            let devices = client
                 .apply_owned_device_list_response(
                     response,
                     DeviceListApplyMode::StrictRefresh,
@@ -3744,8 +3738,17 @@ impl Client {
                     Some(recovered),
                 )
                 .await?
-                .map(|result| result.devices)
-                .ok_or_else(|| DeviceSyncErrorKind::DeviceTopologyChangedDuringRecovery.into())
+                .ok_or(DeviceSyncErrorKind::DeviceTopologyChangedDuringRecovery)?
+                .devices;
+            if let Some(sender) = scope.and_then(|scope| scope.group_sender.as_deref()) {
+                Self::validate_paired_refresh_primaries(
+                    sender,
+                    std::slice::from_ref(user),
+                    &devices,
+                    &failure.response.lid_mappings,
+                )?;
+            }
+            Ok(devices)
         })
     }
 
@@ -3939,6 +3942,36 @@ impl Client {
             .await
     }
 
+    #[inline(never)]
+    fn validate_paired_refresh_primaries(
+        sender: &GroupSenderRoster,
+        users: &[Jid],
+        devices: &[Jid],
+        mappings: &[wacore::usync::UsyncLidMapping],
+    ) -> Result<(), DeviceSyncError> {
+        let primaries: std::collections::HashSet<_> = devices
+            .iter()
+            .filter(|device| {
+                device.device == 0 && !device.is_hosted() && !sender.contains_address(device)
+            })
+            .map(|device| (device.user.as_str(), device.server.user_server()))
+            .collect();
+        let mut aliases = None;
+        for user in users.iter().filter(|user| !sender.contains_address(user)) {
+            let requested = (user.user.as_str(), user.server.user_server());
+            if primaries.contains(&requested) {
+                continue;
+            }
+            // The complete reply already allowed its reciprocal wire alias
+            // to answer this request. Check that the applied roster kept it.
+            let aliases = aliases.get_or_insert_with(|| index_response_aliases(mappings));
+            if response_alias(aliases, requested).is_none_or(|alias| !primaries.contains(&alias)) {
+                return Err(DeviceSyncErrorKind::EmptyDeviceListForUser(user.clone()).into());
+            }
+        }
+        Ok(())
+    }
+
     /// Fetch and verify a device list without starting ADV recovery recursively.
     #[inline(never)]
     fn fetch_user_devices_once<'s>(
@@ -4025,6 +4058,16 @@ impl Client {
                     )
                     .await;
                 if let Some(devices) = processed? {
+                    if complete
+                        && let Some(sender) = scope.and_then(|scope| scope.group_sender.as_deref())
+                    {
+                        Self::validate_paired_refresh_primaries(
+                            sender,
+                            &subjects,
+                            &devices,
+                            &response.lid_mappings,
+                        )?;
+                    }
                     return Ok(devices);
                 }
                 if scope.is_some_and(|scope| scope.requires_flush_ack() || !scope.is_live(self)) {
@@ -5278,6 +5321,20 @@ impl Client {
         Ok(())
     }
 
+    #[inline(never)]
+    async fn device_list_mapping_owner_matches(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> Result<bool, wacore::store::error::StoreError> {
+        Ok(self
+            .persistence_manager
+            .backend_ref()
+            .get_lid_mapping(lid)
+            .await?
+            .is_none_or(|owner| owner.lid == lid && owner.phone_number == phone))
+    }
+
     /// Validate the prospective account graph before publishing mappings or
     /// scheduling migration. Rejection is monotonic across a batch: removing a
     /// bad list must also remove the binding that could redirect its old fanout.
@@ -5303,12 +5360,9 @@ impl Client {
             let lid = Jid::lid(mapping.lid.as_str());
             // A cold cache is not proof that this LID is unowned. Historical
             // LIDs for this PN remain allowed; another durable PN owner does not.
-            if let Some(owner) = self
-                .persistence_manager
-                .backend_ref()
-                .get_lid_mapping(&lid.user)
+            if !self
+                .device_list_mapping_owner_matches(&pn.user, &lid.user)
                 .await?
-                && (owner.lid != lid.user.as_str() || owner.phone_number != pn.user.as_str())
             {
                 accounts.reject(&pn);
                 accounts.reject(&lid);
