@@ -302,7 +302,13 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
 
 #[tokio::test]
 async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
-    for (disconnect, expired) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (disconnect, expired, during_cleanup) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let host = Host::new();
         let registry = host.call_registry();
         let rekey = NodeBuilder::new("call")
@@ -340,9 +346,24 @@ async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
         if disconnect {
             direct::disconnect(&*host);
         }
+        let (started, observed) = oneshot::channel();
+        if during_cleanup {
+            let owner = host.clone();
+            *host.during_connection_check.lock().unwrap() = Some(Box::new(move || {
+                direct::disconnect(&*owner);
+                started.send(()).unwrap();
+            }));
+        }
         drop(invite);
         let _ = release.send(());
-        tokio::task::yield_now().await;
+        if during_cleanup {
+            tokio::time::timeout(std::time::Duration::from_secs(2), observed)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            tokio::task::yield_now().await;
+        }
         let answers = host
             .sent
             .lock()
@@ -350,7 +371,7 @@ async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
             .iter()
             .filter(|node| node.tag == "receipt" && node.get_optional_child("enc_rekey").is_some())
             .count();
-        assert_eq!(answers, usize::from(!disconnect));
+        assert_eq!(answers, usize::from(!disconnect && !during_cleanup));
     }
 }
 

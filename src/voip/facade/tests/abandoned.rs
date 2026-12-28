@@ -32,7 +32,22 @@ async fn leave_queued_behind_a_stalled_writer_can_be_revoked_before_sealing() {
     let id = "LOBBY";
     let target = Jid::new(id, Server::Call);
     let creator = caller();
-    let mut leave = std::pin::pin!(terminate_abandoned(client.as_ref(), id, &target, &creator));
+    let generation =
+        client
+            .call_registry()
+            .insert(wacore::voip_control::CallSession::new_incoming(
+                id,
+                target.clone(),
+                creator.clone(),
+            ));
+    let mut leave = std::pin::pin!(terminate_abandoned(
+        client.as_ref(),
+        id,
+        &target,
+        &creator,
+        client.call_state().epoch(),
+        Abandoned::Answer(generation)
+    ));
     assert!(futures::poll!(leave.as_mut()).is_pending());
     let registry = client.call_registry();
     assert!(registry.group_leave_pending(id));
@@ -44,4 +59,31 @@ async fn leave_queued_behind_a_stalled_writer_can_be_revoked_before_sealing() {
     first.await.unwrap();
     barrier().await.unwrap();
     assert!(registry.is_current_ringing_offer(id, replacement));
+}
+
+#[tokio::test]
+async fn full_leave_budget_retains_the_abandoned_generation_until_a_slot_is_free() {
+    let (client, sends) = make_sending_client().await;
+    let registry = client.call_registry();
+    let mut session = mk_session();
+    session.peer_jid = Jid::new(&session.call_id, Server::Call);
+    let mut registration = RegisteredCall::new(&client, session).await;
+    let mut teardown = AnswerTeardown::new(&client, &registration);
+    registration.disarm();
+    teardown.arm();
+    let tokens: Vec<_> = (0..256)
+        .map(|i| registry.reserve_group_leave(&format!("BUSY-{i}")).unwrap())
+        .collect();
+    let mut cleanup = std::pin::pin!(teardown.terminate(&*client));
+    assert!(futures::poll!(cleanup.as_mut()).is_pending());
+    let lane = client.answer_transition_lock(&registration.call_id);
+    tokio::task::yield_now().await;
+    assert!(lane.try_lock_arc().is_none());
+    assert!(registry.is_current(&registration.call_id, registration.generation));
+    assert!(registry.settle_terminal_ringing_offer("BUSY-0", tokens[0]));
+    tokio::time::timeout(Duration::from_secs(2), cleanup)
+        .await
+        .unwrap();
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(registry.active_count(), 0);
 }

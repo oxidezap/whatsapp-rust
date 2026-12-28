@@ -1,5 +1,11 @@
 use super::*;
 
+pub enum GroupLeaveAdmission {
+    Reserved(u64),
+    Superseded,
+    Full(event_listener::EventListener),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GroupOfferFinish {
     Pending,
@@ -250,6 +256,23 @@ impl CallRegistry {
         count < MAX_RINGING_CALLS && bytes <= MAX_RINGING_CALL_ID_BYTES
     }
 
+    /// Release only the original terminal token. A failed write may already
+    /// have reached the peer, so the ringing offer stays consumed.
+    pub fn settle_terminal_ringing_offer(&self, call_id: &str, token: u64) -> bool {
+        let mut ringing = self.ringing_calls();
+        let leave = match ringing.get(call_id) {
+            Some(RingingOfferState::TerminalPending(existing)) if *existing == token => false,
+            Some(RingingOfferState::GroupLeaving(existing)) if *existing == token => true,
+            _ => return false,
+        };
+        ringing.remove(call_id);
+        drop(ringing);
+        if leave {
+            self.leave_space.notify(usize::MAX);
+        }
+        true
+    }
+
     pub fn group_leave_pending(&self, call_id: &str) -> bool {
         matches!(
             self.ringing_calls().get(call_id),
@@ -257,20 +280,34 @@ impl CallRegistry {
         )
     }
 
-    /// Acquire the same slot as invitation admission. The async answer lane alone
-    /// cannot protect a terminal write from a synchronous incoming offer.
     pub fn reserve_group_leave(&self, call_id: &str) -> Option<u64> {
-        let mut ringing = self.ringing_calls();
-        if ringing.contains_key(call_id) || !Self::has_offer_capacity(&ringing, call_id, true) {
-            return None;
+        match self.claim_group_leave(call_id, None) {
+            GroupLeaveAdmission::Reserved(token) => Some(token),
+            _ => None,
         }
-        let calls = self.active_calls();
-        if calls.contains_key(call_id) {
-            return None;
+    }
+
+    /// Transfer ownership to the writer only after capacity is available. Register
+    /// the waiter under the same lock so a concurrent release cannot be missed.
+    pub fn claim_group_leave(&self, call_id: &str, generation: Option<u64>) -> GroupLeaveAdmission {
+        let mut ringing = self.ringing_calls();
+        let mut calls = self.active_calls();
+        if ringing.contains_key(call_id)
+            || calls.get(call_id).map(|entry| entry.generation) != generation
+            || call_id.len() > MAX_RINGING_CALL_ID_BYTES
+        {
+            return GroupLeaveAdmission::Superseded;
+        }
+        if !Self::has_offer_capacity(&ringing, call_id, true) {
+            return GroupLeaveAdmission::Full(self.leave_space.listen());
         }
         let token = self.next_gen.fetch_add(1, Ordering::Relaxed);
         ringing.insert(call_id.to_owned(), RingingOfferState::GroupLeaving(token));
-        Some(token)
+        let removed = calls.remove(call_id);
+        drop(calls);
+        drop(ringing);
+        drop(removed);
+        GroupLeaveAdmission::Reserved(token)
     }
 
     fn insert_ringing_group_inner(

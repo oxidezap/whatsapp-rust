@@ -50,7 +50,7 @@ use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::direct::{CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys};
-use super::direct_control::terminate_abandoned;
+use super::direct_control::{Abandoned, terminate_abandoned};
 use crate::client::{CallError, Client};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
@@ -3697,15 +3697,15 @@ impl AnswerTeardown {
             return;
         }
         if self.local_only_on_cancel {
-            let _lane = client.lock_answer_transition(&self.call_id).await;
-            if client.call_state().epoch() == self.epoch
-                && self
-                    .registry
-                    .remove_if_current(&self.call_id, self.generation)
-            {
-                terminate_abandoned(client, &self.call_id, &self.peer_jid, &self.call_creator)
-                    .await;
-            }
+            terminate_abandoned(
+                client,
+                &self.call_id,
+                &self.peer_jid,
+                &self.call_creator,
+                self.epoch,
+                Abandoned::Answer(self.generation),
+            )
+            .await;
             self.disarm();
             return;
         }
@@ -3714,8 +3714,7 @@ impl AnswerTeardown {
         let _ = wait.await;
     }
 
-    // Once queued, the socket can write a terminate after its caller stops waiting.
-    // One task owns both the transition and the write through completion.
+    // Cancellation must not schedule a second write while the first is in flight.
     fn start_cleanup(&mut self, done: Option<futures::channel::oneshot::Sender<()>>) {
         self.armed = false;
         let client: Option<Arc<dyn DirectCallHost>> = self
@@ -3730,27 +3729,25 @@ impl AnswerTeardown {
         let Some(client) = client else {
             return;
         };
-        if client.call_state().epoch() != self.epoch {
-            return;
-        }
         let epoch = self.epoch;
-        let call_id = self.call_id.clone();
+        let call_id = std::mem::take(&mut self.call_id);
         let peer_jid = self.peer_jid.clone();
         let call_creator = self.call_creator.clone();
-        let registry = self.registry.clone();
         let generation = self.generation;
         #[cfg(test)]
         let completed = self.cleanup_completed.take();
         let runtime = client.runtime();
         runtime
             .spawn(Box::pin(async move {
-                let _transition = client.lock_answer_transition(&call_id).await;
-                if client.call_state().epoch() != epoch {
-                    return;
-                }
-                if registry.remove_if_current(&call_id, generation) {
-                    terminate_abandoned(&*client, &call_id, &peer_jid, &call_creator).await;
-                }
+                terminate_abandoned(
+                    &*client,
+                    &call_id,
+                    &peer_jid,
+                    &call_creator,
+                    epoch,
+                    Abandoned::Answer(generation),
+                )
+                .await;
                 if let Some(done) = done {
                     let _ = done.send(());
                 }

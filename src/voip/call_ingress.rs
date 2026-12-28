@@ -924,15 +924,13 @@ pub(crate) async fn ingest_stanza_observed(
             &attempt.call_creator,
             attempt.generation,
         );
-        // A lobby join can own the replay but never presents an invitation.
-        if presentation == GroupOfferPresentation::Retry {
-            out.ack = AckOwnership::Engine;
-        }
-        if presentation != GroupOfferPresentation::Ready
-            || (replayed && check_connection && !live())
-        {
+        if presentation == GroupOfferPresentation::Ended || (replayed && !live()) {
             out.call = None;
             out.controls.clear();
+        } else if presentation == GroupOfferPresentation::Retry {
+            // The lobby cannot present the invite. Committed controls won't replay.
+            out.ack = AckOwnership::Engine;
+            out.call = None;
         }
         attempt.presented = out.call.is_some();
     }

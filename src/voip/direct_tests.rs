@@ -114,6 +114,7 @@ struct Host {
     unresolved_member: AtomicBool,
     fail_learn: AtomicBool,
     during_group_ack: OnceHook,
+    during_connection_check: OnceHook,
     during_session_prepare: OnceHook,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
@@ -153,6 +154,7 @@ impl Host {
             unresolved_member: AtomicBool::new(false),
             fail_learn: AtomicBool::new(false),
             during_group_ack: Mutex::new(None),
+            during_connection_check: Mutex::default(),
             during_session_prepare: Mutex::new(None),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
@@ -206,6 +208,10 @@ impl DirectCallHost for Host {
         Ok(())
     }
     fn is_connected(&self) -> bool {
+        let hook = self.during_connection_check.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.connected.load(Ordering::Acquire)
     }
     fn generate_request_id(&self) -> String {
@@ -1572,21 +1578,13 @@ async fn host_group_invitation_rings_preaccepts_and_rejects() {
 async fn a_cancelled_group_offer_releases_its_ringing_entry() {
     let host = Host::new();
     host.gate_sends.store(true, Ordering::Relaxed);
-    let mut ingesting = {
-        let host = host.clone();
-        tokio::spawn(async move {
-            direct::ingest_call(host, &group_offer_node().as_node_ref())
-                .await
-                .map(|_| ())
-        })
-    };
-    wait_for_sent(&host, &mut ingesting, "the offer receipt", |node| {
-        node.tag == "receipt"
-    })
-    .await;
+    let offer = group_offer_node();
+    let node = offer.as_node_ref();
+    let mut ingesting = Box::pin(direct::ingest_call(host.clone(), &node));
+    assert!(futures::poll!(ingesting.as_mut()).is_pending());
     assert!(host.call_registry().is_ringing("GROUP-CALL"));
-    ingesting.abort();
-    let _ = ingesting.await;
+    assert_eq!(host.sent.lock().unwrap()[0].tag, "receipt");
+    drop(ingesting);
     assert!(!host.call_registry().is_ringing("GROUP-CALL"));
     assert_eq!(host.call_registry().generation_of("GROUP-CALL"), None);
 }

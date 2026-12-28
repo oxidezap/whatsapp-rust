@@ -8,7 +8,7 @@
 //! the portable core to a specific executor.
 
 mod group_admission;
-pub use group_admission::{GroupOfferFinish, GroupOfferPresentation};
+pub use group_admission::{GroupLeaveAdmission, GroupOfferFinish, GroupOfferPresentation};
 use std::collections::{HashMap, VecDeque};
 use std::mem::{size_of, size_of_val};
 use std::sync::atomic::Ordering;
@@ -674,6 +674,7 @@ pub struct CallRegistry {
     initial_rekey_sweep: AtomicBool,
     /// Wakes controls that arrived just before the corresponding offer registered its generation.
     registration_event: Arc<event_listener::Event>,
+    leave_space: event_listener::Event,
     /// Incoming offers we've rung but not yet answered, keyed by call-id. Mirrors WA Web's
     /// `_ringingCalls`: it is the ONLY signal that distinguishes a genuine missed call (a `<terminate>`
     /// for an offer still ringing) from a `<terminate>` for an answered or outgoing call. Active-call
@@ -690,6 +691,7 @@ impl Default for CallRegistry {
             pending_initial_group_controls: Mutex::new(VecDeque::new()),
             initial_rekey_sweep: AtomicBool::new(false),
             registration_event: Arc::new(event_listener::Event::new()),
+            leave_space: event_listener::Event::new(),
             ringing: Mutex::new(HashMap::new()),
         }
     }
@@ -3618,22 +3620,6 @@ impl CallRegistry {
         true
     }
 
-    /// Settle an in-flight terminal send recorded by
-    /// [`take_current_ringing_offer_for_terminal`](Self::take_current_ringing_offer_for_terminal)
-    /// by removing its slot. A failed or cancelled send is ambiguous delivery, so
-    /// settling never restores the offer. Returns whether the pending state matched.
-    pub fn settle_terminal_ringing_offer(&self, call_id: &str, token: u64) -> bool {
-        let mut ringing = self.ringing_calls();
-        if !matches!(
-            ringing.get(call_id),
-            Some(RingingOfferState::TerminalPending(existing) | RingingOfferState::GroupLeaving(existing)) if *existing == token
-        ) {
-            return false;
-        }
-        ringing.remove(call_id);
-        true
-    }
-
     /// Only incoming offers ring. Lobby joins and pending terminal writes reserve silent slots.
     pub fn is_ringing(&self, call_id: &str) -> bool {
         matches!(
@@ -3739,6 +3725,7 @@ impl CallRegistry {
         // the calls are removed: a cancelled replay restores its controls only under this lock
         // and only for a generation that still exists, so none survive into the next connection.
         self.pending_controls().clear();
+        self.leave_space.notify(usize::MAX);
         let n = drained.len();
         // `drained` drops here, off-lock: every entry closes its media, aborts its media task and
         // fires on_terminal.

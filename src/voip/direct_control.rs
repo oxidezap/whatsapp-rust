@@ -239,23 +239,57 @@ pub(super) fn answer_terminate(
     })
 }
 
+pub(super) enum Abandoned<'a> {
+    Answer(u64),
+    Lobby(&'a Arc<super::direct::announcements::Announcement>),
+}
+
 pub(super) async fn terminate_abandoned(
     host: &dyn DirectCallHost,
     call_id: &str,
     peer: &Jid,
     creator: &Jid,
+    epoch: u64,
+    owner: Abandoned<'_>,
 ) {
-    if peer.server != wacore_binary::Server::Call {
-        return super::facade::send_answer_terminate(host, call_id, peer, creator).await;
-    }
+    use wacore::voip_control::registry::GroupLeaveAdmission;
+    let _lane = host.lock_answer_transition(call_id).await;
+    let state = host.call_state();
     let registry = host.call_registry();
-    let Some(token) = registry.reserve_group_leave(call_id) else {
-        return;
+    let token = loop {
+        if state.ensure_epoch(epoch).is_err() {
+            return;
+        }
+        let generation = match owner {
+            Abandoned::Answer(generation) if peer.server != wacore_binary::Server::Call => {
+                if registry.remove_if_current(call_id, generation) {
+                    super::facade::send_answer_terminate(host, call_id, peer, creator).await;
+                }
+                return;
+            }
+            Abandoned::Answer(generation) => Some(generation),
+            Abandoned::Lobby(entry) => {
+                if !state
+                    .voice_chats
+                    .get(call_id, creator, epoch)
+                    .is_some_and(|current| Arc::ptr_eq(&current, entry))
+                {
+                    return;
+                }
+                None
+            }
+        };
+        match registry.claim_group_leave(call_id, generation) {
+            GroupLeaveAdmission::Reserved(token) => break token,
+            GroupLeaveAdmission::Superseded => return,
+            GroupLeaveAdmission::Full(space) => space.await,
+        }
     };
     let reservation = super::direct::GroupLeave {
         registry,
         id: call_id.to_owned(),
         token,
+        epoch,
     };
     let node = answer_terminate(host, call_id, peer, creator);
     match wacore::runtime::timeout(

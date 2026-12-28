@@ -189,6 +189,14 @@ impl DirectCallHost for Client {
         Client::send_node(self, node).await.map_err(Into::into)
     }
 
+    async fn send_node_in_epoch(&self, node: Node, epoch: u64) -> Result<(), CallError> {
+        let socket = self.get_noise_socket()?;
+        self.call_state().ensure_epoch(epoch)?;
+        self.send_node_on_socket_observed(node, None, socket)
+            .await?;
+        Ok(())
+    }
+
     async fn send_group_leave(
         &self,
         node: Node,
@@ -198,6 +206,7 @@ impl DirectCallHost for Client {
         use wacore::socket::noise_socket::NoiseSocket;
         let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
+        self.call_state().ensure_epoch(reservation.epoch)?;
         let queued = Arc::new(std::sync::Mutex::new(Some(reservation)));
         let observer = LeaveObserver {
             queued: queued.clone(),

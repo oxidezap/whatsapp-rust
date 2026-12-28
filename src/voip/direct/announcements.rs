@@ -259,23 +259,14 @@ impl Drop for PendingLobby {
         host.runtime()
             .spawn(Box::pin(async move {
                 let _slot = slot;
-                let state = host.call_state();
-                let _lane = state.transition(&entry.id).lock_arc().await;
-                if state.ensure_epoch(entry.epoch).is_err()
-                    || host.call_registry().generation_of(&entry.id).is_some()
-                    || !state
-                        .voice_chats
-                        .get(&entry.id, &entry.creator, entry.epoch)
-                        .is_some_and(|current| Arc::ptr_eq(&current, &entry))
-                {
-                    return;
-                }
                 let target = Jid::new(entry.id.as_str(), wacore_binary::Server::Call);
                 crate::voip::direct_control::terminate_abandoned(
                     &*host,
                     &entry.id,
                     &target,
                     &entry.creator,
+                    entry.epoch,
+                    crate::voip::direct_control::Abandoned::Lobby(&entry),
                 )
                 .await;
             }))

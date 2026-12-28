@@ -32,7 +32,17 @@ impl GroupOfferAttempt {
                 if host.call_state().ensure_epoch(epoch).is_err() || !host.is_connected() {
                     break;
                 }
-                answer_undecrypted_enc_rekey(&*host, &call).await;
+                let CallAction::EncRekey { rekey } = &call.action else {
+                    continue;
+                };
+                let receipt = wacore::stanza::group_call::build_enc_rekey_receipt(
+                    &call.from,
+                    &call.stanza_id,
+                    rekey,
+                );
+                if let Err(error) = host.send_node_in_epoch(receipt, epoch).await {
+                    warn!("call: discarded rekey receipt failed: {error}");
+                }
             }
             if let Some(done) = done {
                 let _ = done.send(());

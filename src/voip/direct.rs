@@ -84,10 +84,15 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError>;
     async fn issue_token(&self, peer: &Jid);
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
+    /// Hosts with replaceable connections must capture their transport before the epoch check.
+    async fn send_node_in_epoch(&self, node: Node, epoch: u64) -> Result<(), CallError> {
+        self.call_state().ensure_epoch(epoch)?;
+        self.send_node(node).await
+    }
     /// Hosts that queue frames beyond the lifetime of the send future must move
     /// the reservation into the writer and release it after writing or discarding the frame.
     async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
-        let result = self.send_node(node).await;
+        let result = self.send_node_in_epoch(node, reservation.epoch).await;
         drop(reservation);
         result
     }
@@ -160,6 +165,7 @@ pub struct GroupLeave {
     pub(super) registry: Arc<CallRegistry>,
     pub(super) id: String,
     pub(super) token: u64,
+    pub(super) epoch: u64,
 }
 
 impl Drop for GroupLeave {
@@ -218,7 +224,7 @@ impl DirectCallState {
         self.epoch.load(portable_atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn ensure_epoch(&self, epoch: u64) -> Result<(), CallError> {
+    pub fn ensure_epoch(&self, epoch: u64) -> Result<(), CallError> {
         if self.epoch() == epoch {
             Ok(())
         } else {
