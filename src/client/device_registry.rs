@@ -901,14 +901,6 @@ impl Client {
             all_dm_jids.append(&mut own_devices);
         }
 
-        // Exclude exact sender device (WA Web: isMeDevice in getFanOutList)
-        // so ensure_e2e_sessions never creates a self-session
-        all_dm_jids.retain(|j| {
-            let is_sender = crate::retry::same_user_device(j, own_jid)
-                || own_lid.is_some_and(|lid| crate::retry::same_user_device(j, lid));
-            !is_sender
-        });
-
         // own_cached is keyed by the bot's PN, so own devices come back
         // PN-addressed (either Server::Pn or Server::Hosted). The server rejects
         // a stanza that mixes PN and LID participants, so align own devices to LID
@@ -917,7 +909,12 @@ impl Client {
         if recipient_bare.server.is_lid_family() {
             let lid = own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
             for j in all_dm_jids.iter_mut() {
-                if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
+                // Leave the sender in its original namespace for ResolvedDmDevices
+                // to exclude even if the two local device IDs differ.
+                if j.server.is_pn_family()
+                    && j.device != own_jid.device
+                    && j.is_same_user_as(own_jid)
+                {
                     *j = lid.with_device_hosting(j.device, j.is_hosted());
                 }
             }
@@ -11303,30 +11300,7 @@ mod tests {
         );
     }
 
-    /// A message to our own chat addresses each own device exactly once and
-    /// never the sending device itself.
-    #[tokio::test]
-    async fn dm_devices_memo_self_dm_stays_correct() {
-        let client = create_test_client().await;
-        setup_device_record(&client, DM_OWN_PN, &[0, 1, 2, 4]).await;
-        let recipient = Jid::pn(DM_OWN_PN);
-
-        let first = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
-            .await
-            .expect("self-DM resolve");
-        assert_eq!(
-            device_ids_of(first.devices(), DM_OWN_PN),
-            vec![0, 2, 4],
-            "the sending device is excluded and no device is addressed twice"
-        );
-        assert_eq!(first.devices().len(), 3, "no cross-namespace duplicates");
-
-        let second = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
-            .await
-            .expect("repeat self-DM resolve");
-        assert_eq!(dm_recomputes(&client), 1, "a repeat self-DM hits the memo");
-        assert!(Arc::ptr_eq(&first, &second));
-    }
+    mod dm_identity;
 
     /// Hosted devices are included in 1:1 DM fan-out for WhatsApp Business Coexistence
     /// (WA Web: WAWebSendUserMsgJob and WAWebDBDeviceListFanout), on the memoized

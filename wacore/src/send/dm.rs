@@ -3,29 +3,16 @@
 use super::*;
 use std::future::Future;
 
-/// Whether jid belongs to the logged-in account.
-///
-/// Phone numbers and LIDs are separate namespaces, so the user part alone is
-/// not enough: a phone number that shares digits with our LID, or a LID that
-/// shares digits with our phone number, belongs to someone else. own_jid may
-/// itself be a phone number or a LID, so each address is compared only with an
-/// own address from the same namespace.
-fn is_own_dm_account_user(jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
-    same_namespace_user(jid, own_jid) || own_lid.is_some_and(|lid| same_namespace_user(jid, lid))
-}
-
-fn same_namespace_user(jid: &Jid, own: &Jid) -> bool {
-    !jid.user.is_empty()
-        && !own.user.is_empty()
-        && jid.user == own.user
-        && jid.server.is_lid_family() == own.server.is_lid_family()
-}
-
-fn is_exact_dm_sender_device(device_jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
-    (same_namespace_user(device_jid, own_jid) && device_jid.device == own_jid.device)
-        || own_lid.is_some_and(|lid| {
-            same_namespace_user(device_jid, lid) && device_jid.device == lid.device
-        })
+fn dm_sender_address<'a>(jid: &Jid, own_jid: &'a Jid, own_lid: Option<&'a Jid>) -> Option<&'a Jid> {
+    // Hosted devices share their account's namespace. Equal digits across PN and LID do not.
+    let matches = |own: &&Jid| {
+        !jid.user.is_empty()
+            && jid.server.user_server() == own.server.user_server()
+            && jid.user == own.user
+    };
+    Some(own_jid)
+        .filter(matches)
+        .or_else(|| own_lid.filter(matches))
 }
 
 #[cfg_attr(
@@ -44,14 +31,17 @@ pub(crate) fn partition_dm_devices(
     let mut recipient_count = 0;
     let mut device_index = 0;
     while device_index < all_devices.len() {
-        if is_exact_dm_sender_device(&all_devices[device_index], own_jid, own_lid) {
-            all_devices.swap_remove(device_index);
-            continue;
-        }
-
-        if !is_own_dm_account_user(&all_devices[device_index], own_jid, own_lid) {
-            all_devices.swap(device_index, recipient_count);
-            recipient_count += 1;
+        let device = &all_devices[device_index];
+        match dm_sender_address(device, own_jid, own_lid) {
+            Some(sender) if sender.device == device.device => {
+                all_devices.swap_remove(device_index);
+                continue;
+            }
+            Some(_) => {}
+            None => {
+                all_devices.swap(device_index, recipient_count);
+                recipient_count += 1;
+            }
         }
         device_index += 1;
     }
@@ -516,7 +506,7 @@ async fn prepare_dm_stanza_inner(
             )
             .into());
         }
-    } else if !is_own_dm_account_user(to_jid, own_jid, own_lid)
+    } else if dm_sender_address(to_jid, own_jid, own_lid).is_none()
         && (audience == DmAudience::RecipientRequired || own_other_devices.is_empty())
     {
         return Err(NoRecipientDeviceError::Unresolved.into());
