@@ -702,6 +702,9 @@ struct HandlerSnapshot {
     handlers: Vec<HandlerEntry>,
 }
 
+mod dispatch;
+pub use dispatch::{DetachedDrain, GuaranteedDispatch};
+
 /// One event a bounded handler refused while a guaranteed section was open,
 /// retained with exactly the handlers that have not accepted it yet. Retrying
 /// only those handlers is what keeps a partial delivery from duplicating the
@@ -727,13 +730,11 @@ enum DrainerState {
     Draining,
 }
 
-/// Capture machinery behind a pointer that stays `None` until a guaranteed
-/// section opens or a refusal is retained, and is taken back when the last
-/// section finishes with an empty queue, so an idle bus allocates no capture
-/// storage at all. The sequence counter itself lives on the inner bus: it
-/// must stay monotonic across the box being freed and rebuilt, because
-/// producers hold sequence targets outside any section's lifetime.
+/// Idle buses release this allocation. Sequence numbers live on the bus
+/// because a producer may still hold a target after the queue empties.
 struct CaptureState {
+    reserved: u16,
+    detached: bool,
     queue: std::collections::VecDeque<CapturedEvent>,
     drained_seq: Option<u64>,
     drainer: DrainerState,
@@ -755,6 +756,8 @@ struct CaptureState {
 impl Default for CaptureState {
     fn default() -> Self {
         Self {
+            reserved: 0,
+            detached: false,
             queue: std::collections::VecDeque::new(),
             drained_seq: None,
             drainer: DrainerState::Idle,
@@ -766,10 +769,9 @@ impl Default for CaptureState {
 }
 
 impl CaptureState {
-    /// Nothing retained, no section still owing an outcome, no overflow
-    /// evidence left to report: the box can go back.
     fn is_idle(&self) -> bool {
         self.queue.is_empty()
+            && !self.detached
             && self.active_starts.is_empty()
             && self.overflow.is_empty()
             && self.drainer == DrainerState::Idle
@@ -1108,93 +1110,6 @@ impl CoreEventBus {
 
     pub fn dispatch(&self, event: Event) {
         let _ = self.dispatch_captured_seq(event);
-    }
-
-    /// Dispatch, returning the capture sequence when a guaranteed event
-    /// was refused and retained (or overflow-dropped).
-    pub fn dispatch_captured_seq(&self, event: Event) -> Option<u64> {
-        let kind = event.kind();
-        if !self.has_handler_for(kind) {
-            return None;
-        }
-        let snapshot = self.snapshot();
-        let event = Arc::new(event);
-        let guaranteed = !kind.is_lossy();
-        // A handler with a retained event pending must not receive a newer
-        // guaranteed event first: within one producer the retained entry is
-        // already queued when the next dispatch runs, so queue behind it
-        // instead of trying the mailbox.
-        let mut blocked: Vec<usize> = Vec::new();
-        if guaranteed && self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_NONEMPTY != 0 {
-            let capture = self.inner.lock_capture();
-            if let Some(capture) = capture.as_deref() {
-                for entry in &capture.queue {
-                    for handler in &entry.pending {
-                        blocked.push(Arc::as_ptr(handler) as *const () as usize);
-                    }
-                }
-            }
-        }
-        // Allocated only when a bounded handler actually refuses; the warm
-        // path stays one refcount bump per interested handler.
-        let mut refused: Option<Vec<Arc<dyn EventHandler>>> = None;
-        for entry in &snapshot.handlers {
-            if !entry.interest.wants(kind) {
-                continue;
-            }
-            let queued_behind =
-                blocked.contains(&(Arc::as_ptr(&entry.handler) as *const () as usize));
-            if queued_behind || !entry.handler.try_handle_event(Arc::clone(&event)) {
-                refused
-                    .get_or_insert_with(Vec::new)
-                    .push(Arc::clone(&entry.handler));
-            }
-        }
-        let pending = refused?;
-        // A guaranteed refusal inside a section — or behind an already
-        // retained event, whose ordering this event now shares — is
-        // retained for the drain instead of dropped. The section owner
-        // opened the section before dispatching, so its own events always
-        // observe its start under the capture lock; a concurrent
-        // producer's guaranteed event may be retained too, which only
-        // ever upgrades it to the same guarantee. Refusals are the cold
-        // path, so this takes the lock instead of mirroring the section
-        // count in an atomic the idle bus would retain.
-        if guaranteed {
-            let mut guard = self.inner.lock_capture();
-            let in_section = guard.as_ref().is_some_and(|capture| {
-                !capture.active_starts.is_empty() || !capture.queue.is_empty()
-            });
-            if in_section {
-                let seq = self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_SEQ_MASK;
-                let capture = CoreEventBusInner::capture_state(&mut guard);
-                if capture.queue.len() < MAX_CAPTURED_EVENTS {
-                    capture.queue.push_back(CapturedEvent {
-                        seq,
-                        event,
-                        pending,
-                    });
-                    self.inner
-                        .next_seq
-                        .store((seq + 1) | CAPTURE_NONEMPTY, Ordering::Release);
-                    return Some(seq);
-                }
-                self.inner.next_seq.store(
-                    (seq + 1) | (self.inner.next_seq.load(Ordering::Acquire) & CAPTURE_NONEMPTY),
-                    Ordering::Release,
-                );
-                capture.record_overflow(seq);
-                drop(guard);
-                for handler in pending {
-                    handler.on_event_dropped();
-                }
-                return Some(seq);
-            }
-        }
-        for handler in pending {
-            handler.on_event_dropped();
-        }
-        None
     }
 
     /// Whether the capture queue still holds `seq`.

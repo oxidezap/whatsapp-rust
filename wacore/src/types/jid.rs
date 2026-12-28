@@ -10,6 +10,21 @@ const SIGNAL_ADDRESS_CAPACITY: usize = 64;
 /// Signal device_id field. The device_id is always 0.
 const SIGNAL_DEVICE_ID: DeviceId = DeviceId::new(0);
 
+/// Hosted devices share their account's namespace. Matching digits alone
+/// cannot identify an account across a phone number and a LID.
+#[inline]
+pub fn same_account_user(left: &Jid, right: &Jid) -> bool {
+    !left.user.is_empty()
+        && left.integrator == right.integrator
+        && left.server.user_server() == right.server.user_server()
+        && left.user == right.user
+}
+
+#[inline]
+pub fn same_user_device(left: &Jid, right: &Jid) -> bool {
+    left.device == right.device && same_account_user(left, right)
+}
+
 /// Recover the ordinary name only for a recognized PN/LID status session.
 pub fn status_session_base_name(name: &str) -> Option<&str> {
     let ordinary = name.strip_suffix("_status")?;

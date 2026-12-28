@@ -225,6 +225,14 @@ impl GroupCallHost for Client {
             .map_err(|error| CallError::Setup(error.to_string()))
     }
 
+    async fn voice_chat_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        self.groups()
+            .routing_info_with_freshness(group, crate::cache::Freshness::Refresh)
+            .await
+            .map(|info| info.participants.clone())
+            .map_err(|error| CallError::Setup(error.to_string()))
+    }
+
     async fn prepare_device_sessions(&self, devices: &[Jid]) -> Result<(), CallError> {
         let epoch = self.call_state().epoch();
         self.signal()
