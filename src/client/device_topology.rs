@@ -433,6 +433,13 @@ impl DeviceTopology {
         _guard: &DeviceRegistryMutationGuard<'_>,
         users: impl IntoIterator<Item = &'a str>,
     ) {
+        self.record_identity_miss_invalidation(users);
+    }
+
+    pub(crate) fn record_identity_miss_invalidation<'a>(
+        &self,
+        users: impl IntoIterator<Item = &'a str>,
+    ) {
         self.record_change_kind(users, TouchKind::Forget);
     }
 

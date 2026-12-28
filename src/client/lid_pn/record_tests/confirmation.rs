@@ -14,6 +14,7 @@ async fn failed_offline_hash_recovery_queues_the_known_phone_for_retry() {
         &shutdown,
     );
     let topology = client.device_topology.current();
+    let registry = client.device_topology.lock_registry().await;
     client.schedule_device_phone_hash_recovery(
         scope,
         phone.into(),
@@ -30,6 +31,13 @@ async fn failed_offline_hash_recovery_queues_the_known_phone_for_retry() {
     .await
     .unwrap();
     assert!(client.device_topology.current() > topology);
+    let members = crate::client::member_index::MemberIndex::from_users([phone]);
+    assert!(!client.device_topology.unchanged_for(topology, &members));
+    assert_eq!(
+        client.device_topology.touched_since(topology, &[members]),
+        Some(vec![false])
+    );
+    drop(registry);
 }
 
 #[tokio::test]

@@ -8236,46 +8236,41 @@ impl Client {
         debug!("Flushing pending device sync for {} users", pending.len());
 
         // The taken entries are out of the queue while the flush runs, so a
-        // failure or a dropped future must put them back or the work is
-        // lost when the next connection cleans up. Success disarms the
-        // guard. Entries queued during the flush stay queued either way,
-        // and no retry is scheduled here: the next offline flush or the
-        // next online arrival for a user is the retry trigger. The guard
-        // carries the binding it took the entries under, so a flush
-        // that finishes after an account change or terminal shutdown
-        // cannot put the old account's users back. The guard closure
-        // re-reads the live account and revision under the queue lock
-        // at requeue time, so an identity change that made no queue
-        // call (and so no rebind) still drops the held work instead
-        // of accepting it and waking the replacement connection. The
-        // binding is also rechecked before invalidating and before
-        // querying, so this task never acts on a replacement account.
+        // failure or a dropped future must put them back. A stale reply
+        // also hands off contacts queued again during its claim, since the
+        // producer's targeted flush may have found that claim still held.
+        // Requeue alone must never wake its own retry on this connection.
         let client = std::sync::Arc::clone(self);
         let scope_generation = scope.generation();
-        let mut guard = scopeguard::guard(
-            (pending, epoch, queued_revision, false),
-            move |(pending, epoch, revision, committed)| {
-                if !committed
-                    && client
-                        .pending_device_sync
-                        .requeue_offline(&pending, epoch, revision, || {
-                            client.device_sync_account_and_revision()
-                        })
-                    && client
-                        .connection_generation
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        != scope_generation
-                {
-                    // This flush retired onto a replacement connection
-                    // whose own offline flush may already have drained
-                    // past the empty queue while this work was held.
-                    // One follow-up drain on the live connection picks
-                    // the requeued users up; a failure there requeues
-                    // under the live generation and wakes nothing.
-                    spawn_pending_device_sync_flush(std::sync::Arc::clone(&client));
-                }
-            },
-        );
+        let binding = (queued_account.clone(), queued_revision);
+        let mut guard = scopeguard::guard((pending, false), move |(pending, stale_response)| {
+            if pending.is_empty() {
+                return;
+            }
+            let Some(followups) = client.pending_device_sync.requeue_offline(
+                &pending,
+                epoch,
+                queued_revision,
+                || client.device_sync_account_and_revision(),
+            ) else {
+                return;
+            };
+            if client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != scope_generation
+            {
+                // This flush retired onto a replacement connection
+                // whose own offline flush may already have drained
+                // past the empty queue while this work was held.
+                // One follow-up drain on the live connection picks
+                // the requeued users up; a failure there requeues
+                // under the live generation and wakes nothing.
+                spawn_pending_device_sync_flush(std::sync::Arc::clone(&client));
+            } else if stale_response && !followups.is_empty() {
+                spawn_offline_device_followups(client, followups, binding);
+            }
+        });
 
         // The scope is rechecked per user in the loop, at send time
         // inside the scoped query, and again before success disarms the
@@ -8307,6 +8302,7 @@ impl Client {
                 {
                     Ok(devices) => devices,
                     Err(e) => {
+                        guard.1 = e.is_stale_device_response();
                         warn!(
                             "Pending device sync failed, {} users stay queued: {e:?}",
                             guard.0.len()
@@ -8346,7 +8342,6 @@ impl Client {
             }
         }
         if guard.0.is_empty() {
-            guard.3 = true;
             debug!(
                 "Pending device sync completed: {} devices across {} users",
                 total_devices, taken_count
@@ -17469,6 +17464,62 @@ mod tests {
         assert_eq!(client.pending_device_sync.len(), 0);
         assert_eq!(pds_record_devices(&client, &user_a).await, vec![0, 2]);
         assert_eq!(pds_record_devices(&client, &user_b).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn pending_device_sync_stale_flush_hands_off_a_newer_notification() {
+        let (client, transport) = pds_iq_client().await;
+        let user = Jid::pn("12025550218");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let flush = {
+            let client = client.clone();
+            tokio::spawn(async move { client.flush_after_offline_delivery(generation).await })
+        };
+        poll_until("initial offline IQ", || transport.sent_count() == 1).await;
+
+        let binding = client.device_sync_account_and_revision();
+        assert!(client.pending_device_sync.add_offline(
+            &user,
+            binding.0.as_ref(),
+            binding.1,
+            || client.device_sync_account_and_revision()
+        ));
+        client
+            .flush_recovered_offline_contact(&user, &binding)
+            .await;
+        assert_eq!(transport.sent_count(), 1);
+        client
+            .update_device_list(DeviceListRecord {
+                user: user.user.as_str().into(),
+                devices: vec![DeviceInfo::new(0, None), DeviceInfo::new(7, None)],
+                timestamp: 2,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
+        pds_answer_frame(&client, &transport, 0, &answer).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .unwrap()
+            .unwrap();
+        poll_until("follow-up offline IQ", || transport.sent_count() == 2).await;
+        pds_answer_frame(&client, &transport, 1, &pds_error_iq()).await;
+        poll_until("failure leaves the user queued", || {
+            client.pending_device_sync.contains_for_test(&user)
+        })
+        .await;
+        assert_eq!(transport.sent_count(), 2);
         client.signal_shutdown_sync();
     }
 

@@ -492,9 +492,8 @@ impl PendingDeviceSync {
     /// own path, so a retiring flush cannot clear a replacement
     /// binding's work or wake a replacement connection over dropped
     /// work.
-    /// Returns whether the entries were accepted back under the live
-    /// binding, so a retiring flush can tell requeued work (which a
-    /// replacement connection still owes a drain) from dropped work.
+    /// Returns the contacts queued again while the flush held their claim.
+    /// `None` means the binding retired and the entries were dropped.
     #[inline(never)]
     pub(crate) fn requeue_offline(
         &self,
@@ -502,16 +501,14 @@ impl PendingDeviceSync {
         epoch: u64,
         revision: u64,
         current_identity: impl FnOnce() -> (Option<Jid>, u64),
-    ) -> bool {
+    ) -> Option<Vec<Jid>> {
         let mut guard = self.lock();
         if self.is_sealed() {
-            return false;
+            return None;
         }
-        let Some(state) = guard.as_mut() else {
-            return false;
-        };
+        let state = guard.as_mut()?;
         if state.epoch != epoch || state.account_revision != revision {
-            return false;
+            return None;
         }
         // The cached binding alone is not proof the account still
         // stands: a paired-identity change during the flush advances
@@ -520,14 +517,17 @@ impl PendingDeviceSync {
         // report work requeued under a dead binding.
         let (current, current_revision) = current_identity();
         if state.account != current || current_revision != revision {
-            return false;
+            return None;
         }
+        let mut came_after_claim = Vec::new();
         for jid in jids {
             state.offline_in_flight.remove(jid);
-            state.offline.insert(jid.clone());
+            if !state.offline.insert(jid.clone()) {
+                came_after_claim.push(jid.clone());
+            }
         }
         crate::client::release_after_burst(&mut state.offline_in_flight);
-        true
+        Some(came_after_claim)
     }
 
     /// Retain unfinished post-commit cleanup under its originating
@@ -983,9 +983,11 @@ mod tests {
                 .is_none()
         );
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), 0, 0, || {
-                (Some(account.clone()), 0)
-            })
+            pending
+                .requeue_offline(std::slice::from_ref(&user), 0, 0, || {
+                    (Some(account.clone()), 0)
+                })
+                .is_none()
         );
         assert_eq!(pending.len(), 0);
         assert!(
@@ -1195,10 +1197,12 @@ mod tests {
 
         // A requeue carrying the old epoch and revision is rejected.
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || (
-                Some(account_a.clone()),
-                2
-            ))
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || (
+                    Some(account_a.clone()),
+                    2
+                ))
+                .is_none()
         );
         assert_eq!(pending.len(), 0);
 
@@ -1505,10 +1509,12 @@ mod tests {
         // not rebind (queued_during_flush stays put under the stored
         // binding until the next admission binds).
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
-                Some(account_b.clone()),
-                0
-            )),
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                    Some(account_b.clone()),
+                    0
+                ))
+                .is_none(),
             "requeue under a moved account is rejected even without a rebind"
         );
         assert!(pending.contains_for_test(&queued_during_flush));
@@ -1526,10 +1532,12 @@ mod tests {
             (Some(account_b.clone()), 0)
         }));
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
-                Some(account_b.clone()),
-                0
-            ))
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                    Some(account_b.clone()),
+                    0
+                ))
+                .is_none()
         );
         assert!(pending.contains_for_test(&user_b));
         assert!(!pending.contains_for_test(&user));
@@ -1554,10 +1562,12 @@ mod tests {
         // with no queue call. Stored epoch and revision still read
         // the first binding, so only the live read can reject this.
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
-                Some(account_a.clone()),
-                2
-            )),
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                    Some(account_a.clone()),
+                    2
+                ))
+                .is_none(),
             "requeue under a moved revision is rejected even without a rebind"
         );
         assert_eq!(pending.len(), 0);
@@ -1578,8 +1588,9 @@ mod tests {
         assert_eq!(taken, vec![user.clone()]);
         // Ordinary reconnect on the same account and revision: the
         // cancelled flush resumes as queued work for the next flush.
-        assert!(
-            pending.requeue_offline(&taken, epoch, revision, || { (Some(account_a.clone()), 3) })
+        assert_eq!(
+            pending.requeue_offline(&taken, epoch, revision, || (Some(account_a.clone()), 3)),
+            Some(Vec::new()),
         );
         assert!(pending.contains_for_test(&user));
         let taken_again = pending
