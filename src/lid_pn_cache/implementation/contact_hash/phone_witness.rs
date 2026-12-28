@@ -41,6 +41,16 @@ impl Drop for PhoneWitness {
 }
 
 impl PhoneWitnesses {
+    pub(super) fn correction_time(&self, witness: &PhoneWitness) -> Option<i64> {
+        self.0
+            .get()?
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&witness.lid)
+            .filter(|entry| std::ptr::eq(entry.witness.as_ptr(), witness))?
+            .correction_at
+    }
+
     fn current(&self, lid: &str, updated_at: Option<i64>) -> Option<Arc<PhoneWitness>> {
         self.0
             .get()

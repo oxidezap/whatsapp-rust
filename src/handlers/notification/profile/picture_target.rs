@@ -79,7 +79,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => Some(lid),
             PictureHashMatch::Missing => None,
         };
-        let mut result = read_durable_picture_target(client, hash).await;
+        let mut result = read_durable_picture_target(client, hash, candidate.as_ref()).await;
         match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
@@ -174,6 +174,7 @@ async fn revalidate_cached_phone(
 async fn read_durable_picture_target(
     client: &Client,
     hash: [u8; 3],
+    hint: Option<&crate::lid_pn_cache::PictureHashCandidate>,
 ) -> StoreResult<DurableHashMatch> {
     let backend = client.persistence_manager.backend();
     let mut lid = None;
@@ -195,7 +196,7 @@ async fn read_durable_picture_target(
     {
         let cache = &client.lid_pn_cache;
         let owner = cache
-            .picture_phone_owner(&mapping)
+            .picture_phone_owner(&mapping, hint)
             .await
             .map_err(picture_alias_cache_error)?;
         // Cache warm-up can order same-second rows differently from the store.
@@ -403,6 +404,21 @@ mod tests {
             client.connection_generation.load(Ordering::Acquire),
             &shutdown,
         );
+        assert_eq!(
+            resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
+            Ok(Some(Jid::lid(new_lid)))
+        );
+        let cache = &client.lid_pn_cache;
+        cache.evict_forward_for_tests(phone).await;
+        cache.evict_reverse_for_tests(new_lid).await;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                "111111111111113",
+                "12025550113",
+                3,
+                LearningSource::Usync,
+            ))
+            .await;
         assert_eq!(
             resolve_durable_picture_target(&client, scope, contact_notification_hash(phone)).await,
             Ok(Some(Jid::lid(new_lid)))

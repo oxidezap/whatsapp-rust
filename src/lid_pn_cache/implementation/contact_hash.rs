@@ -257,21 +257,29 @@ impl LidPnCache {
     pub(crate) async fn picture_phone_owner(
         &self,
         durable: &LidPnMappingEntry,
+        hint: Option<&PictureHashCandidate>,
     ) -> CacheResult<PicturePhoneOwner> {
         let phone = durable.phone_number.as_str();
         let cached = self.pn_to_entry.get_checked(phone).await?;
-        let Some(replacement) = cached.filter(|entry| {
-            entry.lid.as_ref() != durable.lid.as_str()
-                && entry
-                    .picture_correction_time()
-                    .is_some_and(|at| at >= durable.updated_at)
-        }) else {
+        let replacement = match cached.as_ref() {
+            Some(entry) => entry.picture_correction_time().map(|at| (&entry.lid, at)),
+            None if !self.has_custom_store() => hint.and_then(|hint| {
+                let witness = hint
+                    .phone
+                    .as_deref()
+                    .filter(|witness| witness.phone.as_ref() == phone)?;
+                self.contact_phone_witnesses
+                    .correction_time(witness)
+                    .map(|at| (&hint.lid, at))
+            }),
+            None => None,
+        };
+        let Some((replacement, correction_at)) = replacement
+            .filter(|(lid, at)| lid.as_ref() != durable.lid.as_str() && *at >= durable.updated_at)
+        else {
             return Ok(PicturePhoneOwner::Durable);
         };
-        let reverse = self
-            .lid_to_entry
-            .get_checked(replacement.lid.as_ref())
-            .await?;
+        let reverse = self.lid_to_entry.get_checked(replacement.as_ref()).await?;
         let reverse_phone = reverse
             .as_ref()
             .map(|entry| Arc::clone(&entry.phone_number))
@@ -279,35 +287,32 @@ impl LidPnCache {
                 if self.has_custom_store() {
                     None
                 } else {
-                    self.contact_phone_witnesses.phone(&replacement.lid)
+                    self.contact_phone_witnesses.phone(replacement)
                 }
             });
         Ok(match reverse_phone.as_deref() {
             Some(reverse_phone) if reverse_phone != phone => {
                 let corrected = reverse.as_ref().map_or_else(
                     || {
-                        self.contact_phone_witnesses.supersedes(
-                            &replacement.lid,
-                            phone,
-                            replacement.created_at,
-                        )
+                        self.contact_phone_witnesses
+                            .supersedes(replacement, phone, correction_at)
                     },
                     |entry| {
                         entry
                             .picture_correction_time()
-                            .is_some_and(|at| at >= replacement.created_at)
+                            .is_some_and(|at| at >= correction_at)
                     },
                 );
                 if corrected {
                     PicturePhoneOwner::Durable
                 } else {
-                    PicturePhoneOwner::Contradicted(Arc::clone(&replacement.lid))
+                    PicturePhoneOwner::Contradicted(Arc::clone(replacement))
                 }
             }
-            Some(_) if replacement.created_at == durable.updated_at => {
-                PicturePhoneOwner::Tied(Arc::clone(&replacement.lid))
+            Some(_) if correction_at == durable.updated_at => {
+                PicturePhoneOwner::Tied(Arc::clone(replacement))
             }
-            Some(_) => PicturePhoneOwner::Cached(Arc::clone(&replacement.lid)),
+            Some(_) => PicturePhoneOwner::Cached(Arc::clone(replacement)),
             None => PicturePhoneOwner::Unsettled,
         })
     }
