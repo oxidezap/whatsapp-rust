@@ -109,6 +109,25 @@ impl LidPnCache {
             })
     }
 
+    pub(crate) async fn retained_phone_owner_conflicts(&self, lid: &str, phone: &str) -> bool {
+        if self.has_custom_store() {
+            return false;
+        }
+        let Some(hint) = self
+            .indexed_phone_hint(phone)
+            .await
+            .filter(|hint| hint.lid.as_ref() != lid)
+        else {
+            return false;
+        };
+        self.picture_state_if_initialized().is_some_and(|state| {
+            hint.phone
+                .as_deref()
+                .and_then(|witness| state.witnesses.correction_time(witness))
+                .is_some()
+        })
+    }
+
     pub(crate) async fn picture_aliases_agree(
         &self,
         hash: [u8; 3],

@@ -74,6 +74,21 @@ async fn live_confirmation_promotes_an_exact_peer_observation() {
         picture_targets(&events),
         [Jid::lid(previous), Jid::lid(replacement)]
     );
+    let cache = &client.lid_pn_cache;
+    cache.evict_forward_for_tests(phone).await;
+    cache.evict_reverse_for_tests(replacement).await;
+    client
+        .learn_lid_pn_mapping_fast(previous, phone, LearningSource::PeerLidMessage, true)
+        .await;
+    assert!(dispatch_picture(&client, hash, "PIC-AFTER-OLD-OWNER-REPLAY").await);
+    assert_eq!(
+        picture_targets(&events),
+        [
+            Jid::lid(previous),
+            Jid::lid(replacement),
+            Jid::lid(replacement)
+        ]
+    );
 }
 
 #[tokio::test]

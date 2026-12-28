@@ -413,7 +413,8 @@ impl LidPnCache {
         Ok(
             by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
                 || by_phone.is_some_and(|entry| entry.lid.as_ref() != lid)
-                || self.retained_phone_conflicts(lid, phone),
+                || self.retained_phone_conflicts(lid, phone)
+                || self.retained_phone_owner_conflicts(lid, phone).await,
         )
     }
 

@@ -867,6 +867,20 @@ impl Client {
             return RecordOutcome::Skipped;
         }
 
+        let fresh_authority =
+            kind == LearnKind::Fresh && crate::lid_pn_cache::is_live_phone_authority(source);
+        if !fresh_authority
+            && self
+                .lid_pn_cache
+                .retained_phone_owner_conflicts(lid, phone_number)
+                .await
+        {
+            return if lid_pn_write_policy(source, false, false).1 {
+                RecordOutcome::NeedsUsync
+            } else {
+                RecordOutcome::Skipped
+            };
+        }
         let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
         let reverse_pn = self.lid_pn_cache.get_phone_number(lid).await;
         let retained_conflict = self
@@ -915,9 +929,7 @@ impl Client {
             };
             return match existing {
                 Some(mut entry) => {
-                    if kind == LearnKind::Fresh
-                        && crate::lid_pn_cache::is_live_phone_authority(source)
-                    {
+                    if fresh_authority {
                         entry.learning_source = source;
                         entry.created_at = self.runtime.wall_time_secs().max(entry.created_at);
                         self.lid_pn_cache.add_guarded(&entry, guard).await;
