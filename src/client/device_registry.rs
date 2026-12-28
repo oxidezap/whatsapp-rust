@@ -660,7 +660,19 @@ impl Client {
                 let aliases_current = if memo.aliases.is_empty() {
                     true
                 } else {
-                    let current = self.group_roster_aliases_are_current(&memo.aliases).await?;
+                    let current = {
+                        let retired = self.wait_for_group_sender_change(memo.sender_revision);
+                        let proof = self.alias_rosters_are_current(&memo.aliases, true);
+                        futures::pin_mut!(retired, proof);
+                        match futures::future::select(retired, proof).await {
+                            futures::future::Either::Left(_) => {
+                                return Err(
+                                    crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into()
+                                );
+                            }
+                            futures::future::Either::Right((result, _)) => result?,
+                        }
+                    };
                     generation = self.device_topology.current();
                     current
                         && memo.sender_revision == self.persistence_manager.group_sender_revision()
@@ -765,29 +777,14 @@ impl Client {
         Ok(devices)
     }
 
-    #[inline(never)]
-    async fn group_roster_aliases_are_current(
-        &self,
-        aliases: &[RosterAlias],
-    ) -> Result<bool, crate::usync::DeviceSyncError> {
-        // Durable ownership can change without notifying the topology log.
-        let scope = crate::usync::ColdFetchScope::capture(self);
-        let pairs: Vec<_> = aliases
-            .iter()
-            .map(|alias| (alias.pn.as_str(), alias.lid.as_str()))
-            .collect();
-        let verdicts =
-            crate::usync::race_scope_shutdown(&scope, self.current_pairs(&pairs)).await?;
-        scope.ensure_current(self)?;
-        if !verdicts
-            .into_iter()
-            .all(|verdict| verdict == crate::client::PairVerdict::Current)
-        {
-            return Ok(false);
+    async fn wait_for_group_sender_change(&self, revision: u64) {
+        loop {
+            let changed = self.persistence_manager.save_notification().listen();
+            if self.persistence_manager.group_sender_revision() != revision {
+                return;
+            }
+            changed.await;
         }
-        let current = self.alias_rosters_are_current(aliases, true).await?;
-        scope.ensure_current(self)?;
-        Ok(current)
     }
 
     /// An alias proof also depends on the source roster. A local topology
@@ -796,7 +793,7 @@ impl Client {
     fn alias_rosters_are_current<'a>(
         &'a self,
         aliases: &'a [RosterAlias],
-        evict_stale: bool,
+        revalidate: bool,
     ) -> wacore::runtime::BoxFuture<'a, Result<bool, crate::usync::DeviceSyncError>> {
         Box::pin(async move {
             let scope = crate::usync::ColdFetchScope::capture(self);
@@ -814,6 +811,22 @@ impl Client {
                 else {
                     return Ok::<_, crate::usync::DeviceSyncError>(false);
                 };
+                if revalidate {
+                    // Check ownership after the roster read so a write
+                    // during that read cannot leave an old pair usable.
+                    let pairs: Vec<_> = aliases
+                        .iter()
+                        .map(|alias| (alias.pn.as_str(), alias.lid.as_str()))
+                        .collect();
+                    if !self
+                        .current_pairs(&pairs)
+                        .await
+                        .into_iter()
+                        .all(|verdict| verdict == crate::client::PairVerdict::Current)
+                    {
+                        return Ok(false);
+                    }
+                }
                 let rows: HashMap<_, _> = rows.iter().map(|row| (row.user.as_ref(), row)).collect();
                 let stale: Vec<_> = aliases
                     .iter()
@@ -831,26 +844,25 @@ impl Client {
                             .then_some((alias, preferred))
                     })
                     .collect();
-                if evict_stale && !stale.is_empty() {
+                if revalidate && !stale.is_empty() {
                     let guard = self.device_topology.lock_registry().await;
                     if !self
                         .device_topology
                         .unchanged_for(observed, &MemberIndex::from_users(keys))
                     {
-                        return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+                        return Ok(false);
                     }
                     for (alias, replacement) in &stale {
                         let key = alias.record.user.as_ref();
-                        if let Some(cached) = self.device_registry_cache.get(key).await
+                        if replacement.is_none_or(|row| row.user.as_ref() != key)
+                            && let Some(cached) = self.device_registry_cache.get(key).await
                             && same_device_record(&alias.record, &cached)
                         {
                             self.device_registry_cache.invalidate(&guard, key).await;
                         }
-                        // A native cache hit could shadow the refreshed
-                        // alias during the recompute after this miss.
-                        if let Some(row) = replacement
-                            && self.device_registry_cache.get(&row.user).await.is_none()
-                        {
+                        // The replacement can have an older native cache
+                        // entry even though the memo used another key.
+                        if let Some(row) = replacement {
                             self.device_registry_cache
                                 .promote_guarded(
                                     &guard,
@@ -964,15 +976,7 @@ impl Client {
                 })
             };
             // A peer-only device batch can still belong to the old sender.
-            let retired = async {
-                loop {
-                    let changed = self.persistence_manager.save_notification().listen();
-                    if self.persistence_manager.group_sender_revision() != sender_revision {
-                        return;
-                    }
-                    changed.await;
-                }
-            };
+            let retired = self.wait_for_group_sender_change(sender_revision);
             futures::pin_mut!(retired, resolve);
             match futures::future::select(retired, resolve).await {
                 futures::future::Either::Left(_) => {
@@ -1080,7 +1084,10 @@ impl Client {
             && memo.own_pn == *own_jid
             && memo.own_lid.as_ref() == own_lid
             && match memo.alias.as_deref() {
-                Some(alias) => self.dm_roster_alias_is_current(alias).await?,
+                Some(alias) => {
+                    self.alias_rosters_are_current(std::slice::from_ref(alias), true)
+                        .await?
+                }
                 None => true,
             }
         {
@@ -1160,30 +1167,6 @@ impl Client {
                 .await;
         }
         Ok(resolved)
-    }
-
-    #[inline(never)]
-    fn dm_roster_alias_is_current<'a>(
-        &'a self,
-        alias: &'a RosterAlias,
-    ) -> wacore::runtime::BoxFuture<'a, Result<bool, crate::usync::DeviceSyncError>> {
-        // The durable proof has its own frame so ordinary DM sends do
-        // not carry a cold storage read in their inline state.
-        Box::pin(async move {
-            let scope = crate::usync::ColdFetchScope::capture(self);
-            let verdict =
-                crate::usync::race_scope_shutdown(&scope, self.pair_verdict(&alias.pn, &alias.lid))
-                    .await?;
-            scope.ensure_current(self)?;
-            if verdict != crate::client::PairVerdict::Current {
-                return Ok(false);
-            }
-            let current = self
-                .alias_rosters_are_current(std::slice::from_ref(alias), true)
-                .await?;
-            scope.ensure_current(self)?;
-            Ok(current)
-        })
     }
 
     /// The DM memo's recompute body: all known recipient devices plus our own
@@ -1631,7 +1614,7 @@ impl Client {
         if let Some(keys) = self.paired_device_registry_keys(&jid.user, Some(jid.server)) {
             return keys;
         }
-        if jid.server == Server::Lid
+        if jid.server.is_lid_family()
             && let Some(pn) = self.lid_pn_cache.get_phone_number_compact(&jid.user).await
             && self
                 .paired_device_registry_keys(&pn, Some(Server::Pn))
@@ -1642,7 +1625,7 @@ impl Client {
                 pn,
             };
         }
-        if jid.server == Server::Pn
+        if jid.server.is_pn_family()
             && let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await
             && self
                 .paired_device_registry_keys(&lid, Some(Server::Lid))
@@ -1653,7 +1636,7 @@ impl Client {
                 pn: jid.user.as_str().into(),
             };
         }
-        if matches!(jid.server, Server::Lid | Server::Pn) {
+        if matches!(jid.server.user_server(), Server::Lid | Server::Pn) {
             return UserLookupKeys::Unknown {
                 user: jid.user.as_str().into(),
             };

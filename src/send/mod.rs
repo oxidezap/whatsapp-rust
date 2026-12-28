@@ -4504,8 +4504,7 @@ impl Client {
                     .race_cold_lid_read(&scope, async {
                         let mut devices = Vec::with_capacity(uncovered.len());
                         for device in uncovered {
-                            // An empty LID reply permits existing PN sessions only.
-                            // The sender's companions still use ordinary discovery.
+                            // Sender companions stay eligible for ordinary discovery.
                             if !device.server.is_pn_family()
                                 || device.user != chat.user
                                 || ((same_dm_peer(&device, own_jid)

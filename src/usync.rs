@@ -2054,8 +2054,31 @@ impl Client {
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
         }
+        self.ensure_signal_maintenance_context()?;
         let client = scope.client.upgrade().ok_or_else(not_connected_error)?;
-        let maintenance = client.begin_signal_maintenance_in_scope(Some(scope)).await;
+        let owned_scope = scope.clone();
+        let (send, receive) = futures::channel::oneshot::channel();
+        // An admitted delete and its cache invalidation settle together
+        // under maintenance even if the waiting sender retires.
+        self.runtime.spawn_detached(Box::pin(async move {
+            let result = client
+                .drain_refresh_cleanup_owned(targets, &owned_scope, claimed_epoch)
+                .await;
+            let _ = send.send(result);
+        }));
+        self.wait_in_refresh_scope(scope, receive)
+            .await?
+            .map_err(|_| DeviceSyncErrorKind::OwnedOrdinaryWorkerStopped)?
+    }
+
+    #[inline(never)]
+    async fn drain_refresh_cleanup_owned(
+        self: &std::sync::Arc<Self>,
+        targets: std::collections::HashSet<Jid>,
+        scope: &DeviceRefreshScope,
+        claimed_epoch: Option<u64>,
+    ) -> Result<RefreshCleanup, DeviceSyncError> {
+        let maintenance = self.begin_signal_maintenance_in_scope(Some(scope)).await;
         self.ensure_refresh_scope(Some(scope))?;
         let maintenance = maintenance?;
         let registry = self
@@ -2068,7 +2091,7 @@ impl Client {
             })
         });
         let mut restore = RetainedCleanupRestore {
-            client: std::sync::Arc::clone(&client),
+            client: std::sync::Arc::clone(self),
             account: scope.account.clone(),
             epoch,
             account_revision: scope.account_revision,
@@ -2998,11 +3021,12 @@ impl Client {
             {
                 *user = sender.phone.to_non_ad();
             }
+            let mut cleanup_users = Vec::new();
             if let Some(scope) = sender_scope {
-                // Drain the same subjects the IQ will use, keeping the
-                // logical LIDs for debt stored in that namespace.
-                let targets: Vec<_> = attempt.iter().chain(&wire_users).cloned().collect();
-                self.drain_paired_refresh_cleanup(&targets, scope).await?;
+                // Saved rosters can be returned for omitted logical users.
+                cleanup_users.extend(jids.iter().chain(&wire_users).cloned());
+                self.drain_paired_refresh_cleanup(&cleanup_users, scope)
+                    .await?;
             }
             let generation = self.device_topology.current();
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
@@ -3062,6 +3086,8 @@ impl Client {
                     &mut result,
                 )
                 .await?;
+                self.ensure_refresh_cleanup_complete(sender_scope, &cleanup_users)
+                    .await?;
                 return Ok(result);
             }
             if freshness != crate::cache::Freshness::CachePreferred {
@@ -3078,6 +3104,8 @@ impl Client {
                 missing.push(sender.lid.to_non_ad());
             }
             if missing.is_empty() {
+                self.ensure_refresh_cleanup_complete(sender_scope, &cleanup_users)
+                    .await?;
                 return Ok(DeviceListPublication { devices, certain });
             }
             pending = Some(missing);
@@ -3135,8 +3163,9 @@ impl Client {
         let mut users: Vec<_> = users.into_iter().map(Jid::into_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
         self.drain_paired_refresh_cleanup(&users, &scope).await?;
+        let users: std::sync::Arc<[Jid]> = users.into();
         let mut devices = self
-            .fetch_user_devices_with_freshness(users.into(), freshness, None, Some(&scope))
+            .fetch_user_devices_with_freshness(users.clone(), freshness, None, Some(&scope))
             .await?;
         if !scope.is_live(self) {
             return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
@@ -3148,6 +3177,8 @@ impl Client {
             let (saved, _) = self.saved_sender_roster_in_scope(&scope, None).await?;
             devices.extend(saved.into_iter().flatten());
         }
+        self.ensure_refresh_cleanup_complete(Some(&scope), &users)
+            .await?;
         Ok(devices)
     }
 
@@ -8232,11 +8263,19 @@ impl Client {
             }
         }
 
-        // Publication recheck: retained cleanup another drain still
-        // owns (or restored after failing) for these users means
-        // this refresh cannot report success over cleanup still
-        // owed, even though its own roster landed.
-        if let Some(scope) = context.refresh_scope
+        self.ensure_refresh_cleanup_complete(context.refresh_scope, &planned_users)
+            .await?;
+        Ok(fetched_devices)
+    }
+
+    #[inline(never)]
+    async fn ensure_refresh_cleanup_complete(
+        &self,
+        scope: Option<&DeviceRefreshScope>,
+        users: &[Jid],
+    ) -> Result<(), DeviceSyncError> {
+        self.ensure_refresh_scope(scope)?;
+        if let Some(scope) = scope
             && self.pending_device_sync.has_bound_cleanup(
                 scope.account.as_ref(),
                 scope.requires_flush_ack().then_some(scope.epoch),
@@ -8246,7 +8285,7 @@ impl Client {
             let cleanup_users = self
                 .wait_in_refresh_scope(
                     scope,
-                    self.cleanup_users_with_aliases(&planned_users, scope.group_sender.as_deref()),
+                    self.cleanup_users_with_aliases(users, scope.group_sender.as_deref()),
                 )
                 .await?;
             if self.pending_device_sync.has_cleanup(
@@ -8258,8 +8297,7 @@ impl Client {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
         }
-
-        Ok(fetched_devices)
+        Ok(())
     }
 
     /// Cold backend-failure reconciliation, outlined from the commit

@@ -176,3 +176,157 @@ async fn group_alias_memo_revalidates_a_durable_remap() {
     assert_eq!(device_ids_of(remapped.devices(), &peer.user), [0, 3]);
     assert!(!Arc::ptr_eq(&first, &remapped));
 }
+
+async fn warm_dm_alias(
+    client: &Arc<Client>,
+    phone: &Jid,
+    lid: &str,
+    own: &Jid,
+) -> Arc<wacore::send::ResolvedDmDevices> {
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            lid,
+            phone.user.as_str(),
+            100,
+            LearningSource::Usync,
+        ))
+        .await;
+    setup_device_record(client, lid, &[0, 7]).await;
+    save_memo_roster(client, lid).await;
+    setup_device_record(client, &phone.user, &[0, 3]).await;
+    setup_device_record(client, &own.user, &[own.device]).await;
+    let freshness = crate::cache::Freshness::CachePreferred;
+    let first = client
+        .resolve_dm_devices_memoized(phone, phone, own, None, freshness)
+        .await
+        .unwrap();
+    let warm = client
+        .resolve_dm_devices_memoized(phone, phone, own, None, freshness)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &warm));
+    assert_eq!(device_ids_of(warm.devices(), &phone.user), [0, 7]);
+    warm
+}
+
+fn memo_roster(user: &str, companion: u16) -> wacore::store::traits::DeviceListRecord {
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+    DeviceListRecord {
+        user: user.into(),
+        devices: [DeviceInfo::new(0, None), DeviceInfo::new(companion, None)].into(),
+        timestamp: wacore::time::now_secs(),
+        phash: None,
+        raw_id: None,
+    }
+}
+
+#[tokio::test]
+async fn alias_memo_refreshes_an_already_cached_phone_fallback() {
+    let client = create_test_client().await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let phone = Jid::pn("15550103221");
+    let lid = "100000000000221";
+    let own = dm_own_jid();
+    let _warm = warm_dm_alias(&client, &phone, lid, &own).await;
+
+    let topology = client.device_topology.current();
+    let backend = client.persistence_manager.backend();
+    backend.delete_devices(lid).await.unwrap();
+    backend
+        .update_device_list(memo_roster(&phone.user, 11))
+        .await
+        .unwrap();
+    assert_eq!(client.device_topology.current(), topology);
+
+    let updated = client
+        .resolve_dm_devices_memoized(
+            &phone,
+            &phone,
+            &own,
+            None,
+            crate::cache::Freshness::CachePreferred,
+        )
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(updated.devices(), &phone.user), [0, 11]);
+}
+
+#[tokio::test]
+async fn alias_memo_rechecks_remaps_and_retries_local_writes_during_the_roster_read() {
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wacore::store::traits::LidPnMappingEntry;
+
+    for remap in [false, true] {
+        let (mut probe, _) = ProbeBackend::new();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (release, gate) = async_channel::bounded(1);
+        let (entered, parked) = async_channel::bounded(1);
+        probe.gate_method = "after:get_devices_batch";
+        probe.gate_enabled = Some(Arc::clone(&enabled));
+        probe.gate_once = true;
+        probe.gate = Some(gate);
+        probe.entered = Some(entered);
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let phone = Jid::pn("15550103222");
+        let lid = "100000000000222";
+        let own = dm_own_jid();
+        let _warm = warm_dm_alias(&client, &phone, lid, &own).await;
+        let backend = client.persistence_manager.backend();
+        if !remap {
+            backend
+                .update_device_list(memo_roster(lid, 9))
+                .await
+                .unwrap();
+        }
+        enabled.store(true, Ordering::Release);
+        let resolving = tokio::spawn({
+            let client = client.clone();
+            let phone = phone.clone();
+            async move {
+                client
+                    .resolve_dm_devices_memoized(
+                        &phone,
+                        &phone,
+                        &own,
+                        None,
+                        crate::cache::Freshness::CachePreferred,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if remap {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: "100000000000223".into(),
+                    phone_number: phone.user.to_string(),
+                    created_at: 200,
+                    updated_at: 200,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+        } else {
+            client
+                .update_device_list(memo_roster(lid, 11))
+                .await
+                .unwrap();
+        }
+        release.send(()).await.unwrap();
+        let devices = tokio::time::timeout(Duration::from_secs(5), resolving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let expected = if remap { 3 } else { 11 };
+        assert_eq!(device_ids_of(devices.devices(), &phone.user), [0, expected]);
+    }
+}

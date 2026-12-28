@@ -477,7 +477,10 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
         None,
         revision,
     ));
-    assert!(pool.quiesce_lock.try_lock().is_some());
+    crate::test_utils::poll_until("the retired admission releases the receive gate", || {
+        pool.quiesce_lock.try_lock().is_some()
+    })
+    .await;
     drop(permits);
     drop(
         tokio::time::timeout(Duration::from_secs(5), client.acquire_message_quiescence())
@@ -485,6 +488,194 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
             .expect("the cancelled refresh releases its permit collection"),
     );
     drop(registry_guard);
+}
+
+#[tokio::test]
+async fn retired_group_refresh_settles_admitted_sender_key_cleanup() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::sender_key_device_cache::SenderKeyDeviceMap;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let storage = Arc::clone(&probe.backend);
+    let (release, gate) = async_channel::bounded(1);
+    let (entered, parked) = async_channel::bounded(1);
+    probe.gate_method = "after:delete_sender_key_device_rows";
+    probe.gate_once = true;
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let phone = Jid::pn("15550103251");
+    let lid = Jid::lid("100000000000251");
+    for command in [
+        DeviceCommand::SetId(Some(phone.clone())),
+        DeviceCommand::SetLid(Some(lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let group = "120363000000000251@g.us";
+    let companion = lid.with_device(7).to_string();
+    storage
+        .set_sender_key_status(group, &[(&companion, true)])
+        .await
+        .unwrap();
+    let map = Arc::new(SenderKeyDeviceMap::from_db_rows(&[(companion, true)]));
+    client
+        .sender_key_device_cache
+        .get_or_init(group, async { map })
+        .await;
+
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: phone,
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        let lid = lid.clone();
+        async move {
+            let info = GroupRoutingInfo::new(vec![lid.clone()], AddressingMode::Lid);
+            client
+                .resolve_group_devices_uncached(&info, &lid, crate::cache::Freshness::Refresh)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        storage
+            .get_sender_key_devices(group)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000252"))))
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::StaleDeviceResponse
+    ));
+    release.send(()).await.unwrap();
+    let _registry = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.device_topology.lock_registry(),
+    )
+    .await
+    .expect("the owned cleanup settles after its ACK");
+    let reloaded = client
+        .sender_key_device_cache
+        .get_or_init(group, async {
+            Arc::new(SenderKeyDeviceMap::from_db_rows(
+                &storage.get_sender_key_devices(group).await.unwrap(),
+            ))
+        })
+        .await;
+    assert_eq!(reloaded.device_has_key(&lid.user, 7), None);
+    assert_eq!(transport.sent_count(), 0);
+}
+
+#[tokio::test]
+async fn group_refresh_checks_cleanup_for_an_omitted_recipient() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let own_pn = Jid::pn("15550103253");
+    let own_lid = Jid::lid("100000000000253");
+    let peer = Jid::lid("100000000000254");
+    for command in [
+        DeviceCommand::SetId(Some(own_pn)),
+        DeviceCommand::SetLid(Some(own_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    for user in [&own_lid, &peer] {
+        client
+            .update_device_list(DeviceListRecord {
+                user: user.user.as_str().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    let pending = tokio::spawn({
+        let client = client.clone();
+        let peer = peer.clone();
+        async move {
+            client
+                .fetch_group_user_devices(
+                    &[own_lid, peer],
+                    crate::cache::Freshness::Refresh,
+                    None,
+                    None,
+                )
+                .await
+        }
+    });
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap();
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: peer.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let reply = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &reply).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(error) if matches!(error.kind(), DeviceSyncErrorKind::StaleDeviceResponse))
+    );
+    assert!(client.pending_device_sync.has_cleanup(
+        &[peer].into_iter().collect(),
+        account.as_ref(),
+        None,
+        revision,
+    ));
 }
 
 #[tokio::test]
@@ -569,54 +760,56 @@ async fn peer_lid_cleanup_keeps_sender_pn_with_matching_digits() {
     use crate::pending_device_sync::RetainedDeviceCleanup;
     use crate::store::commands::DeviceCommand;
 
-    let (client, _) = create_iq_test_client().await;
-    crate::test_utils::authenticate_iq_test_client(&client);
-    let own_pn = Jid::pn("15550103235");
-    let own_lid = Jid::lid("100000000000235");
-    let peer = Jid::lid(own_pn.user.as_str());
-    for command in [
-        DeviceCommand::SetId(Some(own_pn.clone())),
-        DeviceCommand::SetLid(Some(own_lid.clone())),
-    ] {
-        client.persistence_manager.process_command(command).await;
-    }
-    let (account, revision) = client.device_sync_account_and_revision();
-    let scope = client
-        .capture_paired_sender_scope(&own_lid, &own_pn, revision)
-        .unwrap();
-    let group = "120363000000000235@g.us";
-    let peer_mark = peer.with_device(7).to_string();
-    let own_mark = own_pn.with_device(7).to_string();
-    let backend = client.persistence_manager.backend();
-    backend
-        .set_sender_key_status(group, &[(&peer_mark, true), (&own_mark, true)])
-        .await
-        .unwrap();
-    assert!(client.pending_device_sync.retain_cleanup(
-        vec![RetainedDeviceCleanup {
-            user: peer.clone(),
-            removals: vec![(7, None)],
-            reset: None,
-            pending_registry_invalidation: None,
-            sender_revision: None,
-            in_flight: false,
-        }],
-        account.as_ref(),
-        revision,
-        || client.device_sync_account_and_revision(),
-    ));
+    for server in [wacore_binary::Server::Lid, wacore_binary::Server::HostedLid] {
+        let (client, _) = create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let own_pn = Jid::pn("15550103235");
+        let own_lid = Jid::lid("100000000000235");
+        let peer = Jid::new(own_pn.user.as_str(), server);
+        for command in [
+            DeviceCommand::SetId(Some(own_pn.clone())),
+            DeviceCommand::SetLid(Some(own_lid.clone())),
+        ] {
+            client.persistence_manager.process_command(command).await;
+        }
+        let (account, revision) = client.device_sync_account_and_revision();
+        let scope = client
+            .capture_paired_sender_scope(&own_lid, &own_pn, revision)
+            .unwrap();
+        let group = "120363000000000235@g.us";
+        let peer_mark = peer.with_device(7).to_string();
+        let own_mark = own_pn.with_device(7).to_string();
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sender_key_status(group, &[(&peer_mark, true), (&own_mark, true)])
+            .await
+            .unwrap();
+        assert!(client.pending_device_sync.retain_cleanup(
+            vec![RetainedDeviceCleanup {
+                user: peer.clone(),
+                removals: vec![(7, None)],
+                reset: None,
+                pending_registry_invalidation: None,
+                sender_revision: None,
+                in_flight: false,
+            }],
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
 
-    let targets = client
-        .cleanup_users_with_aliases(&[peer], scope.group_sender.as_deref())
-        .await;
-    assert!(matches!(
-        client.drain_refresh_cleanup(targets, &scope).await.unwrap(),
-        RefreshCleanup::Complete
-    ));
-    assert_eq!(
-        backend.get_sender_key_devices(group).await.unwrap(),
-        [(own_mark, true)]
-    );
+        let targets = client
+            .cleanup_users_with_aliases(&[peer], scope.group_sender.as_deref())
+            .await;
+        assert!(matches!(
+            client.drain_refresh_cleanup(targets, &scope).await.unwrap(),
+            RefreshCleanup::Complete
+        ));
+        assert_eq!(
+            backend.get_sender_key_devices(group).await.unwrap(),
+            [(own_mark, true)]
+        );
+    }
 }
 
 #[tokio::test]
