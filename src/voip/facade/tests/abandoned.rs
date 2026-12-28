@@ -79,6 +79,16 @@ fn wire_actions(transport: &crate::transport::mock::CapturingMockTransport) -> V
         .collect()
 }
 
+fn lobby_announcement() -> IncomingCall {
+    let mut offer = incoming_offer(false);
+    offer.is_lightweight = true;
+    let CallAction::Offer { group_jid, .. } = &mut offer.action else {
+        unreachable!()
+    };
+    *group_jid = Some(Jid::new("123", Server::Group));
+    offer
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_queued_lobby_leave_survives_its_waiter_deadline() {
     for backlog in [0, 8] {
@@ -101,12 +111,7 @@ async fn check_lobby_leave(backlog: usize) {
     for frame in &mut queued {
         assert!(futures::poll!(frame.as_mut()).is_pending());
     }
-    let mut offer = incoming_offer(false);
-    offer.is_lightweight = true;
-    let CallAction::Offer { group_jid, .. } = &mut offer.action else {
-        unreachable!()
-    };
-    *group_jid = Some(Jid::new("123", Server::Group));
+    let offer = lobby_announcement();
     let id = offer.action.call_id();
     let creator = offer.action.call_creator();
     let state = client.call_state();
@@ -195,4 +200,42 @@ async fn full_leave_budget_retains_the_abandoned_generation_until_a_slot_is_free
         .unwrap();
     assert_eq!(sends.load(Ordering::SeqCst), 1);
     assert_eq!(registry.active_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_invitation_supersedes_a_capacity_blocked_lobby_leave() {
+    let (client, sends) = make_sending_client().await;
+    let registry = client.call_registry();
+    for i in 0..256 {
+        registry.reserve_group_leave(&format!("BUSY-{i}")).unwrap();
+    }
+    let offer = lobby_announcement();
+    let id = offer.action.call_id();
+    let creator = offer.action.call_creator();
+    let state = client.call_state();
+    let epoch = state.epoch();
+    state
+        .voice_chats
+        .begin(&offer, epoch)
+        .unwrap()
+        .publish(&offer);
+    let entry = state.voice_chats.get(id, creator, epoch).unwrap();
+    let target = Jid::new(id, Server::Call);
+    let mut leave = std::pin::pin!(terminate_abandoned(
+        client.as_ref(),
+        id,
+        &target,
+        creator,
+        epoch,
+        Abandoned::Lobby(&entry)
+    ));
+    assert!(futures::poll!(leave.as_mut()).is_pending());
+    assert!(client.answer_transition_lock(id).try_lock_arc().is_none());
+    let incoming = register_relayless_group_offer(&client);
+    tokio::time::timeout(Duration::from_secs(1), leave)
+        .await
+        .unwrap();
+    assert!(client.answer_transition_lock(id).try_lock_arc().is_some());
+    assert_eq!(registry.generation_of(id), incoming.ringing_generation());
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
 }

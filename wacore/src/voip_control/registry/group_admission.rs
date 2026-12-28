@@ -450,6 +450,9 @@ impl CallRegistry {
             }
         };
         self.registration_event.notify(usize::MAX);
+        // A new invitation can supersede a lobby leave that is still waiting
+        // for capacity. Wake it to recheck ownership and release the call lane.
+        self.leave_space.notify(usize::MAX);
         Ok(Some(generation))
     }
 }
