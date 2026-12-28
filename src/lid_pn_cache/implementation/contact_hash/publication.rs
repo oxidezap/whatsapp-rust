@@ -1,6 +1,24 @@
 use super::*;
 
 impl LidPnCache {
+    pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
+        if let Some(previous) = self.pn_to_entry.get(phone).await
+            && previous.lid == current.lid
+            && previous
+                .picture_correction_time()
+                .is_some_and(|rank| rank <= current.created_at)
+        {
+            // The old device hash remains a route to the LID. Its old
+            // forward row must no longer be usable as a live confirmation.
+            let _identity_change = self.identity_continuity.changing([phone]);
+            self.invalidate_persisted(phone, Some(&previous)).await;
+            self.pn_to_entry.invalidate(phone).await;
+            if let Some(topology) = self.topology.get() {
+                topology.record([phone]);
+            }
+        }
+    }
+
     pub(super) async fn remember_device_hash(&self, key: u32, lid: &Arc<str>) {
         self.remember_device_route(key, DeviceRoute::Lid(Arc::clone(lid)))
             .await;

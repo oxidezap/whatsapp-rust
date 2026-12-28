@@ -1045,7 +1045,7 @@ impl LidPnCache {
                     .await
                     .is_ok();
             if lid_published {
-                self.retire_contact_phone_hash(&shared.lid, &shared.phone_number)
+                self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
                     .await;
                 if track_startup {
                     self.track_startup_write(|writes| {

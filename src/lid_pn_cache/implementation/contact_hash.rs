@@ -652,16 +652,31 @@ impl LidPnCache {
             .await;
     }
 
-    pub(super) async fn retire_contact_phone_hash(&self, lid: &str, current_phone: &str) {
-        if let Some(previous) = self
-            .picture_state_if_initialized()
-            .and_then(|state| state.witnesses.retire_different(lid, current_phone))
+    pub(super) async fn retire_contact_phone_hash(
+        &self,
+        current: &CachedMapping,
+        previous_lid: Option<&CachedMapping>,
+    ) {
+        let previous_phone = previous_lid.map(|entry| entry.phone_number.as_ref());
+        if let Some(previous_phone) =
+            previous_phone.filter(|phone| *phone != current.phone_number.as_ref())
         {
+            self.retire_forward_confirmation(current, previous_phone)
+                .await;
+        }
+        if let Some(previous) = self.picture_state_if_initialized().and_then(|state| {
+            state
+                .witnesses
+                .retire_different(&current.lid, &current.phone_number)
+        }) {
+            if Some(previous.as_ref()) != previous_phone {
+                self.retire_forward_confirmation(current, &previous).await;
+            }
             let key = contact_hash_key(&previous);
             if let Some(ContactHashEntry::Picture(entry)) = self.contact_hash_to_lid.get(&key).await
             {
                 let mut entry = Arc::unwrap_or_clone(entry);
-                entry.remove_phone(lid, &previous);
+                entry.remove_phone(&current.lid, &previous);
                 self.store_picture_details(key, entry).await;
             }
         }

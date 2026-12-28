@@ -19,18 +19,25 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
         .await
         .unwrap();
     let cache = &client.lid_pn_cache;
-    for (phone, at) in [(old_phone, 2), (new_phone, 3)] {
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                lid,
-                phone,
-                at,
-                LearningSource::Usync,
-            ))
-            .await;
-    }
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            old_phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
     cache.evict_reverse_for_tests(lid).await;
-    assert!(cache.get_entry_by_phone(old_phone).await.is_some());
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            new_phone,
+            3,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(lid).await;
+    assert!(cache.get_entry_by_phone(old_phone).await.is_none());
     assert!(
         client
             .confirmed_phone_entry(lid, old_phone)
@@ -60,6 +67,24 @@ async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
         RecordOutcome::Skipped
     ));
     assert!(cache.get_phone_number(lid).await.is_none());
+    drop(guard);
+
+    cache.evict_forward_for_tests(new_phone).await;
+    cache.evict_contact_hash_for_tests(new_phone).await;
+    cache.evict_contact_hash_for_tests(lid).await;
+    let guard = cache.lock_mutation().await;
+    let resume = client
+        .record_lid_pn_in_memory_guarded(
+            lid,
+            old_phone,
+            LearningSource::Usync,
+            LearnKind::ResumeCurrent,
+            &guard,
+        )
+        .await;
+    assert!(
+        matches!(resume, RecordOutcome::Written { entry, work: MigrationWork::MigrationOnly } if entry.created_at == 1)
+    );
 }
 
 #[tokio::test]
