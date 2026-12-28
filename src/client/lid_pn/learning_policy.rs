@@ -1,4 +1,5 @@
-use super::LearningSource;
+use super::{Client, LearningSource, LidPnEntry, MigrationWork, RecordOutcome};
+use crate::lid_pn_cache::LidPnMutationGuard;
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
 /// `switch (learningSource)` (`WAWebDBCreateLidPnMappings`). The learning
@@ -56,4 +57,43 @@ pub(super) fn is_stale_source(source: LearningSource) -> bool {
         source,
         LearningSource::MigrationSyncOld | LearningSource::BlocklistInactive
     )
+}
+
+impl Client {
+    pub(super) async fn record_historical_phone_mapping(
+        &self,
+        lid: &str,
+        phone: &str,
+        source: LearningSource,
+        guard: &LidPnMutationGuard<'_>,
+    ) -> RecordOutcome {
+        let cache = &self.lid_pn_cache;
+        if cache.get_phone_number(lid).await.is_some() || cache.retained_phone_conflicts(lid, phone)
+        {
+            return RecordOutcome::Skipped;
+        }
+        let Ok(durable) = self
+            .persistence_manager
+            .backend()
+            .get_lid_mapping(lid)
+            .await
+        else {
+            return RecordOutcome::Skipped;
+        };
+        let entry = LidPnEntry::with_timestamp(lid, phone, 0, source);
+        if let Some(row) = durable {
+            if row.phone_number == phone {
+                cache.restore_guarded(&entry, guard).await;
+            }
+            return RecordOutcome::Skipped;
+        }
+        cache.add_guarded(&entry, guard).await;
+        let work = if cache.get_current_lid(phone).await.as_deref() == Some(lid) {
+            cache.set_migration_pending(phone, lid, true).await;
+            MigrationWork::Full
+        } else {
+            MigrationWork::None
+        };
+        RecordOutcome::Written { entry, work }
+    }
 }

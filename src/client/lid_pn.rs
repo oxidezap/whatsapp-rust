@@ -818,10 +818,14 @@ impl Client {
         if kind == LearnKind::AdoptDurable {
             return self.record_durable_adoption(lid, phone_number, guard).await;
         }
+        if is_stale_source(source) {
+            return self
+                .record_historical_phone_mapping(lid, phone_number, source, guard)
+                .await;
+        }
         let fresh_authority =
             kind == LearnKind::Fresh && crate::lid_pn_cache::is_live_phone_authority(source);
         if !fresh_authority
-            && !is_stale_source(source)
             && self
                 .lid_pn_cache
                 .retained_phone_owner_conflicts(lid, phone_number)
@@ -916,11 +920,7 @@ impl Client {
         let (write, needs_usync) = lid_pn_write_policy(source, lid_unseen, exact);
 
         if write {
-            let created_at = if is_stale_source(source) {
-                0
-            } else {
-                self.runtime.wall_time_secs()
-            };
+            let created_at = self.runtime.wall_time_secs();
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
             if kind == LearnKind::Fresh {
                 self.lid_pn_cache.add_guarded(&entry, guard).await;

@@ -3,6 +3,65 @@ use crate::test_utils::{create_test_client_with_backend, wait_for_lid_pn_startup
 use wacore::store::InMemoryBackend;
 
 #[tokio::test]
+async fn historical_replay_does_not_replace_a_live_witness_or_a_durable_reverse_row() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let historical = "111111111111111";
+    let live = "111111111111112";
+    let old_phone = "12025550111";
+    let new_phone = "12025550112";
+    let cache = &client.lid_pn_cache;
+    for (lid, at) in [(historical, 1), (live, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                old_phone,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    cache.evict_forward_for_tests(old_phone).await;
+    let replay = client
+        .record_lid_pn_in_memory(historical, old_phone, LearningSource::MigrationSyncOld)
+        .await;
+    assert!(matches!(replay, RecordOutcome::Skipped));
+    assert!(
+        cache
+            .retained_phone_owner_conflicts(historical, old_phone)
+            .await
+    );
+
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: historical.into(),
+            phone_number: new_phone.into(),
+            created_at: 3,
+            updated_at: 3,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache.clear().await;
+    let replay = client
+        .record_lid_pn_in_memory(historical, old_phone, LearningSource::BlocklistInactive)
+        .await;
+    assert!(matches!(replay, RecordOutcome::Skipped));
+    assert_eq!(
+        client
+            .get_lid_pn_entry_by_user(historical, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .phone_number
+            .as_ref(),
+        new_phone
+    );
+}
+
+#[tokio::test]
 async fn durable_adoption_overrides_an_older_retained_owner() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
