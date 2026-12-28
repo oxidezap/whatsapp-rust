@@ -460,6 +460,7 @@ where
     /// Insert or update a value (takes ownership of key and value).
     /// Best-effort: failures are logged inside
     /// [`try_insert`](Self::try_insert) and discarded.
+    #[cfg(any(test, feature = "bench-harness"))]
     pub async fn insert(&self, key: K, value: V) {
         let _ = self.try_insert(key, value).await;
     }
