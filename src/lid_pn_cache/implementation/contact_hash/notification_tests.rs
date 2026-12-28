@@ -92,6 +92,51 @@ async fn live_confirmation_promotes_an_exact_peer_observation() {
 }
 
 #[tokio::test]
+async fn a_resident_lid_witness_keeps_the_phone_owner_after_its_hash_expires() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let previous = "111111111111111";
+    let owner = "111111111111112";
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    let cache = &client.lid_pn_cache;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: previous.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            owner,
+            phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_forward_for_tests(phone).await;
+    cache.evict_reverse_for_tests(owner).await;
+    cache
+        .contact_hash_to_lid
+        .invalidate(&pack_contact_hash(hash))
+        .await;
+    assert!(dispatch_picture(&client, hash, "PIC-EXPIRED-PHONE-HASH").await);
+    client
+        .learn_lid_pn_mapping_fast(previous, phone, LearningSource::PeerLidMessage, true)
+        .await;
+    assert!(dispatch_picture(&client, hash, "PIC-PEER-REPLAY").await);
+    assert_eq!(picture_targets(&events), [Jid::lid(owner), Jid::lid(owner)]);
+}
+
+#[tokio::test]
 async fn a_lid_collision_does_not_mask_the_retained_phone_replacement() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;

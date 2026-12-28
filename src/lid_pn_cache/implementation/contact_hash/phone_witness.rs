@@ -7,6 +7,7 @@ type WitnessMap = Mutex<HashMap<Arc<str>, WitnessEntry>>;
 struct WitnessEntry {
     witness: Weak<PhoneWitness>,
     correction_at: Option<i64>,
+    phone: Arc<str>,
 }
 
 /// A LID's last observed phone, retained only while a hash binding uses it.
@@ -86,6 +87,45 @@ impl PhoneWitnesses {
         self.correction_time(&witness)
     }
 
+    pub(super) fn phone_owner(
+        &self,
+        phone: &str,
+        bound: i64,
+    ) -> Result<Option<(Arc<str>, i64)>, ()> {
+        let Some(index) = self.0.get() else {
+            return Ok(None);
+        };
+        let selected = {
+            let entries = index.lock().unwrap_or_else(|error| error.into_inner());
+            let mut candidates = entries.values().filter_map(|entry| {
+                let at = entry.correction_at?;
+                (entry.phone.as_ref() == phone && at >= bound && entry.witness.strong_count() != 0)
+                    .then_some((&entry.witness, at))
+            });
+            let Some(mut best) = candidates.next() else {
+                return Ok(None);
+            };
+            let mut tied = false;
+            for candidate in candidates {
+                match candidate.1.cmp(&best.1) {
+                    std::cmp::Ordering::Greater => {
+                        best = candidate;
+                        tied = false;
+                    }
+                    std::cmp::Ordering::Equal => tied = true,
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            if tied {
+                return Err(());
+            }
+            best.0.upgrade().map(|witness| (witness, best.1))
+        };
+        Ok(selected
+            .filter(|(witness, _)| witness.is_current())
+            .map(|(witness, at)| (Arc::clone(&witness.lid), at)))
+    }
+
     pub(super) fn observe(
         &self,
         lid: &Arc<str>,
@@ -115,6 +155,7 @@ impl PhoneWitnesses {
                     WitnessEntry {
                         witness: Arc::downgrade(&entry),
                         correction_at,
+                        phone: Arc::clone(phone),
                     },
                 );
                 Some(entry)
