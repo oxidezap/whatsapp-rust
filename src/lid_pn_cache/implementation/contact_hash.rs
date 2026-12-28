@@ -1,4 +1,6 @@
-use super::{CachedMapping, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite};
+use super::{
+    CachedMapping, LearningSource, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite,
+};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,8 +12,8 @@ mod notification_tests;
 mod owner;
 mod phone_witness;
 mod publication;
-use phone_witness::PhoneWitness;
 pub(super) use phone_witness::PhoneWitnesses;
+use phone_witness::{LivePhoneObservation, PhoneWitness};
 
 #[inline]
 pub(super) fn pack_contact_hash(hash: [u8; 3]) -> u32 {
@@ -264,7 +266,11 @@ pub(crate) enum PictureHashMatch {
 
 pub(crate) enum PicturePhoneOwner {
     Durable,
-    Cached { lid: Arc<str>, observed_at: i64 },
+    Cached {
+        lid: Arc<str>,
+        observed_at: i64,
+        source: LearningSource,
+    },
     Contradicted(Arc<str>),
     Unsettled,
 }
@@ -302,11 +308,19 @@ impl Drop for DurableMappingWrite<'_> {
 
 impl CachedMapping {
     pub(super) fn picture_correction_time(&self) -> Option<i64> {
+        self.live_phone_observation()
+            .map(|observation| observation.at)
+    }
+
+    fn live_phone_observation(&self) -> Option<LivePhoneObservation> {
         // A peer message or historical observation can seed an empty cache.
         // Only sources that can correct a current pair can displace storage.
         (self.flags.load(Ordering::Acquire) & super::FLAG_LIVE_PHONE_OBSERVATION != 0
             && crate::lid_pn_cache::is_live_phone_authority(self.learning_source))
-        .then_some(self.created_at)
+        .then_some(LivePhoneObservation {
+            at: self.created_at,
+            source: self.learning_source,
+        })
     }
 }
 
@@ -404,22 +418,6 @@ impl LidPnCache {
             && self
                 .picture_state_if_initialized()
                 .is_some_and(|state| state.witnesses.supersedes(lid, phone, i64::MIN))
-    }
-
-    pub(crate) async fn has_live_phone_observation(&self, entry: &LidPnEntry) -> bool {
-        self.pn_to_entry
-            .get(entry.phone_number.as_ref())
-            .await
-            .is_some_and(|row| {
-                row.lid == entry.lid && row.picture_correction_time() == Some(entry.created_at)
-            })
-            || (!self.has_custom_store()
-                && self.picture_state_if_initialized().is_some_and(|state| {
-                    state
-                        .witnesses
-                        .phone_owner(&entry.phone_number, entry.created_at)
-                        .is_some_and(|(lid, at)| lid == entry.lid && at == entry.created_at)
-                }))
     }
 
     pub(crate) async fn reciprocal_retained_mapping(&self, lid: &str) -> Option<LidPnEntry> {
@@ -588,7 +586,7 @@ impl LidPnCache {
         self.remember_binding(
             entry.phone_hash_key(),
             DeviceRoute::Phone(Arc::clone(entry)),
-            Some((&entry.phone_number, entry.picture_correction_time())),
+            Some((&entry.phone_number, entry.live_phone_observation())),
         )
         .await;
     }
@@ -600,6 +598,15 @@ impl LidPnCache {
         lid: &Arc<str>,
         phone: Option<(&Arc<str>, Option<i64>)>,
     ) {
+        let phone = phone.map(|(phone, at)| {
+            (
+                phone,
+                at.map(|at| LivePhoneObservation {
+                    at,
+                    source: LearningSource::Usync,
+                }),
+            )
+        });
         self.remember_binding(key, DeviceRoute::Lid(Arc::clone(lid)), phone)
             .await;
     }
@@ -608,17 +615,17 @@ impl LidPnCache {
         &self,
         key: u32,
         route: DeviceRoute,
-        phone: Option<(&Arc<str>, Option<i64>)>,
+        phone: Option<(&Arc<str>, Option<LivePhoneObservation>)>,
     ) {
         let lid = route.lid();
         let mut entry = self.contact_hash_details(key).await;
         let alias = match phone {
-            Some((phone, correction_at)) => {
+            Some((phone, observation)) => {
                 let state = self.picture_state();
-                match state.witnesses.observe(lid, phone, correction_at) {
+                match state.witnesses.observe(lid, phone, observation) {
                     Some(witness) => {
-                        if let Some(at) = correction_at {
-                            state.witnesses.confirm_forward(&witness, at);
+                        if let Some(observation) = observation {
+                            state.witnesses.confirm_forward(&witness, observation);
                         }
                         ContactAlias::Phone(witness)
                     }
@@ -643,10 +650,12 @@ impl LidPnCache {
     async fn remember_lid_hash(&self, mapping: &CachedMapping) {
         let key = mapping.lid_hash_key();
         let mut entry = self.contact_hash_details(key).await;
-        let witness = mapping.picture_correction_time().and_then(|at| {
-            self.picture_state()
-                .witnesses
-                .observe(&mapping.lid, &mapping.phone_number, Some(at))
+        let witness = mapping.live_phone_observation().and_then(|observation| {
+            self.picture_state().witnesses.observe(
+                &mapping.lid,
+                &mapping.phone_number,
+                Some(observation),
+            )
         });
         entry.add(ContactHashBinding {
             lid: Arc::clone(&mapping.lid),

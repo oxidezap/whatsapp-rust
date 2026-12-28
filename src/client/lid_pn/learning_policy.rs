@@ -100,33 +100,44 @@ impl Client {
 
     async fn retry_confirmed_phone_owner(
         &self,
-        entry: &LidPnEntry,
+        lid: &str,
         incumbent: &LidPnMappingEntry,
-        unsaved_lid: bool,
+        saved: Option<&LidPnMappingEntry>,
         guard: &LidPnMutationGuard<'_>,
     ) -> Option<RecordOutcome> {
         let cache = &self.lid_pn_cache;
-        if entry.created_at < incumbent.updated_at
-            || (entry.created_at == incumbent.updated_at && !unsaved_lid)
-            || !matches!(cache.picture_phone_owner(incumbent).await,
-                Ok(PicturePhoneOwner::Cached { lid, observed_at })
-                    if lid == entry.lid && observed_at == entry.created_at)
+        let Ok(PicturePhoneOwner::Cached {
+            lid: owner,
+            observed_at,
+            source,
+        }) = cache.picture_phone_owner(incumbent).await
+        else {
+            return None;
+        };
+        if owner.as_ref() != lid
+            || (observed_at == incumbent.updated_at && saved.is_some())
+            || saved.is_some_and(|row| {
+                row.updated_at > observed_at
+                    || (row.updated_at == observed_at && row.phone_number != incumbent.phone_number)
+            })
         {
             return None;
         }
-        let mut entry = entry.clone();
-        if entry.created_at == incumbent.updated_at {
+        let mut rank = observed_at;
+        if rank == incumbent.updated_at {
             // A confirmed but unsaved correction can break the tie. Keep
             // the effective ordering stable across cache clear and restart.
-            let Some(rank) = incumbent
+            let Some(next_rank) = incumbent
                 .created_at
                 .max(incumbent.updated_at)
                 .checked_add(1)
             else {
                 return Some(RecordOutcome::NeedsUsync);
             };
-            entry.created_at = rank;
+            rank = next_rank;
         }
+        let entry =
+            LidPnEntry::with_timestamp(owner, incumbent.phone_number.as_str(), rank, source);
         cache.add_guarded(&entry, guard).await;
         cache
             .set_migration_pending(&entry.phone_number, &entry.lid, true)
@@ -155,23 +166,15 @@ impl Client {
         if incumbent.lid == lid {
             return Ok(None);
         }
-        if let Some(entry) = self.lid_pn_cache.get_entry_by_lid(lid).await
-            && entry.phone_number.as_ref() == phone
-            && self.lid_pn_cache.has_live_phone_observation(&entry).await
+        let saved = backend
+            .get_lid_mapping(lid)
+            .await
+            .map_err(mapping_read_error)?;
+        if let Some(outcome) = self
+            .retry_confirmed_phone_owner(lid, &incumbent, saved.as_ref(), guard)
+            .await
         {
-            let saved = backend
-                .get_lid_mapping(lid)
-                .await
-                .map_err(mapping_read_error)?;
-            if !saved
-                .as_ref()
-                .is_some_and(|row| row.phone_number != phone && row.updated_at >= entry.created_at)
-                && let Some(outcome) = self
-                    .retry_confirmed_phone_owner(&entry, &incumbent, saved.is_none(), guard)
-                    .await
-            {
-                return Ok(Some(outcome));
-            }
+            return Ok(Some(outcome));
         }
         Ok(Some(if lid_pn_write_policy(source, false, false).1 {
             RecordOutcome::NeedsUsync
@@ -215,12 +218,8 @@ impl Client {
         let forward = cache.get_entry_by_phone(phone).await;
         let stored_owner = durable_forward.as_ref().filter(|row| row.lid != lid);
         if let Some(stored_owner) = stored_owner
-            && let Some(entry) = forward
-                .as_ref()
-                .filter(|entry| entry.lid.as_ref() == lid)
-                .or(reverse.as_ref())
             && let Some(outcome) = self
-                .retry_confirmed_phone_owner(entry, stored_owner, durable_reverse.is_none(), guard)
+                .retry_confirmed_phone_owner(lid, stored_owner, durable_reverse.as_ref(), guard)
                 .await
         {
             return outcome;
@@ -259,19 +258,25 @@ impl Client {
             && (cache.persisted_pair_state(phone, lid).await
                 == PersistedPairState::RegistryPending
                 || cache.has_pending_discovery_migration(phone, lid).await);
-        let cached = forward
-            .filter(|entry| entry.lid.as_ref() == lid)
-            .or(reverse);
-        let retry_confirmation = if let (Some(entry), Some(stored)) = (&cached, &durable_reverse)
-            && (entry.created_at > stored.updated_at
-                || (entry.created_at == stored.updated_at
-                    && entry.learning_source.as_str() != stored.learning_source))
-        {
-            cache.has_live_phone_observation(entry).await
+        let retry = if let Some(stored) = &durable_reverse {
+            cache
+                .confirmed_phone_entry(lid, phone)
+                .await
+                .filter(|entry| {
+                    entry.created_at > stored.updated_at
+                        || (entry.created_at == stored.updated_at
+                            && entry.learning_source.as_str() != stored.learning_source)
+                })
         } else {
-            false
+            None
         };
-        let entry = cached
+        let retry_confirmation = retry.is_some();
+        let entry = retry
+            .or_else(|| {
+                forward
+                    .filter(|entry| entry.lid.as_ref() == lid)
+                    .or(reverse)
+            })
             .or_else(|| durable_reverse.map(mapping_to_entry))
             .unwrap_or_else(|| LidPnEntry::with_timestamp(lid, phone, 0, source));
         let work = match (already_saved, retry_confirmation, resume_migration) {
@@ -279,7 +284,11 @@ impl Client {
             (true, false, true) => MigrationWork::MigrationOnly,
             (true, false, false) => MigrationWork::None,
         };
-        cache.restore_guarded(&entry, guard).await;
+        if retry_confirmation {
+            cache.add_guarded(&entry, guard).await;
+        } else {
+            cache.restore_guarded(&entry, guard).await;
+        }
         if work == MigrationWork::None {
             return RecordOutcome::Skipped;
         }

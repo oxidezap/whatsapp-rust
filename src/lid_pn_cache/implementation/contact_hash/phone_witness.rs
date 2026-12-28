@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use wacore::types::LearningSource;
 
 type WitnessMap = Mutex<WitnessEntries>;
 
@@ -12,7 +13,13 @@ struct WitnessEntries {
 
 struct WitnessEntry {
     witness: Weak<PhoneWitness>,
-    correction_at: Option<i64>,
+    observation: Option<LivePhoneObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LivePhoneObservation {
+    pub(super) at: i64,
+    pub(super) source: LearningSource,
 }
 
 /// A LID's last observed phone, retained only while a hash binding uses it.
@@ -69,7 +76,8 @@ impl PhoneWitnesses {
             .by_lid
             .get(&witness.lid)
             .filter(|entry| std::ptr::eq(entry.witness.as_ptr(), witness))?
-            .correction_at
+            .observation
+            .map(|observation| observation.at)
     }
 
     fn current(&self, lid: &str, updated_at: Option<i64>) -> Option<Arc<PhoneWitness>> {
@@ -82,8 +90,11 @@ impl PhoneWitnesses {
                     .by_lid
                     .get(lid)
                     .filter(|entry| {
-                        updated_at
-                            .is_none_or(|bound| entry.correction_at.is_some_and(|at| at >= bound))
+                        updated_at.is_none_or(|bound| {
+                            entry
+                                .observation
+                                .is_some_and(|observation| observation.at >= bound)
+                        })
                     })
                     .and_then(|entry| entry.witness.upgrade())
             })
@@ -108,44 +119,56 @@ impl PhoneWitnesses {
         self.correction_time(&witness)
     }
 
-    pub(super) fn confirm_forward(&self, witness: &Arc<PhoneWitness>, observed_at: i64) {
+    pub(super) fn confirm_forward(
+        &self,
+        witness: &Arc<PhoneWitness>,
+        observation: LivePhoneObservation,
+    ) {
         let Some(index) = self.0.get() else { return };
         let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
         if entries
             .by_phone
             .get(&witness.phone)
-            .and_then(|row| row.correction_at)
-            .is_none_or(|at| at <= observed_at)
+            .and_then(|row| row.observation)
+            .is_none_or(|previous| previous.at <= observation.at)
         {
             entries.by_phone.insert(
                 Arc::clone(&witness.phone),
                 WitnessEntry {
                     witness: Arc::downgrade(witness),
-                    correction_at: Some(observed_at),
+                    observation: Some(observation),
                 },
             );
         }
     }
 
-    pub(super) fn phone_owner(&self, phone: &str, bound: i64) -> Option<(Arc<str>, i64)> {
-        let (owner, at) = {
+    pub(super) fn phone_owner(
+        &self,
+        phone: &str,
+        bound: i64,
+    ) -> Option<(Arc<str>, LivePhoneObservation)> {
+        let (owner, observation) = {
             let entries = self
                 .0
                 .get()?
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let row = entries.by_phone.get(phone)?;
-            let at = row.correction_at.filter(|at| *at >= bound)?;
-            (row.witness.upgrade()?, at)
+            let observation = row
+                .observation
+                .filter(|observation| observation.at >= bound)?;
+            (row.witness.upgrade()?, observation)
         };
-        owner.is_current().then(|| (Arc::clone(&owner.lid), at))
+        owner
+            .is_current()
+            .then(|| (Arc::clone(&owner.lid), observation))
     }
 
     pub(super) fn observe(
         &self,
         lid: &Arc<str>,
         phone: &Arc<str>,
-        correction_at: Option<i64>,
+        observation: Option<LivePhoneObservation>,
     ) -> Option<Arc<PhoneWitness>> {
         let index = self.0.get_or_init(Arc::default);
         let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
@@ -155,8 +178,13 @@ impl PhoneWitnesses {
             .and_then(|entry| entry.witness.upgrade());
         let witness = match &previous {
             Some(entry) if entry.phone == *phone => {
-                if let Some(indexed) = entries.by_lid.get_mut(lid) {
-                    indexed.correction_at = indexed.correction_at.max(correction_at);
+                if let Some(indexed) = entries.by_lid.get_mut(lid)
+                    && let Some(observation) = observation
+                    && indexed
+                        .observation
+                        .is_none_or(|previous| previous.at <= observation.at)
+                {
+                    indexed.observation = Some(observation);
                 }
                 Some(Arc::clone(entry))
             }
@@ -172,7 +200,7 @@ impl PhoneWitnesses {
                     Arc::clone(lid),
                     WitnessEntry {
                         witness: Arc::downgrade(&entry),
-                        correction_at,
+                        observation,
                     },
                 );
                 Some(entry)
@@ -235,14 +263,24 @@ mod tests {
         let first = Arc::from("111111111111111");
         let alternate = Arc::from("111111111111112");
         let phone = Arc::from("12025550111");
-        let confirmed = index.observe(&first, &phone, Some(1)).unwrap();
-        index.confirm_forward(&confirmed, 1);
-        let alternate = index.observe(&alternate, &phone, Some(1)).unwrap();
-        assert_eq!(index.phone_owner(&phone, 1), Some((first, 1)));
-        index.confirm_forward(&alternate, 1);
+        let observation = LivePhoneObservation {
+            at: 1,
+            source: LearningSource::Usync,
+        };
+        let confirmed = index.observe(&first, &phone, Some(observation)).unwrap();
+        index.confirm_forward(&confirmed, observation);
+        let alternate = index
+            .observe(&alternate, &phone, Some(observation))
+            .unwrap();
+        assert_eq!(index.phone_owner(&phone, 1), Some((first, observation)));
+        let observation = LivePhoneObservation {
+            at: 1,
+            source: LearningSource::BlocklistActive,
+        };
+        index.confirm_forward(&alternate, observation);
         assert_eq!(
             index.phone_owner(&phone, 1),
-            Some((Arc::clone(&alternate.lid), 1))
+            Some((Arc::clone(&alternate.lid), observation))
         );
     }
 

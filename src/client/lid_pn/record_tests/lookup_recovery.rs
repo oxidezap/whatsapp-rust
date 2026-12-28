@@ -188,3 +188,55 @@ async fn retry_correction_with_evicted_forward(source: LearningSource) {
     assert_eq!(owner.lid, lid);
     assert_eq!(owner.learning_source, LearningSource::Usync.as_str());
 }
+
+#[tokio::test]
+async fn historical_retry_keeps_live_provenance_after_a_peer_rewarms_both_directions() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let incumbent = "111111111111111";
+    let lid = "111111111111112";
+    let phone = "12025550111";
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: incumbent.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            2,
+            LearningSource::RecipientLatestLid,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(lid).await;
+    cache.evict_forward_for_tests(phone).await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            3,
+            LearningSource::PeerLidMessage,
+        ))
+        .await;
+
+    client
+        .add_lid_pn_mapping(lid, phone, LearningSource::MigrationSyncOld)
+        .await
+        .unwrap();
+    cache.clear().await;
+    let owner = backend.get_pn_mapping(phone).await.unwrap().unwrap();
+    assert_eq!(owner.lid, lid);
+    assert_eq!(owner.created_at, 2);
+    assert_eq!(
+        owner.learning_source,
+        LearningSource::RecipientLatestLid.as_str()
+    );
+}

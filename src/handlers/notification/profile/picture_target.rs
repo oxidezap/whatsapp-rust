@@ -263,7 +263,9 @@ async fn read_durable_picture_phone(
             .await
             .map_err(picture_alias_cache_error)?;
         let (cached, prefer_durable) = match owner {
-            PicturePhoneOwner::Cached { lid, observed_at } => {
+            PicturePhoneOwner::Cached {
+                lid, observed_at, ..
+            } => {
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
                     Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
