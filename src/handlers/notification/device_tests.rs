@@ -108,3 +108,85 @@ async fn handle_account_sync_devices_ignores_out_of_range_timestamp() {
     assert_eq!(record.devices[0].device_id(), 5);
     assert_eq!(record.devices[0].key_index(), None);
 }
+
+async fn client_with_own_ids(name: &str) -> Arc<Client> {
+    let client = crate::test_utils::create_test_client_with_name(name).await;
+    client
+        .persistence_manager
+        .modify_device(|d| {
+            d.pn = Some("5511999999999@s.whatsapp.net".parse().unwrap());
+            d.lid = Some("100000000000001@lid".parse().unwrap());
+        })
+        .await;
+    client
+}
+
+fn identity_change_count(collector: &crate::test_utils::TestEventCollector) -> usize {
+    collector
+        .events()
+        .iter()
+        .filter(|e| matches!(&***e, Event::IdentityChange(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn local_identity_change_compares_own_ids_in_their_namespace() {
+    let client = client_with_own_ids("local_identity_namespace").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+
+    for own in ["5511999999999@s.whatsapp.net", "100000000000001@lid"] {
+        handle_local_identity_change(&client, own.parse().unwrap(), None).await;
+    }
+    assert_eq!(identity_change_count(&collector), 0);
+
+    // A peer LID with our phone number's digits, and a peer phone number with
+    // our LID's digits, are other accounts.
+    for peer in ["5511999999999@lid", "100000000000001@s.whatsapp.net"] {
+        handle_local_identity_change(&client, peer.parse().unwrap(), None).await;
+    }
+    assert_eq!(identity_change_count(&collector), 2);
+}
+
+#[tokio::test]
+async fn identity_change_notification_from_peer_lid_with_own_pn_digits_is_handled() {
+    use wacore::types::jid::JidExt;
+    let client = client_with_own_ids("identity_push_namespace").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+
+    let peer: Jid = "5511999999999@lid".parse().unwrap();
+    client
+        .signal_cache
+        .put_identity(&peer.to_protocol_address(), &[7u8; 32])
+        .await;
+    let node = NodeBuilder::new("notification")
+        .attr("type", "encrypt")
+        .attr("from", peer.to_string())
+        .attr("id", "identity-namespace-1")
+        .children([NodeBuilder::new("identity").build()])
+        .build();
+    handle_identity_change(&client, &node.as_node_ref()).await;
+
+    assert_eq!(identity_change_count(&collector), 1);
+}
+
+#[tokio::test]
+async fn account_sync_devices_ignores_peer_lid_with_own_pn_digits() {
+    let client = client_with_own_ids("account_sync_namespace").await;
+    let from = "5511999999999@lid";
+    let devices_node = NodeBuilder::new("devices")
+        .children([NodeBuilder::new("device")
+            .attr("jid", "5511999999999:7@lid")
+            .build()])
+        .build();
+    let node = NodeBuilder::new("notification")
+        .attr("type", "account_sync")
+        .attr("from", from)
+        .children([devices_node.clone()])
+        .build();
+
+    handle_account_sync_devices(&client, &node.as_node_ref(), &devices_node.as_node_ref()).await;
+
+    assert!(client.load_device_record("5511999999999").await.is_none());
+}
