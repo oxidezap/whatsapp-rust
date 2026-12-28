@@ -4479,8 +4479,10 @@ async fn dm_alias_roster_proof_stops_when_the_account_retires() {
             .unwrap()
             .unwrap()
             .unwrap();
+            assert!(client.dm_devices_memo.get(&peer).await.is_some());
         }
 
+        let previous_queries = count_lid_queries(&transport).await;
         enabled.store(true, Ordering::Release);
         let send = spawn_public_send(&client, peer, "ALIAS_MEMO_RETIRE");
         tokio::time::timeout(Duration::from_secs(5), parked.recv())
@@ -4499,6 +4501,14 @@ async fn dm_alias_roster_proof_stops_when_the_account_retires() {
             result,
             Err(SendError::Client(ClientError::StaleConnectionGeneration))
         ));
-        assert_eq!(transport.sent_count(), usize::from(warm));
+        assert_eq!(count_lid_queries(&transport).await, previous_queries);
+        let mut messages = 0;
+        for index in 0..transport.sent_count() {
+            let frame = crate::test_utils::decode_sent_iq(&transport, index).await;
+            if frame.get().tag.as_ref() == "message" {
+                messages += 1;
+            }
+        }
+        assert_eq!(messages, usize::from(warm));
     }
 }

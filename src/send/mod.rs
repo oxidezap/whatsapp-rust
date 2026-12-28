@@ -4445,19 +4445,15 @@ impl Client {
             let fresh = loop {
                 refreshes += 1;
                 let devices = match self
-                    .race_cold_lid_read(
+                    .resolve_devices_for_dm_route(
+                        chat,
+                        &recipient_bare,
+                        (own_jid, own_lid),
+                        crate::cache::Freshness::Refresh,
+                        cold_outcome.as_ref(),
                         &scope,
-                        self.resolve_devices_for_dm_route(
-                            chat,
-                            &recipient_bare,
-                            own_jid,
-                            own_lid,
-                            crate::cache::Freshness::Refresh,
-                            cold_outcome.as_ref(),
-                        ),
                     )
                     .await
-                    .ok()?
                 {
                     Ok(devices) => devices,
                     Err(e) => {
@@ -7030,18 +7026,15 @@ impl Client {
                 // Unmigrated accounts keep their PN wire namespace (issue #941).
                 let wire = self.scoped_dm_wire_jid(to, &scope).await?;
                 let devices = self
-                    .race_cold_lid_read(
+                    .resolve_devices_for_dm_route(
+                        to,
+                        &wire,
+                        (own_jid, device_snapshot.lid.as_ref()),
+                        device_freshness,
+                        cold_lid_outcome.as_ref(),
                         &scope,
-                        self.resolve_devices_for_dm_route(
-                            to,
-                            &wire,
-                            own_jid,
-                            device_snapshot.lid.as_ref(),
-                            device_freshness,
-                            cold_lid_outcome.as_ref(),
-                        ),
                     )
-                    .await??;
+                    .await?;
                 // Status addons borrow this branch and exclude hosted devices.
                 let devices = if is_status_addon && devices.devices().iter().any(|d| d.is_hosted())
                 {

@@ -249,14 +249,15 @@ impl Client {
         })
     }
 
+    #[inline(never)]
     pub(super) async fn resolve_devices_for_dm_route(
         &self,
         to: &Jid,
         wire: &Jid,
-        own: &Jid,
-        own_lid: Option<&Jid>,
+        (own, own_lid): (&Jid, Option<&Jid>),
         freshness: crate::cache::Freshness,
         outcome: Option<&ColdLidOutcome>,
+        scope: &ColdLidScopeRef<'_>,
     ) -> Result<std::sync::Arc<wacore::send::ResolvedDmDevices>, SendError> {
         use crate::client::DmRecipientRoster;
 
@@ -269,8 +270,11 @@ impl Client {
             (to, DmRecipientRoster::MappingAware)
         };
         Ok(self
-            .resolve_dm_devices_with_roster(to, wire, own, own_lid, freshness, roster)
-            .await?)
+            .race_cold_lid_read(
+                scope,
+                self.resolve_dm_devices_with_roster(to, wire, own, own_lid, freshness, roster),
+            )
+            .await??)
     }
 
     pub(super) async fn resolve_dm_route_encryption_jids(
