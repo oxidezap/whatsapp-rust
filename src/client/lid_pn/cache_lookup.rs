@@ -20,52 +20,55 @@ impl Client {
         phone: &str,
     ) -> StoreResult<DurablePhoneMatch> {
         let backend = self.persistence_manager.backend();
-        if let Some(mapping) = backend.get_pn_mapping(phone).await? {
-            let cache = &self.lid_pn_cache;
-            let owner = cache.picture_phone_owner(&mapping).await.map_err(|_| {
+        let mapping = backend.get_pn_mapping(phone).await?;
+        let cache = &self.lid_pn_cache;
+        let owner = cache
+            .picture_phone_owner(phone, mapping.as_ref())
+            .await
+            .map_err(|_| {
                 StoreError::Io(std::io::Error::other("contact alias cache read failed"))
             })?;
-            let (cached, prefer_durable) = match owner {
-                PicturePhoneOwner::Cached {
-                    lid, observed_at, ..
-                } => {
-                    let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
-                    match reverse.as_ref() {
-                        Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
-                            (None, true)
-                        }
-                        Some(row)
-                            if row.phone_number == phone
-                                && row.updated_at == mapping.updated_at
-                                && observed_at == mapping.updated_at =>
-                        {
-                            (Some(lid), true)
-                        }
-                        _ => (Some(lid), false),
+        let (cached, prefer_durable) = match owner {
+            PicturePhoneOwner::Cached {
+                lid, observed_at, ..
+            } => {
+                let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
+                match reverse.as_ref() {
+                    Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
+                        (None, true)
                     }
-                }
-                PicturePhoneOwner::Contradicted(lid) => {
-                    if backend
-                        .get_lid_mapping(lid.as_ref())
-                        .await?
-                        .is_none_or(|row| row.phone_number == phone)
+                    Some(row)
+                        if row.phone_number == phone
+                            && row.updated_at == observed_at
+                            && mapping
+                                .as_ref()
+                                .is_some_and(|stored| stored.updated_at == observed_at) =>
                     {
-                        return Ok(DurablePhoneMatch::Unsettled);
+                        (Some(lid), true)
                     }
-                    (None, true)
+                    _ => (Some(lid), false),
                 }
-                PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
-                PicturePhoneOwner::Durable => (None, true),
-            };
-            return Ok(
-                if prefer_durable && !cache.phone_alias_retired(&mapping).await? {
-                    DurablePhoneMatch::Stored(mapping)
-                } else {
-                    cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live)
-                },
-            );
+            }
+            PicturePhoneOwner::Contradicted(lid) => {
+                if backend
+                    .get_lid_mapping(lid.as_ref())
+                    .await?
+                    .is_none_or(|row| row.phone_number == phone)
+                {
+                    return Ok(DurablePhoneMatch::Unsettled);
+                }
+                (None, true)
+            }
+            PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
+            PicturePhoneOwner::Durable => (None, true),
+        };
+        if prefer_durable
+            && let Some(mapping) = mapping
+            && !cache.phone_alias_retired(&mapping).await?
+        {
+            return Ok(DurablePhoneMatch::Stored(mapping));
         }
-        Ok(DurablePhoneMatch::Missing)
+        Ok(cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live))
     }
 
     pub(super) async fn restore_warm_snapshot(
@@ -157,6 +160,8 @@ impl Client {
             &self.device_sync_account_and_revision(),
         )
         .await
+        .ok()
+        .flatten()
     }
 
     pub(crate) fn schedule_device_phone_hash_recovery(
@@ -171,16 +176,22 @@ impl Client {
         let client = self.clone();
         self.runtime.spawn_detached(Box::pin(async move {
             let scope = NotificationScope::new(generation, &shutdown);
-            let Some(lid) = client
+            let jid = match client
                 .recover_device_phone_hash(&phone, scope, &binding)
                 .await
-            else {
-                return;
+            {
+                Ok(Some(lid)) => {
+                    let jid = Jid::lid(lid.as_ref());
+                    if scope.is_current(&client) {
+                        client.record_hashed_device_update(&jid).await;
+                    }
+                    jid
+                }
+                // A known phone hash can still be resolved by the server
+                // on the account-bound offline retry path.
+                Err(()) if is_offline => Jid::pn(phone.as_ref()),
+                Ok(None) | Err(()) => return,
             };
-            let jid = Jid::lid(lid.as_ref());
-            if scope.is_current(&client) {
-                client.record_hashed_device_update(&jid).await;
-            }
             if is_offline || scope.is_current(&client) {
                 client
                     .schedule_unknown_device_sync_bound(jid, is_offline, binding.0, binding.1)
@@ -194,7 +205,7 @@ impl Client {
         phone: &str,
         scope: NotificationScope<'_>,
         binding: &(Option<Jid>, u64),
-    ) -> Option<Arc<str>> {
+    ) -> Result<Option<Arc<str>>, ()> {
         let cache = &self.lid_pn_cache;
         let admit = scope.run(
             self,
@@ -216,9 +227,9 @@ impl Client {
                 }
             }),
         );
-        let (guard, owner) = admit.await?.ok()?.ok()?;
+        let (guard, owner) = admit.await.ok_or(())?.map_err(|_| ())?.map_err(|_| ())?;
         if !scope.is_current(self) || &self.device_sync_account_and_revision() != binding {
-            return None;
+            return Err(());
         }
         let lid = match owner {
             DurablePhoneMatch::Stored(mut row) => {
@@ -231,10 +242,14 @@ impl Client {
                 entry.lid
             }
             DurablePhoneMatch::Live(lid) => lid,
-            DurablePhoneMatch::Missing | DurablePhoneMatch::Unsettled => return None,
+            DurablePhoneMatch::Missing => return Ok(None),
+            DurablePhoneMatch::Unsettled => return Err(()),
         };
-        (scope.is_current(self) && &self.device_sync_account_and_revision() == binding)
-            .then_some(lid)
+        if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
+            Ok(Some(lid))
+        } else {
+            Err(())
+        }
     }
 
     pub(super) async fn record_durable_adoption(

@@ -10,6 +10,14 @@ enum ReversePhoneEvidence {
 }
 
 impl LidPnCache {
+    pub(crate) fn append_retained_picture_phones(&self, hash: [u8; 3], phones: &mut Vec<String>) {
+        if let Some(state) = self.picture_state_if_initialized() {
+            state
+                .witnesses
+                .append_phones_with_hash(pack_contact_hash(hash), phones);
+        }
+    }
+
     async fn reverse_phone_evidence(
         &self,
         lid: &str,
@@ -111,13 +119,13 @@ impl LidPnCache {
 
     pub(crate) async fn picture_phone_owner(
         &self,
-        durable: &LidPnMappingEntry,
+        phone: &str,
+        durable: Option<&LidPnMappingEntry>,
     ) -> CacheResult<PicturePhoneOwner> {
-        let phone = durable.phone_number.as_str();
         let Some((replacement, observation)) = self
-            .confirmed_phone_observation(phone, durable.updated_at)
+            .confirmed_phone_observation(phone, durable.map_or(i64::MIN, |row| row.updated_at))
             .await?
-            .filter(|(lid, _)| lid.as_ref() != durable.lid.as_str())
+            .filter(|(lid, _)| durable.is_none_or(|row| lid.as_ref() != row.lid))
         else {
             return Ok(PicturePhoneOwner::Durable);
         };

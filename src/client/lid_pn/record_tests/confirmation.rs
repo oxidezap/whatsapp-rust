@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test]
+async fn failed_offline_hash_recovery_queues_the_known_phone_for_retry() {
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    probe.fail_before_method = Some(("get_pn_mapping", failing));
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
+    wait_for_lid_pn_startup(&client).await;
+    let phone = "12025550111";
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    client.schedule_device_phone_hash_recovery(scope, phone.into(), true);
+
+    let queued = Jid::pn(phone);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !client.pending_device_sync.contains_for_test(&queued) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn resume_does_not_revive_a_retired_forward_row_after_reverse_eviction() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;

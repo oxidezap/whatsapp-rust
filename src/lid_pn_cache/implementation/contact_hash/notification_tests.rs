@@ -265,6 +265,48 @@ async fn a_cached_lid_binding_survives_a_rejected_phone_alias_at_the_same_hash()
 }
 
 #[tokio::test]
+async fn an_unsaved_phone_hash_recovers_from_the_surviving_lid_witness() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let lid = "111111111111111";
+    let previous = "12025550111";
+    let current = "12025550112";
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: previous.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            current,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_forward_for_tests(current).await;
+    cache.evict_reverse_for_tests(lid).await;
+    cache.evict_contact_hash_for_tests(current).await;
+    let hash = contact_notification_hash(current);
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Missing
+    ));
+    assert!(dispatch_picture(&client, hash, "PIC-UNSAVED-PHONE").await);
+    assert_eq!(picture_targets(&events), [Jid::lid(lid)]);
+}
+
+#[tokio::test]
 async fn a_cold_picture_lookup_does_not_evict_an_unrelated_device_hash() {
     use crate::cache_config::{CacheConfig, CacheEntryConfig};
     use crate::test_utils::create_iq_test_client_with_runtime_and_config;

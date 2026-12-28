@@ -379,7 +379,9 @@ impl Client {
             lid: owner,
             observed_at,
             source,
-        }) = cache.picture_phone_owner(incumbent).await
+        }) = cache
+            .picture_phone_owner(&incumbent.phone_number, Some(incumbent))
+            .await
         else {
             return None;
         };

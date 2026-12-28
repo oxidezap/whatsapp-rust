@@ -340,6 +340,7 @@ async fn device_recovery_prefers_the_retained_live_owner_over_the_old_durable_ro
         client
             .recover_device_phone_hash(phone, scope, &binding)
             .await
+            .unwrap()
             .as_deref(),
         Some(current)
     );
@@ -377,7 +378,7 @@ async fn retired_connection_cancels_a_parked_device_owner_read() {
         .await
         .unwrap()
         .unwrap();
-    assert!(recovered.is_none());
+    assert!(recovered.is_err());
 }
 
 #[tokio::test]
@@ -435,6 +436,7 @@ async fn device_recovery_retries_when_another_mapping_changes_during_the_read() 
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(2), worker)
             .await
+            .unwrap()
             .unwrap()
             .unwrap()
             .as_deref(),

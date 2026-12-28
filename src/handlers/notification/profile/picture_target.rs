@@ -220,6 +220,9 @@ async fn read_durable_picture_target(
             phones.push(mapping.phone_number);
         }
     }
+    client
+        .lid_pn_cache
+        .append_retained_picture_phones(hash, &mut phones);
     match (lid, read_durable_phone_candidates(client, phones).await?) {
         (Some(lid), DurableHashMatch::Unique { lid: phone_lid, .. }) if lid != phone_lid => {
             Ok(DurableHashMatch::Ambiguous)

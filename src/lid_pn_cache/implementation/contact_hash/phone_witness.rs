@@ -68,6 +68,21 @@ impl WitnessEntries {
 }
 
 impl PhoneWitnesses {
+    pub(super) fn append_phones_with_hash(&self, key: u32, phones: &mut Vec<String>) {
+        if let Some(index) = self.0.get() {
+            let entries = index.lock().unwrap_or_else(|error| error.into_inner());
+            phones.extend(
+                entries
+                    .by_phone
+                    .iter()
+                    .filter(|(phone, row)| {
+                        row.witness.strong_count() != 0 && super::contact_hash_key(phone) == key
+                    })
+                    .map(|(phone, _)| phone.to_string()),
+            );
+        }
+    }
+
     pub(super) fn correction_time(&self, witness: &PhoneWitness) -> Option<i64> {
         self.0
             .get()?
