@@ -209,10 +209,21 @@ impl Client {
                 return RecordOutcome::Failed(mapping_read_error(error));
             }
         };
-        if durable_reverse
+        let reverse_mismatch = durable_reverse
             .as_ref()
-            .is_some_and(|row| row.phone_number != phone)
-        {
+            .is_some_and(|row| row.phone_number != phone);
+        let retry = cache
+            .confirmed_phone_entry(lid, phone)
+            .await
+            .filter(|entry| {
+                durable_reverse.as_ref().is_none_or(|stored| {
+                    entry.created_at > stored.updated_at
+                        || (!reverse_mismatch
+                            && entry.created_at == stored.updated_at
+                            && entry.learning_source.as_str() != stored.learning_source)
+                })
+            });
+        if reverse_mismatch && retry.is_none() {
             return RecordOutcome::Skipped;
         }
         let forward = cache.get_entry_by_phone(phone).await;
@@ -231,6 +242,9 @@ impl Client {
             || cache.retained_phone_owner_conflicts(lid, phone);
         let already_saved = durable_reverse.is_some();
         if contested {
+            if reverse_mismatch {
+                return RecordOutcome::NeedsUsync;
+            }
             // Every stored LID row can win a phone lookup. Rank a reverse
             // alias below the durable owner in both storage and cache order.
             let Some(rank) = stored_owner
@@ -258,18 +272,6 @@ impl Client {
             && (cache.persisted_pair_state(phone, lid).await
                 == PersistedPairState::RegistryPending
                 || cache.has_pending_discovery_migration(phone, lid).await);
-        let retry = if let Some(stored) = &durable_reverse {
-            cache
-                .confirmed_phone_entry(lid, phone)
-                .await
-                .filter(|entry| {
-                    entry.created_at > stored.updated_at
-                        || (entry.created_at == stored.updated_at
-                            && entry.learning_source.as_str() != stored.learning_source)
-                })
-        } else {
-            None
-        };
         let retry_confirmation = retry.is_some();
         let entry = retry
             .or_else(|| {
