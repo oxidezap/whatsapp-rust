@@ -61,7 +61,9 @@ async fn persist_contact_observations(
             || by_phone.as_ref().is_some_and(|row| row.lid != lid)
         {
             reconcile.push(phone);
-        } else if by_lid.is_none() && by_phone.is_none() {
+        } else {
+            // An earlier batch can have saved this exact pair before its
+            // final write failed. Re-enter learning to finish owed migration.
             seeds.push((lid, phone));
         }
     }
@@ -131,5 +133,45 @@ mod tests {
             );
         }
         assert!(backend.get_lid_mapping(other_lid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn contacts_resume_an_exact_pair_saved_before_a_partial_batch_failure() {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let lid = "111111111111111";
+        let phone = "12025550111";
+        let other_lid = "111111111111112";
+        let other_phone = "12025550112";
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "other".into(),
+            })
+            .await
+            .unwrap();
+        let adapter = AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: Arc::clone(&client.persistence_manager),
+        };
+        assert!(!client.lid_pn_cache.is_persisted(phone, lid).await);
+        adapter
+            .persist_contact_lid_pn_mappings(vec![
+                (lid.into(), phone.into()),
+                (other_lid.into(), other_phone.into()),
+            ])
+            .await
+            .unwrap();
+        assert!(client.lid_pn_cache.is_persisted(phone, lid).await);
+        assert!(
+            client
+                .lid_pn_cache
+                .is_persisted(other_phone, other_lid)
+                .await
+        );
     }
 }

@@ -207,6 +207,8 @@ pub(crate) enum PictureHashMatch {
 pub(crate) enum PicturePhoneOwner {
     Durable,
     Cached(Arc<str>),
+    Tied(Arc<str>),
+    Contradicted(Arc<str>),
     Unsettled,
 }
 
@@ -270,19 +272,43 @@ impl LidPnCache {
             .lid_to_entry
             .get_checked(replacement.lid.as_ref())
             .await?;
-        let reciprocal = reverse.as_ref().map_or_else(
-            || {
-                !self.has_custom_store()
-                    && self
-                        .contact_phone_witnesses
-                        .confirms(&replacement.lid, phone)
-            },
-            |entry| entry.phone_number.as_ref() == phone,
-        );
-        Ok(if reciprocal {
-            PicturePhoneOwner::Cached(Arc::clone(&replacement.lid))
-        } else {
-            PicturePhoneOwner::Unsettled
+        let reverse_phone = reverse
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.phone_number))
+            .or_else(|| {
+                if self.has_custom_store() {
+                    None
+                } else {
+                    self.contact_phone_witnesses.phone(&replacement.lid)
+                }
+            });
+        Ok(match reverse_phone.as_deref() {
+            Some(reverse_phone) if reverse_phone != phone => {
+                let corrected = reverse.as_ref().map_or_else(
+                    || {
+                        self.contact_phone_witnesses.supersedes(
+                            &replacement.lid,
+                            phone,
+                            replacement.created_at,
+                        )
+                    },
+                    |entry| {
+                        entry
+                            .picture_correction_time()
+                            .is_some_and(|at| at >= replacement.created_at)
+                    },
+                );
+                if corrected {
+                    PicturePhoneOwner::Durable
+                } else {
+                    PicturePhoneOwner::Contradicted(Arc::clone(&replacement.lid))
+                }
+            }
+            Some(_) if replacement.created_at == durable.updated_at => {
+                PicturePhoneOwner::Tied(Arc::clone(&replacement.lid))
+            }
+            Some(_) => PicturePhoneOwner::Cached(Arc::clone(&replacement.lid)),
+            None => PicturePhoneOwner::Unsettled,
         })
     }
 

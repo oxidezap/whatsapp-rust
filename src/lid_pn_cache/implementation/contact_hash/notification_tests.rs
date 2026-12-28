@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::Client;
 use crate::handlers::notification::NotificationHandler;
+use crate::lid_pn_cache::LidPnEntry;
 use crate::test_utils::{TestEventCollector, create_test_client, wait_for_lid_pn_startup};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use wacore::crypto::contact_notification_hash;
@@ -34,6 +35,62 @@ fn picture_targets(events: &TestEventCollector) -> Vec<Jid> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn picture_lookup_uses_the_durable_phone_owner_when_cache_order_is_stale() {
+    let first = "111111111111111";
+    let second = "111111111111112";
+    let phone = "12025550111";
+    let new_phone = "12025550112";
+    for (stored, cached, expected) in [
+        (
+            vec![(first, phone, 1), (second, phone, 1)],
+            vec![(second, phone, 1), (first, phone, 1)],
+            second,
+        ),
+        (
+            vec![(first, phone, 1), (second, new_phone, 3)],
+            vec![
+                (first, phone, 1),
+                (second, phone, 2),
+                (second, new_phone, 3),
+            ],
+            first,
+        ),
+    ] {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let events = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(events.clone());
+        let backend = client.persistence_manager.backend();
+        let rows: Vec<_> = stored
+            .into_iter()
+            .map(|(lid, phone, at)| LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: at,
+                updated_at: at,
+                learning_source: "usync".into(),
+            })
+            .collect();
+        backend.put_lid_mappings(&rows).await.unwrap();
+        for (lid, phone, at) in cached {
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        assert!(
+            dispatch_picture(&client, contact_notification_hash(phone), "PIC-STALE-CACHE").await
+        );
+        assert_eq!(picture_targets(&events), [Jid::lid(expected)]);
+    }
 }
 
 #[tokio::test]

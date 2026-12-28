@@ -63,9 +63,9 @@ impl PhoneWitnesses {
             .is_some_and(|entry| entry.phone.as_ref() != phone)
     }
 
-    pub(super) fn confirms(&self, lid: &str, phone: &str) -> bool {
+    pub(super) fn phone(&self, lid: &str) -> Option<Arc<str>> {
         self.current(lid, None)
-            .is_some_and(|entry| entry.phone.as_ref() == phone)
+            .map(|entry| Arc::clone(&entry.phone))
     }
 
     pub(super) fn observe(

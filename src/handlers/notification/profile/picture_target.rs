@@ -194,14 +194,34 @@ async fn read_durable_picture_target(
         && let Some(mapping) = backend.get_pn_mapping(phone).await?
     {
         let cache = &client.lid_pn_cache;
-        match cache
+        let owner = cache
             .picture_phone_owner(&mapping)
             .await
-            .map_err(picture_alias_cache_error)?
+            .map_err(picture_alias_cache_error)?;
+        // Cache warm-up can order same-second rows differently from the store.
+        // A tie is safe only when both candidates already name this phone on disk.
+        if let PicturePhoneOwner::Tied(lid) = &owner
+            && backend
+                .get_lid_mapping(lid)
+                .await?
+                .is_none_or(|row| row.phone_number != phone.as_str())
         {
+            return Ok(DurableHashMatch::Unsettled);
+        }
+        if let PicturePhoneOwner::Contradicted(lid) = &owner
+            && backend
+                .get_lid_mapping(lid)
+                .await?
+                .is_none_or(|row| row.phone_number == phone.as_str())
+        {
+            return Ok(DurableHashMatch::Unsettled);
+        }
+        match owner {
             PicturePhoneOwner::Cached(lid) => Some(lid.to_string()),
             PicturePhoneOwner::Unsettled => return Ok(DurableHashMatch::Unsettled),
-            PicturePhoneOwner::Durable => {
+            PicturePhoneOwner::Durable
+            | PicturePhoneOwner::Tied(_)
+            | PicturePhoneOwner::Contradicted(_) => {
                 let retired = cache
                     .picture_phone_retired(&mapping)
                     .await
