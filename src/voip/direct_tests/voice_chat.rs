@@ -139,7 +139,7 @@ async fn lobby_retry_waits_for_the_previous_terminate() {
     ingest(&host, voice_offer(false, true)).await;
     let lane = host.lock_answer_transition("GROUP-CALL").await;
     let creator = peer();
-    let mut retry = Box::pin(direct::join_voice_chat(
+    let mut retry = std::pin::pin!(direct::join_voice_chat(
         host.clone(),
         "GROUP-CALL",
         &creator,
