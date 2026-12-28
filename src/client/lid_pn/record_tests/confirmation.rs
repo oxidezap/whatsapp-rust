@@ -13,7 +13,13 @@ async fn failed_offline_hash_recovery_queues_the_known_phone_for_retry() {
         client.connection_generation.load(Ordering::Acquire),
         &shutdown,
     );
-    client.schedule_device_phone_hash_recovery(scope, phone.into(), true);
+    let topology = client.device_topology.current();
+    client.schedule_device_phone_hash_recovery(
+        scope,
+        phone.into(),
+        true,
+        client.device_sync_account_and_revision(),
+    );
 
     let queued = Jid::pn(phone);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -23,6 +29,33 @@ async fn failed_offline_hash_recovery_queues_the_known_phone_for_retry() {
     })
     .await
     .unwrap();
+    assert!(client.device_topology.current() > topology);
+}
+
+#[tokio::test]
+async fn offline_hash_refresh_cannot_cross_an_account_change() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    let binding = client.device_sync_account_and_revision();
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+            Jid::pn("12025550112"),
+        )))
+        .await;
+    assert_ne!(client.device_sync_account_and_revision(), binding);
+    let topology = client.device_topology.current();
+    let contact = Jid::pn("12025550111");
+    client
+        .queue_hashed_device_update(contact.clone(), scope, binding, true)
+        .await;
+    assert!(!client.pending_device_sync.contains_for_test(&contact));
+    assert_eq!(client.device_topology.current(), topology);
 }
 
 #[tokio::test]

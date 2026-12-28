@@ -632,6 +632,8 @@ async fn sync_hashed_contact(
     client: &Arc<Client>,
     scope: NotificationScope<'_>,
     wire_hash: Option<&str>,
+    binding: (Option<Jid>, u64),
+    is_offline: bool,
 ) {
     let Some(hash) = wire_hash.and_then(wacore::crypto::parse_contact_notification_hash) else {
         debug!(
@@ -640,13 +642,9 @@ async fn sync_hashed_contact(
         );
         return;
     };
-    let is_offline = client
-        .offline_sync_metrics
-        .active
-        .load(std::sync::atomic::Ordering::Acquire);
     let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(hash).await else {
         if let Some(phone) = client.lid_pn_cache.unresolved_phone_for_hash(hash).await {
-            client.schedule_device_phone_hash_recovery(scope, phone, is_offline);
+            client.schedule_device_phone_hash_recovery(scope, phone, is_offline, binding);
             return;
         }
         debug!(
@@ -657,12 +655,9 @@ async fn sync_hashed_contact(
     };
     // Mirrors WA Web: an in-progress offline resume batches the refresh
     // (`addUserToPendingDeviceSync`) instead of firing a usync mid-drain.
-    let jid = Jid::new(lid.as_ref(), wacore_binary::Server::Lid);
-    // The resolved contact is the one whose verdicts this update
-    // invalidates. Stamp it before enqueueing the refresh so a late
-    // identity answer sampled before the update cannot record over it.
-    client.record_hashed_device_update(&jid).await;
-    client.schedule_unknown_device_sync(jid, is_offline).await;
+    client
+        .queue_hashed_device_update(Jid::lid(lid.as_ref()), scope, binding, is_offline)
+        .await;
 }
 
 #[cfg(test)]
@@ -703,6 +698,19 @@ pub(crate) async fn handle_devices_notification_scoped(
             return true;
         }
     };
+    let op = &notification.operation;
+    let hash_only_update = matches!(
+        op.operation_type,
+        wacore::stanza::devices::DeviceNotificationType::Update
+    ) && op.devices.is_empty();
+    let hash_context = hash_only_update.then(|| {
+        let binding = client.device_sync_account_and_revision();
+        let is_offline = client
+            .offline_sync_metrics
+            .active
+            .load(std::sync::atomic::Ordering::Acquire);
+        (binding, is_offline)
+    });
 
     // Learn LID-PN mapping if present
     if let Some((lid, pn)) = notification.lid_pn_mapping()
@@ -718,10 +726,6 @@ pub(crate) async fn handle_devices_notification_scoped(
     // notification instead of serving the short-lived miss. A hash-only
     // update names its contact by hash instead, so it forgets only that
     // resolved contact (inside `sync_hashed_contact`), never the sender.
-    let hash_only_update = matches!(
-        notification.operation.operation_type,
-        wacore::stanza::devices::DeviceNotificationType::Update
-    ) && notification.operation.devices.is_empty();
     if !hash_only_update {
         client
             .forget_group_identity_misses_for(&notification.from, notification.lid_user.as_ref())
@@ -731,7 +735,6 @@ pub(crate) async fn handle_devices_notification_scoped(
     // Process the single operation (per WhatsApp Web: one operation per notification).
     // Granularly patch caches instead of invalidating — matches WA Web's
     // bulkCreateOrReplace pattern and avoids a usync IQ round-trip.
-    let op = &notification.operation;
     debug!(
         "Device notification: user={}, type={:?}, devices={:?}",
         notification.from.observe(),
@@ -764,14 +767,21 @@ pub(crate) async fn handle_devices_notification_scoped(
             }
         }
         wacore::stanza::devices::DeviceNotificationType::Update => {
-            if op.devices.is_empty() {
+            if let Some((binding, is_offline)) = hash_context {
                 // The `hash` names the *contact* whose device list changed, not
                 // the notification's `from` (our own account). WA Web resolves it
                 // with `getContactRecordByHash` and runs `syncDeviceListJob` for
                 // that contact alone; invalidating `from` instead dropped our own
                 // companion list and made its next message look like an unknown
                 // device.
-                sync_hashed_contact(client, scope, op.contact_hash.as_deref()).await;
+                sync_hashed_contact(
+                    client,
+                    scope,
+                    op.contact_hash.as_deref(),
+                    binding,
+                    is_offline,
+                )
+                .await;
             } else {
                 for device in &op.devices {
                     if !client

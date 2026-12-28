@@ -169,10 +169,10 @@ impl Client {
         scope: NotificationScope<'_>,
         phone: Arc<str>,
         is_offline: bool,
+        binding: (Option<Jid>, u64),
     ) {
         let shutdown = scope.shutdown();
         let generation = scope.generation();
-        let binding = self.device_sync_account_and_revision();
         let client = self.clone();
         self.runtime.spawn_detached(Box::pin(async move {
             let scope = NotificationScope::new(generation, &shutdown);
@@ -180,24 +180,53 @@ impl Client {
                 .recover_device_phone_hash(&phone, scope, &binding)
                 .await
             {
-                Ok(Some(lid)) => {
-                    let jid = Jid::lid(lid.as_ref());
-                    if scope.is_current(&client) {
-                        client.record_hashed_device_update(&jid).await;
-                    }
-                    jid
-                }
+                Ok(Some(lid)) => Jid::lid(lid.as_ref()),
                 // A known phone hash can still be resolved by the server
                 // on the account-bound offline retry path.
                 Err(()) if is_offline => Jid::pn(phone.as_ref()),
                 Ok(None) | Err(()) => return,
             };
-            if is_offline || scope.is_current(&client) {
-                client
-                    .schedule_unknown_device_sync_bound(jid, is_offline, binding.0, binding.1)
-                    .await;
-            }
+            client
+                .queue_hashed_device_update(jid, scope, binding, is_offline)
+                .await;
         }));
+    }
+
+    pub(crate) async fn queue_hashed_device_update(
+        self: &Arc<Self>,
+        jid: Jid,
+        scope: NotificationScope<'_>,
+        binding: (Option<Jid>, u64),
+        is_offline: bool,
+    ) {
+        if self.device_sync_account_and_revision() != binding {
+            return;
+        }
+        scope
+            .run(self, async {
+                let alias = if jid.is_lid() {
+                    self.device_list_identity_alias(&jid).await
+                } else {
+                    None
+                };
+                let guard = self.device_topology.lock_registry().await;
+                if !scope.is_current(self) || self.device_sync_account_and_revision() != binding {
+                    return;
+                }
+                // Stamp the notification before enqueueing so a group lookup
+                // that started earlier cannot publish a miss over it.
+                let subjects = std::iter::once(&jid).chain(alias.as_ref());
+                for contact in subjects.clone() {
+                    self.forget_group_identity_miss(contact);
+                }
+                self.device_topology
+                    .record_registry(&guard, subjects.map(|contact| contact.user.as_str()));
+            })
+            .await;
+        if is_offline || scope.is_current(self) {
+            self.schedule_unknown_device_sync_bound(jid, is_offline, binding.0, binding.1)
+                .await;
+        }
     }
 
     pub(super) async fn recover_device_phone_hash(

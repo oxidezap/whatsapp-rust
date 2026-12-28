@@ -3507,6 +3507,7 @@ impl Client {
     /// the refresh by the whole connection, and a user who added a second
     /// new device weeks later would never get another refresh. WA Web's
     /// `syncDeviceListJob` is likewise keyed only while the job runs.
+    #[cfg(test)]
     pub(crate) async fn schedule_unknown_device_sync(
         self: &Arc<Self>,
         user_jid: Jid,

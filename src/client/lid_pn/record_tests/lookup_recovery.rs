@@ -481,11 +481,10 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
         .offline_sync_completed
         .store(false, Ordering::Release);
     let shutdown = client.connection_shutdown_signal();
-    let scope = crate::client::NotificationScope::new(
-        client.connection_generation.load(Ordering::Acquire),
-        &shutdown,
-    );
-    client.schedule_device_phone_hash_recovery(scope, phone.into(), true);
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = crate::client::NotificationScope::new(generation, &shutdown);
+    let binding = client.device_sync_account_and_revision();
+    client.schedule_device_phone_hash_recovery(scope, phone.into(), true, binding);
     tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
         .await
         .unwrap()
