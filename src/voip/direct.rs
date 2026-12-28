@@ -17,6 +17,8 @@ use wacore_binary::{Jid, Node};
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::StaleOfferClaims;
 
+pub(super) mod announcements;
+
 const ANSWER_TRANSITION_LANES: usize = 16;
 
 /// Encryption results retain the full rung device set even when some devices cannot be encrypted.
@@ -123,6 +125,11 @@ pub trait GroupCallHost: DirectCallHost {
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;
     /// The current members of a WhatsApp group, as user JIDs.
     async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError>;
+    /// Current group membership for voice chat hashes and waves. Hosts that cache
+    /// ordinary call routing should revalidate that snapshot here.
+    async fn voice_chat_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        self.group_participants(group).await
+    }
     /// Assert Signal sessions for `devices` ahead of
     /// [`encrypt_for_devices`](Self::encrypt_for_devices), so a caller can recheck its own state
     /// between the two before any ratchet advances. Idempotent; the default leaves assertion to `encrypt_for_devices`.
@@ -145,6 +152,7 @@ pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;
 /// Session state shared by call builders and inbound signaling on one host.
 pub struct DirectCallState {
     epoch: portable_atomic::AtomicU64,
+    pub(crate) voice_chats: announcements::Announcements,
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
     pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
@@ -164,6 +172,7 @@ impl DirectCallState {
     pub fn new(registry: Arc<CallRegistry>) -> Self {
         Self {
             epoch: portable_atomic::AtomicU64::new(0),
+            voice_chats: Default::default(),
             call_registry: registry,
             pending_outgoing_calls: Arc::new(Mutex::new(HashMap::new())),
             answer_transition_locks: OnceLock::new(),
@@ -312,6 +321,48 @@ pub async fn group_call_by_id(
     super::facade::call_group_by_id_direct(host, group_jid, audio, video).await
 }
 
+/// Start a lightweight, audio-only voice chat in `group_jid`. The whole-group format is experimental.
+///
+/// When `targets` is `None`, computes `phashV1` over the group's members instead of listing their devices.
+/// When `targets` is `Some(list)`, sends a group-bound lightweight offer targeting those users.
+pub async fn voice_chat(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    targets: Option<&[Jid]>,
+    audio: DirectAudio,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_voice_chat_direct(host, group_jid, targets, audio).await
+}
+
+/// Experimental lobby query. The client exposes the action but delegates encoding to its native stack.
+pub async fn query_lobby(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    call_creator: &Jid,
+) -> Result<Option<wacore::types::group_call::GroupCallUpdate>, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::send_lobby_request(host, call_id, call_creator, None).await
+}
+
+/// Experimental join without a ringing invitation. The lobby exchange needs a client fixture.
+pub async fn join_voice_chat(
+    host: Arc<dyn DirectCallHost>,
+    call_id: &str,
+    call_creator: &Jid,
+    group: Option<&Jid>,
+    audio: DirectAudio,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::join_voice_chat_direct(host, call_id, call_creator, group, audio).await
+}
+
 /// Start a direct PCM call using the host's existing connection and Signal sessions.
 pub async fn call_pcm(
     host: Arc<dyn DirectCallHost>,
@@ -352,6 +403,7 @@ pub fn disconnect(host: &dyn DirectCallHost) {
             .epoch
             .fetch_add(1, portable_atomic::Ordering::AcqRel);
     }
+    host.call_state().voice_chats.clear();
     host.call_state().call_registry.abort_all();
     super::facade::drain_direct_pending(host);
 }
@@ -375,6 +427,9 @@ pub async fn reject(
     host: &dyn DirectCallHost,
     incoming: &wacore::types::call::IncomingCall,
 ) -> Result<(), CallError> {
+    if incoming.is_voice_chat_announcement() {
+        return Err(CallError::NotAnOffer);
+    }
     super::direct_control::reject(
         host,
         incoming.action.call_id(),

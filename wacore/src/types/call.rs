@@ -402,6 +402,13 @@ pub struct IncomingCall {
     /// privacy before learning a LID/PN mapping. Kept on this extensible payload
     /// rather than adding a field to the public `CallAction::Offer` variant.
     pub caller_username: Option<String>,
+    /// Lightweight group audio offer (WAWebVoipCallOfferStanzaParser).
+    /// Check [`Self::is_voice_chat_announcement`] before showing answer controls.
+    /// Human-readable events include this flag and any silence reason for lightweight
+    /// offers. Positional binary formats keep the original field sequence.
+    #[builder(default)]
+    pub is_lightweight: bool,
+    pub silence_reason: Option<String>,
     /// The rotation the sending device announced on this stanza's `<video>`
     /// child, in `0..=3`. Only an `<offer>` and an `<accept>` carry one; `None`
     /// everywhere else, and for a stanza whose value was out of range.
@@ -456,7 +463,10 @@ impl Serialize for IncomingCall {
         use serde::ser::SerializeStruct;
 
         let terminate_reason = self.offer_state.terminate_reason();
+        let voice = serializer.is_human_readable() && self.is_lightweight;
         let len = 4
+            + usize::from(voice)
+            + usize::from(voice && self.silence_reason.is_some())
             + usize::from(self.notify.is_some())
             + usize::from(self.platform.is_some())
             + usize::from(self.version.is_some())
@@ -513,6 +523,12 @@ impl Serialize for IncomingCall {
         }
         if self.group.is_some() {
             state.serialize_field("group", &self.group)?;
+        }
+        if voice {
+            state.serialize_field("is_lightweight", &true)?;
+            if let Some(reason) = &self.silence_reason {
+                state.serialize_field("silence_reason", reason)?;
+            }
         }
         state.end()
     }
@@ -618,6 +634,20 @@ pub enum ElsewhereOutcome {
 const STALE_OFFER_QUEUED_SECS: u64 = 30;
 
 impl IncomingCall {
+    /// A silent announcement must never replace an answerable offer with the same id.
+    pub fn is_voice_chat_announcement(&self) -> bool {
+        let CallAction::Offer { joinable, .. } = &self.action else {
+            return false;
+        };
+        self.is_lightweight
+            && (!joinable
+                || self.group.is_none()
+                || matches!(
+                    self.silence_reason.as_deref(),
+                    Some("vc_init" | "vc_wave" | "vc_wave_all" | "lightweight" | "wave")
+                ))
+    }
+
     /// Whether the server marked this offer already ended.
     pub fn is_call_ended(&self) -> bool {
         self.offer_state.is_ended()

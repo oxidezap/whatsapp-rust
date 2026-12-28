@@ -181,12 +181,20 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
                 .build()
         })
         .map(Box::new);
-    let action = parse_action(child, action_tag)?;
+    let mut action = parse_action(child, action_tag)?;
     let group = if is_offer {
         super::group_call::parse_group_invite_snapshot(child)?.map(Box::new)
     } else {
         None
     };
+    let lightweight =
+        is_offer && child.attrs().optional_string("lightweight").as_deref() == Some("1");
+    if lightweight
+        && let Some(snapshot) = &group
+        && let CallAction::Offer { joinable, .. } = &mut action
+    {
+        *joinable = snapshot.joinable;
+    }
     #[cfg(feature = "voip-control")]
     let media = is_offer
         .then(|| parse_media_offer(node, child, participant.as_ref().unwrap_or(&from)))
@@ -211,6 +219,14 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
+        .is_lightweight(lightweight)
+        .maybe_silence_reason(if is_offer {
+            child
+                .get_optional_child("silence")
+                .and_then(|s| s.attrs().optional_string("reason").map(|s| s.into_owned()))
+        } else {
+            None
+        })
         .maybe_caller_username(caller_username)
         .maybe_video_orientation(video_orientation)
         .maybe_group(group);
@@ -338,45 +354,8 @@ fn parse_offer_enc(enc_node: &NodeRef<'_>) -> Option<crate::types::call::OfferEn
 #[cfg(feature = "voip-control")]
 pub use crate::voip_control::relay_parse::find_relay;
 
-/// The `device_orientation` a `<video>` advertisement child carries, in quarter
-/// turns.
-///
-/// One definition for the offer and the accept, and deliberately the same
-/// filter the mid-call `<video>` parser applies: a value outside `0..=3` is a
-/// peer counting something other than quarter turns, and folding it into range
-/// would stamp every frame with a rotation nobody announced. `None` there means
-/// "not announced", which the caller already has to handle for a `<video>` that
-/// carries no rotation at all.
-fn parse_video_orientation(node: &NodeRef<'_>) -> Option<u8> {
-    node.attrs()
-        .optional_string("device_orientation")
-        .and_then(|s| s.parse::<u8>().ok())
-        .filter(|orientation| *orientation <= 3)
-}
-
-fn parse_audio_codec(node: &NodeRef<'_>) -> Result<CallAudioCodec, CallParseError> {
-    let mut a = node.attrs();
-    let enc = a
-        .required_string("enc")
-        .map_err(|source| {
-            CallParseError::MissingAudioEncoding(crate::error::BoxedErrorSource::new(source))
-        })?
-        .into_owned();
-    let rate_raw = a
-        .optional_u64("rate")
-        .ok_or_else(|| CallParseError::InvalidAudioRate {
-            encoding: enc.clone(),
-        })?;
-    let rate = u32::try_from(rate_raw).map_err(|_| CallParseError::AudioRateOverflow {
-        encoding: enc.clone(),
-        rate: rate_raw,
-    })?;
-    a.finish().map_err(|source| CallParseError::Attributes {
-        node: "audio",
-        source: crate::error::BoxedErrorSource::new(source),
-    })?;
-    Ok(CallAudioCodec { enc, rate })
-}
+mod offer_fields;
+use offer_fields::{parse_audio_codec, parse_video_orientation};
 
 #[inline(never)]
 fn finish_call_attrs(

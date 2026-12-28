@@ -47,6 +47,12 @@ pub enum GroupCallBuildError {
     InvalidAudioRate,
     #[error("group offer group_jid must use @g.us")]
     InvalidGroupJid,
+    #[error("lightweight voice chat calls are audio-only")]
+    LightweightVideoNotSupported,
+    #[error("lightweight voice chat requires a group_jid")]
+    LightweightRequiresGroup,
+    #[error("phash-based lightweight voice chat requires at least self participant")]
+    LightweightPhashNeedsSelf,
     #[error("group invite target is required")]
     MissingInviteTarget,
     #[error("group invite requires at least one target device")]
@@ -175,6 +181,9 @@ debug_as_display!(GroupCallParseError);
 // Group signaling is control-plane traffic. Marking its entry points cold keeps fat LTO from
 // expanding parser and builder error paths into the default call handler.
 
+mod offers;
+pub use offers::*;
+
 /// Initial ad-hoc or group-bound call offer.
 pub struct InitialGroupOfferParams<'a> {
     pub call_id: &'a str,
@@ -254,93 +263,6 @@ pub fn build_active_group_accept(
     }))
 }
 
-/// Build an initial group offer in the server-enforced child order.
-#[cold]
-pub fn build_initial_group_offer(
-    params: &InitialGroupOfferParams<'_>,
-) -> Result<Node, GroupCallBuildError> {
-    validate_call_identity(params.call_id, params.id, params.call_creator)?;
-    let min_remote = group_call_min_remote_participants(params.group_jid.is_some());
-    if params.participants.len() < 1 + min_remote {
-        if params.group_jid.is_some() {
-            return Err(GroupCallBuildError::GroupOfferNeedsRemote);
-        }
-        return Err(GroupCallBuildError::OfferNeedsTwoRemotes);
-    }
-    if params.participants.len() > GROUP_CALL_MAX_PARTICIPANTS {
-        return Err(GroupCallBuildError::TooManyParticipants {
-            actual: params.participants.len(),
-        });
-    }
-    if params.audio_rate == 0 {
-        return Err(GroupCallBuildError::InvalidAudioRate);
-    }
-
-    let users = build_group_users(params.participants, Some(params.call_creator), params.video)?;
-    let audio_rate = params.audio_rate.to_string();
-    let mut children = vec![audio_opus(&audio_rate)];
-    if params.video {
-        // No handle exists for a call still being offered, so no rotation can
-        // have been set for it yet.
-        children.push(video_offer_node(0));
-    }
-    children.push(NodeBuilder::new("net").attr("medium", "3").build());
-    children.push(NodeBuilder::new("group_info").children(users).build());
-
-    let mut action = call_action("offer", params.call_id, params.call_creator, children);
-    if let Some(group_jid) = params.group_jid {
-        if group_jid.server != Server::Group {
-            return Err(GroupCallBuildError::InvalidGroupJid);
-        }
-        action.attrs.insert("group-jid", group_jid);
-    }
-    Ok(call_wrap(
-        &Jid::new(params.call_id, Server::Call),
-        params.id,
-        action,
-    ))
-}
-
-/// Build a singular offer for a participant joining an already-active call.
-#[cold]
-pub fn build_group_invite_offer(
-    params: &GroupInviteOfferParams<'_>,
-) -> Result<Node, GroupCallBuildError> {
-    validate_call_identity(params.call_id, params.id, params.call_creator)?;
-    if params.to.user.is_empty() {
-        return Err(GroupCallBuildError::MissingInviteTarget);
-    }
-    if params.target_devices.is_empty() {
-        return Err(GroupCallBuildError::MissingInviteDevices);
-    }
-    if params.participants.is_empty() {
-        return Err(GroupCallBuildError::MissingInviteRoster);
-    }
-
-    if params.device_orientation > 3 {
-        return Err(GroupCallBuildError::InvalidOrientation);
-    }
-
-    let mut children = vec![audio_opus("16000")];
-    if params.video {
-        children.push(video_offer_node(params.device_orientation));
-    }
-    children.push(NodeBuilder::new("net").attr("medium", "2").build());
-    children.push(destination_to(params.target_devices));
-    children.push(
-        NodeBuilder::new("group_info")
-            // Preserve the server-authoritative roster verbatim: a video invitation advertises
-            // video separately and must not upgrade capability blobs owned by other participants.
-            .children(build_group_users(params.participants, None, false)?)
-            .build(),
-    );
-    Ok(call_wrap(
-        params.to,
-        params.id,
-        call_action("offer", params.call_id, params.call_creator, children),
-    ))
-}
-
 #[cold]
 #[inline(never)]
 fn validate_call_identity(
@@ -358,66 +280,6 @@ fn validate_call_identity(
         return Err(GroupCallBuildError::MissingCreator);
     }
     Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn build_group_users(
-    participants: &[GroupCallParticipant],
-    video_creator: Option<&Jid>,
-    video: bool,
-) -> Result<Vec<Node>, GroupCallBuildError> {
-    let mut users = Vec::with_capacity(participants.len());
-    for (participant_index, participant) in participants.iter().enumerate() {
-        if participant.jid.user.is_empty() {
-            return Err(GroupCallBuildError::MissingParticipantJid {
-                participant: participant_index,
-            });
-        }
-        if participant.devices.is_empty() {
-            return Err(GroupCallBuildError::MissingParticipantDevices {
-                participant: participant_index,
-            });
-        }
-        let mut devices = Vec::with_capacity(participant.devices.len());
-        for (device_index, device) in participant.devices.iter().enumerate() {
-            if device.jid.user.is_empty() {
-                return Err(GroupCallBuildError::MissingParticipantDeviceJid {
-                    participant: participant_index,
-                    device: device_index,
-                });
-            }
-            let mut builder = NodeBuilder::new("device").attr("jid", &device.jid);
-            if !device.capability.is_empty() {
-                let capability = if video
-                    && video_creator
-                        .is_some_and(|creator| creator.to_non_ad() == device.jid.to_non_ad())
-                {
-                    if device.capability == CAPABILITY_OFFER {
-                        CAPABILITY_VIDEO_OFFER.to_vec()
-                    } else if device.capability == CAPABILITY_STANDARD_OPUS_OFFER {
-                        CAPABILITY_STANDARD_OPUS_VIDEO_OFFER.to_vec()
-                    } else {
-                        device.capability.clone()
-                    }
-                } else {
-                    device.capability.clone()
-                };
-                let mut cap = NodeBuilder::new("capability");
-                if let Some(version) = device.capability_version {
-                    cap = cap.attr("ver", version.to_string());
-                }
-                builder = builder.children([cap.bytes(capability).build()]);
-            }
-            devices.push(builder.build());
-        }
-        let mut builder = NodeBuilder::new("user").attr("jid", &participant.jid);
-        if let Some(state) = participant.state.as_deref() {
-            builder = builder.attr("state", state);
-        }
-        users.push(builder.children(devices).build());
-    }
-    Ok(users)
 }
 
 /// Parse the group snapshot embedded in an active-call invitation.
@@ -3098,4 +2960,5 @@ mod tests {
             Some(recipient)
         );
     }
+    mod voice_chat;
 }
