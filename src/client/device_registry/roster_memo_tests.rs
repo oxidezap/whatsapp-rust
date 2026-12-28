@@ -2,6 +2,17 @@ use super::tests::{create_test_client, device_ids_of, dm_own_jid, setup_device_r
 use super::*;
 use crate::lid_pn_cache::LearningSource;
 
+async fn save_memo_roster(client: &Client, user: &str) -> wacore::store::traits::DeviceListRecord {
+    let record = client.device_registry_cache.get(user).await.unwrap();
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list((*record).clone())
+        .await
+        .unwrap();
+    (*record).clone()
+}
+
 #[tokio::test]
 async fn dm_alias_memo_revalidates_a_durable_remap() {
     use wacore::store::traits::LidPnMappingEntry;
@@ -21,6 +32,7 @@ async fn dm_alias_memo_revalidates_a_durable_remap() {
         ))
         .await;
     setup_device_record(&client, old_lid, &[0, 7]).await;
+    let mut durable_roster = save_memo_roster(&client, old_lid).await;
     setup_device_record(&client, &phone.user, &[0, 3]).await;
     setup_device_record(&client, &own.user, &[own.device]).await;
 
@@ -35,6 +47,25 @@ async fn dm_alias_memo_revalidates_a_durable_remap() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&first, &repeat));
+
+    let previous_topology = client.device_topology.current();
+    durable_roster.devices = [
+        wacore::store::traits::DeviceInfo::new(0, None),
+        wacore::store::traits::DeviceInfo::new(9, None),
+    ]
+    .into();
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(durable_roster)
+        .await
+        .unwrap();
+    assert_eq!(client.device_topology.current(), previous_topology);
+    let updated = client
+        .resolve_dm_devices_memoized(&phone, &phone, &own, None, freshness)
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(updated.devices(), &phone.user), [0, 9]);
 
     let topology = client.device_topology.current();
     client
@@ -85,6 +116,7 @@ async fn group_alias_memo_revalidates_a_durable_remap() {
         ))
         .await;
     setup_device_record(&client, old_lid, &[0, 7]).await;
+    let mut durable_roster = save_memo_roster(&client, old_lid).await;
     setup_device_record(&client, &peer.user, &[0, 3]).await;
     setup_device_record(&client, &own.user, &[own.device]).await;
     let group: Jid = "120363000000000096@g.us".parse().unwrap();
@@ -103,6 +135,25 @@ async fn group_alias_memo_revalidates_a_durable_remap() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&first, &repeat));
+
+    let previous_topology = client.device_topology.current();
+    durable_roster.devices = [
+        wacore::store::traits::DeviceInfo::new(0, None),
+        wacore::store::traits::DeviceInfo::new(9, None),
+    ]
+    .into();
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(durable_roster)
+        .await
+        .unwrap();
+    assert_eq!(client.device_topology.current(), previous_topology);
+    let updated = client
+        .resolve_group_devices_memoized(&group, &info, &own)
+        .await
+        .unwrap();
+    assert_eq!(device_ids_of(updated.devices(), &peer.user), [0, 9]);
 
     let topology = client.device_topology.current();
     client

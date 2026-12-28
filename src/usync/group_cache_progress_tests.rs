@@ -51,7 +51,7 @@ async fn omitted_sender_refresh_does_not_ack_retained_cleanup() {
             removals: vec![(7, Some(1))],
             reset: None,
             pending_registry_invalidation: None,
-            sender_revision: Some(client.persistence_manager.group_sender_revision()),
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
             in_flight: false,
         }],
         scope.account.as_ref(),
@@ -110,7 +110,7 @@ async fn paired_status_fetch_drains_omitted_sender_cleanup_before_query() {
             removals: vec![(7, None)],
             reset: None,
             pending_registry_invalidation: None,
-            sender_revision: Some(client.persistence_manager.group_sender_revision()),
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
             in_flight: false,
         }],
         account.as_ref(),
@@ -488,6 +488,61 @@ async fn assert_paired_cleanup_admission_retires(waiting: CleanupAdmissionWait) 
 }
 
 #[tokio::test]
+async fn peer_lid_cleanup_keeps_sender_pn_with_matching_digits() {
+    use crate::pending_device_sync::RetainedDeviceCleanup;
+    use crate::store::commands::DeviceCommand;
+
+    let (client, _) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let own_pn = Jid::pn("15550103235");
+    let own_lid = Jid::lid("100000000000235");
+    let peer = Jid::lid(own_pn.user.as_str());
+    for command in [
+        DeviceCommand::SetId(Some(own_pn.clone())),
+        DeviceCommand::SetLid(Some(own_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+    let (account, revision) = client.device_sync_account_and_revision();
+    let scope = client
+        .capture_paired_sender_scope(&own_lid, &own_pn, revision)
+        .unwrap();
+    let group = "120363000000000235@g.us";
+    let peer_mark = peer.with_device(7).to_string();
+    let own_mark = own_pn.with_device(7).to_string();
+    let backend = client.persistence_manager.backend();
+    backend
+        .set_sender_key_status(group, &[(&peer_mark, true), (&own_mark, true)])
+        .await
+        .unwrap();
+    assert!(client.pending_device_sync.retain_cleanup(
+        vec![RetainedDeviceCleanup {
+            user: peer.clone(),
+            removals: vec![(7, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            sender_revision: None,
+            in_flight: false,
+        }],
+        account.as_ref(),
+        revision,
+        || client.device_sync_account_and_revision(),
+    ));
+
+    let targets = client
+        .cleanup_users_with_aliases(&[peer], scope.group_sender.as_deref())
+        .await;
+    assert!(matches!(
+        client.drain_refresh_cleanup(targets, &scope).await.unwrap(),
+        RefreshCleanup::Complete
+    ));
+    assert_eq!(
+        backend.get_sender_key_devices(group).await.unwrap(),
+        [(own_mark, true)]
+    );
+}
+
+#[tokio::test]
 async fn paired_sender_cleanup_debt_cannot_retire_the_replacement_companion() {
     use crate::store::commands::DeviceCommand;
     use wacore::types::jid::JidExt as _;
@@ -568,6 +623,15 @@ async fn paired_sender_cleanup_debt_cannot_retire_the_replacement_companion() {
             .await
             .unwrap();
 
+        let new_lid = new_lid.with_device(3);
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(new_lid.clone())))
+            .await;
+        assert_eq!(
+            client.persistence_manager.cleanup_pair_revision(),
+            current_sender.revision
+        );
         let epoch = client.pending_device_sync.bound_epoch(&phone, revision);
         let scope = if paired_drain {
             client
@@ -676,7 +740,7 @@ async fn assert_paired_cleanup_keeps_replacement_marks(method: &'static str, rel
             removals: vec![(7, None)],
             reset: None,
             pending_registry_invalidation: None,
-            sender_revision: Some(client.persistence_manager.group_sender_revision()),
+            sender_revision: Some(client.persistence_manager.cleanup_pair_revision()),
             in_flight: false,
         }],
         account.as_ref(),

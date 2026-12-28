@@ -422,6 +422,7 @@ pub(crate) enum DmRecipientRoster {
 pub(crate) struct RosterAlias {
     pn: wacore_binary::CompactString,
     lid: wacore_binary::CompactString,
+    record: Arc<wacore::store::traits::DeviceListRecord>,
 }
 
 impl wacore::stats::HeapSize for RosterAlias {
@@ -430,7 +431,10 @@ impl wacore::stats::HeapSize for RosterAlias {
             .into_iter()
             .filter(|user| user.is_heap_allocated())
             .map(|user| user.capacity())
-            .sum()
+            .sum::<usize>()
+            + 2 * size_of::<usize>()
+            + size_of_val(self.record.as_ref())
+            + self.record.heap_bytes()
     }
 }
 
@@ -498,6 +502,9 @@ pub(crate) enum UserLookupKeys {
     PnOnly {
         user: wacore_binary::CompactString,
     },
+    LidOnly {
+        user: wacore_binary::CompactString,
+    },
 }
 
 impl UserLookupKeys {
@@ -507,7 +514,9 @@ impl UserLookupKeys {
             Self::LidWithPn { lid, pn } | Self::PnWithLid { lid, pn } => {
                 (lid.as_str(), Some(pn.as_str()))
             }
-            Self::Unknown { user } | Self::PnOnly { user } => (user.as_str(), None),
+            Self::Unknown { user } | Self::PnOnly { user } | Self::LidOnly { user } => {
+                (user.as_str(), None)
+            }
         };
         std::iter::once(first).chain(second)
     }
@@ -516,7 +525,7 @@ impl UserLookupKeys {
     fn canonical_key(&self) -> &str {
         match self {
             Self::LidWithPn { lid, .. } | Self::PnWithLid { lid, .. } => lid,
-            Self::Unknown { user } | Self::PnOnly { user } => user,
+            Self::Unknown { user } | Self::PnOnly { user } | Self::LidOnly { user } => user,
         }
     }
 
@@ -541,11 +550,25 @@ impl UserLookupKeys {
                 (user, Server::Pn),
                 (user, Server::Hosted),
             ],
+            Self::LidOnly { user } => [
+                (user, Server::Lid),
+                (user, Server::HostedLid),
+                (user, Server::Lid),
+                (user, Server::HostedLid),
+            ],
         }
     }
 
+    pub(crate) fn includes_account(&self, user: &Jid) -> bool {
+        self.signal_namespaces()[..self.signal_namespace_count()]
+            .iter()
+            .any(|&(key, server)| {
+                key == user.user.as_str() && server.user_server() == user.server.user_server()
+            })
+    }
+
     fn signal_namespace_count(&self) -> usize {
-        if matches!(self, Self::PnOnly { .. }) {
+        if matches!(self, Self::PnOnly { .. } | Self::LidOnly { .. }) {
             2
         } else {
             SIGNAL_NAMESPACE_COUNT
@@ -678,7 +701,9 @@ impl Client {
                 crate::cache::Freshness::CachePreferred,
             )
             .await?;
-        if !complete {
+        if !complete
+            || (!aliases.is_empty() && !self.alias_rosters_are_current(&aliases, false).await?)
+        {
             return Ok(Arc::new(devices));
         }
 
@@ -754,9 +779,71 @@ impl Client {
         let verdicts =
             crate::usync::race_scope_shutdown(&scope, self.current_pairs(&pairs)).await?;
         scope.ensure_current(self)?;
-        Ok(verdicts
+        if !verdicts
             .into_iter()
-            .all(|verdict| verdict == crate::client::PairVerdict::Current))
+            .all(|verdict| verdict == crate::client::PairVerdict::Current)
+        {
+            return Ok(false);
+        }
+        let current = self.alias_rosters_are_current(aliases, true).await?;
+        scope.ensure_current(self)?;
+        Ok(current)
+    }
+
+    /// An alias proof also depends on the source roster. A local topology
+    /// stamp cannot observe a durable update made by another client.
+    #[inline(never)]
+    fn alias_rosters_are_current<'a>(
+        &'a self,
+        aliases: &'a [RosterAlias],
+        evict_stale: bool,
+    ) -> wacore::runtime::BoxFuture<'a, Result<bool, crate::usync::DeviceSyncError>> {
+        Box::pin(async move {
+            let scope = crate::usync::ColdFetchScope::capture(self);
+            let read = async {
+                let keys: Vec<&str> = aliases
+                    .iter()
+                    .flat_map(|alias| [alias.lid.as_str(), alias.pn.as_str()])
+                    .collect();
+                let Ok(rows) = self
+                    .persistence_manager
+                    .backend_ref()
+                    .get_devices_batch(&keys)
+                    .await
+                else {
+                    return false;
+                };
+                let rows: HashMap<_, _> = rows.iter().map(|row| (row.user.as_ref(), row)).collect();
+                let stale: Vec<_> = aliases
+                    .iter()
+                    .filter(|alias| {
+                        let preferred = rows
+                            .get(alias.lid.as_str())
+                            .filter(|row| !row.devices.is_empty())
+                            .or_else(|| {
+                                rows.get(alias.pn.as_str())
+                                    .filter(|row| !row.devices.is_empty())
+                            });
+                        preferred.is_none_or(|row| !same_device_record(&alias.record, row))
+                    })
+                    .collect();
+                if evict_stale && !stale.is_empty() {
+                    let guard = self.device_topology.lock_registry().await;
+                    for alias in &stale {
+                        let key = alias.record.user.as_ref();
+                        if let Some(cached) = self.device_registry_cache.get(key).await
+                            && same_device_record(&alias.record, &cached)
+                        {
+                            self.device_registry_cache.invalidate(&guard, key).await;
+                        }
+                    }
+                }
+                stale.is_empty()
+            };
+            let current = crate::usync::race_scope_shutdown(&scope, read).await?;
+            scope.ensure_current(self)?;
+            Ok(current)
+        })
     }
 
     /// The memo's recompute body: derive the resolve set from `group_info`
@@ -805,50 +892,69 @@ impl Client {
                 };
                 (revision, projection)
             };
-            let (wire_sender, own_phone) = match &sender_projection {
-                Some(sender) => (&sender.lid, Some(&sender.phone)),
-                None => (own_sending_jid, None),
-            };
-            let (jids_to_resolve, mut lid_audience) =
-                LidGroupAudience::plan(group_info, wire_sender, own_phone, is_lid_mode);
+            let resolve = async move {
+                let (wire_sender, own_phone) = match &sender_projection {
+                    Some(sender) => (&sender.lid, Some(&sender.phone)),
+                    None => (own_sending_jid, None),
+                };
+                let (jids_to_resolve, mut lid_audience) =
+                    LidGroupAudience::plan(group_info, wire_sender, own_phone, is_lid_mode);
 
-            let (mut devices, mut complete, aliases) = match freshness {
-                crate::cache::Freshness::CachePreferred => {
-                    self.get_group_user_devices_with_routing(jids_to_resolve, group_info)
-                        .await?
-                }
-                crate::cache::Freshness::Refresh => {
-                    let result = self
-                        .refresh_group_user_devices_checked(jids_to_resolve, Some(group_info))
+                let (mut devices, mut complete, aliases) = match freshness {
+                    crate::cache::Freshness::CachePreferred => {
+                        self.get_group_user_devices_with_routing(jids_to_resolve, group_info)
+                            .await?
+                    }
+                    crate::cache::Freshness::Refresh => {
+                        let result = self
+                            .refresh_group_user_devices_checked(jids_to_resolve, Some(group_info))
+                            .await?;
+                        (result.devices, result.certain, Vec::new())
+                    }
+                };
+                if is_lid_mode {
+                    let (converted, certain, _) = self
+                        .phone_devices_into_current_group_lids(group_info, devices)
                         .await?;
-                    (result.devices, result.certain, Vec::new())
+                    devices = converted;
+                    complete &= certain;
+                }
+                let (devices, certain) = self
+                    .normalize_group_devices_for_addressing_mode(
+                        devices,
+                        is_lid_mode,
+                        lid_audience.as_mut(),
+                    )
+                    .await?;
+                drop(lid_audience);
+                if sender_revision != self.persistence_manager.group_sender_revision() {
+                    return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
+                Ok(GroupDeviceResolution {
+                    devices,
+                    complete: complete && certain,
+                    sender_revision,
+                    sender_projection,
+                    aliases,
+                })
+            };
+            // A peer-only device batch can still belong to the old sender.
+            let retired = async {
+                loop {
+                    let changed = self.persistence_manager.save_notification().listen();
+                    if self.persistence_manager.group_sender_revision() != sender_revision {
+                        return;
+                    }
+                    changed.await;
                 }
             };
-            if is_lid_mode {
-                let (converted, certain, _) = self
-                    .phone_devices_into_current_group_lids(group_info, devices)
-                    .await?;
-                devices = converted;
-                complete &= certain;
+            futures::pin_mut!(retired, resolve);
+            match futures::future::select(retired, resolve).await {
+                futures::future::Either::Left(_) => {
+                    Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into())
+                }
+                futures::future::Either::Right((result, _)) => result,
             }
-            let (devices, certain) = self
-                .normalize_group_devices_for_addressing_mode(
-                    devices,
-                    is_lid_mode,
-                    lid_audience.as_mut(),
-                )
-                .await?;
-            drop(lid_audience);
-            if sender_revision != self.persistence_manager.group_sender_revision() {
-                return Err(crate::usync::DeviceSyncErrorKind::StaleDeviceResponse.into());
-            }
-            Ok(GroupDeviceResolution {
-                devices,
-                complete: complete && certain,
-                sender_revision,
-                sender_projection,
-                aliases,
-            })
         })
     }
 
@@ -998,7 +1104,14 @@ impl Client {
         // companions. Memoizing it would turn one failed warm-up into a
         // permanently degraded chat, so only a complete one is stored.
         if let Some(generation) = generation
-            && !matches!(&authority, RosterReadAuthority::Uncertain)
+            && match &authority {
+                RosterReadAuthority::Native => true,
+                RosterReadAuthority::Alias(alias) => {
+                    self.alias_rosters_are_current(std::slice::from_ref(alias), false)
+                        .await?
+                }
+                RosterReadAuthority::Uncertain => false,
+            }
         {
             let alias = match authority {
                 RosterReadAuthority::Alias(alias) => Some(Box::new(alias)),
@@ -1037,7 +1150,14 @@ impl Client {
                 crate::usync::race_scope_shutdown(&scope, self.pair_verdict(&alias.pn, &alias.lid))
                     .await?;
             scope.ensure_current(self)?;
-            Ok(verdict == crate::client::PairVerdict::Current)
+            if verdict != crate::client::PairVerdict::Current {
+                return Ok(false);
+            }
+            let current = self
+                .alias_rosters_are_current(std::slice::from_ref(alias), true)
+                .await?;
+            scope.ensure_current(self)?;
+            Ok(current)
         })
     }
 
@@ -1516,6 +1636,15 @@ impl Client {
         self.resolve_lookup_keys(&jid.user).await
     }
 
+    pub(crate) async fn resolve_device_cleanup_keys(&self, jid: &Jid) -> UserLookupKeys {
+        let lookup = self.resolve_lookup_keys_for_jid(jid).await;
+        match (lookup, jid.server.user_server()) {
+            (UserLookupKeys::Unknown { user }, Server::Pn) => UserLookupKeys::PnOnly { user },
+            (UserLookupKeys::Unknown { user }, Server::Lid) => UserLookupKeys::LidOnly { user },
+            (lookup, _) => lookup,
+        }
+    }
+
     /// Indices in `0..total` not present in the strictly increasing
     /// `failed` list, in one linear pass.
     fn successful_positions(
@@ -1607,7 +1736,9 @@ impl Client {
         match self.resolve_lookup_keys_for_jid(user).await {
             UserLookupKeys::LidWithPn { pn, .. } => Some(Jid::pn(pn)),
             UserLookupKeys::PnWithLid { lid, .. } => Some(Jid::lid(lid)),
-            UserLookupKeys::Unknown { .. } | UserLookupKeys::PnOnly { .. } => None,
+            UserLookupKeys::Unknown { .. }
+            | UserLookupKeys::PnOnly { .. }
+            | UserLookupKeys::LidOnly { .. } => None,
         }
     }
 
@@ -4748,10 +4879,9 @@ impl Client {
                 .map(|(jid, lookup)| {
                     let mut classifier = RosterClassifier::default();
                     for key in lookup.all_keys() {
-                        let devices = rows
-                            .get(key)
-                            .map(|record| Self::reconstruct_device_jids(jid, record));
-                        if let Some(candidate) = classifier.push(lookup, jid, key, devices) {
+                        if let Some(candidate) =
+                            classifier.push(lookup, jid, key, rows.get(key).cloned())
+                        {
                             return candidate;
                         }
                     }

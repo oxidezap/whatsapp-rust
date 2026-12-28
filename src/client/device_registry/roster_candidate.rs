@@ -185,9 +185,10 @@ impl RosterClassifier {
         lookup: &UserLookupKeys,
         jid: &Jid,
         key: &str,
-        devices: Option<Vec<Jid>>,
+        record: Option<Arc<wacore::store::traits::DeviceListRecord>>,
     ) -> Option<RosterCandidate> {
-        let devices = devices.filter(|devices| !devices.is_empty())?;
+        let record = record.filter(|record| !record.devices.is_empty())?;
+        let devices = Client::reconstruct_device_jids(jid, &record);
         if key != jid.user.as_str()
             && let UserLookupKeys::LidWithPn { lid, pn } | UserLookupKeys::PnWithLid { lid, pn } =
                 lookup
@@ -196,6 +197,7 @@ impl RosterClassifier {
                 RosterAlias {
                     pn: pn.clone(),
                     lid: lid.clone(),
+                    record,
                 },
                 devices,
             ));
@@ -340,29 +342,48 @@ impl Client {
         users: &[Jid],
         routing: &wacore::client::context::GroupRoutingInfo,
         scope: &ColdFetchScope,
+        sender_scope: Option<&crate::usync::DeviceRefreshScope>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        let candidates: Vec<_> = users
-            .iter()
-            .enumerate()
-            .filter(|(_, user)| user.is_lid())
-            .filter_map(|(position, lid)| {
-                let pn = routing.phone_jid_for_lid_user(&lid.user)?;
-                (routing.lid_user_for_phone_user(&pn.user) == Some(&lid.user))
-                    .then_some((position, pn, lid))
-            })
-            .collect();
-        let pairs: Vec<_> = candidates
-            .iter()
-            .map(|(_, pn, lid)| (pn.user.as_str(), lid.user.as_str()))
-            .collect();
         let mut wire = users.to_vec();
-        let verdicts = race_scope_shutdown(scope, self.current_pairs(&pairs)).await?;
-        scope.ensure_current(self)?;
-        for ((position, pn, _), verdict) in candidates.into_iter().zip(verdicts) {
-            if verdict == crate::client::PairVerdict::Current {
-                wire[position] = pn.to_non_ad();
-            }
+        // A PN-only reply can update the logical LID only if the registry
+        // already knows the pair. Expiring or external mappings cannot
+        // provide that continuity through publication.
+        if !self.lid_pn_cache.is_unbounded_local() {
+            return Ok(wire);
         }
+        let lookup = async {
+            let mut candidates = Vec::new();
+            for (position, lid) in users.iter().enumerate() {
+                if lid.is_lid()
+                    && let Some(pn) = routing.phone_jid_for_lid_user(&lid.user)
+                    && routing.lid_user_for_phone_user(&pn.user) == Some(&lid.user)
+                    && self
+                        .lid_pn_cache
+                        .reciprocal_phone_number(&lid.user)
+                        .await
+                        .as_deref()
+                        == Some(pn.user.as_str())
+                {
+                    candidates.push((position, pn, lid));
+                }
+            }
+            let pairs: Vec<_> = candidates
+                .iter()
+                .map(|(_, pn, lid)| (pn.user.as_str(), lid.user.as_str()))
+                .collect();
+            let verdicts = self.current_pairs(&pairs).await;
+            for ((position, pn, _), verdict) in candidates.into_iter().zip(verdicts) {
+                if verdict == crate::client::PairVerdict::Current {
+                    wire[position] = pn.to_non_ad();
+                }
+            }
+            wire
+        };
+        let wire = match sender_scope {
+            Some(sender) => self.wait_in_refresh_scope(sender, lookup).await?,
+            None => race_scope_shutdown(scope, lookup).await?,
+        };
+        scope.ensure_current(self)?;
         Ok(wire)
     }
 
@@ -505,12 +526,8 @@ impl Client {
             .all_keys()
             .filter(|key| !native_lid_checked || *key != jid.user.as_str());
         for key in keys {
-            let devices = self
-                .device_registry_cache
-                .get(key)
-                .await
-                .map(|record| Self::reconstruct_device_jids(jid, &record));
-            if let Some(candidate) = classifier.push(lookup, jid, key, devices) {
+            let record = self.device_registry_cache.get(key).await;
+            if let Some(candidate) = classifier.push(lookup, jid, key, record) {
                 return candidate;
             }
             // Probe behind an alias only after its owner fails validation.
@@ -607,12 +624,7 @@ impl Client {
         };
         let mut classifier = RosterClassifier::default();
         let candidate = classifier
-            .push(
-                &lookup,
-                jid,
-                record.user.as_ref(),
-                Some(Self::reconstruct_device_jids(jid, record)),
-            )
+            .push(&lookup, jid, record.user.as_ref(), Some(Arc::clone(record)))
             .unwrap_or_else(|| classifier.finish());
         self.resolve_roster_candidate(jid, candidate).await
     }

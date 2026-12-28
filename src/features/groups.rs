@@ -9539,7 +9539,7 @@ mod tests {
             .collect();
         let mut expected = vec![
             Jid::pn("15555550101"),
-            Jid::pn("15555550102"),
+            participants[1].clone(),
             participants[2].clone(),
             participants[3].clone(),
         ];

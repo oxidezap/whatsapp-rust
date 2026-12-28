@@ -1723,7 +1723,7 @@ impl CleanupSenderOrigin {
     fn capture(client: &Client) -> Self {
         let (device, revision) = client
             .persistence_manager
-            .get_device_snapshot_and_group_sender_revision();
+            .get_device_snapshot_and_cleanup_pair_revision();
         Self { device, revision }
     }
 
@@ -2964,9 +2964,6 @@ impl Client {
             .map(|(lid, phone)| self.capture_paired_sender_scope(lid, phone, account_revision))
             .transpose()?;
         let sender_scope = sender_scope.as_ref();
-        if let Some(scope) = sender_scope {
-            self.drain_paired_refresh_cleanup(jids, scope).await?;
-        }
         let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
         let routing_scope = routing.map(|_| ColdFetchScope::capture(self));
         let verified_routing = routing.zip(routing_scope.as_ref());
@@ -2983,14 +2980,12 @@ impl Client {
             if sender_scope.is_some_and(|scope| !scope.is_live(self)) {
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
-            let generation = self.device_topology.current();
-            let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
             let attempt = pending.as_deref().unwrap_or(jids);
             // Alternate subjects only select the wire query. Registry
             // publication and the group's audience still use their original identities.
             let roster_users = match verified_routing {
                 Some((routing, scope)) => {
-                    self.group_device_wire_users(attempt, routing, scope)
+                    self.group_device_wire_users(attempt, routing, scope, sender_scope)
                         .await?
                 }
                 None => attempt.to_vec(),
@@ -3003,6 +2998,14 @@ impl Client {
             {
                 *user = sender.phone.to_non_ad();
             }
+            if let Some(scope) = sender_scope {
+                // Drain the same subjects the IQ will use, keeping the
+                // logical LIDs for debt stored in that namespace.
+                let targets: Vec<_> = attempt.iter().chain(&wire_users).cloned().collect();
+                self.drain_paired_refresh_cleanup(&targets, scope).await?;
+            }
+            let generation = self.device_topology.current();
+            let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
             let mut response = match self
                 .execute_device_list_query(
                     DeviceListSpec::new(wire_users, self.generate_request_id()),
@@ -3051,22 +3054,14 @@ impl Client {
                 )
                 .await?
             {
-                if sender_scope.is_some_and(|scope| !scope.is_live(self)) {
-                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-                }
-                if let Some((routing, scope)) = verified_routing {
-                    let fill = self.fill_missing_group_device_rosters(
-                        jids,
-                        routing,
-                        scope,
-                        sender,
-                        &mut result,
-                    );
-                    match sender_scope {
-                        Some(refresh) => self.wait_in_refresh_scope(refresh, fill).await??,
-                        None => fill.await?,
-                    }
-                }
+                self.ensure_refresh_scope(sender_scope)?;
+                self.fill_missing_group_device_rosters(
+                    jids,
+                    verified_routing,
+                    sender_scope,
+                    &mut result,
+                )
+                .await?;
                 return Ok(result);
             }
             if freshness != crate::cache::Freshness::CachePreferred {
@@ -3094,11 +3089,14 @@ impl Client {
     async fn fill_missing_group_device_rosters(
         &self,
         users: &[Jid],
-        routing: &wacore::client::context::GroupRoutingInfo,
-        scope: &ColdFetchScope,
-        sender: Option<&GroupSenderRoster>,
+        routing: Option<(&wacore::client::context::GroupRoutingInfo, &ColdFetchScope)>,
+        sender_scope: Option<&DeviceRefreshScope>,
         result: &mut DeviceListPublication,
     ) -> Result<(), DeviceSyncError> {
+        let Some((routing, scope)) = routing else {
+            return Ok(());
+        };
+        let sender = sender_scope.and_then(|scope| scope.group_sender.as_deref());
         let mut missing = Self::group_primary_fallback_candidates(users, &result.devices);
         missing.retain(|user| {
             user.server.is_lid_family()
@@ -3112,7 +3110,10 @@ impl Client {
                     .await;
                 self.complete_device_registry_probe(probe, None).await
             };
-            let (devices, _, certain) = race_scope_shutdown(scope, recover).await?;
+            let (devices, _, certain) = match sender_scope {
+                Some(sender) => self.wait_in_refresh_scope(sender, recover).await?,
+                None => race_scope_shutdown(scope, recover).await?,
+            };
             result.devices.extend(devices);
             result.certain &= certain;
         }
@@ -7892,7 +7893,7 @@ impl Client {
         sender_revision: Option<u64>,
         guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
     ) -> Result<(), DeviceSyncError> {
-        let lookup = self.resolve_lookup_keys_for_jid(reset.user).await;
+        let lookup = self.resolve_device_cleanup_keys(reset.user).await;
         let revision = self
             .cleanup_execution_revision(&lookup, sender_revision)
             .ok_or(DeviceSyncErrorKind::StaleDeviceResponse)?;
@@ -8604,7 +8605,7 @@ impl Client {
     }
 
     fn cleanup_sender_is_current(&self, revision: Option<u64>) -> bool {
-        revision.is_none_or(|revision| self.persistence_manager.group_sender_revision() == revision)
+        revision.is_none_or(|revision| self.persistence_manager.cleanup_pair_revision() == revision)
     }
 
     fn cleanup_execution_revision(
@@ -8614,20 +8615,18 @@ impl Client {
     ) -> Option<u64> {
         let (device, revision) = self
             .persistence_manager
-            .get_device_snapshot_and_group_sender_revision();
+            .get_device_snapshot_and_cleanup_pair_revision();
         match origin {
             Some(origin) => (origin == revision).then_some(revision),
             None => {
                 // An unbound lookup can cover several Signal namespaces.
                 // If it now intersects our pairing, its old peer ownership
                 // cannot authorize deleting current sender state.
-                let touches_sender = lookup.all_keys().any(|key| {
-                    device
-                        .pn
-                        .iter()
-                        .chain(&device.lid)
-                        .any(|own| own.user.as_str() == key)
-                });
+                let touches_sender = device
+                    .pn
+                    .iter()
+                    .chain(&device.lid)
+                    .any(|own| lookup.includes_account(own));
                 (!touches_sender).then_some(revision)
             }
         }
@@ -8834,7 +8833,7 @@ impl Client {
             return Ok((lookup, current));
         }
 
-        let lookup = self.resolve_lookup_keys_for_jid(user).await;
+        let lookup = self.resolve_device_cleanup_keys(user).await;
         let mut current = None;
         if recheck {
             let backend = self.persistence_manager.backend_ref();

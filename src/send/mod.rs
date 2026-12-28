@@ -9149,6 +9149,7 @@ mod tests {
             // `raw_insert_for_tests` rather than `insert` — a seeded cache fill
             // must not look like a topology change, or the fixture would start
             // every memo one generation behind for reasons no client has.
+            let mut durable_rosters = Vec::new();
             for user in [own.user.as_str()]
                 .into_iter()
                 .chain(member_users.iter().map(String::as_str))
@@ -9160,6 +9161,9 @@ mod tests {
                     phash: None,
                     raw_id: None,
                 };
+                if is_lid && user != own.user.as_str() {
+                    durable_rosters.push(record.clone());
+                }
                 client
                     .device_registry_cache
                     .raw_insert_for_tests(Arc::from(user), Arc::new(record))
@@ -9211,6 +9215,12 @@ mod tests {
                     )
                     .await
                     .expect("seeding our own lid-pn pair must succeed");
+                client
+                    .persistence_manager
+                    .backend()
+                    .update_device_lists(durable_rosters)
+                    .await
+                    .expect("persist the PN rosters used by alias memo tests");
                 GroupRoutingInfo::with_lid_to_pn_map(
                     participants.clone(),
                     addressing_mode,
