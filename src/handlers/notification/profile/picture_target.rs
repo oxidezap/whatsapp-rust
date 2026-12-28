@@ -32,7 +32,7 @@ fn resolve_picture_hash<'a>(
     hash: [u8; 3],
 ) -> wacore::runtime::BoxFuture<'a, Result<Option<Jid>, ()>> {
     Box::pin(async move {
-        scope
+        let resolved = scope
             .run(client, async {
                 match client.lid_pn_cache.picture_hash_match(hash).await {
                     PictureHashMatch::Verified(lid) => Ok(Some(Jid::lid(lid.as_ref()))),
@@ -44,7 +44,12 @@ fn resolve_picture_hash<'a>(
                 }
             })
             .await
-            .unwrap_or(Err(()))
+            .unwrap_or(Err(()));
+        if scope.is_current(client) {
+            resolved
+        } else {
+            Err(())
+        }
     })
 }
 
@@ -171,7 +176,11 @@ async fn revalidate_cached_phone(
     if !cache
         .revalidate_picture_phone_hint(hint, phone)
         .await
-        .map_err(picture_alias_cache_error)?
+        .map_err(|_| {
+            wacore::store::error::StoreError::Io(std::io::Error::other(
+                "contact alias cache read failed",
+            ))
+        })?
     {
         return Ok(false);
     }
