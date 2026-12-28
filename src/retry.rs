@@ -15,7 +15,7 @@ use wacore::iq::prekeys::{OneTimePreKeyNode, SignedPreKeyNode};
 use wacore::libsignal::protocol::{PreKeyBundle, PublicKey};
 use wacore::protocol::ProtocolNode;
 use wacore::protocol::retry::{MAX_RETRY_COUNT, MIN_RETRY_FOR_BASE_KEY_CHECK};
-use wacore::types::jid::JidExt;
+use wacore::types::jid::{JidExt, same_account_user};
 use wacore_binary::JidExt as _;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeContent, OwnedNodeRef};
@@ -168,136 +168,15 @@ impl std::fmt::Debug for RetryReceiptError {
 
 #[inline(never)]
 pub(crate) fn is_own_account_jid(jid: &Jid, own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
-    own_pn.is_some_and(|pn| jid.is_same_user_as(pn))
-        || own_lid.is_some_and(|lid| jid.is_same_user_as(lid))
+    own_pn.is_some_and(|pn| same_account_user(jid, pn))
+        || own_lid.is_some_and(|lid| same_account_user(jid, lid))
 }
 
-#[inline(never)]
-pub(crate) fn same_user_device(left: &Jid, right: &Jid) -> bool {
-    left.device == right.device && left.is_same_user_as(right)
-}
+pub(crate) use wacore::types::jid::same_user_device;
 
 #[cfg(test)]
-#[test]
-fn group_history_retry_audience_requires_opt_in() {
-    let opted: Jid = "10001@s.whatsapp.net".parse().unwrap();
-    let other: Jid = "10002@s.whatsapp.net".parse().unwrap();
-    let own: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
-    let peer: Jid = "10003:2@s.whatsapp.net".parse().unwrap();
-    let metadata = {
-        let mut proto = wa::message::MessageHistoryMetadata::default();
-        proto.history_receivers = vec![opted.to_string()];
-        proto
-    };
-    assert!(history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&opted),
-        Some(&own),
-        None
-    ));
-    assert!(!history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&other),
-        Some(&own),
-        None
-    ));
-    assert!(history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&peer),
-        Some(&own),
-        None
-    ));
-    assert!(!history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&own),
-        Some(&own),
-        None
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn group_retry_policy_requires_exact_listed_device_and_current_participant() {
-    let own: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
-    let own_companion: Jid = "10003:2@s.whatsapp.net".parse().unwrap();
-    let listed: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
-    let listed_user_participant: Jid = "10001@s.whatsapp.net".parse().unwrap();
-    let unlisted_new_device: Jid = "10001:9@s.whatsapp.net".parse().unwrap();
-    let participants = [listed_user_participant.clone()];
-
-    // The verified own-account classification needs no stored evidence.
-    assert!(group_retry_authorized(
-        std::slice::from_ref(&own_companion),
-        Some(&own),
-        None,
-        None,
-        false,
-        false,
-    ));
-    assert!(group_retry_authorized(
-        std::slice::from_ref(&listed),
-        Some(&own),
-        None,
-        Some(&participants),
-        true,
-        true,
-    ));
-    // Evidence bound to different content under the same key never transfers.
-    assert!(!group_retry_authorized(
-        std::slice::from_ref(&listed),
-        Some(&own),
-        None,
-        Some(&participants),
-        true,
-        false,
-    ));
-    // Absence of evidence, and absence of current routing, never authorize.
-    assert!(!group_retry_authorized(
-        std::slice::from_ref(&listed),
-        Some(&own),
-        None,
-        Some(&participants),
-        false,
-        true,
-    ));
-    assert!(!group_retry_authorized(
-        std::slice::from_ref(&listed),
-        Some(&own),
-        None,
-        None,
-        true,
-        true,
-    ));
-    // A new device of a listed user is not the listed device: the scan
-    // does not bind it, so no hit reaches the policy.
-    assert!(!group_retry_authorized(
-        std::slice::from_ref(&unlisted_new_device),
-        Some(&own),
-        None,
-        Some(&participants),
-        false,
-        true,
-    ));
-    // Listing alone does not survive leaving the group.
-    assert!(!group_retry_authorized(
-        std::slice::from_ref(&listed),
-        Some(&own),
-        None,
-        Some(&[Jid::pn("10009")]),
-        true,
-        true,
-    ));
-    // The sending device never passes through the evidence branch.
-    let sending_listed: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
-    assert!(!group_retry_authorized(
-        std::slice::from_ref(&sending_listed),
-        Some(&own),
-        None,
-        Some(&[own.to_non_ad()]),
-        true,
-        true,
-    ));
-}
+mod account_tests;
+mod sender_key;
 
 #[cfg(test)]
 #[test]
@@ -3583,7 +3462,7 @@ impl Client {
                     return Ok(());
                 }
                 if lookup.repair_missing_sender_key(is_history_bundle) {
-                    self.mark_requester_for_fresh_skdm(&info, &jid).await;
+                    self.mark_requester_for_fresh_skdm(&info, &jid, None).await;
                 }
             }
             log::debug!(
@@ -3773,8 +3652,14 @@ impl Client {
             // Publish cold only once the session can carry the SKDM: the mark
             // waits on the distribution guard, the install above does not.
             if session_repair.refresh_sender_key() {
-                self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
-                    .await;
+                self.mark_requester_for_fresh_skdm(
+                    &info,
+                    &resolved_jid,
+                    cached_group_info
+                        .as_ref()
+                        .map(|snapshot| snapshot.info.as_ref()),
+                )
+                .await;
             }
         }
 
@@ -3799,14 +3684,9 @@ impl Client {
                         // optional roster can still establish a departure.
                         let deadline = self.runtime.sleep(crate::send::OWNED_MARKING_WAIT * 5 / 6);
                         let devices = self.skdm_device_map(&group_jid).await;
-                        let tracked_lid = resolved_jid.is_lid()
-                            && devices
-                                .device_has_key(&resolved_jid.user, resolved_jid.device())
-                                .is_some();
-                        let tracked = tracked_lid
-                            || devices
-                                .device_has_key(&info.requester.user, info.requester.device())
-                                .is_some();
+                        let tracked_lid =
+                            resolved_jid.is_lid() && devices.key_status(&resolved_jid).is_some();
+                        let tracked = tracked_lid || devices.key_status(&info.requester).is_some();
                         let groups = self.groups();
                         let member = async {
                             match groups.retry_membership_hint(&info.chat).await {
@@ -4392,7 +4272,12 @@ impl Client {
         if public_group && message.message_history_bundle.is_unset() {
             self.mark_forget_sender_key_scoped(
                 &chat.to_string(),
-                std::slice::from_ref(&encryption_jid),
+                &sender_key::targets(
+                    &chat,
+                    &wire_requester,
+                    &encryption_jid,
+                    group_info.as_deref(),
+                ),
                 history.then_some(retry_generation),
             )
             .await?;
@@ -4931,10 +4816,18 @@ impl Client {
     /// kept in the caller so it runs before the recent-message lookup. Rust
     /// unifies group and status under one storage keyed by the chat JID, so both
     /// `@g.us` and `status@broadcast` pass through as an opaque group_jid.
-    async fn mark_requester_for_fresh_skdm(&self, info: &RetryChatInfo, resolved_jid: &Jid) {
+    async fn mark_requester_for_fresh_skdm(
+        &self,
+        info: &RetryChatInfo,
+        resolved_jid: &Jid,
+        roster: Option<&wacore::client::context::GroupRoutingInfo>,
+    ) {
         let group_jid = info.chat.to_string();
         match self
-            .mark_forget_sender_key(&group_jid, std::slice::from_ref(resolved_jid))
+            .mark_forget_sender_key(
+                &group_jid,
+                &sender_key::targets(&info.chat, &info.requester, resolved_jid, roster),
+            )
             .await
         {
             Ok(()) => {
@@ -5858,7 +5751,7 @@ pub(crate) mod tests {
         };
         let capture = log_capture::session();
         client
-            .mark_requester_for_fresh_skdm(&info, &requester)
+            .mark_requester_for_fresh_skdm(&info, &requester, None)
             .await;
         let key = build_retry_processing_key(&group, id, &requester);
         let owner = match client
@@ -11950,7 +11843,14 @@ pub(crate) mod tests {
             is_fbid_bot_retry: false,
         };
         client
-            .mark_requester_for_fresh_skdm(&info, &resolved_lid)
+            .mark_requester_for_fresh_skdm(
+                &info,
+                &resolved_lid,
+                Some(&wacore::client::context::GroupRoutingInfo::new(
+                    Vec::new(),
+                    wacore::types::message::AddressingMode::Lid,
+                )),
+            )
             .await;
 
         assert_eq!(cached.device_has_key("100000000000088", 33), Some(false));
