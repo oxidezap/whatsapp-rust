@@ -813,6 +813,66 @@ async fn peer_lid_cleanup_keeps_sender_pn_with_matching_digits() {
 }
 
 #[tokio::test]
+async fn backend_failure_reconciles_the_committed_lid_with_its_own_namespace() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+    use wacore_binary::Server;
+
+    let (client, _) = create_iq_test_client().await;
+    let own_phone = Jid::pn("15550103235");
+    let own_lid = Jid::lid("100000000000235");
+    for command in [
+        DeviceCommand::SetId(Some(own_phone.clone())),
+        DeviceCommand::SetLid(Some(own_lid.clone())),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+
+    let peer_record = DeviceListRecord {
+        user: own_phone.user.as_str().into(),
+        devices: [DeviceInfo::new(0, None)].into(),
+        timestamp: 100,
+        phash: None,
+        raw_id: Some(1),
+    };
+    let own_record = DeviceListRecord {
+        user: own_lid.user.as_str().into(),
+        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+        timestamp: 100,
+        phash: None,
+        raw_id: Some(2),
+    };
+    let planned = [(
+        peer_record.user.to_string(),
+        PlannedDeviceRecord::from_record(&peer_record),
+    )];
+    let backend = client.persistence_manager.backend();
+    backend.update_device_list(own_record).await.unwrap();
+
+    for server in [Server::Lid, Server::HostedLid] {
+        let peer = Jid::new(own_phone.user.as_str(), server);
+        let removals = [(Some(0), &peer, 7, Some(7))];
+        assert!(
+            client
+                .committed_cleanup_users(&removals, &[], &planned)
+                .await
+                .is_empty()
+        );
+        backend
+            .update_device_list(peer_record.clone())
+            .await
+            .unwrap();
+        assert!(
+            client
+                .committed_cleanup_users(&removals, &[], &planned)
+                .await
+                .contains(&peer)
+        );
+        backend.delete_devices(&peer.user).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn paired_sender_cleanup_debt_cannot_retire_the_replacement_companion() {
     use crate::store::commands::DeviceCommand;
     use wacore::types::jid::JidExt as _;

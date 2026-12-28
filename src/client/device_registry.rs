@@ -1409,8 +1409,8 @@ impl Client {
     }
 
     /// Own both alias keys while publication releases its guards for host code.
-    pub(crate) async fn device_registry_lookup_keys(&self, user: &str) -> Vec<String> {
-        self.resolve_lookup_keys(user)
+    pub(crate) async fn device_registry_lookup_keys(&self, user: &Jid) -> Vec<String> {
+        self.resolve_lookup_keys_for_jid(user)
             .await
             .all_keys()
             .map(str::to_owned)

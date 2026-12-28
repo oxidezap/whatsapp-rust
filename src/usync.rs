@@ -4819,7 +4819,7 @@ impl Client {
                 .iter()
                 .filter(|update| update.changes_trust())
             {
-                eviction_keys.extend(self.device_registry_lookup_keys(&update.user.user).await);
+                eviction_keys.extend(self.device_registry_lookup_keys(update.user).await);
             }
             eviction_keys.sort_unstable();
             eviction_keys.dedup();
@@ -6714,7 +6714,7 @@ impl Client {
         if changed {
             // Host-cache deletion completed outside every guard. Registry
             // exclusion now keeps it absent through durable retirement and CAS.
-            let keys = self.device_registry_lookup_keys(&update.user.user).await;
+            let keys = self.device_registry_lookup_keys(update.user).await;
             for key in &keys {
                 self.persistence_manager
                     .backend_ref()
@@ -8333,7 +8333,7 @@ impl Client {
         let mut committed = std::collections::HashSet::new();
         let backend = self.persistence_manager.backend();
         for user in &cleanup_users {
-            let lookup_keys = self.device_registry_lookup_keys(&user.user).await;
+            let lookup_keys = self.device_registry_lookup_keys(user).await;
             // The cleanup user must be judged against its own planned
             // record, never another alias's: a mapped PN/LID pair can
             // carry two different signed rows in one batch, and the
