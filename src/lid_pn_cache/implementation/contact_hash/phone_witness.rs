@@ -2,12 +2,17 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-type WitnessMap = Mutex<HashMap<Arc<str>, WitnessEntry>>;
+type WitnessMap = Mutex<WitnessEntries>;
+
+#[derive(Default)]
+struct WitnessEntries {
+    by_lid: HashMap<Arc<str>, WitnessEntry>,
+    by_phone: HashMap<Arc<str>, WitnessEntry>,
+}
 
 struct WitnessEntry {
     witness: Weak<PhoneWitness>,
     correction_at: Option<i64>,
-    phone: Arc<str>,
 }
 
 /// A LID's last observed phone, retained only while a hash binding uses it.
@@ -32,11 +37,25 @@ impl Drop for PhoneWitness {
         if let Some(index) = self.index.upgrade() {
             let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
             if entries
+                .by_lid
                 .get(&self.lid)
                 .is_some_and(|entry| std::ptr::eq(entry.witness.as_ptr(), self))
             {
-                entries.remove(&self.lid);
+                entries.by_lid.remove(&self.lid);
             }
+            entries.retire_phone(self);
+        }
+    }
+}
+
+impl WitnessEntries {
+    fn retire_phone(&mut self, witness: &PhoneWitness) {
+        if self
+            .by_phone
+            .get(&witness.phone)
+            .is_some_and(|row| std::ptr::eq(row.witness.as_ptr(), witness))
+        {
+            self.by_phone.remove(&witness.phone);
         }
     }
 }
@@ -47,6 +66,7 @@ impl PhoneWitnesses {
             .get()?
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .by_lid
             .get(&witness.lid)
             .filter(|entry| std::ptr::eq(entry.witness.as_ptr(), witness))?
             .correction_at
@@ -59,6 +79,7 @@ impl PhoneWitnesses {
                 index
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
+                    .by_lid
                     .get(lid)
                     .filter(|entry| {
                         updated_at
@@ -87,43 +108,37 @@ impl PhoneWitnesses {
         self.correction_time(&witness)
     }
 
-    pub(super) fn phone_owner(
-        &self,
-        phone: &str,
-        bound: i64,
-    ) -> Result<Option<(Arc<str>, i64)>, ()> {
-        let Some(index) = self.0.get() else {
-            return Ok(None);
+    pub(super) fn confirm_forward(&self, witness: &Arc<PhoneWitness>, observed_at: i64) {
+        let Some(index) = self.0.get() else { return };
+        let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
+        if entries
+            .by_phone
+            .get(&witness.phone)
+            .and_then(|row| row.correction_at)
+            .is_none_or(|at| at <= observed_at)
+        {
+            entries.by_phone.insert(
+                Arc::clone(&witness.phone),
+                WitnessEntry {
+                    witness: Arc::downgrade(witness),
+                    correction_at: Some(observed_at),
+                },
+            );
+        }
+    }
+
+    pub(super) fn phone_owner(&self, phone: &str, bound: i64) -> Option<(Arc<str>, i64)> {
+        let (owner, at) = {
+            let entries = self
+                .0
+                .get()?
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let row = entries.by_phone.get(phone)?;
+            let at = row.correction_at.filter(|at| *at >= bound)?;
+            (row.witness.upgrade()?, at)
         };
-        let selected = {
-            let entries = index.lock().unwrap_or_else(|error| error.into_inner());
-            let mut candidates = entries.values().filter_map(|entry| {
-                let at = entry.correction_at?;
-                (entry.phone.as_ref() == phone && at >= bound && entry.witness.strong_count() != 0)
-                    .then_some((&entry.witness, at))
-            });
-            let Some(mut best) = candidates.next() else {
-                return Ok(None);
-            };
-            let mut tied = false;
-            for candidate in candidates {
-                match candidate.1.cmp(&best.1) {
-                    std::cmp::Ordering::Greater => {
-                        best = candidate;
-                        tied = false;
-                    }
-                    std::cmp::Ordering::Equal => tied = true,
-                    std::cmp::Ordering::Less => {}
-                }
-            }
-            if tied {
-                return Err(());
-            }
-            best.0.upgrade().map(|witness| (witness, best.1))
-        };
-        Ok(selected
-            .filter(|(witness, _)| witness.is_current())
-            .map(|(witness, at)| (Arc::clone(&witness.lid), at)))
+        owner.is_current().then(|| (Arc::clone(&owner.lid), at))
     }
 
     pub(super) fn observe(
@@ -134,10 +149,13 @@ impl PhoneWitnesses {
     ) -> Option<Arc<PhoneWitness>> {
         let index = self.0.get_or_init(Arc::default);
         let mut entries = index.lock().unwrap_or_else(|error| error.into_inner());
-        let previous = entries.get(lid).and_then(|entry| entry.witness.upgrade());
+        let previous = entries
+            .by_lid
+            .get(lid)
+            .and_then(|entry| entry.witness.upgrade());
         let witness = match &previous {
             Some(entry) if entry.phone == *phone => {
-                if let Some(indexed) = entries.get_mut(lid) {
+                if let Some(indexed) = entries.by_lid.get_mut(lid) {
                     indexed.correction_at = indexed.correction_at.max(correction_at);
                 }
                 Some(Arc::clone(entry))
@@ -150,12 +168,11 @@ impl PhoneWitnesses {
                     revoked: AtomicBool::new(false),
                     index: Arc::downgrade(index),
                 });
-                entries.insert(
+                entries.by_lid.insert(
                     Arc::clone(lid),
                     WitnessEntry {
                         witness: Arc::downgrade(&entry),
                         correction_at,
-                        phone: Arc::clone(phone),
                     },
                 );
                 Some(entry)
@@ -172,10 +189,11 @@ impl PhoneWitnesses {
             .get()?
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let entry = entries.get(lid)?.witness.upgrade()?;
+        let entry = entries.by_lid.get(lid)?.witness.upgrade()?;
         let retired = (entry.phone.as_ref() != phone).then(|| {
             entry.revoked.store(true, Ordering::Release);
-            entries.remove(lid);
+            entries.by_lid.remove(lid);
+            entries.retire_phone(&entry);
             Arc::clone(&entry.phone)
         });
         drop(entries);
@@ -187,6 +205,7 @@ impl PhoneWitnesses {
             let entries =
                 std::mem::take(&mut *index.lock().unwrap_or_else(|error| error.into_inner()));
             for entry in entries
+                .by_lid
                 .into_values()
                 .filter_map(|entry| entry.witness.upgrade())
             {
@@ -199,8 +218,9 @@ impl PhoneWitnesses {
         self.0.get().map_or(0, |index| {
             let entries = index.lock().unwrap_or_else(|error| error.into_inner());
             size_of::<WitnessMap>()
-                + entries.capacity() * size_of::<(Arc<str>, WitnessEntry)>()
-                + entries.len() * size_of::<PhoneWitness>()
+                + entries.by_lid.capacity() * size_of::<(Arc<str>, WitnessEntry)>()
+                + entries.by_phone.capacity() * size_of::<(Arc<str>, WitnessEntry)>()
+                + entries.by_lid.len() * size_of::<PhoneWitness>()
         })
     }
 }
@@ -210,13 +230,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reverse_only_observations_do_not_displace_the_confirmed_phone_owner() {
+        let index = PhoneWitnesses::default();
+        let first = Arc::from("111111111111111");
+        let alternate = Arc::from("111111111111112");
+        let phone = Arc::from("12025550111");
+        let confirmed = index.observe(&first, &phone, Some(1)).unwrap();
+        index.confirm_forward(&confirmed, 1);
+        let alternate = index.observe(&alternate, &phone, Some(1)).unwrap();
+        assert_eq!(index.phone_owner(&phone, 1), Some((first, 1)));
+        index.confirm_forward(&alternate, 1);
+        assert_eq!(
+            index.phone_owner(&phone, 1),
+            Some((Arc::clone(&alternate.lid), 1))
+        );
+    }
+
+    #[test]
     fn witness_index_releases_the_key_with_the_last_binding() {
         let index = PhoneWitnesses::default();
         let lid = Arc::from("111111111111111");
         let phone = Arc::from("12025550111");
         let witness = index.observe(&lid, &phone, None).unwrap();
-        assert_eq!(index.0.get().unwrap().lock().unwrap().len(), 1);
+        assert_eq!(index.0.get().unwrap().lock().unwrap().by_lid.len(), 1);
         drop(witness);
-        assert!(index.0.get().unwrap().lock().unwrap().is_empty());
+        assert!(index.0.get().unwrap().lock().unwrap().by_lid.is_empty());
     }
 }

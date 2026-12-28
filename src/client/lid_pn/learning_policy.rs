@@ -1,4 +1,7 @@
-use super::{Client, LearningSource, LidPnEntry, MigrationWork, RecordOutcome};
+use super::{
+    Client, LearningSource, LidPnEntry, MappingLearningError, MappingStoreError, MigrationWork,
+    RecordOutcome,
+};
 use crate::lid_pn_cache::LidPnMutationGuard;
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
@@ -68,27 +71,51 @@ impl Client {
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
         let cache = &self.lid_pn_cache;
-        if cache.get_phone_number(lid).await.is_some() || cache.retained_phone_conflicts(lid, phone)
+        let reverse = cache.get_entry_by_lid(lid).await;
+        if reverse
+            .as_ref()
+            .is_some_and(|entry| entry.phone_number.as_ref() != phone)
+            || cache.retained_phone_conflicts(lid, phone)
         {
             return RecordOutcome::Skipped;
         }
-        let Ok(durable) = self
+        let durable = match self
             .persistence_manager
             .backend()
             .get_lid_mapping(lid)
             .await
-        else {
-            return RecordOutcome::Skipped;
-        };
-        let entry = LidPnEntry::with_timestamp(lid, phone, 0, source);
-        if let Some(row) = durable {
-            if row.phone_number == phone {
-                cache.restore_guarded(&entry, guard).await;
+        {
+            Ok(row) => row,
+            Err(error) => {
+                return RecordOutcome::Failed(MappingLearningError::StoreRead(
+                    MappingStoreError::new(error),
+                ));
             }
+        };
+        if durable
+            .as_ref()
+            .is_some_and(|row| row.phone_number != phone)
+        {
             return RecordOutcome::Skipped;
         }
-        cache.add_guarded(&entry, guard).await;
-        let work = if cache.get_current_lid(phone).await.as_deref() == Some(lid) {
+        let forward = cache.get_entry_by_phone(phone).await;
+        let has_owner = forward
+            .as_ref()
+            .is_some_and(|entry| entry.lid.as_ref() != lid)
+            || cache.retained_phone_owner_conflicts(lid, phone);
+        let entry = if has_owner {
+            None
+        } else {
+            forward
+                .filter(|entry| entry.lid.as_ref() == lid)
+                .or(reverse)
+        }
+        .unwrap_or_else(|| LidPnEntry::with_timestamp(lid, phone, 0, source));
+        cache.restore_guarded(&entry, guard).await;
+        if durable.is_some() {
+            return RecordOutcome::Skipped;
+        }
+        let work = if !has_owner {
             cache.set_migration_pending(phone, lid, true).await;
             MigrationWork::Full
         } else {

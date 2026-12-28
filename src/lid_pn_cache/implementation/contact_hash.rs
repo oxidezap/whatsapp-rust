@@ -415,7 +415,7 @@ impl LidPnCache {
             by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
                 || by_phone.is_some_and(|entry| entry.lid.as_ref() != lid)
                 || self.retained_phone_conflicts(lid, phone)
-                || self.retained_phone_owner_conflicts(lid, phone).await,
+                || self.retained_phone_owner_conflicts(lid, phone),
         )
     }
 
@@ -573,12 +573,14 @@ impl LidPnCache {
         let mut entry = self.contact_hash_details(key).await;
         let alias = match phone {
             Some((phone, correction_at)) => {
-                match self
-                    .picture_state()
-                    .witnesses
-                    .observe(lid, phone, correction_at)
-                {
-                    Some(witness) => ContactAlias::Phone(witness),
+                let state = self.picture_state();
+                match state.witnesses.observe(lid, phone, correction_at) {
+                    Some(witness) => {
+                        if let Some(at) = correction_at {
+                            state.witnesses.confirm_forward(&witness, at);
+                        }
+                        ContactAlias::Phone(witness)
+                    }
                     None => {
                         entry.remove_picture_phone(phone);
                         entry.device = Some(route);

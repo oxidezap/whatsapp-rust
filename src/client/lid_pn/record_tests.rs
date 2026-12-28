@@ -3,6 +3,82 @@ use crate::test_utils::{create_test_client_with_backend, wait_for_lid_pn_startup
 use wacore::store::InMemoryBackend;
 
 #[tokio::test]
+async fn historical_retry_persists_the_cached_pair_without_downgrading_a_live_observation() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            10,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(lid).await;
+    client
+        .add_lid_pn_mapping(lid, phone, LearningSource::MigrationSyncOld)
+        .await
+        .unwrap();
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_lid_mapping(lid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.created_at, 10);
+    assert_eq!(stored.learning_source, "usync");
+    assert_eq!(cache.get_entry_by_lid(lid).await.unwrap().created_at, 10);
+}
+
+#[tokio::test]
+async fn historical_save_reports_a_failed_durable_read() {
+    use std::sync::atomic::AtomicBool;
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    probe.fail_before_method = Some(("get_lid_mapping", Arc::new(AtomicBool::new(true))));
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
+    wait_for_lid_pn_startup(&client).await;
+    assert!(matches!(
+        client
+            .add_lid_pn_mapping(
+                "111111111111111",
+                "12025550111",
+                LearningSource::BlocklistInactive
+            )
+            .await,
+        Err(MappingLearningError::StoreRead(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_historical_mapping_still_requests_discovery_with_cache_disabled() {
+    use crate::cache_config::{CacheConfig, CacheEntryConfig};
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        Arc::new(InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 0)),
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let result = client
+        .record_lid_pn_in_memory(
+            "111111111111111",
+            "12025550111",
+            LearningSource::MigrationSyncOld,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        RecordOutcome::Written {
+            work: MigrationWork::Full,
+            ..
+        }
+    ));
+}
+#[tokio::test]
 async fn historical_replay_does_not_replace_a_live_witness_or_a_durable_reverse_row() {
     let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
     wait_for_lid_pn_startup(&client).await;
@@ -26,11 +102,7 @@ async fn historical_replay_does_not_replace_a_live_witness_or_a_durable_reverse_
         .record_lid_pn_in_memory(historical, old_phone, LearningSource::MigrationSyncOld)
         .await;
     assert!(matches!(replay, RecordOutcome::Skipped));
-    assert!(
-        cache
-            .retained_phone_owner_conflicts(historical, old_phone)
-            .await
-    );
+    assert!(cache.retained_phone_owner_conflicts(historical, old_phone));
 
     client
         .persistence_manager

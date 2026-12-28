@@ -85,47 +85,12 @@ impl LidPnCache {
         }
     }
 
-    pub(super) async fn indexed_phone_hint(&self, phone: &str) -> Option<PictureHashCandidate> {
-        let ContactHashEntry::Picture(details) = self
-            .contact_hash_to_lid
-            .get(&contact_hash_key(phone))
-            .await?
-        else {
-            return None;
-        };
-        details
-            .first
-            .iter()
-            .chain(details.others.iter().flat_map(|others| others.iter()))
-            .find_map(|binding| {
-                let witness = binding.phone_witness()?;
-                (witness.is_current() && witness.phone.as_ref() == phone).then(|| {
-                    PictureHashCandidate {
-                        lid: Arc::clone(&binding.lid),
-                        phone: Some(Arc::clone(witness)),
-                        has_lid: false,
-                    }
-                })
-            })
-    }
-
-    pub(crate) async fn retained_phone_owner_conflicts(&self, lid: &str, phone: &str) -> bool {
-        if self.has_custom_store() {
-            return false;
-        }
-        let Some(hint) = self
-            .indexed_phone_hint(phone)
-            .await
-            .filter(|hint| hint.lid.as_ref() != lid)
-        else {
-            return false;
-        };
-        self.picture_state_if_initialized().is_some_and(|state| {
-            hint.phone
-                .as_deref()
-                .and_then(|witness| state.witnesses.correction_time(witness))
-                .is_some()
-        })
+    pub(crate) fn retained_phone_owner_conflicts(&self, lid: &str, phone: &str) -> bool {
+        !self.has_custom_store()
+            && self
+                .picture_state_if_initialized()
+                .and_then(|state| state.witnesses.phone_owner(phone, i64::MIN))
+                .is_some_and(|(owner, _)| owner.as_ref() != lid)
     }
 
     pub(crate) async fn picture_aliases_agree(

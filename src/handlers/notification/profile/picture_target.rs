@@ -88,7 +88,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => (Some(lid), false),
             PictureHashMatch::Missing => (None, false),
         };
-        let mut result = read_durable_picture_target(client, hash, candidate.as_ref()).await;
+        let mut result = read_durable_picture_target(client, hash).await;
         match cache.picture_hash_match(hash).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
@@ -195,7 +195,6 @@ async fn revalidate_cached_phone(
 async fn read_durable_picture_target(
     client: &Client,
     hash: [u8; 3],
-    hint: Option<&crate::lid_pn_cache::PictureHashCandidate>,
 ) -> StoreResult<DurableHashMatch> {
     let backend = client.persistence_manager.backend();
     let mut lid = None;
@@ -211,10 +210,7 @@ async fn read_durable_picture_target(
             phones.push(mapping.phone_number);
         }
     }
-    match (
-        lid,
-        read_durable_phone_candidates(client, phones, hint).await?,
-    ) {
+    match (lid, read_durable_phone_candidates(client, phones).await?) {
         (Some(lid), DurableHashMatch::Unique { lid: phone_lid, .. }) if lid != phone_lid => {
             Ok(DurableHashMatch::Ambiguous)
         }
@@ -226,7 +222,6 @@ async fn read_durable_picture_target(
 async fn read_durable_phone_candidates(
     client: &Client,
     mut phones: Vec<String>,
-    hint: Option<&crate::lid_pn_cache::PictureHashCandidate>,
 ) -> StoreResult<DurableHashMatch> {
     phones.sort_unstable();
     phones.dedup();
@@ -234,7 +229,7 @@ async fn read_durable_phone_candidates(
     for phone in phones {
         // A retired alias left on disk must not turn an otherwise unique
         // live alias into a collision.
-        match read_durable_picture_phone(client, &phone, hint).await? {
+        match read_durable_picture_phone(client, &phone).await? {
             DurablePhoneMatch::Unsettled => return Ok(DurableHashMatch::Unsettled),
             DurablePhoneMatch::Stable(None) => {}
             DurablePhoneMatch::Stable(Some(lid))
@@ -259,13 +254,12 @@ enum DurablePhoneMatch {
 async fn read_durable_picture_phone(
     client: &Client,
     phone: &str,
-    hint: Option<&crate::lid_pn_cache::PictureHashCandidate>,
 ) -> StoreResult<DurablePhoneMatch> {
     let backend = client.persistence_manager.backend();
     if let Some(mapping) = backend.get_pn_mapping(phone).await? {
         let cache = &client.lid_pn_cache;
         let owner = cache
-            .picture_phone_owner(&mapping, hint)
+            .picture_phone_owner(&mapping)
             .await
             .map_err(picture_alias_cache_error)?;
         let (cached, prefer_durable) = match owner {
@@ -347,7 +341,7 @@ mod tests {
             ))
             .await;
         assert!(matches!(
-            read_durable_phone_candidates(&client, vec![retired.into(), surviving.into()], None).await.unwrap(),
+            read_durable_phone_candidates(&client, vec![retired.into(), surviving.into()]).await.unwrap(),
             DurableHashMatch::Unique { lid, phone: Some(phone) } if lid == owner && phone == surviving
         ));
     }
