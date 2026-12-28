@@ -1,6 +1,41 @@
 use super::*;
 
 #[tokio::test]
+async fn startup_preserves_a_device_route_after_the_newer_forward_row_expires() {
+    let cache = LidPnCache::new();
+    let lid = "111111111111111";
+    let newer_owner = "111111111111112";
+    let phone = "12025550111";
+    for (owner, at) in [(lid, 2), (newer_owner, 3)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                owner,
+                phone,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    cache.evict_forward_for_tests(phone).await;
+    let hash = wacore::crypto::contact_notification_hash(phone);
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(newer_owner)
+    );
+    cache
+        .warm_up([LidPnEntry::with_timestamp(
+            lid,
+            "12025550112",
+            1,
+            LearningSource::Usync,
+        )])
+        .await;
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(newer_owner)
+    );
+}
+#[tokio::test]
 async fn startup_uses_the_protected_lid_when_the_corrected_phone_row_is_absent() {
     use super::super::{NS_PN, tests::SharedCacheStore};
     use crate::cache_config::CacheConfig;

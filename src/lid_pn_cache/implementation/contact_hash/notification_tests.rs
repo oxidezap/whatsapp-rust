@@ -40,6 +40,50 @@ fn picture_targets(events: &TestEventCollector) -> Vec<Jid> {
 }
 
 #[tokio::test]
+async fn a_lid_collision_does_not_mask_the_retained_phone_replacement() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let previous: Arc<str> = "111111111111111".into();
+    let replacement = "111111111111112";
+    let phone = "12025550111";
+    let hash = contact_notification_hash(phone);
+    let cache = &client.lid_pn_cache;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: previous.to_string(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    cache
+        .remember_contact_hash(pack_contact_hash(hash), &previous, None)
+        .await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            replacement,
+            phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_forward_for_tests(phone).await;
+    cache.evict_reverse_for_tests(replacement).await;
+    assert!(matches!(
+        cache.picture_hash_match(hash).await,
+        PictureHashMatch::Ambiguous
+    ));
+    assert!(dispatch_picture(&client, hash, "PIC-CONFLICTING-ALIASES").await);
+    assert!(picture_targets(&events).is_empty());
+}
+
+#[tokio::test]
 async fn a_stale_phone_binding_does_not_veto_a_durable_lid_with_the_same_hash() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;

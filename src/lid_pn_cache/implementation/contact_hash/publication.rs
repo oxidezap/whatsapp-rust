@@ -29,7 +29,12 @@ impl LidPnCache {
                 .await;
             if let Some(owner) = self.pn_to_entry.get(&*existing.phone_number).await {
                 self.remember_device_phone(&owner).await;
-            } else {
+            } else if self
+                .contact_hash_to_lid
+                .get(&existing.phone_hash_key())
+                .await
+                .is_none()
+            {
                 self.remember_device_hash(existing.phone_hash_key(), &existing.lid)
                     .await;
             }
@@ -51,6 +56,30 @@ impl LidPnCache {
                 self.remember_device_phone(&existing).await;
             }
         }
+    }
+
+    pub(super) async fn indexed_phone_hint(&self, phone: &str) -> Option<PictureHashCandidate> {
+        let ContactHashEntry::Picture(details) = self
+            .contact_hash_to_lid
+            .get(&contact_hash_key(phone))
+            .await?
+        else {
+            return None;
+        };
+        details
+            .first
+            .iter()
+            .chain(details.others.iter().flat_map(|others| others.iter()))
+            .find_map(|binding| {
+                let witness = binding.phone_witness()?;
+                (witness.is_current() && witness.phone.as_ref() == phone).then(|| {
+                    PictureHashCandidate {
+                        lid: Arc::clone(&binding.lid),
+                        phone: Some(Arc::clone(witness)),
+                        has_lid: false,
+                    }
+                })
+            })
     }
 
     pub(crate) async fn picture_aliases_agree(

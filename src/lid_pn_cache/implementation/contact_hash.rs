@@ -398,16 +398,27 @@ impl LidPnCache {
     ) -> CacheResult<PicturePhoneOwner> {
         let phone = durable.phone_number.as_str();
         let cached = self.pn_to_entry.get_checked(phone).await?;
-        let indexed = hint.filter(|_| !self.has_custom_store()).and_then(|hint| {
-            let witness = hint
-                .phone
-                .as_deref()
-                .filter(|witness| witness.phone.as_ref() == phone)?;
-            self.picture_state_if_initialized()?
-                .witnesses
-                .correction_time(witness)
-                .map(|at| (&hint.lid, at))
-        });
+        let hint = hint.filter(|hint| hint.phone() == Some(phone));
+        // A multi-alias hash cannot offer a unique hint, but its exact phone
+        // binding can still prove that the durable phone owner changed.
+        let indexed_phone = if hint.is_none() && !self.has_custom_store() {
+            self.indexed_phone_hint(phone).await
+        } else {
+            None
+        };
+        let indexed = hint
+            .or(indexed_phone.as_ref())
+            .filter(|_| !self.has_custom_store())
+            .and_then(|hint| {
+                let witness = hint
+                    .phone
+                    .as_deref()
+                    .filter(|witness| witness.phone.as_ref() == phone)?;
+                self.picture_state_if_initialized()?
+                    .witnesses
+                    .correction_time(witness)
+                    .map(|at| (&hint.lid, at))
+            });
         let forward = cached.as_ref().and_then(|entry| {
             self.cached_correction_time(entry)
                 .map(|at| (&entry.lid, at))
