@@ -8,13 +8,36 @@ impl GroupOfferAttempt {
             }));
     }
 
-    pub(super) async fn answer_discarded(&mut self, host: &dyn DirectCallHost) {
-        while let Some(call) = self.discarded.pop_front() {
-            if host.call_state().ensure_epoch(self.epoch).is_err() {
-                break;
-            }
-            answer_undecrypted_enc_rekey(host, &call).await;
+    pub(super) async fn answer_discarded(&mut self, host: &Arc<dyn DirectCallHost>) {
+        if self.discarded.is_empty() {
+            return;
         }
+        let (done, wait) = futures::channel::oneshot::channel();
+        self.send_discarded(host, Some(done));
+        let _ = wait.await;
+    }
+
+    // The first receipt may already be in the socket queue on cancellation.
+    // Transfer the whole batch once so no retry has to guess which writes landed.
+    fn send_discarded(
+        &mut self,
+        host: &Arc<dyn DirectCallHost>,
+        done: Option<futures::channel::oneshot::Sender<()>>,
+    ) {
+        let epoch = self.epoch;
+        let pending = std::mem::take(&mut self.discarded);
+        let host = Arc::clone(host);
+        self.runtime.spawn_detached(Box::pin(async move {
+            for call in pending {
+                if host.call_state().ensure_epoch(epoch).is_err() || !host.is_connected() {
+                    break;
+                }
+                answer_undecrypted_enc_rekey(&*host, &call).await;
+            }
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
+        }));
     }
 
     fn return_controls(&mut self, host: &Arc<dyn DirectCallHost>) {
@@ -35,17 +58,7 @@ impl GroupOfferAttempt {
             }
         }
         if !self.discarded.is_empty() {
-            let epoch = self.epoch;
-            let pending = std::mem::take(&mut self.discarded);
-            let host = Arc::clone(host);
-            self.runtime.spawn_detached(Box::pin(async move {
-                for call in pending {
-                    if host.call_state().ensure_epoch(epoch).is_err() || !host.is_connected() {
-                        break;
-                    }
-                    answer_undecrypted_enc_rekey(&*host, &call).await;
-                }
-            }));
+            self.send_discarded(host, None);
         }
     }
 }

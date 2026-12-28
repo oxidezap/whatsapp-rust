@@ -109,6 +109,7 @@ struct Host {
     fail_send: AtomicBool,
     gate_offer: AtomicBool,
     gate_sends: AtomicBool,
+    next_write: Mutex<Option<oneshot::Receiver<()>>>,
     without_group_support: AtomicBool,
     unresolved_member: AtomicBool,
     fail_learn: AtomicBool,
@@ -147,6 +148,7 @@ impl Host {
             fail_send: AtomicBool::new(false),
             gate_offer: AtomicBool::new(false),
             gate_sends: AtomicBool::new(false),
+            next_write: Mutex::default(),
             without_group_support: AtomicBool::new(false),
             unresolved_member: AtomicBool::new(false),
             fail_learn: AtomicBool::new(false),
@@ -306,6 +308,10 @@ impl DirectCallHost for Host {
                 .attrs
                 .get("type")
                 .is_some_and(|kind| kind.as_str() == "group_update");
+        let gate = self.next_write.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         self.sent.lock().unwrap().push(node);
         if is_group_update_ack {
             let hook = self.during_group_ack.lock().unwrap().take();
@@ -1562,9 +1568,6 @@ async fn host_group_invitation_rings_preaccepts_and_rejects() {
     ));
 }
 
-// A group offer reserves its ringing entry before the receipt write. Ingress cancelled during
-// that write never handed the offer to anyone, so the entry and its marker must not stay behind
-// holding ringing capacity.
 #[tokio::test]
 async fn a_cancelled_group_offer_releases_its_ringing_entry() {
     let host = Host::new();
@@ -1610,9 +1613,6 @@ async fn a_reconnect_during_group_startup_sends_nothing_on_the_new_connection() 
     assert_eq!(host.call_registry().memory_stats().entries, 0);
 }
 
-// A roster that overtook its offer is drained by the offer's delivery before the receipt write.
-// If that delivery is cancelled, the roster goes back to the buffer for the next delivery instead
-// of being lost with it.
 #[tokio::test]
 async fn a_cancelled_group_offer_hands_its_buffered_controls_back() {
     let host = Host::new();

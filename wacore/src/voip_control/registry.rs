@@ -651,6 +651,7 @@ enum RingingOfferState {
     Ringing(u64),
     LobbyJoining(u64),
     TerminalPending(u64),
+    GroupLeaving(u64),
 }
 
 /// Thread-safe map of active calls keyed by call-id.
@@ -3538,14 +3539,10 @@ impl CallRegistry {
         refuse_if_active: bool,
     ) -> Option<u64> {
         let mut ringing = self.ringing_calls();
-        if matches!(
-            ringing.get(call_id),
-            Some(RingingOfferState::TerminalPending(_) | RingingOfferState::LobbyJoining(_))
-        ) {
-            return None;
-        }
-        if !replace && let Some(RingingOfferState::Ringing(token)) = ringing.get(call_id) {
-            return Some(*token);
+        match ringing.get(call_id) {
+            Some(RingingOfferState::Ringing(token)) if !replace => return Some(*token),
+            Some(RingingOfferState::Ringing(_)) | None => {}
+            Some(_) => return None,
         }
         let active = refuse_if_active.then(|| self.active_calls());
         if active
@@ -3563,11 +3560,7 @@ impl CallRegistry {
     }
 
     fn ringing_admits(ringing: &HashMap<String, RingingOfferState>, call_id: &str) -> bool {
-        ringing.contains_key(call_id)
-            || (ringing.len() < MAX_RINGING_CALLS
-                && call_id.len() <= MAX_RINGING_CALL_ID_BYTES
-                && ringing.keys().map(String::len).sum::<usize>()
-                    <= MAX_RINGING_CALL_ID_BYTES.saturating_sub(call_id.len()))
+        ringing.contains_key(call_id) || Self::has_offer_capacity(ringing, call_id, false)
     }
 
     /// Whether this exact offer attempt still owns the ringing marker after an asynchronous wait.
@@ -3633,7 +3626,7 @@ impl CallRegistry {
         let mut ringing = self.ringing_calls();
         if !matches!(
             ringing.get(call_id),
-            Some(RingingOfferState::TerminalPending(existing)) if *existing == token
+            Some(RingingOfferState::TerminalPending(existing) | RingingOfferState::GroupLeaving(existing)) if *existing == token
         ) {
             return false;
         }
@@ -3654,7 +3647,7 @@ impl CallRegistry {
         let mut ringing = self.ringing_calls();
         if matches!(
             ringing.get(call_id),
-            Some(RingingOfferState::TerminalPending(_))
+            Some(RingingOfferState::TerminalPending(_) | RingingOfferState::GroupLeaving(_))
         ) {
             return false;
         }

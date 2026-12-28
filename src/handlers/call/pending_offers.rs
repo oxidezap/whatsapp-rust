@@ -228,12 +228,22 @@ impl PendingOffers {
     pub(crate) fn terminate(&self, call_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(inner) = guard.as_mut()
-            && let Some(slots) = inner.entries.remove(call_id)
+            && let Some(slots) = inner.entries.get_mut(call_id)
         {
-            for delivery in slots.into_values() {
-                *delivery.state.lock().unwrap_or_else(|p| p.into_inner()) = Dispatch::Closed;
+            // Once fan-out starts, termination cannot retract the event from the bus.
+            // Keep its claim until dispatch or the retained drain records delivery.
+            slots.retain(|_, delivery| {
+                let mut state = delivery.state.lock().unwrap_or_else(|p| p.into_inner());
+                if *state == Dispatch::Open {
+                    *state = Dispatch::Closed;
+                    return false;
+                }
+                true
+            });
+            if slots.is_empty() {
+                inner.entries.remove(call_id);
+                crate::client::release_after_burst_map(&mut inner.entries);
             }
-            crate::client::release_after_burst_map(&mut inner.entries);
         }
     }
 

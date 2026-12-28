@@ -238,12 +238,7 @@ pub(super) async fn terminate_abandoned(
         return;
     };
     let _terminal = TerminalSendGuard::new(host, call_id, token);
-    let _ = wacore::runtime::timeout(
-        &*host.runtime(),
-        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-        leave,
-    )
-    .await;
+    leave.await;
 }
 
 async fn finish_direct_offer(

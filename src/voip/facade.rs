@@ -3462,8 +3462,6 @@ struct AnswerTeardown {
     call_creator: Jid,
     generation: u64,
     armed: bool,
-    claimed: bool,
-    transition: Option<async_lock::MutexGuardArc<()>>,
     local_only_on_cancel: bool,
     #[cfg(test)]
     cleanup_completed: Option<async_channel::Sender<()>>,
@@ -3661,8 +3659,6 @@ impl AnswerTeardown {
             call_creator: registration.call_creator.clone(),
             generation: registration.generation,
             armed: false,
-            claimed: false,
-            transition: None,
             local_only_on_cancel: false,
             #[cfg(test)]
             cleanup_completed: None,
@@ -3680,8 +3676,6 @@ impl AnswerTeardown {
             call_creator: registration.call_creator.clone(),
             generation: registration.generation,
             armed: false,
-            claimed: false,
-            transition: None,
             local_only_on_cancel: false,
             #[cfg(test)]
             cleanup_completed: None,
@@ -3694,8 +3688,6 @@ impl AnswerTeardown {
 
     fn disarm(&mut self) {
         self.armed = false;
-        self.claimed = false;
-        self.transition = None;
         #[cfg(test)]
         if let Some(completed) = self.cleanup_completed.take() {
             let _ = completed.try_send(());
@@ -3706,34 +3698,24 @@ impl AnswerTeardown {
         if !self.armed {
             return;
         }
-        // Store the owned guard in `self`: if this future is cancelled during the terminal write,
-        // Drop can move the still-held lane into its detached retry without reopening the race.
-        self.transition = Some(client.lock_answer_transition(&self.call_id).await);
-        if client.call_state().epoch() != self.epoch {
-            self.disarm();
-            return;
+        let (done, wait) = futures::channel::oneshot::channel();
+        self.start_cleanup(Some(done));
+        if self.peer_jid.server == Server::Call {
+            let _ = wacore::runtime::timeout(
+                &*client.runtime(),
+                super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+                wait,
+            )
+            .await;
+        } else {
+            let _ = wait.await;
         }
-        if self
-            .registry
-            .remove_if_current(&self.call_id, self.generation)
-        {
-            self.claimed = true;
-            terminate_abandoned(client, &self.call_id, &self.peer_jid, &self.call_creator).await;
-        }
-        self.disarm();
     }
-}
 
-impl Drop for AnswerTeardown {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.local_only_on_cancel {
-            cancel_start_registration(&self.registry, &self.call_id, self.generation);
-            self.disarm();
-            return;
-        }
+    // Once queued, the socket can write a terminate after its caller stops waiting.
+    // One task owns both the transition and the write through completion.
+    fn start_cleanup(&mut self, done: Option<futures::channel::oneshot::Sender<()>>) {
+        self.armed = false;
         let client: Option<Arc<dyn DirectCallHost>> = self
             .host
             .as_ref()
@@ -3755,22 +3737,20 @@ impl Drop for AnswerTeardown {
         let call_creator = self.call_creator.clone();
         let registry = self.registry.clone();
         let generation = self.generation;
-        let claimed = self.claimed;
-        let transition = self.transition.take();
         #[cfg(test)]
         let completed = self.cleanup_completed.take();
         let runtime = client.runtime();
         runtime
             .spawn(Box::pin(async move {
-                let _transition = match transition {
-                    Some(transition) => transition,
-                    None => client.lock_answer_transition(&call_id).await,
-                };
+                let _transition = client.lock_answer_transition(&call_id).await;
                 if client.call_state().epoch() != epoch {
                     return;
                 }
-                if claimed || registry.remove_if_current(&call_id, generation) {
+                if registry.remove_if_current(&call_id, generation) {
                     terminate_abandoned(&*client, &call_id, &peer_jid, &call_creator).await;
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
                 }
                 #[cfg(test)]
                 if let Some(completed) = completed {
@@ -3778,6 +3758,20 @@ impl Drop for AnswerTeardown {
                 }
             }))
             .detach();
+    }
+}
+
+impl Drop for AnswerTeardown {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.local_only_on_cancel {
+            cancel_start_registration(&self.registry, &self.call_id, self.generation);
+            self.disarm();
+        } else {
+            self.start_cleanup(None);
+        }
     }
 }
 

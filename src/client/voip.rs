@@ -297,7 +297,7 @@ impl Client {
             .apply_group_update_if_current(update, generation)
     }
 
-    /// Lock the striped answer-transition lane for `call_id`. Incoming answer registration and
+    /// Lock the answer-transition lane for `call_id`. Incoming answer registration and
     /// answer teardown both use this, preventing a replacement generation from being installed
     /// after the old one is claimed but before its terminal stanza reaches the wire.
     #[cfg(feature = "voip-control")]

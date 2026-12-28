@@ -233,11 +233,28 @@ impl CallRegistry {
         self.insert_ringing_group_inner(session, Admission::Lobby)
     }
 
+    // A pending leave excludes its own call ID, but competes only with other leaves.
+    pub(super) fn has_offer_capacity(
+        slots: &HashMap<String, RingingOfferState>,
+        id: &str,
+        leaving: bool,
+    ) -> bool {
+        let mut bytes = id.len();
+        let mut count = 0;
+        for (key, slot) in slots {
+            if matches!(slot, RingingOfferState::GroupLeaving(_)) == leaving {
+                bytes = bytes.saturating_add(key.len());
+                count += 1;
+            }
+        }
+        count < MAX_RINGING_CALLS && bytes <= MAX_RINGING_CALL_ID_BYTES
+    }
+
     /// Acquire the same slot as invitation admission. The async answer lane alone
     /// cannot protect a terminal write from a synchronous incoming offer.
     pub fn reserve_group_leave(&self, call_id: &str) -> Option<u64> {
         let mut ringing = self.ringing_calls();
-        if ringing.contains_key(call_id) || !Self::ringing_admits(&ringing, call_id) {
+        if ringing.contains_key(call_id) || !Self::has_offer_capacity(&ringing, call_id, true) {
             return None;
         }
         let calls = self.active_calls();
@@ -245,10 +262,7 @@ impl CallRegistry {
             return None;
         }
         let token = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        ringing.insert(
-            call_id.to_owned(),
-            RingingOfferState::TerminalPending(token),
-        );
+        ringing.insert(call_id.to_owned(), RingingOfferState::GroupLeaving(token));
         Some(token)
     }
 
@@ -277,7 +291,7 @@ impl CallRegistry {
             let mut map = self.active_calls();
             if matches!(
                 ringing.get(&call_id),
-                Some(RingingOfferState::TerminalPending(_))
+                Some(RingingOfferState::TerminalPending(_) | RingingOfferState::GroupLeaving(_))
             ) {
                 return Err(GroupStateApply::UnknownCall);
             }
@@ -393,5 +407,33 @@ impl CallRegistry {
         };
         self.registration_event.notify(usize::MAX);
         Ok(Some(generation))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_do_not_consume_or_require_ringing_capacity() {
+        for first in [false, true] {
+            let registry = CallRegistry::new();
+            let leave = || {
+                registry
+                    .reserve_group_leave("LEAVE")
+                    .expect("independent leave slot")
+            };
+            let early = first.then(leave);
+            for i in 0..MAX_RINGING_CALLS {
+                assert!(registry.try_mark_incoming_ringing(&format!("RING-{i}")));
+            }
+            let token = early.unwrap_or_else(leave);
+            assert!(!registry.try_mark_incoming_ringing("OVER"));
+            assert_eq!(
+                registry.memory_stats().entries,
+                MAX_RINGING_CALLS as u64 + 1
+            );
+            assert!(registry.settle_terminal_ringing_offer("LEAVE", token));
+        }
     }
 }

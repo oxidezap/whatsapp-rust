@@ -302,7 +302,7 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
 
 #[tokio::test]
 async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
-    for disconnect in [false, true] {
+    for (disconnect, expired) in [(false, false), (true, false), (false, true), (true, true)] {
         let host = Host::new();
         let registry = host.call_registry();
         let rekey = NodeBuilder::new("call")
@@ -322,10 +322,14 @@ async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
                 ])
                 .build()])
             .build();
-        assert!(registry.buffer_initial_group_control(
-            parse_call_stanza(&rekey.as_node_ref()).unwrap().unwrap()
-        ));
-        host.gate_sends.store(true, Ordering::Relaxed);
+        let rekey = parse_call_stanza(&rekey.as_node_ref()).unwrap().unwrap();
+        if expired {
+            registry.restore_initial_group_controls(vec![(rekey, wacore::time::Instant::ZERO)]);
+        } else {
+            assert!(registry.buffer_initial_group_control(rekey));
+        }
+        let (release, gate) = oneshot::channel();
+        *host.next_write.lock().unwrap() = Some(gate);
         let offer = voice_offer(true, false);
         let node = offer.as_node_ref();
         let mut invite = Box::pin(direct::ingest_call(host.clone(), &node));
@@ -333,11 +337,11 @@ async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
         let generation = registry.generation_of("GROUP-CALL").unwrap();
         assert!(!registry.has_pending_initial_rekeys());
         assert!(registry.remove_if_current("GROUP-CALL", generation));
-        host.gate_sends.store(false, Ordering::Relaxed);
         if disconnect {
             direct::disconnect(&*host);
         }
         drop(invite);
+        let _ = release.send(());
         tokio::task::yield_now().await;
         let answers = host
             .sent
@@ -353,12 +357,28 @@ async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
 #[tokio::test]
 async fn an_unrelated_transition_cannot_suppress_a_new_invitation() {
     let host = Host::new();
-    let target = host.call_state().transition("GROUP-CALL");
+    let stripe = |id: &str| {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hash);
+        hash.finish() % 16
+    };
     let other = (0..1024)
         .map(|n| format!("OTHER-{n}"))
-        .find(|id| Arc::ptr_eq(&target, &host.call_state().transition(id)))
-        .expect("a second call on the same lane");
+        .find(|id| stripe("GROUP-CALL") == stripe(id))
+        .expect("a second call on the old lane");
     let _guard = host.lock_answer_transition(&other).await;
+    ingest(&host, voice_offer(false, true)).await;
+    let creator = peer();
+    let mut joining = std::pin::pin!(direct::join_voice_chat(
+        host.clone(),
+        "GROUP-CALL",
+        &creator,
+        None,
+        pcm()
+    ));
+    assert!(futures::poll!(joining.as_mut()).is_pending());
+    assert_eq!(sent_actions(&host), ["lobby"]);
     let result = direct::ingest_call(host.clone(), &voice_offer(true, false).as_node_ref())
         .await
         .unwrap();
@@ -380,15 +400,13 @@ async fn invitation_during_lobby_leave_retries_after_the_write() {
     ));
     assert!(futures::poll!(join.as_mut()).is_pending());
     assert_eq!(sent_actions(&host), ["lobby"]);
-    host.gate_sends.store(true, Ordering::Relaxed);
+    let (release, gate) = oneshot::channel();
+    *host.next_write.lock().unwrap() = Some(gate);
     drop(join);
     wait_for("leave", || {
-        sent_actions(&host)
-            .contains(&"terminate".to_owned())
-            .then_some(())
+        host.next_write.lock().unwrap().is_none().then_some(())
     })
     .await;
-    host.gate_sends.store(false, Ordering::Relaxed);
     let offer = voice_offer(true, false);
     let result = direct::ingest_call(host.clone(), &offer.as_node_ref())
         .await
@@ -397,6 +415,18 @@ async fn invitation_during_lobby_leave_retries_after_the_write() {
     assert!(matches!(result.ack, direct::AckOwnership::Engine));
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
     tokio::task::yield_now().await;
+    let blocked = direct::ingest_call(host.clone(), &offer.as_node_ref())
+        .await
+        .unwrap();
+    assert!(blocked.call.is_none());
+    assert!(matches!(blocked.ack, direct::AckOwnership::Engine));
+    release.send(()).unwrap();
+    wait_for("terminate written", || {
+        sent_actions(&host)
+            .contains(&"terminate".to_owned())
+            .then_some(())
+    })
+    .await;
     let result = direct::ingest_call(host.clone(), &offer.as_node_ref())
         .await
         .unwrap();

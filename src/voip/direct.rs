@@ -19,7 +19,7 @@ use crate::handlers::call::pending_offers::StaleOfferClaims;
 
 pub(super) mod announcements;
 
-const ANSWER_TRANSITION_LANES: usize = 16;
+type AnswerTransitions = Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>;
 
 /// Encryption results retain the full rung device set even when some devices cannot be encrypted.
 pub struct DirectCallKeys {
@@ -155,7 +155,7 @@ pub struct DirectCallState {
     pub(crate) voice_chats: announcements::Announcements,
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
-    pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
+    pub(crate) answer_transition_locks: OnceLock<Box<AnswerTransitions>>,
     /// Admission snapshots that can race a call-link join ACK before its call id is registered.
     /// Kept beside the registry so `wacore` never has to authorize a call it does not know.
     pub(crate) pending_call_link_joins: Arc<Mutex<super::call_link_pending::PendingCallLinkJoins>>,
@@ -211,13 +211,19 @@ impl DirectCallState {
     }
 
     pub(crate) fn transition(&self, id: &str) -> Arc<AsyncMutex<()>> {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        id.hash(&mut hash);
-        let locks = self
+        // A lane can span an entire transport write. Only the same call may wait for it.
+        let mut locks = self
             .answer_transition_locks
-            .get_or_init(|| std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))));
-        locks[hash.finish() as usize % locks.len()].clone()
+            .get_or_init(Box::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 }
 

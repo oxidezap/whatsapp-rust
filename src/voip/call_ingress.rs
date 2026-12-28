@@ -427,7 +427,7 @@ pub(crate) async fn ingest_stanza_observed(
                         // Marked before draining, so a concurrent redelivery of the same generation
                         // never sees an empty buffer and an idle replay at once.
                         attempt.drain_for_replay();
-                        attempt.answer_discarded(&*host).await;
+                        attempt.answer_discarded(&host).await;
                         group_offer_attempt = Some(attempt);
                         false
                     }
@@ -990,7 +990,7 @@ impl GroupOfferAttempt {
         loop {
             if !self.replaying {
                 self.drain_for_replay();
-                self.answer_discarded(&**host).await;
+                self.answer_discarded(host).await;
             }
             if !self.replaying {
                 break;
@@ -1207,7 +1207,7 @@ async fn replay_initial_group_controls(
     // Whatever is left belongs to a generation that is no longer this call id's. Its rekeys are
     // still owed a receipt.
     attempt.discard_remaining();
-    attempt.answer_discarded(&**host).await;
+    attempt.answer_discarded(host).await;
     applied
 }
 
