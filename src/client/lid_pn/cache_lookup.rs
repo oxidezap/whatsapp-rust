@@ -183,16 +183,8 @@ impl Client {
             }
             if is_offline || scope.is_current(&client) {
                 client
-                    .schedule_unknown_device_sync_bound(
-                        jid.clone(),
-                        is_offline,
-                        binding.0.clone(),
-                        binding.1,
-                    )
+                    .schedule_unknown_device_sync_bound(jid, is_offline, binding.0, binding.1)
                     .await;
-            }
-            if is_offline {
-                client.flush_recovered_offline_contact(&jid, &binding).await;
             }
         }));
     }
@@ -272,16 +264,41 @@ impl Client {
         mut row: LidPnMappingEntry,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
-        row.created_at = row.updated_at;
-        let entry = mapping_to_entry(row);
-        self.lid_pn_cache.restore_guarded(&entry, guard).await;
+        let (entry, work) = if let Some(live) = self
+            .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
+            .await
+        {
+            self.lid_pn_cache.add_guarded(&live, guard).await;
+            (live, MigrationWork::Full)
+        } else {
+            row.created_at = row.updated_at;
+            let entry = mapping_to_entry(row);
+            self.lid_pn_cache.restore_guarded(&entry, guard).await;
+            (entry, MigrationWork::MigrationOnly)
+        };
         self.lid_pn_cache
             .set_migration_pending(&entry.phone_number, &entry.lid, true)
             .await;
-        RecordOutcome::Written {
-            entry,
-            work: MigrationWork::MigrationOnly,
-        }
+        RecordOutcome::Written { entry, work }
+    }
+
+    pub(super) async fn newer_confirmed_phone_entry(
+        &self,
+        lid: &str,
+        phone: &str,
+        stored: Option<&LidPnMappingEntry>,
+    ) -> Option<LidPnEntry> {
+        self.lid_pn_cache
+            .confirmed_phone_entry(lid, phone)
+            .await
+            .filter(|entry| {
+                stored.is_none_or(|row| {
+                    entry.created_at > row.updated_at
+                        || (entry.created_at == row.updated_at
+                            && row.phone_number == phone
+                            && entry.learning_source.as_str() != row.learning_source)
+                })
+            })
     }
 
     pub(crate) async fn get_lid_pn_entry_by_user(

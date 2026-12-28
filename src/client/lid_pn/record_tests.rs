@@ -1,3 +1,4 @@
+mod confirmation;
 mod lookup_recovery;
 
 use super::*;

@@ -40,7 +40,7 @@ fn spawn_pending_device_sync_flush(client: std::sync::Arc<Client>) {
     }));
 }
 
-fn spawn_offline_device_followups(
+pub(crate) fn spawn_offline_device_followups(
     client: std::sync::Arc<Client>,
     users: Vec<Jid>,
     binding: (Option<Jid>, u64),

@@ -63,7 +63,13 @@ impl Client {
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
         // Fully durable and resolvable both ways: nothing to re-add or persist.
-        if self.lid_pn_cache.can_skip_relearn(phone_number, lid).await {
+        let fresh_authority =
+            kind == LearnKind::Fresh && crate::lid_pn_cache::is_live_phone_authority(source);
+        if self
+            .lid_pn_cache
+            .can_skip_mapping_learn(phone_number, lid, fresh_authority)
+            .await
+        {
             return RecordOutcome::Skipped;
         }
 
@@ -91,8 +97,6 @@ impl Client {
                 return RecordOutcome::Skipped;
             }
         }
-        let fresh_authority =
-            kind == LearnKind::Fresh && crate::lid_pn_cache::is_live_phone_authority(source);
         if !fresh_authority
             && self
                 .lid_pn_cache
@@ -473,17 +477,9 @@ impl Client {
         let reverse_mismatch = durable_reverse
             .as_ref()
             .is_some_and(|row| row.phone_number != phone);
-        let retry = cache
-            .confirmed_phone_entry(lid, phone)
-            .await
-            .filter(|entry| {
-                durable_reverse.as_ref().is_none_or(|stored| {
-                    entry.created_at > stored.updated_at
-                        || (!reverse_mismatch
-                            && entry.created_at == stored.updated_at
-                            && entry.learning_source.as_str() != stored.learning_source)
-                })
-            });
+        let retry = self
+            .newer_confirmed_phone_entry(lid, phone, durable_reverse.as_ref())
+            .await;
         if reverse_mismatch && retry.is_none() {
             return RecordOutcome::Skipped;
         }

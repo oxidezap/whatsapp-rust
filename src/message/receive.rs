@@ -3544,6 +3544,14 @@ impl Client {
                     user_jid.observe()
                 );
             }
+            let generation = self.connection_generation.load(Ordering::Acquire);
+            if self.pending_device_sync.offline_flush_started(generation) {
+                crate::usync::spawn_offline_device_followups(
+                    self.clone(),
+                    vec![user_jid],
+                    (account, account_revision),
+                );
+            }
             return;
         }
 

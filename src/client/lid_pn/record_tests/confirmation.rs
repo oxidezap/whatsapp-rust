@@ -1,0 +1,128 @@
+use super::*;
+
+#[tokio::test]
+async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
+    let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+    wait_for_lid_pn_startup(&client).await;
+    let phone = "12025550111";
+    let lid = "111111111111111";
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: LearningSource::PeerLidMessage.as_str().into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    let guard = cache.lock_mutation().await;
+    let retry = client
+        .record_lid_pn_in_memory_guarded(
+            lid,
+            phone,
+            LearningSource::Usync,
+            LearnKind::ResumeCurrent,
+            &guard,
+        )
+        .await;
+    let RecordOutcome::Written {
+        entry,
+        work: MigrationWork::Full,
+    } = retry
+    else {
+        panic!("resume did not retry the live write");
+    };
+    let rows = client
+        .persist_lid_pn_batch_guarded(
+            vec![entry],
+            &[MigrationWork::Full],
+            MappingCardinality::Single,
+            &guard,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].learning_source, LearningSource::Usync.as_str());
+    assert_eq!(
+        backend
+            .get_lid_mapping(lid)
+            .await
+            .unwrap()
+            .unwrap()
+            .learning_source,
+        LearningSource::Usync.as_str()
+    );
+}
+
+#[tokio::test]
+async fn fresh_learning_confirms_a_persisted_historical_phone_owner() {
+    for offline in [false, true] {
+        let client = create_test_client_with_backend(Arc::new(InMemoryBackend::new())).await;
+        wait_for_lid_pn_startup(&client).await;
+        let phone = "12025550111";
+        let lid = "111111111111111";
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: -1,
+                updated_at: -1,
+                learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+            })
+            .await
+            .unwrap();
+        client.warm_up_lid_pn_cache().await.unwrap();
+        assert!(client.lid_pn_cache.can_skip_relearn(phone, lid).await);
+
+        if offline {
+            client
+                .learn_lid_pn_mapping_fast(lid, phone, LearningSource::Usync, true)
+                .await;
+            assert!(
+                client
+                    .lid_pn_cache
+                    .confirmed_phone_entry(lid, phone)
+                    .await
+                    .is_some()
+            );
+        }
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        let row = backend.get_pn_mapping(phone).await.unwrap().unwrap();
+        assert_eq!(row.learning_source, LearningSource::Usync.as_str());
+        assert!(row.updated_at > -1);
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_offline_notification_triggers_a_flush_after_the_drain() {
+    let (client, socket) = crate::test_utils::create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client.flush_after_offline_delivery(generation).await;
+    socket.fail_next_sends(1);
+    client
+        .schedule_unknown_device_sync(Jid::lid("111111111111111"), true)
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while socket.failed_sends() == 0 || client.pending_device_sync.queued_binding().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.notify_connection_shutdown();
+}

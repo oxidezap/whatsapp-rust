@@ -732,6 +732,20 @@ impl LidPnCache {
     /// Skip re-recording only when durably persisted AND resolvable both
     /// ways, so the reverse lookup (no backend fallback) never goes cold.
     pub(crate) async fn can_skip_relearn(&self, phone: &str, lid: &str) -> bool {
+        self.can_skip_mapping_learn(phone, lid, false).await
+    }
+
+    pub(crate) async fn can_skip_mapping_learn(
+        &self,
+        phone: &str,
+        lid: &str,
+        fresh_authority: bool,
+    ) -> bool {
+        let is_current = |entry: &CachedMapping| {
+            entry.lid.as_ref() == lid
+                && !(fresh_authority
+                    && super::is_ranked_historical_alias(entry.learning_source, entry.created_at))
+        };
         let (persisted, pending) = match &self.persisted {
             Some(cache) => {
                 let state = cache
@@ -744,11 +758,11 @@ impl LidPnCache {
                         .pn_to_entry
                         .get(phone)
                         .await
-                        .is_some_and(|entry| &*entry.lid == lid);
+                        .is_some_and(|entry| is_current(&entry));
                 (forward, state == Some(PersistedPairState::RegistryPending))
             }
             None => match self.pn_to_entry.get(phone).await {
-                Some(entry) if &*entry.lid == lid => {
+                Some(entry) if is_current(&entry) => {
                     let state = PersistedPairState::from_u8(entry.flags.load(Ordering::Acquire));
                     (
                         state != PersistedPairState::Unpersisted,

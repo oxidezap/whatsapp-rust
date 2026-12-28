@@ -565,7 +565,15 @@ impl Client {
             return;
         }
         // Preserve the existing allocation-free steady-state skip.
-        if self.lid_pn_cache.can_skip_relearn(phone_number, lid).await {
+        if self
+            .lid_pn_cache
+            .can_skip_mapping_learn(
+                phone_number,
+                lid,
+                crate::lid_pn_cache::is_live_phone_authority(source),
+            )
+            .await
+        {
             return;
         }
         let (recorded, visible) = futures::channel::oneshot::channel();
@@ -788,7 +796,15 @@ impl Client {
         // the receive path behind a lock that the common case never needed.
         // The guarded body re-checks under the lock, so a concurrent write
         // still sees a consistent view.
-        if self.lid_pn_cache.can_skip_relearn(phone_number, lid).await {
+        if self
+            .lid_pn_cache
+            .can_skip_mapping_learn(
+                phone_number,
+                lid,
+                crate::lid_pn_cache::is_live_phone_authority(source),
+            )
+            .await
+        {
             return RecordOutcome::Skipped;
         }
         let guard = self.lid_pn_cache.lock_mutation().await;
