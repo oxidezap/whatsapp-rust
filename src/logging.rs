@@ -65,9 +65,8 @@ mod tests {
             phash: None,
             raw_id: Some(1),
         };
-        client
-            .clear_device_record(user, "s.whatsapp.net", &record)
-            .await;
+        let lookup = client.resolve_lookup_keys(user).await;
+        client.clear_device_record(user, &lookup, &record).await;
         let records = capture.records_for("whatsapp_rust::client::device_registry");
         assert!(
             records

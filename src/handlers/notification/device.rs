@@ -348,12 +348,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     // clearDeviceRecordForIdentityChange (which runs BEFORE the had-prior-identity
     // gate): drop companion device sessions + force a fresh usync of the peer's
     // device list on the next send.
-    if let Some(record) = client.load_device_record(&from_jid.user).await {
-        client
-            .clear_device_record(&from_jid.user, from_jid.server.as_str(), &record)
-            .await;
-    }
-    client.invalidate_device_cache(&from_jid.user).await;
+    client.clear_peer_device_record(&from_jid).await;
 
     // WA Web gates the heavy reset behind loadIdentityKey(addr) != null
     // (WAWebHandleIdentityChange: `if (!isStringNullOrEmpty(t))`). Read the stored
@@ -577,15 +572,9 @@ pub(crate) async fn handle_local_identity_change(
         sender.observe()
     );
 
-    // Deletes non-primary sessions + all sender key device tracking.
-    if let Some(record) = client.load_device_record(&sender.user).await {
-        client
-            .clear_device_record(&sender.user, sender.server.as_str(), &record)
-            .await;
-    }
-
-    // Force a fresh usync on next send so we re-learn the peer's device list.
-    client.invalidate_device_cache(&sender.user).await;
+    // Deletes non-primary sessions and forces a fresh usync on next send so we
+    // re-learn the peer's device list.
+    client.clear_peer_device_record(&sender).await;
 
     // Re-issue an active trusted-contact token (no-op unless one is live).
     if !sender.is_bot() && !sender.is_status_broadcast() {
