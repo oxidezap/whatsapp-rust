@@ -25,6 +25,10 @@ impl<'a> NotificationScope<'a> {
         self.shutdown.clone()
     }
 
+    pub(crate) fn generation(self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn is_current(self, client: &Client) -> bool {
         !self.shutdown.is_fired()
             && client.connection_generation.load(Ordering::Acquire) == self.generation

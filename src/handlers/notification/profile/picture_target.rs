@@ -1,5 +1,5 @@
-use crate::client::{Client, NotificationScope};
-use crate::lid_pn_cache::{PictureHashMatch, PicturePhoneOwner};
+use crate::client::{Client, DurablePhoneMatch, NotificationScope};
+use crate::lid_pn_cache::PictureHashMatch;
 use std::time::Duration;
 use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash};
 use wacore::store::error::Result as StoreResult;
@@ -162,12 +162,6 @@ enum DurableHashMatch {
     Unsettled,
 }
 
-fn picture_alias_cache_error(
-    _: crate::cache_store::CacheError,
-) -> wacore::store::error::StoreError {
-    wacore::store::error::StoreError::Io(std::io::Error::other("contact alias cache read failed"))
-}
-
 async fn revalidate_cached_phone(
     client: &Client,
     hint: &crate::lid_pn_cache::PictureHashCandidate,
@@ -229,79 +223,21 @@ async fn read_durable_phone_candidates(
     for phone in phones {
         // A retired alias left on disk must not turn an otherwise unique
         // live alias into a collision.
-        match read_durable_picture_phone(client, &phone).await? {
+        let lid = match client.read_durable_phone_hash_owner(&phone).await? {
             DurablePhoneMatch::Unsettled => return Ok(DurableHashMatch::Unsettled),
-            DurablePhoneMatch::Stable(None) => {}
-            DurablePhoneMatch::Stable(Some(lid))
-                if matches!(selected, DurableHashMatch::Missing) =>
-            {
-                selected = DurableHashMatch::Unique {
-                    lid,
-                    phone: Some(phone),
-                };
-            }
-            DurablePhoneMatch::Stable(Some(_)) => return Ok(DurableHashMatch::Ambiguous),
+            DurablePhoneMatch::Missing => continue,
+            DurablePhoneMatch::Stored(row) => row.lid,
+            DurablePhoneMatch::Live(lid) => lid.to_string(),
+        };
+        if !matches!(selected, DurableHashMatch::Missing) {
+            return Ok(DurableHashMatch::Ambiguous);
         }
+        selected = DurableHashMatch::Unique {
+            lid,
+            phone: Some(phone),
+        };
     }
     Ok(selected)
-}
-
-enum DurablePhoneMatch {
-    Stable(Option<String>),
-    Unsettled,
-}
-
-async fn read_durable_picture_phone(
-    client: &Client,
-    phone: &str,
-) -> StoreResult<DurablePhoneMatch> {
-    let backend = client.persistence_manager.backend();
-    if let Some(mapping) = backend.get_pn_mapping(phone).await? {
-        let cache = &client.lid_pn_cache;
-        let owner = cache
-            .picture_phone_owner(&mapping)
-            .await
-            .map_err(picture_alias_cache_error)?;
-        let (cached, prefer_durable) = match owner {
-            PicturePhoneOwner::Cached {
-                lid, observed_at, ..
-            } => {
-                let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
-                match reverse.as_ref() {
-                    Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
-                        (None, true)
-                    }
-                    Some(row)
-                        if row.phone_number == phone
-                            && row.updated_at == mapping.updated_at
-                            && observed_at == mapping.updated_at =>
-                    {
-                        (Some(lid), true)
-                    }
-                    _ => (Some(lid), false),
-                }
-            }
-            PicturePhoneOwner::Contradicted(lid) => {
-                if backend
-                    .get_lid_mapping(lid.as_ref())
-                    .await?
-                    .is_none_or(|row| row.phone_number == phone)
-                {
-                    return Ok(DurablePhoneMatch::Unsettled);
-                }
-                (None, true)
-            }
-            PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
-            PicturePhoneOwner::Durable => (None, true),
-        };
-        let selected = if prefer_durable && !cache.phone_alias_retired(&mapping).await? {
-            Some(mapping.lid)
-        } else {
-            cached.map(|lid| lid.to_string())
-        };
-        return Ok(DurablePhoneMatch::Stable(selected));
-    }
-    Ok(DurablePhoneMatch::Stable(None))
 }
 
 #[cfg(test)]

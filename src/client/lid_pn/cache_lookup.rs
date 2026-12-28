@@ -1,10 +1,72 @@
 use super::{
-    Client, LidPnEntry, LidPnMappingEntry, MigrationWork, RecordOutcome, mapping_to_entry,
+    Client, Jid, LidPnEntry, LidPnMappingEntry, MigrationWork, RecordOutcome, mapping_to_entry,
 };
-use crate::lid_pn_cache::{LidPnMutationGuard, WarmPending};
-use std::collections::HashSet;
+use crate::client::NotificationScope;
+use crate::lid_pn_cache::{LidPnMutationGuard, PicturePhoneOwner, WarmPending};
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use wacore::store::error::{Result as StoreResult, StoreError};
+
+pub(crate) enum DurablePhoneMatch {
+    Stored(LidPnMappingEntry),
+    Live(Arc<str>),
+    Missing,
+    Unsettled,
+}
 
 impl Client {
+    pub(crate) async fn read_durable_phone_hash_owner(
+        &self,
+        phone: &str,
+    ) -> StoreResult<DurablePhoneMatch> {
+        let backend = self.persistence_manager.backend();
+        if let Some(mapping) = backend.get_pn_mapping(phone).await? {
+            let cache = &self.lid_pn_cache;
+            let owner = cache.picture_phone_owner(&mapping).await.map_err(|_| {
+                StoreError::Io(std::io::Error::other("contact alias cache read failed"))
+            })?;
+            let (cached, prefer_durable) = match owner {
+                PicturePhoneOwner::Cached {
+                    lid, observed_at, ..
+                } => {
+                    let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
+                    match reverse.as_ref() {
+                        Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
+                            (None, true)
+                        }
+                        Some(row)
+                            if row.phone_number == phone
+                                && row.updated_at == mapping.updated_at
+                                && observed_at == mapping.updated_at =>
+                        {
+                            (Some(lid), true)
+                        }
+                        _ => (Some(lid), false),
+                    }
+                }
+                PicturePhoneOwner::Contradicted(lid) => {
+                    if backend
+                        .get_lid_mapping(lid.as_ref())
+                        .await?
+                        .is_none_or(|row| row.phone_number == phone)
+                    {
+                        return Ok(DurablePhoneMatch::Unsettled);
+                    }
+                    (None, true)
+                }
+                PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
+                PicturePhoneOwner::Durable => (None, true),
+            };
+            return Ok(
+                if prefer_durable && !cache.phone_alias_retired(&mapping).await? {
+                    DurablePhoneMatch::Stored(mapping)
+                } else {
+                    cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live)
+                },
+            );
+        }
+        Ok(DurablePhoneMatch::Missing)
+    }
+
     pub(super) async fn restore_warm_snapshot(
         &self,
         mut rows: Vec<LidPnMappingEntry>,
@@ -78,19 +140,103 @@ impl Client {
         (aliases, unresolved)
     }
 
-    pub(crate) async fn resolve_device_contact_hash(
-        &self,
-        hash: [u8; 3],
-    ) -> Option<std::sync::Arc<str>> {
+    #[cfg(test)]
+    pub(crate) async fn resolve_device_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
         if let Some(lid) = self.lid_pn_cache.lid_for_contact_hash(hash).await {
             return Some(lid);
         }
         let phone = self.lid_pn_cache.unresolved_phone_for_hash(hash).await?;
-        self.get_lid_pn_entry_by_user(&phone, false)
-            .await
-            .ok()
-            .flatten()
-            .map(|entry| entry.lid)
+        let shutdown = self.connection_shutdown_signal();
+        let generation = self
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.recover_device_phone_hash(
+            &phone,
+            NotificationScope::new(generation, &shutdown),
+            &self.device_sync_account_and_revision(),
+        )
+        .await
+    }
+
+    pub(crate) fn schedule_device_phone_hash_recovery(
+        self: &Arc<Self>,
+        scope: NotificationScope<'_>,
+        phone: Arc<str>,
+        is_offline: bool,
+    ) {
+        let shutdown = scope.shutdown();
+        let generation = scope.generation();
+        let binding = self.device_sync_account_and_revision();
+        let client = self.clone();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let scope = NotificationScope::new(generation, &shutdown);
+            let Some(lid) = client
+                .recover_device_phone_hash(&phone, scope, &binding)
+                .await
+            else {
+                return;
+            };
+            let jid = Jid::lid(lid.as_ref());
+            client.record_hashed_device_update(&jid).await;
+            if scope.is_current(&client) {
+                client
+                    .schedule_unknown_device_sync_bound(jid, is_offline, binding.0, binding.1)
+                    .await;
+            }
+        }));
+    }
+
+    pub(super) async fn recover_device_phone_hash(
+        &self,
+        phone: &str,
+        scope: NotificationScope<'_>,
+        binding: &(Option<Jid>, u64),
+    ) -> Option<Arc<str>> {
+        let cache = &self.lid_pn_cache;
+        let read = scope.run(
+            self,
+            wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), async {
+                let snapshot = cache.await_picture_mapping_snapshot().await;
+                self.read_durable_phone_hash_owner(phone)
+                    .await
+                    .map(|owner| (snapshot, owner))
+            }),
+        );
+        let (snapshot, owner) = read.await?.ok()?.ok()?;
+        let guard = scope
+            .run(
+                self,
+                wacore::runtime::timeout(
+                    &*self.runtime,
+                    Duration::from_secs(5),
+                    cache.lock_mutation(),
+                ),
+            )
+            .await?
+            .ok()?;
+        if !scope.is_current(self)
+            || &self.device_sync_account_and_revision() != binding
+            || snapshot
+                != (
+                    cache.mutation_generation(),
+                    cache.durable_mapping_generation(),
+                )
+        {
+            return None;
+        }
+        let lid = match owner {
+            DurablePhoneMatch::Stored(mut row) => {
+                row.created_at = row.updated_at;
+                let entry = mapping_to_entry(row);
+                cache.restore_guarded(&entry, &guard).await;
+                cache.forget_unresolved_phone(phone, &guard).await;
+                entry.lid
+            }
+            DurablePhoneMatch::Live(lid) => lid,
+            DurablePhoneMatch::Missing | DurablePhoneMatch::Unsettled => return None,
+        };
+        (scope.is_current(self) && &self.device_sync_account_and_revision() == binding)
+            .then_some(lid)
     }
 
     pub(super) async fn record_durable_adoption(
@@ -173,6 +319,9 @@ impl Client {
         }
         let Some(owner) = owner else {
             let entry = mapping_to_entry(mapping);
+            self.lid_pn_cache
+                .remember_recovered_lid_hash(&entry.lid, &guard)
+                .await;
             self.lid_pn_cache
                 .remember_unresolved_phone(entry.phone_number.clone(), &guard)
                 .await;

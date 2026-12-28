@@ -282,6 +282,7 @@ pub struct LidPnCache {
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
     contact_hash_to_lid: Cache<u32, ContactHashEntry>,
+    device_recovery_config: CacheEntryConfig,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
 }
@@ -355,6 +356,7 @@ struct StartupWrites {
 struct MappingAux {
     startup: Option<Box<StartupWrites>>,
     picture: Option<Arc<PictureMappingState>>,
+    unresolved_device_phones: Option<Arc<Cache<u32, Arc<str>>>>,
 }
 
 pub(crate) struct LidPnWarmUpGuard<'a>(&'a LidPnCache);
@@ -426,6 +428,7 @@ impl LidPnCache {
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
+                device_recovery_config: config.clone(),
                 topology: std::sync::OnceLock::new(),
             },
             None => Self {
@@ -440,6 +443,7 @@ impl LidPnCache {
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
                 contact_hash_to_lid: config.build_with_tti(),
+                device_recovery_config: config.clone(),
                 topology: std::sync::OnceLock::new(),
             },
         }
@@ -1316,6 +1320,9 @@ impl LidPnCache {
             cache.clear().await;
         }
         self.contact_hash_to_lid.clear().await;
+        if let Some(phones) = self.unresolved_device_phones() {
+            phones.clear().await;
+        }
         if let Some(state) = self.picture_state_if_initialized() {
             state.witnesses.clear();
         }

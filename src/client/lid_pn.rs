@@ -21,6 +21,7 @@ use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry, is_stale_source};
 
 mod cache_lookup;
+pub(crate) use cache_lookup::DurablePhoneMatch;
 mod learning_policy;
 use learning_policy::lid_pn_write_policy;
 mod pair_verdict;

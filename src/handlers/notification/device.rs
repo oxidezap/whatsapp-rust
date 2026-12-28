@@ -1,4 +1,4 @@
-use crate::client::Client;
+use crate::client::{Client, NotificationScope};
 use crate::lid_pn_cache::LearningSource;
 use crate::types::events::{Event, EventKind};
 use log::{debug, info, warn};
@@ -628,7 +628,11 @@ pub(crate) async fn handle_local_identity_change(
 ///
 /// An unresolvable hash is a contact we never learned a mapping for, so there
 /// is nothing to refresh; WA Web equally gives up when its own lookup misses.
-async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
+async fn sync_hashed_contact(
+    client: &Arc<Client>,
+    scope: NotificationScope<'_>,
+    wire_hash: Option<&str>,
+) {
     let Some(hash) = wire_hash.and_then(wacore::crypto::parse_contact_notification_hash) else {
         debug!(
             "Device update with unusable contact hash (bytes={:?})",
@@ -636,7 +640,15 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
         );
         return;
     };
-    let Some(lid) = client.resolve_device_contact_hash(hash).await else {
+    let is_offline = client
+        .offline_sync_metrics
+        .active
+        .load(std::sync::atomic::Ordering::Acquire);
+    let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(hash).await else {
+        if let Some(phone) = client.lid_pn_cache.unresolved_phone_for_hash(hash).await {
+            client.schedule_device_phone_hash_recovery(scope, phone, is_offline);
+            return;
+        }
         debug!(
             "Device update for an unknown contact hash {:?}",
             wire_hash.map(ObservedId::new)
@@ -645,16 +657,22 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
     };
     // Mirrors WA Web: an in-progress offline resume batches the refresh
     // (`addUserToPendingDeviceSync`) instead of firing a usync mid-drain.
-    let is_offline = client
-        .offline_sync_metrics
-        .active
-        .load(std::sync::atomic::Ordering::Acquire);
     let jid = Jid::new(lid.as_ref(), wacore_binary::Server::Lid);
     // The resolved contact is the one whose verdicts this update
     // invalidates. Stamp it before enqueueing the refresh so a late
     // identity answer sampled before the update cannot record over it.
     client.record_hashed_device_update(&jid).await;
     client.schedule_unknown_device_sync(jid, is_offline).await;
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &NodeRef<'_>) -> bool {
+    let shutdown = client.connection_shutdown_signal();
+    let generation = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    handle_devices_notification_scoped(client, node, NotificationScope::new(generation, &shutdown))
+        .await
 }
 
 /// Handle device list change notifications.
@@ -673,7 +691,11 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
     feature = "tracing",
     tracing::instrument(name = "wa.notif.devices", level = "debug", skip_all)
 )]
-pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &NodeRef<'_>) -> bool {
+pub(crate) async fn handle_devices_notification_scoped(
+    client: &Arc<Client>,
+    node: &NodeRef<'_>,
+    scope: NotificationScope<'_>,
+) -> bool {
     let notification = match DeviceNotification::try_parse(node) {
         Ok(n) => n,
         Err(e) => {
@@ -749,7 +771,7 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
                 // that contact alone; invalidating `from` instead dropped our own
                 // companion list and made its next message look like an unknown
                 // device.
-                sync_hashed_contact(client, op.contact_hash.as_deref()).await;
+                sync_hashed_contact(client, scope, op.contact_hash.as_deref()).await;
             } else {
                 for device in &op.devices {
                     if !client

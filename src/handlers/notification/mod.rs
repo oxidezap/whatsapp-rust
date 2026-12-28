@@ -151,7 +151,7 @@ async fn handle_notification_scoped(
             .await
         }
         Some(NotificationType::Devices) => {
-            if !Box::pin(handle_devices_notification(client, nr)).await {
+            if !Box::pin(handle_devices_notification_scoped(client, nr, scope)).await {
                 return false;
             }
         }
