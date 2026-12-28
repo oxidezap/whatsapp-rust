@@ -628,6 +628,23 @@ async fn durable_adoption_overrides_an_older_retained_owner() {
             ..
         }
     ));
+    drop(guard);
+    cache.evict_forward_for_tests(phone).await;
+    cache.evict_reverse_for_tests(current).await;
+    assert!(cache.retained_phone_owner_conflicts(current, phone));
+    let guard = cache.lock_mutation().await;
+    let retry = client
+        .record_lid_pn_in_memory_guarded(
+            current,
+            phone,
+            LearningSource::Usync,
+            LearnKind::ResumeCurrent,
+            &guard,
+        )
+        .await;
+    assert!(
+        matches!(retry, RecordOutcome::Written { entry, work: MigrationWork::MigrationOnly } if entry.created_at == 2)
+    );
 }
 
 #[tokio::test]

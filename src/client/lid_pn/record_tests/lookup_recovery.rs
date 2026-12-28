@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn a_new_phone_for_the_same_lid_retires_a_higher_ranked_old_phone() {
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let fail_write = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.fail_before_method = Some(("put_lid_mapping", fail_write.clone()));
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
+    wait_for_lid_pn_startup(&client).await;
+    let lid = "111111111111111";
+    let old_phone = "12025550111";
+    let new_phone = "12025550112";
+    let rank = client.runtime.wall_time_secs() + 60;
+    let stored = LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: old_phone.into(),
+        created_at: rank,
+        updated_at: rank,
+        learning_source: LearningSource::Usync.as_str().into(),
+    };
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&stored)
+        .await
+        .unwrap();
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            old_phone,
+            rank,
+            LearningSource::Usync,
+        ))
+        .await;
+    fail_write.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        client
+            .add_lid_pn_mapping(lid, new_phone, LearningSource::Usync)
+            .await,
+        Err(MappingLearningError::StoreSingle(_))
+    ));
+    assert!(
+        client
+            .lid_pn_cache
+            .phone_alias_retired(&stored)
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .lid_pn_cache
+            .get_entry_by_lid(lid)
+            .await
+            .unwrap()
+            .created_at
+            > rank
+    );
+}
+
+#[tokio::test]
 async fn a_failed_durable_adoption_cannot_be_satisfied_by_a_later_verdict() {
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -430,6 +488,7 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
         .await
         .unwrap()
         .unwrap();
+    let terminal = client.offline_terminal_lock.lock().await;
     client
         .complete_offline_sync_for_generation(0, scope.generation())
         .await;
@@ -443,6 +502,8 @@ async fn a_recovery_finishing_after_the_offline_drain_requeues_a_failed_flush() 
     })
     .await
     .unwrap();
+    assert!(!client.offline_sync_completed.load(Ordering::Acquire));
+    drop(terminal);
     socket.fail_next_sends(1);
     release.send(()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {

@@ -251,7 +251,7 @@ impl Client {
         phone: &str,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
-        let mut row = match self
+        let row = match self
             .persistence_manager
             .backend()
             .get_pn_mapping(phone)
@@ -264,11 +264,19 @@ impl Client {
         if row.lid != lid {
             return RecordOutcome::Skipped;
         }
+        self.stage_durable_phone_owner(row, guard).await
+    }
+
+    pub(super) async fn stage_durable_phone_owner(
+        &self,
+        mut row: LidPnMappingEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) -> RecordOutcome {
         row.created_at = row.updated_at;
         let entry = mapping_to_entry(row);
         self.lid_pn_cache.restore_guarded(&entry, guard).await;
         self.lid_pn_cache
-            .set_migration_pending(phone, lid, true)
+            .set_migration_pending(&entry.phone_number, &entry.lid, true)
             .await;
         RecordOutcome::Written {
             entry,

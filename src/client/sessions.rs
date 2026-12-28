@@ -572,6 +572,19 @@ impl Client {
             return;
         };
 
+        let refresh_client = Arc::clone(&client);
+        let shutdown = self.connection_shutdown_signal();
+        self.runtime.spawn_detached(Box::pin(async move {
+            // WA Web starts the two-second device delay at offline completion
+            // admission, independently of the message durability tail.
+            futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {},
+                _ = refresh_client.runtime.sleep(Duration::from_secs(2)).fuse() => {
+                    refresh_client.flush_after_offline_delivery(generation).await;
+                }
+            }
+        }));
+
         // The `ib` offline end marker is processed INLINE on the read loop, and
         // the tail commit awaits the processing permit plus the durable write,
         // Signal flush and the consumer's durability hook. Parking the read
@@ -682,18 +695,6 @@ impl Client {
         self.dispatch_guaranteed_detached(Event::OfflineSyncCompleted(
             OfflineSyncCompleted::builder().count(count).build(),
         ));
-        if let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) {
-            let shutdown = self.connection_shutdown_signal();
-            self.runtime.spawn_detached(Box::pin(async move {
-                // WA Web: OFFLINE_DEVICE_SYNC_DELAY = 2000ms.
-                futures::select_biased! {
-                    _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {},
-                    _ = client.runtime.sleep(Duration::from_secs(2)).fuse() => {
-                        client.flush_after_offline_delivery(generation).await;
-                    }
-                }
-            }));
-        }
         // Notified last, so a waiter that wakes on it can already see the
         // event: the notifier is the coarser signal and firing it first left a
         // window where the drain looked finished and its event had not been

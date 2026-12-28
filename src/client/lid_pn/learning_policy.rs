@@ -75,6 +75,22 @@ impl Client {
                 .record_historical_phone_mapping(lid, phone_number, source, guard)
                 .await;
         }
+        if kind == LearnKind::ResumeCurrent {
+            match self.durable_phone_owner_for_resume(lid, phone_number).await {
+                Ok(Some(row)) => return self.stage_durable_phone_owner(row, guard).await,
+                Err(error) => return RecordOutcome::Failed(error),
+                Ok(None) => {}
+            }
+            if self
+                .lid_pn_cache
+                .get_current_lid(phone_number)
+                .await
+                .is_none()
+                && self.lid_pn_cache.get_phone_number(lid).await.is_none()
+            {
+                return RecordOutcome::Skipped;
+            }
+        }
         let fresh_authority =
             kind == LearnKind::Fresh && crate::lid_pn_cache::is_live_phone_authority(source);
         if !fresh_authority
@@ -82,21 +98,11 @@ impl Client {
                 .lid_pn_cache
                 .retained_phone_owner_conflicts(lid, phone_number)
         {
-            let resume = if kind == LearnKind::ResumeCurrent {
-                match self.can_resume_durable_phone_owner(lid, phone_number).await {
-                    Ok(allowed) => allowed,
-                    Err(error) => return RecordOutcome::Failed(error),
-                }
+            return if lid_pn_write_policy(source, false, false).1 {
+                RecordOutcome::NeedsUsync
             } else {
-                false
+                RecordOutcome::Skipped
             };
-            if !resume {
-                return if lid_pn_write_policy(source, false, false).1 {
-                    RecordOutcome::NeedsUsync
-                } else {
-                    RecordOutcome::Skipped
-                };
-            }
         }
         let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
         let reverse_pn = self.lid_pn_cache.get_phone_number(lid).await;
@@ -248,50 +254,63 @@ impl Client {
     ) -> Result<i64, MappingLearningError> {
         let cached = self.lid_pn_cache.get_entry_by_phone(phone).await;
         let retained = self.lid_pn_cache.retained_phone_owner_rank(phone);
-        let durable = self
-            .persistence_manager
-            .backend()
-            .get_pn_mapping(phone)
-            .await
-            .map_err(mapping_read_error)?;
+        let cached_reverse = self.lid_pn_cache.get_entry_by_lid(lid).await;
+        let retained_reverse = self.lid_pn_cache.retained_lid_phone_rank(lid);
+        let backend = self.persistence_manager.backend();
+        let (durable, durable_reverse) =
+            futures::try_join!(backend.get_pn_mapping(phone), backend.get_lid_mapping(lid))
+                .map_err(mapping_read_error)?;
         // A same-second retry can already be ahead of wall time. A fresh
         // replacement must outrank it in both the cache and the durable index.
         let mut rank = wall_time;
-        for (owner, previous) in [
+        for (replaced, previous) in [
             cached
                 .as_ref()
-                .map(|row| (row.lid.as_ref(), row.created_at)),
+                .map(|row| (row.lid.as_ref() != lid, row.created_at)),
             retained
                 .as_ref()
-                .map(|(owner, rank)| (owner.as_ref(), *rank)),
-            durable
+                .map(|(owner, rank)| (owner.as_ref() != lid, *rank)),
+            durable.as_ref().map(|row| (row.lid != lid, row.updated_at)),
+            cached_reverse
                 .as_ref()
-                .map(|row| (row.lid.as_str(), row.updated_at)),
+                .map(|row| (row.phone_number.as_ref() != phone, row.created_at)),
+            retained_reverse
+                .as_ref()
+                .map(|(previous, rank)| (previous.as_ref() != phone, *rank)),
+            durable_reverse
+                .as_ref()
+                .map(|row| (row.phone_number != phone, row.updated_at)),
         ]
         .into_iter()
         .flatten()
         {
             let floor = previous
-                .checked_add(i64::from(owner != lid))
+                .checked_add(i64::from(replaced))
                 .ok_or(MappingLearningError::OrderingExhausted)?;
             rank = rank.max(floor);
         }
         Ok(rank)
     }
 
-    pub(super) async fn can_resume_durable_phone_owner(
+    async fn durable_phone_owner_for_resume(
         &self,
         lid: &str,
         phone: &str,
-    ) -> Result<bool, MappingLearningError> {
+    ) -> Result<Option<LidPnMappingEntry>, MappingLearningError> {
         let backend = self.persistence_manager.backend();
         let (forward, reverse) =
             futures::try_join!(backend.get_pn_mapping(phone), backend.get_lid_mapping(lid))
                 .map_err(mapping_read_error)?;
-        Ok(matches!((forward, reverse), (Some(owner), Some(row))
-            if owner.lid == lid && row.phone_number == phone && owner.updated_at == row.updated_at
-                && self.lid_pn_cache.retained_phone_owner_rank(phone)
-                    .is_none_or(|(retained, at)| retained.as_ref() == lid || at < owner.updated_at)))
+        Ok(forward.filter(|owner| {
+            owner.lid == lid
+                && reverse.as_ref().is_some_and(|row| {
+                    row.phone_number == phone && owner.updated_at == row.updated_at
+                })
+                && self
+                    .lid_pn_cache
+                    .retained_phone_owner_rank(phone)
+                    .is_none_or(|(retained, at)| retained.as_ref() == lid || at < owner.updated_at)
+        }))
     }
 
     pub(super) async fn record_lid_pn_batch_in_memory_guarded(

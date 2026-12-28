@@ -100,6 +100,16 @@ impl LidPnCache {
             .map(|(owner, observation)| (owner, observation.at))
     }
 
+    pub(crate) fn retained_lid_phone_rank(&self, lid: &str) -> Option<(Arc<str>, i64)> {
+        if self.has_custom_store() {
+            return None;
+        }
+        let state = self.picture_state_if_initialized()?;
+        let phone = state.witnesses.phone(lid)?;
+        let at = state.witnesses.correction_time_for(lid, &phone)?;
+        Some((phone, at))
+    }
+
     pub(crate) async fn picture_aliases_agree(
         &self,
         hash: [u8; 3],
