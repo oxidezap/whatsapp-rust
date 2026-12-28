@@ -163,10 +163,7 @@ async fn revalidate_cached_phone(
         .get_lid_mapping(&hint.lid)
         .await?;
     if let Some(durable) = durable.filter(|mapping| mapping.phone_number != phone) {
-        return cache
-            .picture_phone_retired(&durable)
-            .await
-            .map_err(picture_alias_cache_error);
+        return cache.phone_alias_retired(&durable).await;
     }
     Ok(true)
 }
@@ -212,6 +209,7 @@ async fn read_durable_picture_target(
                     // storage. Its winner is authoritative while still current.
                     Some(row)
                         if row.phone_number == phone.as_str()
+                            && row.updated_at == mapping.updated_at
                             && observed_at == mapping.updated_at =>
                     {
                         (Some(lid), true)
@@ -232,12 +230,7 @@ async fn read_durable_picture_target(
             PicturePhoneOwner::Unsettled => return Ok(DurableHashMatch::Unsettled),
             PicturePhoneOwner::Durable => (None, true),
         };
-        if prefer_durable
-            && !cache
-                .picture_phone_retired(&mapping)
-                .await
-                .map_err(picture_alias_cache_error)?
-        {
+        if prefer_durable && !cache.phone_alias_retired(&mapping).await? {
             Some(mapping.lid)
         } else {
             cached.map(|lid| lid.to_string())

@@ -3,6 +3,7 @@ use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::store::cache::CacheResult;
+use wacore::store::error::{Result as StoreResult, StoreError};
 use wacore::store::traits::LidPnMappingEntry;
 #[cfg(test)]
 mod notification_tests;
@@ -331,11 +332,16 @@ impl LidPnCache {
         })
     }
 
-    pub(crate) async fn picture_phone_retired(
+    pub(crate) async fn phone_alias_retired(
         &self,
         durable: &LidPnMappingEntry,
-    ) -> CacheResult<bool> {
-        if let Some(reverse) = self.lid_to_entry.get_checked(durable.lid.as_str()).await? {
+    ) -> StoreResult<bool> {
+        if let Some(reverse) = self
+            .lid_to_entry
+            .get_checked(durable.lid.as_str())
+            .await
+            .map_err(|_| StoreError::Io(std::io::Error::other("contact alias cache read failed")))?
+        {
             return Ok(
                 reverse.phone_number.as_ref() != durable.phone_number.as_str()
                     && reverse
@@ -601,7 +607,7 @@ mod tests {
             updated_at: 1,
             learning_source: "usync".into(),
         };
-        assert!(cache.picture_phone_retired(&durable).await.unwrap());
+        assert!(cache.phone_alias_retired(&durable).await.unwrap());
         assert_eq!(
             cache
                 .lid_for_contact_hash(wacore::crypto::contact_notification_hash(old))

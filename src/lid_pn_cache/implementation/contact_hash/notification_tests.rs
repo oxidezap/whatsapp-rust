@@ -100,22 +100,23 @@ async fn picture_lookup_resolves_same_second_corrections_with_and_without_a_hash
     let phone = "12025550111";
     let other_phone = "12025550112";
     let hash = contact_notification_hash(phone);
-    for has_durable_alternative in [false, true] {
+    for (alternative_at, retire_old_owner) in [(None, false), (Some(0), false), (Some(1), true)] {
         let client = create_test_client().await;
         wait_for_lid_pn_startup(&client).await;
         let events = Arc::new(TestEventCollector::default());
         let _subscription = client.subscribe_handler(events.clone());
         let backend = client.persistence_manager.backend();
-        for lid in [new_lid, old_lid]
+        for (lid, at) in alternative_at
+            .map(|at| (new_lid, at))
             .into_iter()
-            .filter(|lid| has_durable_alternative || *lid == old_lid)
+            .chain([(old_lid, 1)])
         {
             backend
                 .put_lid_mapping(&LidPnMappingEntry {
                     lid: lid.into(),
                     phone_number: phone.into(),
-                    created_at: 1,
-                    updated_at: 1,
+                    created_at: at,
+                    updated_at: at,
                     learning_source: "usync".into(),
                 })
                 .await
@@ -132,7 +133,7 @@ async fn picture_lookup_resolves_same_second_corrections_with_and_without_a_hash
                 ))
                 .await;
         }
-        if has_durable_alternative {
+        if retire_old_owner {
             cache
                 .add(&LidPnEntry::with_timestamp(
                     old_lid,
@@ -149,6 +150,66 @@ async fn picture_lookup_resolves_same_second_corrections_with_and_without_a_hash
         assert!(dispatch_picture(&client, hash, "PIC-SAME-SECOND").await);
         assert_eq!(picture_targets(&events), [Jid::lid(new_lid)]);
     }
+}
+
+#[tokio::test]
+async fn cold_mapping_hydration_does_not_retire_a_newer_picture_alias() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let events = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(events.clone());
+    let lid = "111111111111111";
+    let old_phone = "12025550111";
+    let new_phone = "12025550112";
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: old_phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    for (phone, at) in [(old_phone, 1), (new_phone, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                at,
+                LearningSource::Usync,
+            ))
+            .await;
+        cache.evict_forward_for_tests(phone).await;
+    }
+    cache.evict_reverse_for_tests(lid).await;
+    assert!(
+        client
+            .get_lid_pn_entry_by_user(lid, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        dispatch_picture(
+            &client,
+            contact_notification_hash(new_phone),
+            "PIC-AFTER-HYDRATION"
+        )
+        .await
+    );
+    assert!(
+        dispatch_picture(
+            &client,
+            contact_notification_hash(old_phone),
+            "PIC-OLD-AFTER-HYDRATION"
+        )
+        .await
+    );
+    assert_eq!(picture_targets(&events), [Jid::lid(lid)]);
 }
 
 #[tokio::test]
@@ -215,7 +276,7 @@ async fn picture_hash_after_historical_replay_and_cache_clear_uses_the_durable_o
     for (id, batch) in [("PIC-REPLAY-SINGLE", false), ("PIC-REPLAY-BATCH", true)] {
         client
             .lid_pn_cache
-            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            .add(&LidPnEntry::with_timestamp(
                 old_lid,
                 phone,
                 0,

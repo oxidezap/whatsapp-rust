@@ -2559,19 +2559,16 @@ impl Client {
             return Ok(None);
         };
 
-        // A mapping learned while the backend read was in flight is newer
-        // than the row it returned; never hand the stale row back (a DM
-        // would address the retired LID) or let it overwrite the cache.
+        let guard = self.lid_pn_cache.lock_mutation().await;
         if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
         }
-
+        if self.lid_pn_cache.phone_alias_retired(&mapping).await? {
+            return Ok(None);
+        }
         let entry = mapping_to_entry(mapping);
-        self.lid_pn_cache.add(&entry).await;
-        // `add` keeps a newer PN row over this one; return what the cache
-        // now holds for the queried direction, not the row just read.
-        // The pair stays unpersisted in cache, so a later resume runs
-        // its migration instead of treating hydration as completion.
+        self.lid_pn_cache.add_guarded(&entry, &guard).await;
+        // Hydration leaves migration pending and preserves a newer PN winner.
         let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))
     }
