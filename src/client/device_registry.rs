@@ -3969,10 +3969,12 @@ impl Client {
     /// identity changed, so the next send runs a fresh usync.
     ///
     /// The registry is keyed by bare user, so a peer whose digits equal our own
-    /// PN or LID reaches our row. That row is never read or deleted here; the
-    /// peer's companions are recovered from its Signal addresses instead.
+    /// PN or LID reaches our row. That row is never read or deleted here. If it
+    /// leaves the peer without a roster, its companions are recovered from its
+    /// Signal addresses instead.
     pub(crate) async fn clear_peer_device_record(&self, peer: &Jid) {
         let mut lookup = self.resolve_device_cleanup_keys(peer).await;
+        let resolved_keys = lookup.all_keys().count();
         // A retired LID can still name a phone that now belongs to another LID.
         if let UserLookupKeys::LidWithPn { lid, pn } = &lookup
             && let Some(current) = self.lid_pn_cache.get_current_lid(pn).await
@@ -3981,18 +3983,20 @@ impl Client {
             lookup = UserLookupKeys::LidOnly { user: lid.clone() };
         }
         let registry = self.peer_registry_lookup(&lookup);
-        let shares_our_key = registry
-            .as_ref()
-            .is_none_or(|registry| registry.all_keys().count() < lookup.all_keys().count());
-        let record = if shares_our_key {
-            self.recover_device_cleanup_record_with_lookup(peer, &lookup)
+        let usable_keys = registry.as_ref().map_or(0, |keys| keys.all_keys().count());
+        let mut record: Result<_, crate::usync::DeviceSyncError> = match &registry {
+            Some(registry) => self
+                .load_device_record_in(registry, None)
                 .await
-                .map(Some)
-        } else {
-            self.load_device_record_in(&lookup, None)
-                .await
-                .map_err(Into::into)
+                .map_err(Into::into),
+            None => Ok(None),
         };
+        if usable_keys < resolved_keys && matches!(record, Ok(None)) {
+            record = self
+                .recover_device_cleanup_record_with_lookup(peer, &lookup)
+                .await
+                .map(Some);
+        }
         match record {
             Ok(Some(record)) => {
                 self.clear_device_record(&peer.user, &lookup, &record).await;

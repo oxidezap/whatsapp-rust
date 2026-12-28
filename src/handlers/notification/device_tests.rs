@@ -109,7 +109,10 @@ async fn handle_account_sync_devices_ignores_out_of_range_timestamp() {
 }
 
 async fn client_with_own_ids(name: &str) -> Arc<Client> {
-    let client = crate::test_utils::create_test_client_with_name(name).await;
+    set_own_ids(crate::test_utils::create_test_client_with_name(name).await).await
+}
+
+async fn set_own_ids(client: Arc<Client>) -> Arc<Client> {
     for command in [
         DeviceCommand::SetId(Some("5511999999999@s.whatsapp.net".parse().unwrap())),
         DeviceCommand::SetLid(Some("100000000000001@lid".parse().unwrap())),
@@ -347,10 +350,17 @@ async fn retired_lid_identity_change_keeps_the_phones_current_account() {
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 
     // The first LID shares digits with our own phone number.
-    for retired in ["5511999999999", "100000000000003"] {
+    // The other has no collision, with and without a roster of its own.
+    for (retired, own_roster) in [
+        ("5511999999999", false),
+        ("100000000000003", false),
+        ("100000000000003", true),
+    ] {
         for server_push in [false, true] {
-            let case = format!("retired={retired} push={server_push}");
-            let client = client_with_own_ids(&format!("retired_lid_{retired}_{server_push}")).await;
+            let case = format!("retired={retired} roster={own_roster} push={server_push}");
+            let client =
+                client_with_own_ids(&format!("retired_lid_{retired}_{own_roster}_{server_push}"))
+                    .await;
             for lid in [retired, "100000000000002"] {
                 client
                     .lid_pn_cache
@@ -366,7 +376,7 @@ async fn retired_lid_identity_change_keeps_the_phones_current_account() {
             let retired_companion = format!("{retired}:7@lid");
             seed_companion(&client, phone_companion).await;
             seed_companion(&client, &retired_companion).await;
-            if retired != "5511999999999" {
+            if own_roster {
                 seed_roster(&client, retired).await;
             }
 
@@ -383,6 +393,44 @@ async fn retired_lid_identity_change_keeps_the_phones_current_account() {
                 (false, false),
                 "{case}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn colliding_peer_cleanup_uses_its_alias_roster_without_signal_enumeration() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    use std::sync::atomic::AtomicBool;
+
+    for server_push in [false, true] {
+        let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+        backend.fail_before_method = Some((
+            "get_signal_addresses_for_user",
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let client = set_own_ids(
+            crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                "5511999999999",
+                "5511888888888",
+                LearningSource::Usync,
+            ))
+            .await;
+        seed_roster(&client, "5511888888888").await;
+        let companions = ["5511999999999:7@lid", "5511888888888:7@s.whatsapp.net"];
+        for companion in companions {
+            seed_companion(&client, companion).await;
+        }
+
+        change_identity(&client, "5511999999999@lid", server_push).await;
+
+        assert!(!has_roster(&client, "5511888888888").await);
+        for companion in companions {
+            assert_eq!(has_companion(&client, companion).await, (false, false));
         }
     }
 }
