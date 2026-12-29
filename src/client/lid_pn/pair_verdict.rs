@@ -242,8 +242,22 @@ impl Client {
 mod tests {
     use super::*;
     use crate::lid_pn_cache::LearningSource;
-    use crate::test_utils::create_test_client;
     use wacore::store::traits::LidPnMappingEntry;
+
+    /// The startup warm-up runs in the background. Rows a test stores before it
+    /// reads them count as a mapping change, and a verdict that spans one is
+    /// `Unknown`.
+    async fn create_test_client() -> std::sync::Arc<Client> {
+        let client = crate::test_utils::create_test_client().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mapping warm-up should finish");
+        client
+    }
 
     #[tokio::test]
     async fn a_retired_forward_row_cannot_route_a_dm_or_outweigh_a_new_stored_owner() {
