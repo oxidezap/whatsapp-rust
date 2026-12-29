@@ -3955,13 +3955,107 @@ impl Client {
     pub(crate) async fn clear_device_record(
         &self,
         user: &str,
-        _server: &str,
+        lookup: &UserLookupKeys,
         record: &wacore::store::traits::DeviceListRecord,
     ) {
         let _identity_change = self.signal_cache.identity_continuity.changing([user]);
-        self.clear_device_record_unflushed(user, record).await;
+        self.clear_device_record_for_lookup_unflushed(lookup, record)
+            .await;
         self.flush_signal_cache_batch_safe_logged("delete_sessions_for_devices", None)
             .await;
+    }
+
+    /// Drop a peer's companion sessions and device list after its primary
+    /// identity changed, so the next send runs a fresh usync.
+    ///
+    /// The registry is keyed by bare user, so a peer whose digits equal our own
+    /// PN or LID reaches our row. That row is never read or deleted here. The
+    /// peer's remaining roster may then be missing or partial, so its stored
+    /// Signal addresses supply companion IDs too.
+    pub(crate) async fn clear_peer_device_record(&self, peer: &Jid) {
+        let mut lookup = self.resolve_device_cleanup_keys(peer).await;
+        let resolved_keys = lookup.all_keys().count();
+        // A retired LID can still name a phone that now belongs to another LID.
+        let phone_moved = if let UserLookupKeys::LidWithPn { lid, pn } = &lookup {
+            let current = self.lid_pn_cache.get_current_lid(pn).await;
+            current.is_some_and(|current| current != *lid)
+        } else {
+            false
+        };
+        // Digits alone, or a stale mapping, can also resolve to our own account.
+        let device = self.persistence_manager.get_device_snapshot();
+        let names_us = [&device.pn, &device.lid]
+            .into_iter()
+            .flatten()
+            .any(|own| lookup.includes_account(own));
+        if phone_moved || names_us {
+            let user = peer.user.clone();
+            lookup = match peer.server.user_server() {
+                Server::Pn => UserLookupKeys::PnOnly { user },
+                Server::Lid => UserLookupKeys::LidOnly { user },
+                _ => return,
+            };
+        }
+        let registry = self.peer_registry_lookup(&lookup);
+        let usable_keys = registry.as_ref().map_or(0, |keys| keys.all_keys().count());
+        let mut record = None;
+        if let Some(registry) = &registry {
+            match self.load_device_record_in(registry, None).await {
+                Ok(found) => record = found,
+                Err(error) => warn!("clear_peer_device_record: DB lookup failed: {error}"),
+            }
+        }
+        if usable_keys < resolved_keys {
+            match self
+                .recover_device_cleanup_record_with_lookup(peer, &lookup)
+                .await
+            {
+                Ok(mut scanned) => {
+                    if let Some(roster) = &record {
+                        let mut devices = std::mem::take(&mut scanned.devices).into_vec();
+                        merge_cleanup_devices(&mut devices, &roster.devices);
+                        scanned.devices = devices.into_boxed_slice();
+                    }
+                    record = Some(scanned);
+                }
+                Err(error) => warn!("clear_peer_device_record: address scan failed: {error:#}"),
+            }
+        }
+        if let Some(record) = record {
+            self.clear_device_record(&peer.user, &lookup, &record).await;
+        }
+        let Some(registry) = registry else {
+            return;
+        };
+        let guard = self.device_topology.lock_registry().await;
+        // Best effort: the callee logs each failed key.
+        let _ = self
+            .try_invalidate_device_cache_for_lookup_guarded(&peer.user, &registry, &guard)
+            .await;
+    }
+
+    /// `lookup` without the registry keys that belong to our own account.
+    fn peer_registry_lookup(&self, lookup: &UserLookupKeys) -> Option<UserLookupKeys> {
+        let device = self.persistence_manager.get_device_snapshot();
+        let is_own = |key: &str| {
+            [&device.pn, &device.lid]
+                .into_iter()
+                .flatten()
+                .any(|own| own.user == key)
+        };
+        match lookup {
+            UserLookupKeys::LidWithPn { lid, pn } | UserLookupKeys::PnWithLid { lid, pn } => {
+                match (is_own(lid), is_own(pn)) {
+                    (false, false) => Some(lookup.clone()),
+                    (true, false) => Some(UserLookupKeys::PnOnly { user: pn.clone() }),
+                    (false, true) => Some(UserLookupKeys::LidOnly { user: lid.clone() }),
+                    (true, true) => None,
+                }
+            }
+            UserLookupKeys::Unknown { user }
+            | UserLookupKeys::PnOnly { user }
+            | UserLookupKeys::LidOnly { user } => (!is_own(user)).then(|| lookup.clone()),
+        }
     }
 
     pub(crate) async fn clear_device_record_unflushed(
