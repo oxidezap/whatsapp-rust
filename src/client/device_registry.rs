@@ -3969,9 +3969,9 @@ impl Client {
     /// identity changed, so the next send runs a fresh usync.
     ///
     /// The registry is keyed by bare user, so a peer whose digits equal our own
-    /// PN or LID reaches our row. That row is never read or deleted here. If it
-    /// leaves the peer without a roster, its companions are recovered from its
-    /// Signal addresses instead.
+    /// PN or LID reaches our row. That row is never read or deleted here. The
+    /// peer's remaining roster may then be missing or partial, so its stored
+    /// Signal addresses supply companion IDs too.
     pub(crate) async fn clear_peer_device_record(&self, peer: &Jid) {
         let mut lookup = self.resolve_device_cleanup_keys(peer).await;
         let resolved_keys = lookup.all_keys().count();
@@ -3984,25 +3984,31 @@ impl Client {
         }
         let registry = self.peer_registry_lookup(&lookup);
         let usable_keys = registry.as_ref().map_or(0, |keys| keys.all_keys().count());
-        let mut record: Result<_, crate::usync::DeviceSyncError> = match &registry {
-            Some(registry) => self
-                .load_device_record_in(registry, None)
-                .await
-                .map_err(Into::into),
-            None => Ok(None),
-        };
-        if usable_keys < resolved_keys && matches!(record, Ok(None)) {
-            record = self
+        let mut record = None;
+        if let Some(registry) = &registry {
+            match self.load_device_record_in(registry, None).await {
+                Ok(found) => record = found,
+                Err(error) => warn!("clear_peer_device_record: DB lookup failed: {error}"),
+            }
+        }
+        if usable_keys < resolved_keys {
+            match self
                 .recover_device_cleanup_record_with_lookup(peer, &lookup)
                 .await
-                .map(Some);
-        }
-        match record {
-            Ok(Some(record)) => {
-                self.clear_device_record(&peer.user, &lookup, &record).await;
+            {
+                Ok(mut scanned) => {
+                    if let Some(roster) = &record {
+                        let mut devices = std::mem::take(&mut scanned.devices).into_vec();
+                        merge_cleanup_devices(&mut devices, &roster.devices);
+                        scanned.devices = devices.into_boxed_slice();
+                    }
+                    record = Some(scanned);
+                }
+                Err(error) => warn!("clear_peer_device_record: address scan failed: {error:#}"),
             }
-            Ok(None) => {}
-            Err(error) => warn!("clear_peer_device_record: device lookup failed: {error:#}"),
+        }
+        if let Some(record) = record {
+            self.clear_device_record(&peer.user, &lookup, &record).await;
         }
         let Some(registry) = registry else {
             return;

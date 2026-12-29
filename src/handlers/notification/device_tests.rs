@@ -295,13 +295,16 @@ async fn peer_identity_change_keeps_our_roster_and_clears_only_the_peer() {
                         format!("{alias}:7@lid"),
                     )
                 };
+                // No roster lists this one.
+                let orphan_companion = peer_companion.replace(":7@", ":9@");
                 for row in OWN_ROWS.into_iter().chain([alias]) {
                     seed_roster(&client, row).await;
                 }
-                for companion in OWN_COMPANIONS
-                    .into_iter()
-                    .chain([peer_companion.as_str(), alias_companion.as_str()])
-                {
+                for companion in OWN_COMPANIONS.into_iter().chain([
+                    peer_companion.as_str(),
+                    orphan_companion.as_str(),
+                    alias_companion.as_str(),
+                ]) {
                     seed_companion(&client, companion).await;
                 }
                 if mapped {
@@ -330,11 +333,13 @@ async fn peer_identity_change_keeps_our_roster_and_clears_only_the_peer() {
                 }
                 // An unmapped alias is a stranger's account.
                 assert_eq!(has_roster(&client, alias).await, !mapped, "{case}");
-                assert_eq!(
-                    has_companion(&client, &peer_companion).await,
-                    (false, false),
-                    "peer companion kept: {case}"
-                );
+                for companion in [&peer_companion, &orphan_companion] {
+                    assert_eq!(
+                        has_companion(&client, companion).await,
+                        (false, false),
+                        "peer companion kept: {case}"
+                    );
+                }
                 assert_eq!(
                     has_companion(&client, &alias_companion).await,
                     (!mapped, !mapped),
