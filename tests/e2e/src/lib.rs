@@ -6,6 +6,8 @@
 // `#[cfg(test)]`, so clippy's allow-print-in-tests does not reach it.
 #![allow(clippy::print_stderr)]
 
+mod group_events;
+
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -503,17 +505,6 @@ impl TestClient {
                 m.info.source.chat == gid
                     && m.message.conversation.as_deref() == Some(text.as_str())
             })
-        })
-        .await
-    }
-
-    /// Wait for a w:gp2 group notification.
-    pub async fn wait_for_group_notification(
-        &mut self,
-        timeout_secs: u64,
-    ) -> anyhow::Result<Arc<Event>> {
-        self.wait_for_event(timeout_secs, |e| {
-            matches!(e, Event::Notification(node) if node.get().get_attr("type").is_some_and(|v| v.as_str() == "w:gp2"))
         })
         .await
     }
