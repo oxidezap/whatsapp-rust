@@ -33,8 +33,9 @@ impl Client {
         // A retired number can name a migrated chat only while storage and cache
         // still agree on the LID's current phone. It cannot restore a forward mapping.
         let lid = self.lid_pn_cache.retired_phone_owner(phone).await?;
+        // Keep the retired-pair check out of every DM send future.
         matches!(
-            self.pair_verdict(phone, &lid).await,
+            Box::pin(self.pair_verdict(phone, &lid)).await,
             PairVerdict::RetiredPhone { .. }
         )
         .then(|| lid.as_ref().into())
