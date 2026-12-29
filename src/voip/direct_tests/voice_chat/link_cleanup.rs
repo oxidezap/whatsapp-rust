@@ -19,7 +19,41 @@ pub(in crate::voip::direct_tests) fn join_ack(id: &str, call_id: &str) -> Node {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_rejected_link_ack_cannot_queue_a_second_leave() {
+async fn lobby_leave_cannot_claim_the_id_of_an_in_flight_join() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let id = "GROUP-CALL";
+    let creator = peer();
+    let target = Jid::new(id, Server::Call);
+    let epoch = host.state.epoch();
+    let entry = host.state.voice_chats.get(id, &creator, epoch).unwrap();
+    let mut joining = std::pin::pin!(join_registration(
+        &dyn_host,
+        "TEST-CALL-LINK",
+        CallLinkMedia::Audio,
+        MediaAudioFormat::MLOW_16KHZ_60MS
+    ));
+    assert!(futures::poll!(joining.as_mut()).is_pending());
+    let mut leaving = std::pin::pin!(crate::voip::direct_control::terminate_abandoned(
+        &*host,
+        id,
+        &target,
+        &creator,
+        epoch,
+        crate::voip::direct_control::Abandoned::Lobby(&entry)
+    ));
+    assert!(futures::poll!(leaving.as_mut()).is_pending());
+    assert!(!host.call_registry().group_leave_pending(id));
+    answer_next_call_request(&host, "link_join", |request| join_ack(request, id)).await;
+    let joined = joining.await.unwrap();
+    leaving.await;
+    assert!(host.call_registry().is_current(id, joined.generation));
+    assert_eq!(sent_actions(&host), ["link_join"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_link_ack_waits_for_the_prior_leave_to_settle() {
     for writing in [false, true] {
         let host = Host::new();
         let registry = host.call_registry();
@@ -47,6 +81,12 @@ async fn a_rejected_link_ack_cannot_queue_a_second_leave() {
         let _lane = host.lock_answer_transition(id).await;
         assert_eq!(sent_actions(&host), ["link_join"]);
         assert!(registry.settle_terminal_ringing_offer(id, token));
+        drop(_lane);
+        wait_for("readmitted link cleanup", || {
+            (sent_actions(&host).len() == 2).then_some(())
+        })
+        .await;
+        assert_eq!(sent_actions(&host), ["link_join", "terminate"]);
     }
 }
 

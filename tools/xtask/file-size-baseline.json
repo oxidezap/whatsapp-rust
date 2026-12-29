@@ -272,7 +272,7 @@
     "wacore/src/voip_control/group.rs": 1889,
     "wacore/src/voip_control/media_stats.rs": 1058,
     "wacore/src/voip_control/mod.rs": 1159,
-    "wacore/src/voip_control/registry.rs": 8775,
+    "wacore/src/voip_control/registry.rs": 8714,
     "wacore/src/voip_control/relay_parse.rs": 1284,
     "wacore/src/voip_control/resident_session.rs": 830,
     "wacore/tests/storage_contract_repro.rs": 937,

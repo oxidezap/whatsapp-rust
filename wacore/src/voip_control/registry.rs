@@ -651,7 +651,7 @@ enum RingingOfferState {
     Ringing(u64),
     LobbyJoining(u64),
     TerminalPending(u64),
-    GroupLeaving(u64),
+    GroupLeaving { token: u64, readmitted: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1912,15 +1912,21 @@ impl CallRegistry {
             let mut ringing = self.ringing_calls();
             if matches!(
                 ringing.get(&session.call_id),
-                Some(RingingOfferState::GroupLeaving(_) | RingingOfferState::TerminalPending(_))
+                Some(
+                    RingingOfferState::GroupLeaving { .. } | RingingOfferState::TerminalPending(_)
+                )
             ) {
                 return None;
             }
-            if kind != Registration::RingingGroup {
-                ringing.remove(&session.call_id);
-            }
             let mut map = self.active_calls();
             generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+            if kind == Registration::RingingGroup {
+                if let Some(RingingOfferState::Ringing(token)) = ringing.get_mut(&session.call_id) {
+                    *token = generation;
+                }
+            } else {
+                ringing.remove(&session.call_id);
+            }
             map.insert(
                 session.call_id.clone(),
                 Self::new_entry(
@@ -3464,73 +3470,6 @@ impl CallRegistry {
         self.active_calls().len()
     }
 
-    /// Record an incoming offer as ringing (not yet answered) so a later `<terminate>` for it can be
-    /// surfaced as a missed call. Idempotent; the flag is consumed by [`take_ringing`](Self::take_ringing)
-    /// on answer or terminate. Do not call for an offline-queued offer: that one is already surfaced
-    /// as missed-offline and must not double-fire. This compatibility helper is bounded best-effort:
-    /// a new marker is ignored at 256 retained calls or 64 KiB of call IDs. Production dispatchers
-    /// use [`admit_incoming_offer`](Self::admit_incoming_offer) and refuse an unadmitted offer.
-    pub fn mark_incoming_ringing(&self, call_id: &str) {
-        self.try_mark_incoming_ringing(call_id);
-    }
-
-    /// Admit an offer marker without allowing unsolicited call IDs to retain unbounded memory.
-    /// Duplicates remain admitted at capacity; a new ID never evicts an existing ringing call.
-    pub fn try_mark_incoming_ringing(&self, call_id: &str) -> bool {
-        self.admit_ringing(call_id, false).is_some()
-    }
-
-    /// Admit one offer attempt and return a token that an asynchronous handler can fence against.
-    /// A same-ID redelivery supersedes the previous attempt without consuming another slot.
-    pub fn admit_incoming_offer(&self, call_id: &str) -> Option<u64> {
-        self.admit_ringing(call_id, true)
-    }
-
-    /// Admit one offer attempt only while no call with this ID is registered active
-    /// and no terminal send for it is in flight.
-    /// The check and the marker insertion happen under the same registry locks, so a
-    /// registration landing first makes this refuse instead of ringing the call again.
-    /// Supersession of a still-unanswered attempt behaves as in
-    /// [`admit_incoming_offer`](Self::admit_incoming_offer).
-    pub fn admit_incoming_offer_if_inactive(&self, call_id: &str) -> Option<u64> {
-        self.admit_ringing_inner(call_id, true, true)
-    }
-
-    fn admit_ringing(&self, call_id: &str, replace: bool) -> Option<u64> {
-        self.admit_ringing_inner(call_id, replace, false)
-    }
-
-    fn admit_ringing_inner(
-        &self,
-        call_id: &str,
-        replace: bool,
-        refuse_if_active: bool,
-    ) -> Option<u64> {
-        let mut ringing = self.ringing_calls();
-        match ringing.get(call_id) {
-            Some(RingingOfferState::Ringing(token)) if !replace => return Some(*token),
-            Some(RingingOfferState::Ringing(_)) | None => {}
-            Some(_) => return None,
-        }
-        let active = refuse_if_active.then(|| self.active_calls());
-        if active
-            .as_ref()
-            .is_some_and(|active| active.contains_key(call_id))
-        {
-            return None;
-        }
-        if !Self::ringing_admits(&ringing, call_id) {
-            return None;
-        }
-        let token = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        ringing.insert(call_id.to_owned(), RingingOfferState::Ringing(token));
-        Some(token)
-    }
-
-    fn ringing_admits(ringing: &HashMap<String, RingingOfferState>, call_id: &str) -> bool {
-        ringing.contains_key(call_id) || Self::has_offer_capacity(ringing, call_id, false)
-    }
-
     /// Whether this exact offer attempt still owns the ringing marker after an asynchronous wait.
     pub fn is_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
         matches!(
@@ -3599,7 +3538,7 @@ impl CallRegistry {
         let mut ringing = self.ringing_calls();
         if matches!(
             ringing.get(call_id),
-            Some(RingingOfferState::TerminalPending(_) | RingingOfferState::GroupLeaving(_))
+            Some(RingingOfferState::TerminalPending(_) | RingingOfferState::GroupLeaving { .. })
         ) {
             return false;
         }

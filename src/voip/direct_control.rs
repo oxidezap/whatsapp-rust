@@ -290,7 +290,6 @@ async fn terminate_abandoned_locked(
     use wacore::voip_control::registry::GroupLeaveAdmission;
     let state = host.call_state();
     let registry = host.call_registry();
-    let mut check_join = matches!(owner, Abandoned::Unregistered);
     let token = loop {
         if state.ensure_epoch(epoch).is_err() {
             return;
@@ -319,17 +318,12 @@ async fn terminate_abandoned_locked(
         };
         // Until the ACK identifies a link join it could own this ID. Never wait
         // for its publication while holding the very transition it needs.
-        let join = if check_join {
-            let Some(guard) = state.pending_call_link_join_lane.try_lock() else {
-                let transition = Arc::clone(async_lock::MutexGuardArc::source(&lane));
-                drop(lane);
-                drop(state.pending_call_link_join_lane.lock().await);
-                lane = transition.lock_arc().await;
-                continue;
-            };
-            Some(guard)
-        } else {
-            None
+        let Some(join) = state.pending_call_link_join_lane.try_lock() else {
+            let transition = Arc::clone(async_lock::MutexGuardArc::source(&lane));
+            drop(lane);
+            drop(state.pending_call_link_join_lane.lock().await);
+            lane = transition.lock_arc().await;
+            continue;
         };
         let admission = registry.claim_group_leave(call_id, generation);
         drop(join);
@@ -371,7 +365,6 @@ async fn terminate_abandoned_locked(
                     waiting.await;
                 }
                 lane = transition.lock_arc().await;
-                check_join = true;
             }
         }
     };
