@@ -595,6 +595,9 @@ async fn host_retirement_blocks_only_the_old_pair_after_both_directions_expire()
     host.fail_read(None);
     host.delete("lid_pn_by_pn", PHONE).await.unwrap();
     host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    host.delete("lid_pn_by_pn", &format!("retired:{PHONE}:{FIRST}"))
+        .await
+        .unwrap();
     let restarted = host.open().await;
     let cache = &restarted.lid_pn_cache;
     assert!(
@@ -602,6 +605,20 @@ async fn host_retirement_blocks_only_the_old_pair_after_both_directions_expire()
             .lid_for_contact_hash(contact_notification_hash(PHONE))
             .await
             .is_none()
+    );
+    assert_eq!(
+        cache.retired_phone_owner(PHONE).await.as_deref(),
+        Some(FIRST)
+    );
+    restarted
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.pair_verdict(PHONE, FIRST).await,
+        PairVerdict::Conflict
     );
     for (owner, rank, allowed) in [
         (FIRST, 1, false),
