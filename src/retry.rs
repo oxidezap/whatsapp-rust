@@ -4531,45 +4531,22 @@ impl Client {
                 self.marshal_checked_node(stanza.confirm(confirmation).into_payload())?;
             // Admission commits the frame. A stalled transport must not keep
             // membership changes waiting after the queue has taken ownership.
-            let enqueue = socket.enqueue_send(plaintext.into());
-            futures::pin_mut!(enqueue);
-            let mut validation = None;
-            let receiver = {
-                let mut roster = std::pin::pin!(guard.matches_retry_snapshot(expected));
-                let admission = std::future::poll_fn(|cx| {
-                    use std::future::Future;
-                    use std::task::Poll;
-                    // A pending roster read or enqueue drops this guard. Each
-                    // subsequent poll must validate the mapping again.
-                    let _mutation = if let Some(alias) = &alias_check {
-                        let check =
-                            validation.get_or_insert_with(|| Box::pin(alias.validate(self)));
-                        let lock = std::task::ready!(check.as_mut().poll(cx))?;
-                        check.as_mut().set(alias.validate(self));
-                        Some(lock)
-                    } else {
-                        None
-                    };
-                    // The group lane orders removals, but TTL or capacity eviction
-                    // can still occur during marshalling or a capacity wait.
-                    if !std::task::ready!(roster.as_mut().poll(cx)) {
-                        return Poll::Ready(Err(SendError::from(
-                            RetryPrepareError::GroupRecipientUnauthorized,
-                        )));
-                    }
-                    roster.as_mut().set(guard.matches_retry_snapshot(expected));
-                    enqueue.as_mut().poll(cx).map_err(SendError::from)
-                });
-                wacore::runtime::timeout(
-                    &*self.runtime,
-                    crate::send::OWNED_MARKING_WAIT,
-                    scope.run(self, admission),
-                )
-                .await
-                .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
-                .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??
-            };
-            drop(guard);
+            let admission = alias::admit(
+                self,
+                &chat,
+                alias_check.as_ref(),
+                expected,
+                guard,
+                socket.enqueue_send(plaintext.into()),
+            );
+            let receiver = wacore::runtime::timeout(
+                &*self.runtime,
+                crate::send::OWNED_MARKING_WAIT,
+                scope.run(self, admission),
+            )
+            .await
+            .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
+            .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??;
             drop(admission_snapshot);
             crate::socket::NoiseSocket::await_send(receiver).await?;
             return Ok(None);

@@ -33,17 +33,50 @@ async fn retry_alias_rechecks_after_a_transient_marker_error() {
         .await
         .unwrap();
     store.fail_reads("lid_pn_by_pn", Some("retired:12025550101:100000000000101"));
-    let mut check = std::pin::pin!(alias.validate(&client));
+    let group = Jid::group("120363000000000001");
+    client
+        .get_group_cache()
+        .insert(
+            group.clone(),
+            Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                vec![Jid::pn(alias.pn.as_str())],
+                wacore::types::message::AddressingMode::Pn,
+            )),
+        )
+        .await;
+    let snapshot = client.groups().retry_roster(&group).await.unwrap();
+    let attempt = async || {
+        let guard = client.lock_group_metadata(&group).await;
+        alias::admit(
+            &client,
+            &group,
+            Some(&alias),
+            &snapshot,
+            guard,
+            std::future::ready(Ok(())),
+        )
+        .await
+    };
+    let mut check = std::pin::pin!(attempt());
     assert!(futures::poll!(check.as_mut()).is_pending());
     assert!(client.lid_pn_cache.try_lock_mutation().is_some());
+    assert!(client.try_group_distribution_lock(&group).await.is_some());
     store.resume_reads();
     assert!(check.await.is_ok());
     store.fail_reads("lid_pn_by_pn", Some("retired:12025550101:100000000000101"));
-    assert!(matches!(
-        alias.validate(&client).await,
-        Err(SendError::Store(_))
-    ));
+    assert!(matches!(attempt().await, Err(SendError::Store(_))));
     assert!(client.lid_pn_cache.try_lock_mutation().is_some());
+    let mut changed = std::pin::pin!(attempt());
+    assert!(futures::poll!(changed.as_mut()).is_pending());
+    let guard = client.lock_group_metadata(&group).await;
+    client
+        .get_group_cache()
+        .try_invalidate(&group)
+        .await
+        .unwrap();
+    drop(guard);
+    store.resume_reads();
+    assert!(changed.await.is_err());
 }
 
 #[test]
