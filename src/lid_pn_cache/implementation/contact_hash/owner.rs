@@ -10,27 +10,6 @@ enum ReversePhoneEvidence {
 }
 
 impl LidPnCache {
-    pub(super) fn retirement_key(phone: &str) -> String {
-        format!("retired:{phone}")
-    }
-
-    async fn retained_retirement(&self, entry: &CachedMapping) -> Option<Arc<CachedMapping>> {
-        let phone = entry.phone_number.as_ref();
-        let applies = |row: &Arc<CachedMapping>| {
-            row.is_retired_phone_observation()
-                && row.lid == entry.lid
-                && row.phone_number == entry.phone_number
-                && row.created_at >= entry.created_at
-        };
-        if let Some(row) = self.device_phone_entry(phone).await.filter(applies) {
-            return Some(row);
-        }
-        self.pn_to_entry
-            .get(Self::retirement_key(phone).as_str())
-            .await
-            .filter(applies)
-    }
-
     pub(in super::super) fn phone_entry<'a>(
         &'a self,
         phone: &'a str,
@@ -51,7 +30,11 @@ impl LidPnCache {
                 Ok(ReversePhoneEvidence::Matching) => {}
                 Ok(ReversePhoneEvidence::Retired) => entry.retire_phone_observation(),
                 Ok(ReversePhoneEvidence::Conflicting | ReversePhoneEvidence::Missing) | Err(_) => {
-                    return self.retained_retirement(&entry).await.or(Some(entry));
+                    return self
+                        .retained_retirement(phone, Some(&entry.lid), entry.created_at)
+                        .await
+                        .ok()?
+                        .or(Some(entry));
                 }
             }
             Some(entry)
@@ -72,8 +55,8 @@ impl LidPnCache {
             .await
             .map_err(alias_cache_read_error)?
             && self
-                .retired_phone_owner(&durable.phone_number)
-                .await
+                .retired_phone_owner_checked(&durable.phone_number)
+                .await?
                 .is_none())
     }
 
@@ -127,8 +110,8 @@ impl LidPnCache {
         durable: &LidPnMappingEntry,
     ) -> StoreResult<bool> {
         if self
-            .retired_phone_evidence(&durable.phone_number)
-            .await
+            .retired_phone_evidence(&durable.phone_number, Some(&durable.lid))
+            .await?
             .is_some_and(|(lid, rank)| lid.as_ref() == durable.lid && rank >= durable.updated_at)
         {
             return Ok(true);
@@ -226,6 +209,6 @@ impl LidPnCache {
     }
 }
 
-fn alias_cache_read_error(_: crate::cache_store::CacheError) -> StoreError {
+pub(super) fn alias_cache_read_error(_: crate::cache_store::CacheError) -> StoreError {
     StoreError::Io(std::io::Error::other("contact alias cache read failed"))
 }

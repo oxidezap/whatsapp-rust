@@ -10,6 +10,7 @@ mod notification_tests;
 mod owner;
 mod phone_witness;
 mod publication;
+mod retirement;
 pub(super) use phone_witness::PhoneWitnesses;
 use phone_witness::{LivePhoneObservation, PhoneWitness};
 
@@ -379,7 +380,10 @@ impl LidPnCache {
             .unwrap_or_else(|error| error.into_inner());
         let aux = slot.as_mut()?;
         let startup = aux.startup.take();
-        if aux.picture.is_none() && aux.unresolved_device_phones.is_none() {
+        if aux.picture.is_none()
+            && aux.unresolved_device_phones.is_none()
+            && aux.host_runtime.is_none()
+        {
             *slot = None;
         }
         startup.map(|writes| *writes)
@@ -538,7 +542,12 @@ impl LidPnCache {
             .await;
         let picture = self.picture_state_if_initialized();
         let unresolved = self.unresolved_device_phones();
-        if picture.is_some() || unresolved.is_some() {
+        if self
+            .mapping_aux
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+        {
             stats.bytes += size_of::<super::MappingAux>() as u64;
         }
         if let Some(state) = picture {

@@ -86,7 +86,7 @@ struct PersistedValue {
 }
 
 mod mapping;
-use mapping::{CachedMapping, MappingData, MappingWrite};
+use mapping::{CachedMapping, MappingData, MappingWrite, same_entry};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
@@ -333,6 +333,7 @@ struct StartupWrites {
 
 #[derive(Default)]
 struct MappingAux {
+    host_runtime: Option<Arc<dyn wacore::runtime::Runtime>>,
     startup: Option<Box<StartupWrites>>,
     picture: Option<Arc<PictureMappingState>>,
     unresolved_device_phones: Option<Arc<Cache<u32, Arc<str>>>>,
@@ -344,13 +345,6 @@ impl Drop for LidPnWarmUpGuard<'_> {
     fn drop(&mut self) {
         drop(self.0.take_startup_writes());
     }
-}
-
-fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
-    left.lid == right.lid
-        && left.phone_number == right.phone_number
-        && left.created_at == right.created_at
-        && left.learning_source == right.learning_source
 }
 
 impl Default for LidPnCache {
@@ -411,6 +405,7 @@ impl LidPnCache {
         runtime: &Arc<dyn wacore::runtime::Runtime>,
     ) -> Self {
         let mut this = Self::with_config(config, store);
+        this.attach_host_runtime(runtime);
         this.lid_to_entry = this.lid_to_entry.on_runtime(runtime);
         this.pn_to_entry = this.pn_to_entry.on_runtime(runtime);
         this.persisted = this.persisted.map(|cache| cache.on_runtime(runtime));

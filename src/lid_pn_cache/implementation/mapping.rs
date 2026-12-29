@@ -44,6 +44,13 @@ impl std::ops::Deref for CachedMapping {
     }
 }
 
+pub(super) fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
+    left.lid == right.lid
+        && left.phone_number == right.phone_number
+        && left.created_at == right.created_at
+        && left.learning_source == right.learning_source
+}
+
 impl CachedMapping {
     pub(super) fn reverse_owner(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_REVERSE_OWNER != 0

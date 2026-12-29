@@ -1,23 +1,27 @@
+use super::owner::alias_cache_read_error;
 use super::*;
+use wacore::store::error::Result as StoreResult;
 
 impl LidPnCache {
     pub(crate) async fn phone_routing_evidence(
         &self,
         phone: &str,
-    ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
-        match self.phone_entry(phone).await {
+        lid: &str,
+    ) -> StoreResult<(Option<LidPnEntry>, Option<(Arc<str>, i64)>)> {
+        Ok(match self.phone_entry(phone).await {
             Some(entry) if entry.is_retired_phone_observation() => {
                 (None, Some((entry.lid.clone(), entry.created_at)))
             }
             Some(entry) => (Some(entry.to_entry()), None),
             None => (
                 None,
-                self.device_phone_entry(phone)
+                self.retained_retirement(phone, Some(lid), i64::MIN)
                     .await
+                    .map_err(alias_cache_read_error)?
                     .as_deref()
                     .and_then(retirement),
             ),
-        }
+        })
     }
 
     #[inline(never)]
@@ -32,10 +36,7 @@ impl LidPnCache {
         )?;
         let forward = match forward {
             Some(row) => Some(row),
-            None => self
-                .device_phone_entry(phone)
-                .await
-                .filter(|row| row.is_retired_phone_observation()),
+            None => self.retained_retirement(phone, Some(lid), i64::MIN).await?,
         };
         if let Some(entry) = &forward
             && entry.is_retired_phone_observation()
@@ -48,19 +49,39 @@ impl LidPnCache {
     }
 
     pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
-        self.retired_phone_evidence(phone).await.map(|(lid, _)| lid)
+        self.retired_phone_owner_checked(phone).await.ok().flatten()
     }
 
-    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
-        self.retired_phone_owner(phone).await.as_deref() == Some(lid)
+    pub(crate) async fn retired_phone_owner_checked(
+        &self,
+        phone: &str,
+    ) -> StoreResult<Option<Arc<str>>> {
+        Ok(self
+            .retired_phone_evidence(phone, None)
+            .await?
+            .map(|(lid, _)| lid))
     }
 
-    pub(super) async fn retired_phone_evidence(&self, phone: &str) -> Option<(Arc<str>, i64)> {
+    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> StoreResult<bool> {
+        Ok(self
+            .retired_phone_evidence(phone, Some(lid))
+            .await?
+            .is_some_and(|(owner, _)| owner.as_ref() == lid))
+    }
+
+    pub(super) async fn retired_phone_evidence(
+        &self,
+        phone: &str,
+        lid: Option<&str>,
+    ) -> StoreResult<Option<(Arc<str>, i64)>> {
         let entry = match self.phone_entry(phone).await {
-            Some(row) => row,
-            None => self.device_phone_entry(phone).await?,
+            Some(row) => Some(row),
+            None => self
+                .retained_retirement(phone, lid, i64::MIN)
+                .await
+                .map_err(alias_cache_read_error)?,
         };
-        retirement(&entry)
+        Ok(entry.as_deref().and_then(retirement))
     }
 
     // An idle or bounded direction can disappear before the device hash.
@@ -105,10 +126,7 @@ impl LidPnCache {
                 if previous.is_some() {
                     self.remember_hydrated_phone(&retired).await;
                 }
-                let _ = self
-                    .pn_to_entry
-                    .try_insert(Self::retirement_key(phone).into(), retired)
-                    .await;
+                Box::pin(self.save_retirement(retired)).await;
                 if let Some(topology) = self.topology.get() {
                     topology.record([phone]);
                 }

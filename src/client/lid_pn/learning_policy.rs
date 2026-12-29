@@ -103,10 +103,14 @@ impl Client {
                 && self
                     .lid_pn_cache
                     .retained_phone_owner_conflicts(lid, phone_number))
-                || self
+                || match self
                     .lid_pn_cache
                     .is_retired_phone_pair(phone_number, lid)
-                    .await)
+                    .await
+                {
+                    Ok(retired) => retired,
+                    Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+                })
         {
             return if lid_pn_write_policy(source, false, false).1 {
                 RecordOutcome::NeedsUsync
@@ -222,11 +226,14 @@ impl Client {
 
         if write {
             let discovery = current_lid.is_none()
-                && self
+                && match self
                     .lid_pn_cache
-                    .retired_phone_owner(phone_number)
+                    .retired_phone_owner_checked(phone_number)
                     .await
-                    .is_none();
+                {
+                    Ok(owner) => owner.is_none(),
+                    Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+                };
             let migration_owed = discovery
                 || self
                     .lid_pn_cache
@@ -289,7 +296,11 @@ impl Client {
         phone: &str,
         wall_time: i64,
     ) -> Result<i64, MappingLearningError> {
-        let (cached, retirement) = self.lid_pn_cache.phone_routing_evidence(phone).await;
+        let (cached, retirement) = self
+            .lid_pn_cache
+            .phone_routing_evidence(phone, lid)
+            .await
+            .map_err(mapping_read_error)?;
         let retained = self.lid_pn_cache.retained_phone_owner_rank(phone);
         let cached_reverse = self.lid_pn_cache.get_entry_by_lid(lid).await;
         let retained_reverse = self.lid_pn_cache.retained_lid_phone_rank(lid);
@@ -485,7 +496,10 @@ impl Client {
             .as_ref()
             .is_some_and(|entry| entry.phone_number.as_ref() != phone)
             || cache.retained_phone_conflicts(lid, phone)
-            || cache.is_retired_phone_pair(phone, lid).await
+            || match cache.is_retired_phone_pair(phone, lid).await {
+                Ok(retired) => retired,
+                Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+            }
         {
             return RecordOutcome::Skipped;
         }

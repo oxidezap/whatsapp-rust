@@ -45,6 +45,7 @@ async fn bounded() -> Arc<Client> {
 struct HostMappings {
     store: FailingCacheStore,
     unreadable: std::sync::Mutex<Option<&'static str>>,
+    stall_retirements: std::sync::atomic::AtomicBool,
 }
 
 impl HostMappings {
@@ -77,6 +78,9 @@ impl CacheStore for HostMappings {
         bytes: &[u8],
         ttl: Option<Duration>,
     ) -> CacheResult<()> {
+        if key.starts_with("retired:") && self.stall_retirements.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
         self.store.set(namespace, key, bytes, ttl).await
     }
 
@@ -88,6 +92,8 @@ impl CacheStore for HostMappings {
         self.store.clear(namespace).await
     }
 }
+
+mod retirement;
 
 #[tokio::test]
 async fn host_move_survives_alternating_read_failures_and_restart() {
