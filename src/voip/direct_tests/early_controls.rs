@@ -139,6 +139,31 @@ async fn replaying_a_video_roster_abandons_the_audio_lobby_once() {
 }
 
 #[tokio::test]
+async fn initial_rekey_preparation_failure_ends_the_ringing_invitation_once() {
+    let host = Host::new();
+    let registry = host.call_registry();
+    host.fail_keys.store(true, Ordering::Relaxed);
+    for cycle in 1..=2 {
+        let update = pid_gap_update("EARLY-REKEY", 8, Some("3"), false, true);
+        assert!(registry.buffer_initial_group_control(
+            parse_call_stanza(&update.as_node_ref()).unwrap().unwrap()
+        ));
+        let offer = voice_offer_for(PID_GAP_CALL, Some(true), false);
+        let result = direct::ingest_call(host.clone(), &offer.as_node_ref())
+            .await
+            .unwrap();
+        assert!(result.call.is_none());
+        wait_for("failed replay leave", || {
+            (sent_actions(&host).len() >= cycle).then_some(())
+        })
+        .await;
+        assert_eq!(sent_actions(&host), vec!["terminate"; cycle]);
+        assert!(!registry.is_ringing(PID_GAP_CALL));
+        assert!(registry.generation_of(PID_GAP_CALL).is_none());
+    }
+}
+
+#[tokio::test]
 async fn retry_preserves_the_committed_update_without_presenting_the_invite() {
     let host = Host::new();
     let registry = host.call_registry();

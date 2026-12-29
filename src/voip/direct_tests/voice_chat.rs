@@ -1,7 +1,7 @@
 use super::*;
 use crate::voip::direct::announcements::Publication;
 
-mod link_cleanup;
+pub(super) mod link_cleanup;
 
 fn voice_offer(joinable: bool, silent: bool) -> Node {
     voice_offer_for("GROUP-CALL", Some(joinable), silent)

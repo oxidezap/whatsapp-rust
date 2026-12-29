@@ -3,7 +3,7 @@ use crate::voip::{call_link::join_registration, direct_control::leave_group_lock
 use wacore::types::group_call::CallLinkMedia;
 use wacore::voip_control::MediaAudioFormat;
 
-fn join_ack(id: &str, call_id: &str) -> Node {
+pub(in crate::voip::direct_tests) fn join_ack(id: &str, call_id: &str) -> Node {
     NodeBuilder::new("ack")
         .attr("class", "call")
         .attr("type", "link_join")
