@@ -3676,7 +3676,10 @@ impl Client {
             // an unknown PN. Tracking alone never grants resend permission.
             let skip_rotation = match &cached_group_info {
                 _ if is_peer => true,
-                Some(g) => g.participants.iter().any(|p| p.user == info.requester.user),
+                Some(g) => g
+                    .participants
+                    .iter()
+                    .any(|p| same_account_user(p, &info.requester)),
                 None if !authorized => {
                     // Bounded: a stalled tracking read must not hold
                     // the denied receipt. Unknown tracking skips
@@ -9479,6 +9482,119 @@ pub(crate) mod tests {
             );
             assert_eq!(transport.sent_count(), usize::from(refresh));
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_pn_sharing_digits_with_lid_participant_still_rotates_sender_key() {
+        let client = retry_repair_client("pn_lid_digit_collision_rotates").await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let lid_member: Jid = "15550000022@lid".parse().unwrap();
+        let other_member: Jid = "15550000033@lid".parse().unwrap();
+        let colliding_pn = "15550000022@s.whatsapp.net";
+
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![lid_member.clone(), other_member.clone()],
+                    wacore::types::message::AddressingMode::Lid,
+                )),
+            )
+            .await;
+        client
+            .add_recent_message(&group, "NO-AUDIENCE", &hello(), None)
+            .await;
+        client
+            .persistence_manager
+            .set_sender_key_status(
+                &group.to_string(),
+                &[
+                    (&lid_member.to_string(), true),
+                    (&other_member.to_string(), true),
+                ],
+            )
+            .await
+            .unwrap();
+
+        drive_group_retry(&client, &group, colliding_pn, "NO-AUDIENCE", false).await;
+
+        let states = client
+            .persistence_manager
+            .get_sender_key_devices(&group.to_string())
+            .await
+            .unwrap();
+        assert!(
+            states.is_empty(),
+            "a PN whose digits match a cached LID participant must not skip sender-key rotation"
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_device_of_cached_pn_participant_skips_sender_key_rotation() {
+        let client = retry_repair_client("hosted_pn_participant_skips_rotation").await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let pn_member: Jid = "15550000022@s.whatsapp.net".parse().unwrap();
+        let other_member: Jid = "15550000033@s.whatsapp.net".parse().unwrap();
+        let hosted_companion = "15550000022:99@hosted";
+
+        // Without a registry row the handler stops at device admission, before
+        // the participant comparison.
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: pn_member.user.as_str().into(),
+                devices: [0u16, 99]
+                    .into_iter()
+                    .map(|id| wacore::store::traits::DeviceInfo::new(id, None))
+                    .collect(),
+                timestamp: 1_700_000_000,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            client
+                .has_device_for_jid(&hosted_companion.parse().unwrap(), 99)
+                .await
+        );
+
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![pn_member.clone(), other_member.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
+            .await;
+        client
+            .add_recent_message(&group, "NO-AUDIENCE", &hello(), None)
+            .await;
+        client
+            .persistence_manager
+            .set_sender_key_status(
+                &group.to_string(),
+                &[
+                    (&pn_member.to_string(), true),
+                    (&other_member.to_string(), true),
+                ],
+            )
+            .await
+            .unwrap();
+
+        drive_group_retry(&client, &group, hosted_companion, "NO-AUDIENCE", false).await;
+
+        let states = client
+            .persistence_manager
+            .get_sender_key_devices(&group.to_string())
+            .await
+            .unwrap();
+        assert!(states.contains(&(pn_member.to_string(), true)));
+        assert!(states.contains(&(other_member.to_string(), true)));
     }
 
     #[tokio::test]
