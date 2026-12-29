@@ -128,6 +128,11 @@ impl LidPnCache {
                 self.read_marker(Some(marker_key(phone, None))),
             )
             .await;
+            // A local exclusion proves prior ownership even when the phone
+            // index is down. It cannot establish the rank of a specific pair.
+            if lid.is_none() && any.is_err() && local.as_ref().is_some_and(applies) {
+                return Ok(local);
+            }
             // Only an independently retained live device route can confirm a
             // session during a partial outage. Restoration needs both ranks.
             let witnessed = matches!(query, RetirementQuery::Session(entry)
@@ -139,11 +144,17 @@ impl LidPnCache {
                 (pair?, any?)
             };
             // On equal ranks the phone-wide record survives a restart.
-            Ok([local, pair, any]
-                .into_iter()
-                .flatten()
-                .filter(applies)
-                .max_by_key(|row| row.created_at))
+            let mut newest = local.filter(applies);
+            for row in [pair, any] {
+                if let Some(row) = row.filter(applies)
+                    && newest
+                        .as_ref()
+                        .is_none_or(|old| old.created_at <= row.created_at)
+                {
+                    newest = Some(row);
+                }
+            }
+            Ok(newest)
         }))
     }
 }

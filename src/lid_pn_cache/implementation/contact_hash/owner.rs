@@ -20,26 +20,43 @@ impl LidPnCache {
             return Either::Left(self.pn_to_entry.get(phone));
         }
         Either::Right(Box::pin(async move {
-            let entry = self.pn_to_entry.get(phone).await?;
-            if entry.is_retired_phone_observation() {
-                return Some(entry);
-            }
-            match self
-                .reverse_phone_evidence(&entry.lid, phone, entry.created_at)
-                .await
-            {
-                Ok(ReversePhoneEvidence::Matching) => {}
-                Ok(ReversePhoneEvidence::Retired) => entry.retire_phone_observation(),
-                Ok(ReversePhoneEvidence::Conflicting | ReversePhoneEvidence::Missing) | Err(_) => {
-                    return self
-                        .retained_retirement(phone, RetirementQuery::Session(&entry))
-                        .await
-                        .ok()?
-                        .or(Some(entry));
-                }
-            }
-            Some(entry)
+            self.host_phone_entry(phone).await.ok().flatten()
         }))
+    }
+
+    pub(super) fn phone_entry_checked<'a>(
+        &'a self,
+        phone: &'a str,
+    ) -> impl Future<Output = CacheResult<Option<Arc<CachedMapping>>>> + 'a {
+        use futures::{FutureExt, future::Either};
+        if !self.pn_to_entry.is_custom() {
+            return Either::Left(self.pn_to_entry.get(phone).map(Ok));
+        }
+        Either::Right(Box::pin(self.host_phone_entry(phone)))
+    }
+
+    #[inline(never)]
+    async fn host_phone_entry(&self, phone: &str) -> CacheResult<Option<Arc<CachedMapping>>> {
+        let Some(entry) = self.pn_to_entry.get_checked(phone).await? else {
+            return Ok(None);
+        };
+        if entry.is_retired_phone_observation() {
+            return Ok(Some(entry));
+        }
+        match self
+            .reverse_phone_evidence(&entry.lid, phone, entry.created_at)
+            .await
+        {
+            Ok(ReversePhoneEvidence::Matching) => {}
+            Ok(ReversePhoneEvidence::Retired) => entry.retire_phone_observation(),
+            Ok(ReversePhoneEvidence::Conflicting | ReversePhoneEvidence::Missing) | Err(_) => {
+                return Ok(self
+                    .retained_retirement(phone, RetirementQuery::Session(&entry))
+                    .await?
+                    .or(Some(entry)));
+            }
+        }
+        Ok(Some(entry))
     }
 
     pub(crate) async fn can_restore_phone_owner(

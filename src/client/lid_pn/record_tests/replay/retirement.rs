@@ -1,5 +1,94 @@
 use super::*;
 
+async fn unreadable_forward_history() -> (Arc<HostMappings>, Arc<Client>) {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    host.fail_read(Some("retired:12025550101:100000000000101"));
+    let restarted = host.open().await;
+    (host, restarted)
+}
+
+#[tokio::test]
+async fn host_retirement_unreadable_forward_history_blocks_discovery() {
+    let (host, client) = unreadable_forward_history().await;
+    assert!(matches!(
+        client
+            .record_lid_pn_in_memory(NEXT, PHONE, LearningSource::Usync)
+            .await,
+        RecordOutcome::Failed(MappingLearningError::StoreRead(_))
+    ));
+    host.fail_read(None);
+    assert!(matches!(
+        client
+            .record_lid_pn_in_memory(NEXT, PHONE, LearningSource::Usync)
+            .await,
+        RecordOutcome::Written {
+            work: MigrationWork::None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn host_retirement_unreadable_forward_history_blocks_stale_retry() {
+    let (host, client) = unreadable_forward_history().await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(NEXT, PHONE, 1))
+        .await
+        .unwrap();
+    let guard = client.lid_pn_cache.lock_mutation().await;
+    assert!(
+        client
+            .mapping_pair_is_current_guarded(PHONE, NEXT, true, &guard)
+            .await
+            .is_err()
+    );
+    host.fail_read(None);
+    assert!(
+        !client
+            .mapping_pair_is_current_guarded(PHONE, NEXT, true, &guard)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn host_retirement_local_exclusion_survives_a_failed_phone_marker() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for (number, rank) in [(PHONE, 1), (OTHER, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                number,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    cache.evict_forward_for_tests(PHONE).await;
+    host.fail_read(Some("retired:12025550101"));
+    assert_eq!(
+        cache.retired_phone_owner(PHONE).await.as_deref(),
+        Some(FIRST)
+    );
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    assert!(cache.retired_phone_owner_checked(PHONE).await.is_err());
+}
+
 #[tokio::test]
 async fn host_retirement_missing_phone_marker_cannot_hide_a_failed_pair_read() {
     let host = Arc::new(HostMappings::default());

@@ -1,6 +1,37 @@
 use super::*;
 
 #[tokio::test]
+async fn failed_phone_marker_read_does_not_admit_ordinary_peer_repair() {
+    let store = Arc::new(crate::test_utils::MappingReadFault::default());
+    let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+        crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+    );
+    let (client, _, phone) = pn_recipient_client_with_cache(false, config).await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let original = DmOriginalPeer {
+        address: phone.clone(),
+        primary: None,
+    };
+    for failed in [true, false] {
+        if failed {
+            store.fail_reads("lid_pn_by_pn", Some(&format!("retired:{PEER_PN}")));
+        } else {
+            store.resume_reads();
+        }
+        assert_eq!(
+            client
+                .resolve_dm_repair_lid(&phone, None, Some(&original), &scope)
+                .await
+                .unwrap(),
+            failed.then_some(ColdLidOutcome::Failed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn scheduled_native_repair_keeps_own_companions_when_the_peer_moves_before_preparation() {
     check_scheduled_native_repair(Some(Jid::lid(OWN_LID).with_device(2))).await;
 }

@@ -157,11 +157,15 @@ impl Client {
             }
             (_, None) => {
                 let retired = self
-                    .race_cold_lid_read(scope, self.lid_pn_cache.retired_phone_owner(&chat.user))
+                    .race_cold_lid_read(
+                        scope,
+                        self.lid_pn_cache.retired_phone_owner_checked(&chat.user),
+                    )
                     .await?;
                 match retired {
-                    Some(lid) => self.query_dm_phone(chat, scope, Some(&lid)).await,
-                    None => Ok(None),
+                    Ok(Some(lid)) => self.query_dm_phone(chat, scope, Some(&lid)).await,
+                    Ok(None) => Ok(None),
+                    Err(_) => Ok(Some(ColdLidOutcome::Failed)),
                 }
             }
             _ => Ok(outcome),

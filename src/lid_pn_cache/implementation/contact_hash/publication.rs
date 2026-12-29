@@ -9,20 +9,26 @@ impl LidPnCache {
         phone: &str,
         lid: &str,
     ) -> StoreResult<(Option<LidPnEntry>, Option<(Arc<str>, i64)>)> {
-        Ok(match self.phone_entry(phone).await {
-            Some(entry) if entry.is_retired_phone_observation() => {
-                (None, Some((entry.lid.clone(), entry.created_at)))
-            }
-            Some(entry) => (Some(entry.to_entry()), None),
-            None => (
-                None,
-                self.retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
-                    .await
-                    .map_err(alias_cache_read_error)?
-                    .as_deref()
-                    .and_then(retirement),
-            ),
-        })
+        Ok(
+            match self
+                .phone_entry_checked(phone)
+                .await
+                .map_err(alias_cache_read_error)?
+            {
+                Some(entry) if entry.is_retired_phone_observation() => {
+                    (None, Some((entry.lid.clone(), entry.created_at)))
+                }
+                Some(entry) => (Some(entry.to_entry()), None),
+                None => (
+                    None,
+                    self.retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
+                        .await
+                        .map_err(alias_cache_read_error)?
+                        .as_deref()
+                        .and_then(retirement),
+                ),
+            },
+        )
     }
 
     #[inline(never)]
@@ -31,10 +37,11 @@ impl LidPnCache {
         phone: &str,
         lid: &str,
     ) -> CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
-        let (forward, reverse) = futures::try_join!(
+        let (forward, reverse) = futures::future::try_join(
             self.pn_to_entry.get_checked(phone),
             self.get_phone_number_checked(lid),
-        )?;
+        )
+        .await?;
         let forward = match forward {
             Some(row) => Some(row),
             None => {
@@ -79,8 +86,9 @@ impl LidPnCache {
         lid: Option<&str>,
     ) -> StoreResult<Option<(Arc<str>, i64)>> {
         let entry = match self
-            .phone_entry(phone)
+            .phone_entry_checked(phone)
             .await
+            .map_err(alias_cache_read_error)?
             .filter(|row| lid.is_none_or(|lid| row.lid.as_ref() == lid))
         {
             Some(row) => Some(row),
