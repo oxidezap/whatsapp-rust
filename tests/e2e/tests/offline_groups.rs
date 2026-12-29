@@ -123,7 +123,7 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
     info!("A added D to group");
 
     client_b.wait_for_group_notification(10).await?;
-    client_a.wait_for_group_add(&group_jid, &jid_d).await?;
+    client_a.wait_for_group_add(&group_jid, &client_d).await?;
 
     let text_2 = "Second message after D was added";
     client_a

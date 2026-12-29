@@ -63,7 +63,7 @@ async fn test_group_create_send_message_and_add_member() -> anyhow::Result<()> {
     // w:gp2 add notification invalidates B's sender key cache
     client_b.wait_for_group_notification(10).await?;
     info!("B received w:gp2 notification for add");
-    client_a.wait_for_group_add(&group_jid, &jid_c).await?;
+    client_a.wait_for_group_add(&group_jid, &client_c).await?;
 
     let text_2 = "Welcome C to the group!";
     let msg_id_2 = client_a
@@ -348,7 +348,7 @@ async fn test_group_cache_invalidation_on_add() -> anyhow::Result<()> {
     assert_eq!(add_result[0].status.as_deref(), Some("200"));
     info!("A added C to group");
 
-    client_b.wait_for_group_add(&group_jid, &jid_c).await?;
+    client_b.wait_for_group_add(&group_jid, &client_c).await?;
     info!("B received w:gp2 notification for add");
 
     // B sends another message — C should receive it (proves cache was invalidated)
@@ -699,7 +699,7 @@ async fn test_per_device_sender_key_tracking() -> anyhow::Result<()> {
     client_b.wait_for_group_notification(10).await?;
     client_c.wait_for_group_notification(10).await?;
 
-    client_a.wait_for_group_add(&group_jid, &jid_c).await?;
+    client_a.wait_for_group_add(&group_jid, &client_c).await?;
 
     // A sends message after member change — SKDM must include C's devices now
     let text_4 = "Hello C, welcome!";
