@@ -451,10 +451,11 @@ impl LidPnCache {
         lid: &str,
         phone: &str,
     ) -> CacheResult<bool> {
-        let (by_lid, by_phone) = futures::try_join!(
+        let (by_lid, by_phone) = futures::future::try_join(
             self.lid_to_entry.get_checked(lid),
             self.pn_to_entry.get_checked(phone),
-        )?;
+        )
+        .await?;
         Ok(
             by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
                 || by_phone.is_some_and(|entry| {

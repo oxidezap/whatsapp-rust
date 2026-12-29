@@ -383,17 +383,12 @@ impl Client {
             self.lid_pn_cache.add_guarded(&live, guard).await;
             (live, MigrationWork::Full)
         } else {
-            let historical = crate::lid_pn_cache::is_historical_mapping(&row);
-            row.created_at = row.updated_at;
-            let entry = mapping_to_entry(row);
-            // A promoted alias can select an existing LID session, as at
-            // startup, but cannot authorize moving a phone's device roster.
-            if historical {
-                let cache = &self.lid_pn_cache;
-                cache.restore_guarded(&entry, guard).await;
-                cache.mark_persisted(&entry.phone_number, &entry.lid).await;
+            if crate::lid_pn_cache::is_historical_mapping(&row) {
+                self.restore_historical_route(row, guard).await;
                 return RecordOutcome::Skipped;
             }
+            row.created_at = row.updated_at;
+            let entry = mapping_to_entry(row);
             self.lid_pn_cache.restore_guarded(&entry, guard).await;
             (entry, MigrationWork::MigrationOnly)
         };
@@ -401,6 +396,21 @@ impl Client {
             .set_migration_pending(&entry.phone_number, &entry.lid, true)
             .await;
         RecordOutcome::Written { entry, work }
+    }
+
+    // A promoted alias can select an existing LID session, as at startup,
+    // but cannot authorize moving a phone's device roster.
+    pub(crate) async fn restore_historical_route(
+        &self,
+        mut row: LidPnMappingEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        row.created_at = row.updated_at;
+        let entry = mapping_to_entry(row);
+        self.lid_pn_cache.restore_guarded(&entry, guard).await;
+        self.lid_pn_cache
+            .mark_persisted(&entry.phone_number, &entry.lid)
+            .await;
     }
 
     pub(super) async fn newer_confirmed_phone_entry(

@@ -87,11 +87,15 @@ async fn persist_contact_observations(
         {
             reconcile.push(phone);
         } else {
-            if by_lid
-                .as_ref()
-                .is_some_and(crate::lid_pn_cache::is_historical_mapping)
-            {
+            if let Some(stored) = by_lid.filter(crate::lid_pn_cache::is_historical_mapping) {
                 let Some(live) = client.confirmed_phone_entry(&lid, &phone).await? else {
+                    if by_phone.is_some_and(|row| {
+                        row.phone_number == phone && row.updated_at == stored.updated_at
+                    }) && stored.lid == lid
+                        && client.lid_pn_cache.can_restore_phone_owner(&stored).await?
+                    {
+                        client.restore_historical_route(stored, &guard).await;
+                    }
                     continue;
                 };
                 client.lid_pn_cache.add_guarded(&live, &guard).await;
@@ -199,6 +203,18 @@ mod tests {
             let stored = backend.get_lid_mapping(lid).await.unwrap().unwrap();
             assert_eq!(stored.updated_at, row.updated_at);
             assert_eq!(stored.learning_source, row.learning_source);
+            assert_eq!(
+                client
+                    .resolve_encryption_jid(&crate::Jid::pn(phone).with_device(3))
+                    .await,
+                crate::Jid::lid(lid).with_device(3)
+            );
+            assert!(
+                !client
+                    .lid_pn_cache
+                    .has_pending_discovery_migration(phone, lid)
+                    .await
+            );
         }
     }
 
